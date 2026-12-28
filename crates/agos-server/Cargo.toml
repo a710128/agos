@@ -6,9 +6,27 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[lib]
+name = "agos_server"
+path = "src/lib.rs"
+
 [[bin]]
 name = "agos-server"
 path = "src/main.rs"
+
+[dependencies]
+agos-domain = { path = "../agos-domain" }
+agos-kernel = { path = "../agos-kernel" }
+agos-model = { path = "../agos-model" }
+agos-protocol = { path = "../agos-protocol" }
+agos-storage = { path = "../agos-storage" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+
+[dev-dependencies]
+agos-client = { path = "../agos-client" }
+rusqlite = { version = "0.44", features = ["bundled"] }
 
 [lints]
 workspace = true
