@@ -20,8 +20,7 @@ use agos_server::{Server, ServerPorts};
 use agos_storage::{EventKind, EventQuery, Storage};
 use agos_testkit::{
     BOT_ID, ChildGuard, MESSAGE_ID, SUBSCRIPTION_ID, THREAD_ID, TURN_ID, TempDir,
-    mock_error_script, mock_response_script, thread_send_params, wait_for_socket, wait_until,
-    write_file,
+    mock_error_script, mock_response_script, thread_send_params, wait_until, write_file,
 };
 use common::{config_for, start_config, start_server, test_ports};
 use serde_json::{Value, json};
@@ -29,7 +28,7 @@ use std::io::{Read, Write};
 use std::net::Shutdown;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1457,6 +1456,8 @@ fn binary_startup_errors_and_log_level_stderr_contract() {
     let socket_path = home.join("run/agos.sock");
     for (level, expect_listening) in [("error", false), ("info", true)] {
         let _ = std::fs::remove_file(&socket_path);
+        let stderr_path = temp.join(&format!("server-{level}.stderr"));
+        let stderr_file = std::fs::File::create(&stderr_path).expect("create stderr log");
         let mut command = Command::new(env!("CARGO_BIN_EXE_agos-server"));
         command
             .args([
@@ -1468,9 +1469,18 @@ fn binary_startup_errors_and_log_level_stderr_contract() {
             .env("AGOS_LOG_LEVEL", level)
             .env_remove("AGOS_HOME")
             .env_remove("AGOS_SOCKET")
-            .env_remove("AGOS_MOCK_SCRIPT");
-        let mut child = ChildGuard::spawn_piped(command).expect("spawn server binary");
-        wait_for_socket(&socket_path, Duration::from_secs(5));
+            .env_remove("AGOS_MOCK_SCRIPT")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(stderr_file));
+        let mut child = ChildGuard::spawn(command).expect("spawn server binary");
+        wait_until(TIMEOUT, "server binary to listen and log", || {
+            let connectable = UnixStream::connect(&socket_path).is_ok();
+            let log_ready = !expect_listening
+                || std::fs::read_to_string(&stderr_path)
+                    .map(|log| log.contains("listening on"))
+                    .unwrap_or(false);
+            connectable && log_ready
+        });
         child.kill().expect("kill server");
         let output = child.wait_with_output().expect("wait server");
         assert!(
@@ -1478,7 +1488,8 @@ fn binary_startup_errors_and_log_level_stderr_contract() {
             "stdout must be empty: {:?}",
             output.stdout
         );
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr_bytes = std::fs::read(&stderr_path).expect("read server stderr");
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         assert_eq!(
             stderr.contains("listening on"),
             expect_listening,
@@ -1941,8 +1952,19 @@ fn binary_logs_oversized_notification_and_closes_connection() {
         .env_remove("AGOS_MOCK_SCRIPT");
     let mut child = ChildGuard::spawn_piped(command).expect("spawn server binary");
     let socket_path = home.join("run/agos.sock");
-    wait_for_socket(&socket_path, TIMEOUT);
-    let client = Client::connect(&socket_path).expect("connect server binary");
+    let mut connected = None;
+    wait_until(
+        TIMEOUT,
+        "server binary to accept connections",
+        || match Client::connect(&socket_path) {
+            Ok(client) => {
+                connected = Some(client);
+                true
+            }
+            Err(_) => false,
+        },
+    );
+    let client = connected.expect("server binary accepted a connection");
     let (_bot_id, thread_id) = create_bot_thread(&client);
     let subscription = subscribe_live(&client, &thread_id);
     let sent = send_text(&client, &thread_id, "go", Some(true), None);
