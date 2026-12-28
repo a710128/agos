@@ -30,6 +30,11 @@ version = "0.0.0"
 [[package]]
 name = "agos-model"
 version = "0.0.0"
+dependencies = [
+ "agos-domain",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "agos-protocol"
