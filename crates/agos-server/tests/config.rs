@@ -2,10 +2,8 @@
 //!
 //! Spec: docs/architecture/kernel.md
 
-mod common;
-
 use agos_server::{CliArgs, EnvVars, LogLevel, ServerConfig, parse_cli_args};
-use common::{TempDir, write_file};
+use agos_testkit::{TempDir, write_file};
 use std::path::{Path, PathBuf};
 
 fn script_json() -> &'static str {
@@ -21,7 +19,7 @@ fn cli(home: Option<&Path>) -> CliArgs {
 
 #[test]
 fn cli_env_config_and_default_precedence_resolve_paths() {
-    let temp = TempDir::new("config-priority");
+    let temp = TempDir::with_prefix("config-priority");
     let cwd = temp.join("cwd");
     let home = temp.join("home");
     std::fs::create_dir_all(&cwd).expect("cwd");
@@ -78,7 +76,7 @@ log_level = "warn"
 
 #[test]
 fn config_missing_default_continues_but_explicit_missing_fails() {
-    let temp = TempDir::new("config-missing");
+    let temp = TempDir::with_prefix("config-missing");
     let home = temp.join("home");
     std::fs::create_dir_all(&home).expect("home");
     let script = temp.join("mock.json");
@@ -86,12 +84,12 @@ fn config_missing_default_continues_but_explicit_missing_fails() {
     let mut args = cli(Some(&home));
     args.mock_script = Some(script.clone());
     let config =
-        ServerConfig::resolve(&args, &EnvVars::new(), &temp.path).expect("default missing");
+        ServerConfig::resolve(&args, &EnvVars::new(), temp.path()).expect("default missing");
     assert_eq!(config.config_path, home.join("config.toml"));
     assert_eq!(config.log_level, LogLevel::Info);
 
     args.config = Some(temp.join("missing.toml"));
-    let error = ServerConfig::resolve(&args, &EnvVars::new(), &temp.path)
+    let error = ServerConfig::resolve(&args, &EnvVars::new(), temp.path())
         .expect_err("explicit missing config must fail");
     assert!(
         error.to_string().contains("config file not found"),
@@ -101,7 +99,7 @@ fn config_missing_default_continues_but_explicit_missing_fails() {
 
 #[test]
 fn config_file_relative_mock_script_resolves_against_config_directory() {
-    let temp = TempDir::new("config-rel");
+    let temp = TempDir::with_prefix("config-rel");
     let cwd = temp.join("cwd");
     std::fs::create_dir_all(&cwd).expect("cwd");
     let config_dir = temp.join("etc");
@@ -166,7 +164,7 @@ log_level = "info"
 
 #[test]
 fn env_home_and_platform_default_follow_precedence() {
-    let temp = TempDir::new("config-home");
+    let temp = TempDir::with_prefix("config-home");
     let cwd = temp.join("cwd");
     std::fs::create_dir_all(&cwd).expect("cwd");
     let script = temp.join("mock.json");
@@ -200,7 +198,7 @@ fn env_home_and_platform_default_follow_precedence() {
 
 #[test]
 fn invalid_config_and_mock_scripts_fail_with_clear_errors() {
-    let temp = TempDir::new("config-invalid");
+    let temp = TempDir::with_prefix("config-invalid");
     let home = temp.join("home");
     std::fs::create_dir_all(&home).expect("home");
     let script = temp.join("mock.json");
@@ -210,7 +208,7 @@ fn invalid_config_and_mock_scripts_fail_with_clear_errors() {
     let mut args = cli(Some(&home));
     args.config = Some(home.join("bad.toml"));
     args.mock_script = Some(script.clone());
-    let error = ServerConfig::resolve(&args, &EnvVars::new(), &temp.path).expect_err("bad toml");
+    let error = ServerConfig::resolve(&args, &EnvVars::new(), temp.path()).expect_err("bad toml");
     assert!(error.to_string().contains("invalid config file"), "{error}");
 
     write_file(
@@ -218,13 +216,14 @@ fn invalid_config_and_mock_scripts_fail_with_clear_errors() {
         "socket = \"a\"\nunknown = \"b\"\n",
     );
     args.config = Some(home.join("unknown.toml"));
-    let error = ServerConfig::resolve(&args, &EnvVars::new(), &temp.path).expect_err("unknown key");
+    let error =
+        ServerConfig::resolve(&args, &EnvVars::new(), temp.path()).expect_err("unknown key");
     assert!(error.to_string().contains("unknown key"), "{error}");
 
     write_file(&home.join("level.toml"), "log_level = \"trace\"\n");
     args.config = Some(home.join("level.toml"));
     let error =
-        ServerConfig::resolve(&args, &EnvVars::new(), &temp.path).expect_err("invalid level");
+        ServerConfig::resolve(&args, &EnvVars::new(), temp.path()).expect_err("invalid level");
     assert!(error.to_string().contains("invalid log_level"), "{error}");
 
     args.config = None;
@@ -233,14 +232,14 @@ fn invalid_config_and_mock_scripts_fail_with_clear_errors() {
         ..EnvVars::new()
     };
     let error =
-        ServerConfig::resolve(&args, &env_bad_level, &temp.path).expect_err("invalid env level");
+        ServerConfig::resolve(&args, &env_bad_level, temp.path()).expect_err("invalid env level");
     assert!(error.to_string().contains("AGOS_LOG_LEVEL"), "{error}");
 
     // Missing mock script file.
     let mut missing = args.clone();
     missing.mock_script = Some(temp.join("does-not-exist.json"));
     let error =
-        ServerConfig::resolve(&missing, &EnvVars::new(), &temp.path).expect_err("missing script");
+        ServerConfig::resolve(&missing, &EnvVars::new(), temp.path()).expect_err("missing script");
     assert!(
         error.to_string().contains("failed to read mock script"),
         "{error}"
@@ -250,7 +249,8 @@ fn invalid_config_and_mock_scripts_fail_with_clear_errors() {
     let bad_json = temp.join("bad.json");
     write_file(&bad_json, "{not json");
     missing.mock_script = Some(bad_json);
-    let error = ServerConfig::resolve(&missing, &EnvVars::new(), &temp.path).expect_err("bad json");
+    let error =
+        ServerConfig::resolve(&missing, &EnvVars::new(), temp.path()).expect_err("bad json");
     assert!(error.to_string().contains("invalid mock script"), "{error}");
 
     // Contract violation: unknown field / missing finish_reason.
@@ -261,12 +261,12 @@ fn invalid_config_and_mock_scripts_fail_with_clear_errors() {
     );
     missing.mock_script = Some(bad_contract);
     let error =
-        ServerConfig::resolve(&missing, &EnvVars::new(), &temp.path).expect_err("bad contract");
+        ServerConfig::resolve(&missing, &EnvVars::new(), temp.path()).expect_err("bad contract");
     assert!(error.to_string().contains("invalid mock script"), "{error}");
 
     // No mock script configured anywhere.
     let no_script = cli(Some(&home));
-    let error = ServerConfig::resolve(&no_script, &EnvVars::new(), &temp.path)
+    let error = ServerConfig::resolve(&no_script, &EnvVars::new(), temp.path())
         .expect_err("missing mock script setting");
     assert!(
         error.to_string().contains("mock_script is required"),
