@@ -41,12 +41,12 @@
 
 ## 当前项目状态（会被后续开发更新，以 git 和 docs 为准）
 
-截至 2026-12-28：
+截至当前（日期与提交以 git 为准）：
 
-- 文档体系、ADR-0001..0011、治理脚本、M1 脚手架已提交；M1 P1（`agos-domain` + `agos-protocol`）已通过 review 并提交（commit `653ac7a`）。
-- M1 P2（`agos-storage`）与 P3（`agos-model`）正在并行 worktree 开发中；完成后需 review、合并，再进入 P4（kernel 单轮闭环）、P5（server/client/cli）、P6（E2E/测试/文档收尾）。
+- 文档体系、ADR-0001..0012（含 ADR-0012 test-only testkit 依赖边界）、治理脚本与 M1 实现已合入 main；M1 P0-P5 已完成（`agos-domain`、`agos-protocol`、`agos-storage`、`agos-model`、`agos-kernel`、`agos-server`、`agos-client`、`agos-cli`、`agos-testkit`），主线包含对应的 Rust workspace。
+- M1 P6（E2E 测试、INV 测试补齐与文档收尾）正在进行中；完成后进入 M2（调度与恢复）。
 - 待定问题在各归属文档的 `Q-*`；当前阶段未实现行为的 `INV` 在默认 docs 检查中是 warning，阶段完成报告需列出本阶段已实现 INV 并确保有测试；v0 完成时 `--strict` 必须通过。
-- 历史讨论中已确认、但需以 docs 当前正文为准的主要决策：见 `docs/architecture/` 与 `docs/decisions/`（尤其 ADR-0006..0011）。
+- 历史讨论中已确认、但需以 docs 当前正文为准的主要决策：见 `docs/architecture/` 与 `docs/decisions/`（尤其 ADR-0006..0012）。
 
 ## 汇报风格
 

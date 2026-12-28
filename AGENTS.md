@@ -1,6 +1,6 @@
 # Agos
 
-Agos is an Agent OS kernel written in safe Rust: a long-running client-server system that replaces traditional agent harnesses. Bots own isolated long-term memory, Threads run concurrently under a slot-based scheduler, and the kernel persists all state. The repository currently contains only design documentation; the Rust workspace has not been created yet.
+Agos is an Agent OS kernel written in safe Rust: a long-running client-server system that replaces traditional agent harnesses. Bots own isolated long-term memory, Threads run concurrently under a slot-based scheduler, and the kernel persists all state. The repository contains the Rust workspace and the M1 implementation described in `docs/roadmap.md`.
 
 - `docs/`: normative design documentation; start at `docs/README.md`
   - `docs/architecture/`: current accepted system design, one canonical home per topic

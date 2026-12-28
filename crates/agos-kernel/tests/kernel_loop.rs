@@ -19,7 +19,7 @@ use agos_model::{
 };
 use agos_storage::{EventKind, EventQuery, Storage};
 use serde_json::json;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
@@ -2884,4 +2884,77 @@ fn clean_restart_rebuilds_views_and_preserves_inbox_history_and_checkpoint() {
     assert_eq!(reopened_bot.id(), bot.id());
     assert_eq!(reopened_thread, thread);
     assert_eq!(reopened_messages.len(), 5);
+}
+
+fn dependency_names(manifest: &str, section: &str) -> Option<BTreeSet<String>> {
+    let mut current_section = None;
+    let mut found = false;
+    let mut names = BTreeSet::new();
+    for raw_line in manifest.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(header) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            current_section = Some(header.trim().to_owned());
+            if current_section.as_deref() == Some(section) {
+                found = true;
+            }
+            continue;
+        }
+        if current_section.as_deref() == Some(section)
+            && let Some((key, _)) = line.split_once('=')
+        {
+            names.insert(key.trim().trim_matches('"').to_owned());
+        }
+    }
+    found.then_some(names)
+}
+
+#[test]
+fn inv_kernel_1_manifest_excludes_ui_channel_transport_and_test_crates() {
+    // INV-KERNEL-1: the kernel must not include UI, channel ingestion, or
+    // userland/transport adapters; its manifest only composes the existing
+    // kernel crates and serde_json, and never depends on server/client/cli/
+    // protocol/testkit crates.
+    let manifest = include_str!("../Cargo.toml");
+    let dependencies = dependency_names(manifest, "dependencies")
+        .expect("agos-kernel manifest must declare [dependencies]");
+    let allowed = ["agos-domain", "agos-model", "agos-storage", "serde_json"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        dependencies, allowed,
+        "agos-kernel runtime dependencies must stay limited to kernel crates and serde_json"
+    );
+    for forbidden in [
+        "agos-server",
+        "agos-client",
+        "agos-cli",
+        "agos-protocol",
+        "agos-testkit",
+        "agos-model-openai",
+        "agos-mcp-adapter",
+        "tokio",
+    ] {
+        assert!(
+            !dependencies.contains(forbidden),
+            "forbidden dependency {forbidden} in agos-kernel runtime dependencies"
+        );
+    }
+    let build_dependencies = dependency_names(manifest, "build-dependencies").unwrap_or_default();
+    assert!(
+        build_dependencies.is_empty(),
+        "agos-kernel must not declare build dependencies: {build_dependencies:?}"
+    );
+    for raw_line in manifest.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if let Some(header) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            assert!(
+                !header.contains("build-dependencies"),
+                "agos-kernel must not declare build dependencies: [{header}]"
+            );
+        }
+    }
 }
