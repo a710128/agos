@@ -58,6 +58,7 @@
 - 订阅是每个 Thread 的输出/turn 事件的过滤视图，按全局事件 `seq` 严格有序。
 - 成功结果返回 `subscription_id`（`subscription_` 前缀）、`thread_id` 与 `cursor`（注册时的全局 `seq` 快照游标）。
 - 未指定 `after_seq` 时，实时事件从返回的 `cursor` 之后开始；指定 `after_seq` 时，Server 必须先原子地重放该 Thread 中 `seq > after_seq` 的历史事件，再无缝切换到实时推送；注册与游标快照必须原子，重放与实时之间不得丢失或重复。
+- `after_seq` 历史重放只包含可重放的 started 与终止事件：`turn.started` 的 `seq` 取对应持久事件 `model.requested` 的全局 `seq`，`turn.completed` 的 `seq` 取 `model.responded` 的全局 `seq`，`turn.failed` 的 `seq` 取 `model.failed` 的全局 `seq`（持久事件类型与 schema 见 [`persistence.md`](persistence.md)）；重放按各事件 `seq > after_seq` 过滤并按全局 `seq` 升序推送。`turn.block.started` 与 `turn.text.delta` 为瞬时/实时事件，不参与 `after_seq` 历史重放，实时推送仍按全局 `seq` 严格有序；Client 以 `turn.completed` 的权威 Message 对账。
 - Server 通过通知方法 `v0.thread.event` 推送事件，通知参数为 `{subscription_id, thread_id, seq, event}`。
 - `v0.thread.unsubscribe` 以 `{subscription_id}` 取消当前连接上的订阅；成功结果为 `{}`。
 
@@ -80,12 +81,12 @@
 - `turn.text.delta`：`{turn_id, reply_message_id, block_index, delta}`，文本增量，**瞬时**事件，不作为真相来源，也不保证被持久化。
   - 仅可追加到已通过 `turn.block.started` 启动且尚未关闭的 `block_index`；Server 不得对未启动、未知、已关闭或不存在的 index 发出 delta。
   - Client 必须忽略/标记非法 delta，并以 `turn.completed` 中持久化的权威 Message 对账。
-  - 当前没有 `turn.block.completed` 事件；块关闭由下一个块开始或 `turn.completed` 隐含。
+  - 当前没有 `turn.block.completed` 事件；块关闭由下一个块开始、`turn.completed` 或 `turn.failed` 隐含。
 - `turn.completed`：`{turn_id, reply_message_id, message, finish_reason, usage?}`，轮次完成；携带已持久化的权威 Message，该 Message 必须先提交再通知，内容以持久化 Message 为准而非增量拼接。
   - `finish_reason` 是封闭 enum，wire snake_case 值仅允许：`stop`、`length`、`tool_calls`、`content_filter`、`error`、`unknown`；wire 反序列化必须只接受这 6 个值，其他字符串非法。领域与协议共享同一强类型枚举语义，供应商特定结束原因的归一化见 [`models.md`](models.md)。
   - `content_filter`、`error`、`unknown` 在模型仍返回有效响应时是合法的完成原因。
   - `usage` 可选，类型为任意 JSON 值；M1 内核与协议不解释其内容。
-- `turn.failed`：`{turn_id, error}`，仅用于调用失败、超时、取消或传输/协议错误且**没有有效完成响应**的情况；`error` 为 `{agos_code, message, retryable}`。模型返回了有效响应时即使 `finish_reason` 为 `content_filter`、`error` 或 `unknown` 也必须走 `turn.completed`，不得用 `turn.failed` 代替。
+- `turn.failed`：`{turn_id, error}`，仅用于调用失败、超时、取消或传输/协议错误且**没有有效完成响应**的情况；`error` 为 `{agos_code, message, retryable}`。模型返回了有效响应时即使 `finish_reason` 为 `content_filter`、`error` 或 `unknown` 也必须走 `turn.completed`，不得用 `turn.failed` 代替。错误归一化与 ModelDriver 错误到 `error` 的映射见 [`models.md`](models.md)。`turn.failed` 同时隐含关闭当前已打开的内容块；此后不得再对该块发出 `turn.text.delta`。
 
 模型调用等异步失败通过 `turn.failed` 事件表达，不作为对应 RPC 请求的同步错误返回。
 
@@ -106,9 +107,9 @@
 - **INV-PROTO-1**：所有外部交互必须通过该协议进入 Server；Client 不得直接读写内核存储或绕过调度/隔离。
 - **INV-PROTO-2**：协议消息使用 Agos 内部语义（消息、内容块、来源），不得让供应商协议格式泄漏到协议层。
 - **INV-PROTO-3**：v0 协议不提供绕过内核记忆隔离的接口（不暴露真实记忆路径、不暴露跨 Bot 读取）。
-- **INV-PROTO-4**：每个 Thread 订阅必须按全局 `seq` 严格有序；注册与 `cursor` 快照必须原子，`after_seq` 重放到实时推送之间不得丢失或重复事件。
+- **INV-PROTO-4**：每个 Thread 订阅必须按全局 `seq` 严格有序；注册与 `cursor` 快照必须原子，`after_seq` 历史重放（仅 `turn.started` 与终止事件等可重放事件）到实时推送之间不得丢失或重复事件；`turn.block.started` 与 `turn.text.delta` 等瞬时块事件不参与历史重放。
 - **INV-PROTO-5**：同一 Thread 中重复 `(thread_id, dedup_key)` 的发送不得追加事件或产生新消息。
-- **INV-PROTO-6**：M1 turn 流式块必须由 `turn.block.started` 显式声明；`block_index` 为 0-based u32 且严格递增、无跳号、无复用；`turn.text.delta` 只可引用已启动且未关闭的块，Server 不得发出非法 delta，Client 必须能忽略/标记非法 delta 并以 `turn.completed` 的 Message 对账。
+- **INV-PROTO-6**：M1 turn 流式块必须由 `turn.block.started` 显式声明；`block_index` 为 0-based u32 且严格递增、无跳号、无复用；块关闭由下一个块开始、`turn.completed` 或 `turn.failed` 隐含；`turn.text.delta` 只可引用已启动且未关闭的块，Server 不得发出非法 delta；`turn.completed` 或 `turn.failed` 之后不得再发出块或 delta 事件；Client 必须能忽略/标记非法 delta 并以 `turn.completed` 的 Message 对账。
 - **INV-PROTO-7**：`turn.completed.finish_reason` 的 wire 值必须属于封闭枚举 `stop`/`length`/`tool_calls`/`content_filter`/`error`/`unknown`，其他字符串必须被反序列化拒绝；`usage` 为可选任意 JSON 值，M1 内核与协议不解释。
 
 ## 待定问题

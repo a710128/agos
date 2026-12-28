@@ -797,6 +797,58 @@ fn inv_proto_6_turn_stream_validator_enforces_block_declarations_and_deltas() {
 }
 
 #[test]
+fn inv_proto_6_turn_failed_closes_open_block_and_rejects_later_events() {
+    // INV-PROTO-6: turn.failed implicitly closes the open block; no delta or
+    // block.started events are allowed afterwards.
+    let block_started =
+        |block_index: u32, block_type: BlockTypeDto| ThreadEventDto::TurnBlockStarted {
+            turn_id: TURN_ID.to_owned(),
+            reply_message_id: REPLY_MESSAGE_ID.to_owned(),
+            block_index,
+            block_type,
+        };
+    let text_delta = |block_index: u32| ThreadEventDto::TurnTextDelta {
+        turn_id: TURN_ID.to_owned(),
+        reply_message_id: REPLY_MESSAGE_ID.to_owned(),
+        block_index,
+        delta: "x".to_owned(),
+    };
+    let failed = ThreadEventDto::TurnFailed {
+        turn_id: TURN_ID.to_owned(),
+        error: TurnFailedErrorDto {
+            agos_code: "model_failed".to_owned(),
+            message: "mock script exhausted".to_owned(),
+            retryable: false,
+        },
+    };
+
+    let mut validator = TurnStreamValidator::new();
+    assert_eq!(
+        validator.observe(&block_started(0, BlockTypeDto::Text)),
+        Ok(())
+    );
+    assert_eq!(validator.open_block_index(), Some(0));
+    assert_eq!(validator.observe(&text_delta(0)), Ok(()));
+
+    // Turn failure closes the open block and finishes the stream.
+    assert_eq!(validator.observe(&failed), Ok(()));
+    assert!(validator.is_finished());
+    assert_eq!(validator.open_block_index(), None);
+    assert_eq!(
+        validator.observe(&text_delta(0)),
+        Err(TurnStreamError::TurnFinished)
+    );
+    assert_eq!(
+        validator.observe(&block_started(1, BlockTypeDto::Text)),
+        Err(TurnStreamError::TurnFinished)
+    );
+    assert_eq!(
+        validator.observe(&failed),
+        Err(TurnStreamError::TurnFinished)
+    );
+}
+
+#[test]
 fn documented_wire_shapes_reject_old_discriminators_and_missing_fields() {
     assert!(from_str::<MessageSourceDto>(r#"{"type":"model"}"#).is_err());
     assert!(from_str::<ProvenanceDto>(r#"{"type":"system"}"#).is_err());
