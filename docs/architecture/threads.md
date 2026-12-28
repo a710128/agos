@@ -13,7 +13,7 @@
 - **Bot**：身份、记忆边界、并发配额与 Thread 树的拥有者。生命周期由人类/客户端驱动，v0 只包含创建与删除，没有 suspend/archive 状态。
 - **Thread**：Bot 内长期存在的执行单元，拥有私有工作上下文和一个持久 inbox。运行生命周期只包含 **Active** 与 **Terminated**；等待、可运行、运行模型、运行工具、等待子线程等是调度器派生的运行阶段（见 [`scheduler.md`](scheduler.md)），不是独立的 Thread 生命周期状态。v0 没有 Thread suspend/archive。
 - **Subthread**：由某个 Thread 创建并归其管理的 Thread。任何 Thread 都可以创建、管理自己的 Subthread。
-- **Memory maintainer**：每个 Bot 有且只有一个 role 为 Maintainer 的 Thread，由 Bot 拥有，不能独立删除，随 Bot 生命周期创建与删除；Bot 创建时原子创建该 Thread。维护线程的写权限见 [`memory-store.md`](memory-store.md)。
+- **Memory maintainer**：每个 Bot 有且只有一个 role 为 Maintainer 的 Thread，由 Bot 拥有，不能独立删除，随 Bot 生命周期创建与删除；Bot 创建时原子创建该 Thread。维护线程的写权限见 [`memory-store.md`](memory-store.md)。分阶段实现见 [`roadmap.md`](../roadmap.md)：M1 的 Bot 创建只追加 `bot.created`、不创建 maintainer Thread，原子创建在 M3 与记忆子系统一起实现；最终不变量不变。
 - **所有权**：用户/客户端从 Bot 创建的 Thread（含根 Thread 与 maintainer）归该 Bot 所有；由 AI/系统从已有 Thread 创建的子线程（Subthread）归其父 Thread 所有。拥有者被删除或终止时，必须递归终止/删除其拥有的全部 Thread，不得留下孤儿。
 - **终止与删除**：Thread 终止是持久操作，级联到其拥有的后代，并在事件日志中留下 tombstone；历史只读保留在事件日志中。向 `Terminated` Thread 发送消息必须返回不可重试的 conflict 错误。Bot 删除级联其全部 Thread（含 maintainer、根 Thread、子线程与临时检索线程）；记忆命名空间随后不可访问，事件日志保留 tombstone/审计记录，物理清理推迟。详见 [`persistence.md`](persistence.md) 的事件类型。
 - 临时检索/提取 Subthread 归父 Thread 所有且是短生命周期的：在结果返回、失败或超时后自动终止，其 trace 单独保存而不进入主 Thread 上下文。
