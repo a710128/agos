@@ -2,35 +2,28 @@
 //!
 //! Spec: docs/architecture/kernel.md, docs/architecture/protocol.md
 
-use agos_client::protocol::LineFramer;
 use agos_client::{
-    APP_NOT_FOUND, APP_UNAVAILABLE, BotCreateParams, BotCreateResult, BotDto, BotGetParams,
-    BotGetResult, ContentBlockDto, INVALID_PARAMS, JsonRpcMessage, JsonRpcRequest, JsonRpcResponse,
+    APP_NOT_FOUND, APP_UNAVAILABLE, BotCreateParams, BotGetParams, INVALID_PARAMS, JsonRpcResponse,
     METHOD_BOT_CREATE, METHOD_BOT_GET, METHOD_THREAD_CREATE, METHOD_THREAD_GET, METHOD_THREAD_SEND,
-    METHOD_THREAD_SUBSCRIBE, MessageDto, MessageSourceDto, PathEnv, ProvenanceDto, RpcError,
-    ThreadCreateParams, ThreadCreateResult, ThreadDto, ThreadEventDto, ThreadEventParams,
-    ThreadGetParams, ThreadGetResult, ThreadReplayCompleteParams, ThreadSendParams,
-    ThreadSendResult, ThreadSubscribeParams, ThreadSubscribeResult, decode_message,
-    default_home_dir, encode_line, socket_path_for_home,
+    METHOD_THREAD_SUBSCRIBE, PathEnv, RpcError, ThreadCreateParams, ThreadGetParams,
+    ThreadSendParams, ThreadSubscribeParams, default_home_dir, encode_line, socket_path_for_home,
 };
-use std::collections::VecDeque;
+use agos_testkit::{
+    BOT_ID, ChildGuard, FakeUdsServer as Server, SUBSCRIPTION_ID, THREAD_ID, TempDir,
+    bot_create_result, bot_get_result, content_text, replay_complete_params, thread_create_result,
+    thread_get_result, thread_send_result, thread_subscribe_result, turn_started_params,
+    wait_until, write_file,
+};
 use std::fs;
-use std::io::{Read, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::io::Read;
+use std::path::Path;
+use std::process::{Command, ExitStatus, Output};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-const BOT_ID: &str = "bot_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
-const THREAD_ID: &str = "thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c";
-const MESSAGE_ID: &str = "msg_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d";
-const TURN_ID: &str = "turn_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e";
-const REPLY_MESSAGE_ID: &str = "msg_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5f";
-const SUBSCRIPTION_ID: &str = "subscription_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a60";
-
-static NEXT_TEMP_DIR: AtomicU64 = AtomicU64::new(0);
+const CLI_TIMEOUT: Duration = Duration::from_secs(10);
 
 macro_rules! json_line {
     ($value:expr) => {
@@ -39,141 +32,7 @@ macro_rules! json_line {
     };
 }
 
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new() -> Self {
-        let id = NEXT_TEMP_DIR.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("agcli-{}-{id}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temp dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
-struct Server {
-    join: Option<JoinHandle<()>>,
-}
-
-impl Server {
-    fn start_at<F>(socket_path: &Path, connections: usize, script: F) -> Self
-    where
-        F: Fn(ServerPeer, usize) + Send + 'static,
-    {
-        let listener = UnixListener::bind(socket_path).expect("bind fake server socket");
-        listener
-            .set_nonblocking(true)
-            .expect("set listener nonblocking");
-        let join = thread::spawn(move || {
-            for index in 0..connections {
-                let deadline = Instant::now() + Duration::from_secs(10);
-                let stream = loop {
-                    match listener.accept() {
-                        Ok((stream, _)) => {
-                            stream
-                                .set_nonblocking(false)
-                                .expect("set accepted stream blocking");
-                            break stream;
-                        }
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                            assert!(
-                                Instant::now() < deadline,
-                                "timed out waiting for CLI connection {index}"
-                            );
-                            thread::sleep(Duration::from_millis(5));
-                        }
-                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(error) => panic!("accept CLI connection: {error}"),
-                    }
-                };
-                script(ServerPeer::new(stream), index);
-            }
-        });
-        Self { join: Some(join) }
-    }
-
-    fn finish(mut self) {
-        if let Some(handle) = self.join.take() {
-            handle.join().expect("fake server thread panicked");
-        }
-    }
-}
-
-struct ServerPeer {
-    stream: UnixStream,
-    framer: LineFramer,
-    lines: VecDeque<Vec<u8>>,
-}
-
-impl ServerPeer {
-    fn new(stream: UnixStream) -> Self {
-        Self {
-            stream,
-            framer: LineFramer::new(),
-            lines: VecDeque::new(),
-        }
-    }
-
-    fn read_request(&mut self) -> JsonRpcRequest {
-        loop {
-            if let Some(line) = self.lines.pop_front() {
-                return match decode_message(&line).expect("decode request line") {
-                    JsonRpcMessage::Request(request) => request,
-                    other => panic!("expected request, got {other:?}"),
-                };
-            }
-            let mut buffer = [0_u8; 8192];
-            let read = self.stream.read(&mut buffer).expect("server read");
-            assert!(read > 0, "client closed before sending an expected request");
-            let batch = self.framer.push(&buffer[..read]);
-            assert!(
-                batch.error.is_none(),
-                "fake server framing error: {:?}",
-                batch.error
-            );
-            self.lines.extend(batch.lines);
-        }
-    }
-
-    fn write_response(&mut self, response: &JsonRpcResponse) {
-        let bytes = encode_line(response).expect("encode response");
-        self.write_raw(&bytes).expect("write response");
-    }
-
-    fn write_raw(&mut self, bytes: &[u8]) -> std::io::Result<()> {
-        self.stream.write_all(bytes)?;
-        self.stream.flush()
-    }
-
-    fn wait_for_eof(&mut self) {
-        self.stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("set read timeout");
-        let mut buffer = [0_u8; 64];
-        loop {
-            match self.stream.read(&mut buffer) {
-                Ok(0) => return,
-                Ok(_) => continue,
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(error) => panic!("expected clean EOF from CLI, got {error}"),
-            }
-        }
-    }
-}
-
-fn run_cli(args: &[&str], envs: &[(&str, &str)], cwd: Option<&Path>) -> Output {
+fn cli_command(args: &[&str], envs: &[(&str, &str)], cwd: Option<&Path>) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_agos"));
     command
         .args(args)
@@ -187,7 +46,104 @@ fn run_cli(args: &[&str], envs: &[(&str, &str)], cwd: Option<&Path>) -> Output {
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
-    command.output().expect("spawn agos")
+    command
+}
+
+fn lock_bytes(mutex: &Mutex<Vec<u8>>) -> std::sync::MutexGuard<'_, Vec<u8>> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+struct CapturedCli {
+    child: ChildGuard,
+    stdout: Arc<Mutex<Vec<u8>>>,
+    stderr: Arc<Mutex<Vec<u8>>>,
+    stdout_reader: Option<JoinHandle<()>>,
+    stderr_reader: Option<JoinHandle<()>>,
+}
+
+impl CapturedCli {
+    fn spawn(args: &[&str], envs: &[(&str, &str)], cwd: Option<&Path>) -> Self {
+        let mut child = ChildGuard::spawn_piped(cli_command(args, envs, cwd)).expect("spawn agos");
+        let mut stdout_pipe = child.child_mut().stdout.take().expect("piped stdout");
+        let mut stderr_pipe = child.child_mut().stderr.take().expect("piped stderr");
+        let stdout = Arc::new(Mutex::new(Vec::new()));
+        let stderr = Arc::new(Mutex::new(Vec::new()));
+        let stdout_sink = Arc::clone(&stdout);
+        let stdout_reader = thread::spawn(move || {
+            let mut chunk = [0_u8; 4096];
+            loop {
+                let Ok(read) = stdout_pipe.read(&mut chunk) else {
+                    break;
+                };
+                if read == 0 {
+                    break;
+                }
+                lock_bytes(&stdout_sink).extend_from_slice(&chunk[..read]);
+            }
+        });
+        let stderr_sink = Arc::clone(&stderr);
+        let stderr_reader = thread::spawn(move || {
+            let mut chunk = [0_u8; 4096];
+            loop {
+                let Ok(read) = stderr_pipe.read(&mut chunk) else {
+                    break;
+                };
+                if read == 0 {
+                    break;
+                }
+                lock_bytes(&stderr_sink).extend_from_slice(&chunk[..read]);
+            }
+        });
+        Self {
+            child,
+            stdout,
+            stderr,
+            stdout_reader: Some(stdout_reader),
+            stderr_reader: Some(stderr_reader),
+        }
+    }
+
+    fn wait_for_stdout_line(&self, timeout: Duration, description: &str) {
+        wait_until(timeout, description, || {
+            lock_bytes(&self.stdout).ends_with(b"\n")
+        });
+    }
+
+    fn wait_with_timeout(self, timeout: Duration, description: &str) -> Output {
+        let CapturedCli {
+            mut child,
+            stdout,
+            stderr,
+            stdout_reader,
+            stderr_reader,
+        } = self;
+        let mut status: Option<ExitStatus> = None;
+        wait_until(timeout, description, || {
+            status = child.try_wait().expect("poll agos child");
+            status.is_some()
+        });
+        let status = status.expect("agos child exit status");
+        drop(child);
+        if let Some(handle) = stdout_reader {
+            handle.join().expect("agos stdout reader");
+        }
+        if let Some(handle) = stderr_reader {
+            handle.join().expect("agos stderr reader");
+        }
+        let stdout = lock_bytes(&stdout).clone();
+        let stderr = lock_bytes(&stderr).clone();
+        Output {
+            status,
+            stdout,
+            stderr,
+        }
+    }
+}
+
+fn run_cli(args: &[&str], envs: &[(&str, &str)], cwd: Option<&Path>) -> Output {
+    CapturedCli::spawn(args, envs, cwd).wait_with_timeout(CLI_TIMEOUT, "agos CLI command")
 }
 
 fn stdout(output: &Output) -> String {
@@ -211,77 +167,6 @@ fn assert_success(output: &Output, expected_stdout: &str) {
 
 fn path_str(path: &Path) -> &str {
     path.to_str().expect("test path is valid UTF-8")
-}
-
-fn bot_dto() -> BotDto {
-    BotDto {
-        id: BOT_ID.to_owned(),
-        name: Some("assistant".to_owned()),
-        created_at: 1_700_000_000_000,
-    }
-}
-
-fn thread_dto() -> ThreadDto {
-    ThreadDto {
-        id: THREAD_ID.to_owned(),
-        bot_id: BOT_ID.to_owned(),
-        title: Some("main".to_owned()),
-        created_at: 1_700_000_000_001,
-    }
-}
-
-fn message_dto() -> MessageDto {
-    MessageDto {
-        id: MESSAGE_ID.to_owned(),
-        thread_id: THREAD_ID.to_owned(),
-        source: MessageSourceDto::Model,
-        content: vec![ContentBlockDto::Text {
-            text: "hello from mock".to_owned(),
-            provenance: Some(ProvenanceDto::Model {
-                driver: "mock".to_owned(),
-                model: "script-1".to_owned(),
-            }),
-        }],
-        wake: true,
-        dedup_key: "dedup-1".to_owned(),
-        created_at: 1_700_000_000_123,
-    }
-}
-
-fn bot_get_result() -> BotGetResult {
-    BotGetResult { bot: bot_dto() }
-}
-
-fn thread_get_result() -> ThreadGetResult {
-    ThreadGetResult {
-        thread: thread_dto(),
-        messages: vec![message_dto()],
-    }
-}
-
-fn turn_started_params(subscription_id: &str, thread_id: &str, seq: u64) -> ThreadEventParams {
-    ThreadEventParams {
-        subscription_id: subscription_id.to_owned(),
-        thread_id: thread_id.to_owned(),
-        seq,
-        event: ThreadEventDto::TurnStarted {
-            turn_id: TURN_ID.to_owned(),
-            trigger_message_id: MESSAGE_ID.to_owned(),
-            reply_message_id: REPLY_MESSAGE_ID.to_owned(),
-        },
-    }
-}
-
-fn replay_complete_params(
-    subscription_id: &str,
-    thread_id: &str,
-    cursor: u64,
-) -> ThreadReplayCompleteParams {
-    ThreadReplayCompleteParams {
-        subscription_id: subscription_id.to_owned(),
-        thread_id: thread_id.to_owned(),
-        cursor,
-    }
 }
 
 fn start_bot_get_server(socket_path: &Path) -> Server {
@@ -385,8 +270,8 @@ fn help_version_and_usage_errors_use_exit_codes() {
 #[test]
 fn bot_create_maps_optional_name_and_outputs_result_json() {
     let dir = TempDir::new();
-    let socket = dir.path().join("s.sock");
-    let result = BotCreateResult { bot: bot_dto() };
+    let socket = dir.join("s.sock");
+    let result = bot_create_result();
     let server_result = result.clone();
     let server = Server::start_at(&socket, 2, move |mut peer, index| {
         let request = peer.read_request();
@@ -425,11 +310,9 @@ fn bot_create_maps_optional_name_and_outputs_result_json() {
 #[test]
 fn bot_get_and_thread_create_get_map_requests_and_outputs() {
     let dir = TempDir::new();
-    let socket = dir.path().join("s.sock");
+    let socket = dir.join("s.sock");
     let bot_result = bot_get_result();
-    let thread_result = ThreadCreateResult {
-        thread: thread_dto(),
-    };
+    let thread_result = thread_create_result();
     let history = thread_get_result();
     let server_bot_result = bot_result.clone();
     let server_thread_result = thread_result.clone();
@@ -512,11 +395,8 @@ fn bot_get_and_thread_create_get_map_requests_and_outputs() {
 #[test]
 fn thread_send_maps_text_blocks_wake_and_dedup_key() {
     let dir = TempDir::new();
-    let socket = dir.path().join("s.sock");
-    let send_result = ThreadSendResult {
-        message: message_dto(),
-        deduplicated: false,
-    };
+    let socket = dir.join("s.sock");
+    let send_result = thread_send_result();
     let server_send_result = send_result.clone();
     let server = Server::start_at(&socket, 2, move |mut peer, index| {
         let request = peer.read_request();
@@ -528,27 +408,12 @@ fn thread_send_maps_text_blocks_wake_and_dedup_key() {
             assert_eq!(params.dedup_key.as_deref(), Some("dedup-1"));
             assert_eq!(
                 params.content,
-                vec![
-                    ContentBlockDto::Text {
-                        text: "first".to_owned(),
-                        provenance: None,
-                    },
-                    ContentBlockDto::Text {
-                        text: "second".to_owned(),
-                        provenance: None,
-                    },
-                ]
+                vec![content_text("first"), content_text("second")]
             );
         } else {
             assert_eq!(params.wake, Some(true));
             assert_eq!(params.dedup_key, None);
-            assert_eq!(
-                params.content,
-                vec![ContentBlockDto::Text {
-                    text: "hello".to_owned(),
-                    provenance: None,
-                }]
-            );
+            assert_eq!(params.content, vec![content_text("hello")]);
         }
         let response = JsonRpcResponse::success_typed(request.id.clone(), &server_send_result)
             .expect("response");
@@ -600,20 +465,12 @@ fn thread_subscribe_prints_replay_events_but_not_replay_complete() {
     // internal control marker (never printed to stdout), and without --follow
     // exits immediately after that marker.
     let dir = TempDir::new();
-    let socket = dir.path().join("s.sock");
-    let result = ThreadSubscribeResult {
-        subscription_id: SUBSCRIPTION_ID.to_owned(),
-        thread_id: THREAD_ID.to_owned(),
-        cursor: 10,
-    };
+    let socket = dir.join("s.sock");
+    let result = thread_subscribe_result(SUBSCRIPTION_ID, THREAD_ID, 10);
     let replay_1 = turn_started_params(SUBSCRIPTION_ID, THREAD_ID, 5);
     let replay_2 = turn_started_params(SUBSCRIPTION_ID, THREAD_ID, 8);
     let live = turn_started_params(SUBSCRIPTION_ID, THREAD_ID, 11);
-    let empty_result = ThreadSubscribeResult {
-        subscription_id: SUBSCRIPTION_ID.to_owned(),
-        thread_id: THREAD_ID.to_owned(),
-        cursor: 0,
-    };
+    let empty_result = thread_subscribe_result(SUBSCRIPTION_ID, THREAD_ID, 0);
     let server_result = result.clone();
     let server_replay_1 = replay_1.clone();
     let server_replay_2 = replay_2.clone();
@@ -711,15 +568,17 @@ fn thread_subscribe_prints_replay_events_but_not_replay_complete() {
 #[test]
 fn thread_subscribe_follow_streams_live_events_until_clean_eof() {
     let dir = TempDir::new();
-    let socket = dir.path().join("s.sock");
-    let result = ThreadSubscribeResult {
-        subscription_id: SUBSCRIPTION_ID.to_owned(),
-        thread_id: THREAD_ID.to_owned(),
-        cursor: 0,
-    };
+    let socket = dir.join("s.sock");
+    let result = thread_subscribe_result(SUBSCRIPTION_ID, THREAD_ID, 0);
     let live = turn_started_params(SUBSCRIPTION_ID, THREAD_ID, 1);
     let server_result = result.clone();
     let server_live = live.clone();
+    let release_follow = Arc::new(AtomicBool::new(false));
+    let release_early_eof = Arc::new(AtomicBool::new(false));
+    let release_partial_eof = Arc::new(AtomicBool::new(false));
+    let server_release_follow = Arc::clone(&release_follow);
+    let server_release_early_eof = Arc::clone(&release_early_eof);
+    let server_release_partial_eof = Arc::clone(&release_partial_eof);
     let server = Server::start_at(&socket, 3, move |mut peer, index| {
         let request = peer.read_request();
         assert_eq!(request.method, METHOD_THREAD_SUBSCRIBE);
@@ -736,7 +595,11 @@ fn thread_subscribe_follow_streams_live_events_until_clean_eof() {
                     .expect("notification");
                 peer.write_raw(&encode_line(&complete).expect("complete line"))
                     .expect("write complete");
-                thread::sleep(Duration::from_millis(100));
+                wait_until(
+                    CLI_TIMEOUT,
+                    "test observed follow subscribe response",
+                    || server_release_follow.load(Ordering::SeqCst),
+                );
                 let live = server_live
                     .clone()
                     .into_notification()
@@ -747,7 +610,11 @@ fn thread_subscribe_follow_streams_live_events_until_clean_eof() {
             1 => {
                 // EOF before this subscription's replay_complete is an error.
                 peer.write_response(&response);
-                thread::sleep(Duration::from_millis(100));
+                wait_until(
+                    CLI_TIMEOUT,
+                    "test observed early-eof subscribe response",
+                    || server_release_early_eof.load(Ordering::SeqCst),
+                );
             }
             2 => {
                 // A partial line after replay_complete is a framing/transport error.
@@ -759,48 +626,40 @@ fn thread_subscribe_follow_streams_live_events_until_clean_eof() {
                     .expect("write complete");
                 peer.write_raw(b"{\"jsonrpc\":\"2.0\"")
                     .expect("write partial");
-                thread::sleep(Duration::from_millis(100));
+                wait_until(
+                    CLI_TIMEOUT,
+                    "test observed partial-eof subscribe response",
+                    || server_release_partial_eof.load(Ordering::SeqCst),
+                );
             }
             other => panic!("unexpected connection index {other}"),
         }
     });
 
-    let followed = run_cli(
-        &[
-            "--socket",
-            path_str(&socket),
-            "thread",
-            "subscribe",
-            THREAD_ID,
-            "--follow",
-        ],
-        &[],
-        None,
-    );
-    let early_eof = run_cli(
-        &[
-            "--socket",
-            path_str(&socket),
-            "thread",
-            "subscribe",
-            THREAD_ID,
-            "--follow",
-        ],
-        &[],
-        None,
-    );
-    let partial_eof = run_cli(
-        &[
-            "--socket",
-            path_str(&socket),
-            "thread",
-            "subscribe",
-            THREAD_ID,
-            "--follow",
-        ],
-        &[],
-        None,
-    );
+    let subscribe_args = [
+        "--socket",
+        path_str(&socket),
+        "thread",
+        "subscribe",
+        THREAD_ID,
+        "--follow",
+    ];
+
+    let followed = CapturedCli::spawn(&subscribe_args, &[], None);
+    followed.wait_for_stdout_line(CLI_TIMEOUT, "follow CLI printed subscribe response");
+    release_follow.store(true, Ordering::SeqCst);
+    let followed = followed.wait_with_timeout(CLI_TIMEOUT, "follow CLI exit");
+
+    let early_eof = CapturedCli::spawn(&subscribe_args, &[], None);
+    early_eof.wait_for_stdout_line(CLI_TIMEOUT, "early-eof CLI printed subscribe response");
+    release_early_eof.store(true, Ordering::SeqCst);
+    let early_eof = early_eof.wait_with_timeout(CLI_TIMEOUT, "early-eof CLI exit");
+
+    let partial_eof = CapturedCli::spawn(&subscribe_args, &[], None);
+    partial_eof.wait_for_stdout_line(CLI_TIMEOUT, "partial-eof CLI printed subscribe response");
+    release_partial_eof.store(true, Ordering::SeqCst);
+    let partial_eof = partial_eof.wait_with_timeout(CLI_TIMEOUT, "partial-eof CLI exit");
+
     server.finish();
 
     let expected = format!(
@@ -831,7 +690,7 @@ fn thread_subscribe_follow_streams_live_events_until_clean_eof() {
 #[test]
 fn rpc_and_transport_errors_write_stderr_and_exit_one() {
     let dir = TempDir::new();
-    let socket = dir.path().join("s.sock");
+    let socket = dir.join("s.sock");
     let server = Server::start_at(&socket, 3, |mut peer, index| {
         let request = peer.read_request();
         let error = match index {
@@ -966,11 +825,10 @@ fn socket_resolution_follows_cli_env_home_and_cwd_precedence() {
     // --home wins over AGOS_HOME, derives <home>/run/agos.sock, and ignores config.toml.
     let cli_home = root.path().join("cli-home");
     fs::create_dir_all(cli_home.join("run")).expect("create cli home run dir");
-    fs::write(
-        cli_home.join("config.toml"),
+    write_file(
+        &cli_home.join("config.toml"),
         "socket = \"ignored/config.sock\"\n",
-    )
-    .expect("write ignored config.toml");
+    );
     let cli_home_socket = cli_home.join("run").join("agos.sock");
     let server = start_bot_get_server(&cli_home_socket);
     let output = run_cli(
