@@ -27,6 +27,8 @@ pub const METHOD_THREAD_SUBSCRIBE: &str = "v0.thread.subscribe";
 pub const METHOD_THREAD_UNSUBSCRIBE: &str = "v0.thread.unsubscribe";
 /// Notification method name for Thread events.
 pub const METHOD_THREAD_EVENT: &str = "v0.thread.event";
+/// Additive control notification method marking subscription replay completion.
+pub const METHOD_THREAD_REPLAY_COMPLETE: &str = "v0.thread.replay_complete";
 
 /// Parameters for `v0.bot.create`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

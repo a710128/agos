@@ -12,16 +12,16 @@ use crate::envelope::{
     RpcErrorValidationError,
 };
 use crate::event::{
-    BlockTypeDto, ThreadEventDto, ThreadEventParams, TurnFailedErrorDto, TurnStreamError,
-    TurnStreamValidator,
+    BlockTypeDto, ThreadEventDto, ThreadEventParams, ThreadReplayCompleteParams,
+    TurnFailedErrorDto, TurnStreamError, TurnStreamValidator,
 };
 use crate::methods::{
     BotCreateParams, BotCreateResult, BotGetParams, BotGetResult, METHOD_BOT_CREATE,
     METHOD_BOT_GET, METHOD_THREAD_CREATE, METHOD_THREAD_EVENT, METHOD_THREAD_GET,
-    METHOD_THREAD_SEND, METHOD_THREAD_SUBSCRIBE, METHOD_THREAD_UNSUBSCRIBE, ThreadCreateParams,
-    ThreadCreateResult, ThreadGetParams, ThreadGetResult, ThreadSendParams, ThreadSendResult,
-    ThreadSubscribeParams, ThreadSubscribeResult, ThreadUnsubscribeParams, ThreadUnsubscribeResult,
-    send_result_message,
+    METHOD_THREAD_REPLAY_COMPLETE, METHOD_THREAD_SEND, METHOD_THREAD_SUBSCRIBE,
+    METHOD_THREAD_UNSUBSCRIBE, ThreadCreateParams, ThreadCreateResult, ThreadGetParams,
+    ThreadGetResult, ThreadSendParams, ThreadSendResult, ThreadSubscribeParams,
+    ThreadSubscribeResult, ThreadUnsubscribeParams, ThreadUnsubscribeResult, send_result_message,
 };
 use crate::wire::{
     BotDto, ContentBlockDto, ConversionError, MessageDto, MessageSourceDto, ProvenanceDto,
@@ -206,6 +206,7 @@ fn method_params_and_results_round_trip_golden_fixtures() {
     assert_eq!(METHOD_THREAD_SUBSCRIBE, "v0.thread.subscribe");
     assert_eq!(METHOD_THREAD_UNSUBSCRIBE, "v0.thread.unsubscribe");
     assert_eq!(METHOD_THREAD_EVENT, "v0.thread.event");
+    assert_eq!(METHOD_THREAD_REPLAY_COMPLETE, "v0.thread.replay_complete");
 
     let bot_dto = BotDto {
         id: BOT_ID.to_owned(),
@@ -349,6 +350,35 @@ fn method_params_and_results_round_trip_golden_fixtures() {
         from_json::<ThreadSubscribeResult>(to_json(&subscribe_result)),
         subscribe_result
     );
+    let subscribe_with_unknown: ThreadSubscribeParams = from_json(json(
+        r#"{
+        "thread_id": "thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c",
+        "after_seq": null,
+        "future_field": {"ignored": true}
+    }"#,
+    ));
+    assert_eq!(subscribe_with_unknown.after_seq, None);
+    assert_eq!(subscribe_with_unknown.thread_id, THREAD_ID);
+    let result_with_unknown: ThreadSubscribeResult = from_json(json(
+        r#"{
+        "subscription_id": "subscription_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a60",
+        "thread_id": "thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c",
+        "cursor": 42,
+        "future_field": true
+    }"#,
+    ));
+    assert_eq!(result_with_unknown, subscribe_result);
+    for field in ["subscription_id", "thread_id", "cursor"] {
+        let mut missing = to_json(&subscribe_result)
+            .as_object()
+            .expect("object")
+            .clone();
+        missing.remove(field);
+        assert!(
+            from_value::<ThreadSubscribeResult>(Value::Object(missing)).is_err(),
+            "ThreadSubscribeResult accepted missing {field}"
+        );
+    }
 
     let unsubscribe = ThreadUnsubscribeParams {
         subscription_id: SUBSCRIPTION_ID.to_owned(),
@@ -531,6 +561,137 @@ fn turn_event_payloads_round_trip_and_tolerate_unknown_events() {
     }"#,
     ));
     assert_eq!(known_with_unknown_field, started);
+}
+
+#[test]
+fn replay_complete_notification_has_control_wire_shape_without_seq() {
+    let params = ThreadReplayCompleteParams {
+        subscription_id: SUBSCRIPTION_ID.to_owned(),
+        thread_id: THREAD_ID.to_owned(),
+        cursor: 42,
+    };
+    let notification = params.clone().into_notification().expect("notification");
+    assert_eq!(notification.method, METHOD_THREAD_REPLAY_COMPLETE);
+    assert_eq!(
+        to_json(&notification),
+        json(
+            r#"{
+            "jsonrpc": "2.0",
+            "method": "v0.thread.replay_complete",
+            "params": {
+                "subscription_id": "subscription_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a60",
+                "thread_id": "thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c",
+                "cursor": 42
+            }
+        }"#
+        )
+    );
+    let notification_json = to_json(&notification);
+    assert!(
+        notification_json
+            .get("params")
+            .and_then(Value::as_object)
+            .is_some_and(|params| !params.contains_key("seq")),
+        "replay_complete control notification must not contain seq"
+    );
+    let decoded_notification: JsonRpcNotification = from_json(notification_json);
+    let decoded_params: ThreadReplayCompleteParams =
+        decoded_notification.params_as().expect("typed params");
+    assert_eq!(decoded_params, params);
+
+    // Unknown additive fields are ignored on params and envelope.
+    let tolerant: ThreadReplayCompleteParams = from_json(json(
+        r#"{
+        "subscription_id": "subscription_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a60",
+        "thread_id": "thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c",
+        "cursor": 7,
+        "future_field": {"ignored": true}
+    }"#,
+    ));
+    assert_eq!(tolerant.cursor, 7);
+    let envelope_with_extra: JsonRpcNotification = from_json(json(
+        r#"{
+        "jsonrpc": "2.0",
+        "method": "v0.thread.event",
+        "future_envelope_field": 1,
+        "params": {
+            "subscription_id": "subscription_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a60",
+            "thread_id": "thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c",
+            "seq": 8,
+            "event": {"type": "turn.started", "turn_id": "turn_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e", "trigger_message_id": "msg_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d", "reply_message_id": "msg_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5f", "future_field": true}
+        }
+    }"#,
+    ));
+    let event_params: ThreadEventParams =
+        envelope_with_extra.params_as().expect("typed event params");
+    assert_eq!(event_params.seq, 8);
+
+    // Required fields are mandatory and null is rejected.
+    for missing in [
+        r#"{"thread_id":"thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c","cursor":1}"#,
+        r#"{"subscription_id":"subscription_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a60","cursor":1}"#,
+        r#"{"subscription_id":"subscription_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a60","thread_id":"thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"}"#,
+        r#"{"subscription_id":"subscription_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a60","thread_id":"thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c","cursor":null}"#,
+    ] {
+        assert!(
+            from_str::<ThreadReplayCompleteParams>(missing).is_err(),
+            "invalid replay_complete params accepted: {missing}"
+        );
+    }
+}
+
+#[test]
+fn typed_envelope_helpers_decode_params_and_results() {
+    let request = JsonRpcRequest::with_params(
+        RequestId::from(1_i64),
+        METHOD_THREAD_SUBSCRIBE,
+        &ThreadSubscribeParams {
+            thread_id: THREAD_ID.to_owned(),
+            after_seq: Some(5),
+        },
+    )
+    .expect("request");
+    let params: ThreadSubscribeParams = request.params_as().expect("params");
+    assert_eq!(params.thread_id, THREAD_ID);
+    assert_eq!(params.after_seq, Some(5));
+    assert!(matches!(
+        JsonRpcRequest::new(RequestId::Null, METHOD_BOT_GET, None).params_as::<BotGetParams>(),
+        Err(CodecError::Json(_))
+    ));
+
+    let notification = JsonRpcNotification::with_params(
+        METHOD_THREAD_REPLAY_COMPLETE,
+        &ThreadReplayCompleteParams {
+            subscription_id: SUBSCRIPTION_ID.to_owned(),
+            thread_id: THREAD_ID.to_owned(),
+            cursor: 9,
+        },
+    )
+    .expect("notification");
+    let replay: ThreadReplayCompleteParams = notification.params_as().expect("replay params");
+    assert_eq!(replay.cursor, 9);
+    assert!(
+        JsonRpcNotification::new(METHOD_THREAD_EVENT, None)
+            .params_as::<ThreadEventParams>()
+            .is_err()
+    );
+
+    let response = JsonRpcResponse::success_typed(
+        RequestId::from("r"),
+        &ThreadSubscribeResult {
+            subscription_id: SUBSCRIPTION_ID.to_owned(),
+            thread_id: THREAD_ID.to_owned(),
+            cursor: 3,
+        },
+    )
+    .expect("response");
+    let result: ThreadSubscribeResult = response.result_as().expect("result");
+    assert_eq!(result.cursor, 3);
+    let error = JsonRpcResponse::error(
+        RequestId::Null,
+        RpcError::application(APP_NOT_FOUND, "missing", "subscription_not_found", false),
+    );
+    assert!(error.result_as::<ThreadSubscribeResult>().is_err());
 }
 
 #[test]

@@ -25,16 +25,16 @@ pub use envelope::{
     RpcError, RpcErrorValidationError,
 };
 pub use event::{
-    BlockTypeDto, ThreadEventDto, ThreadEventParams, TurnFailedErrorDto, TurnStreamError,
-    TurnStreamValidator,
+    BlockTypeDto, ThreadEventDto, ThreadEventParams, ThreadReplayCompleteParams,
+    TurnFailedErrorDto, TurnStreamError, TurnStreamValidator,
 };
 pub use methods::{
     BotCreateParams, BotCreateResult, BotGetParams, BotGetResult, METHOD_BOT_CREATE,
     METHOD_BOT_GET, METHOD_THREAD_CREATE, METHOD_THREAD_EVENT, METHOD_THREAD_GET,
-    METHOD_THREAD_SEND, METHOD_THREAD_SUBSCRIBE, METHOD_THREAD_UNSUBSCRIBE, ThreadCreateParams,
-    ThreadCreateResult, ThreadGetParams, ThreadGetResult, ThreadSendParams, ThreadSendResult,
-    ThreadSubscribeParams, ThreadSubscribeResult, ThreadUnsubscribeParams, ThreadUnsubscribeResult,
-    send_result_message,
+    METHOD_THREAD_REPLAY_COMPLETE, METHOD_THREAD_SEND, METHOD_THREAD_SUBSCRIBE,
+    METHOD_THREAD_UNSUBSCRIBE, ThreadCreateParams, ThreadCreateResult, ThreadGetParams,
+    ThreadGetResult, ThreadSendParams, ThreadSendResult, ThreadSubscribeParams,
+    ThreadSubscribeResult, ThreadUnsubscribeParams, ThreadUnsubscribeResult, send_result_message,
 };
 pub use wire::{
     BotDto, ContentBlockDto, ConversionError, MessageDto, MessageSourceDto, ProvenanceDto,
