@@ -6,7 +6,7 @@ use crate::error::StorageError;
 use rusqlite::{Connection, TransactionBehavior, params};
 
 /// Highest schema version supported by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_SCHEMA_VERSION: u32 = 3;
 
 struct Migration {
     version: u32,
@@ -24,6 +24,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 2,
         name: "0002_harden_event_log_triggers",
         sql: include_str!("../migrations/0002_harden_event_log_triggers.sql"),
+    },
+    Migration {
+        version: 3,
+        name: "0003_model_request_turn_ids",
+        sql: include_str!("../migrations/0003_model_request_turn_ids.sql"),
     },
 ];
 

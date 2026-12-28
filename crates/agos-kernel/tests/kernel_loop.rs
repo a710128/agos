@@ -354,11 +354,16 @@ impl ModelDriver for EventsDriver {
 /// Validate M1 streaming block semantics (INV-PROTO-6) over a collected event
 /// list for a single completed or failed turn.
 fn assert_proto_6_stream(event: &[ThreadTurnEvent]) {
+    // INV-PROTO-4: turn event seq values are non-decreasing; ephemeral block
+    // events reuse the model.requested high-water seq from turn.started, while
+    // terminal events carry the later persisted model.responded/model.failed seq.
     assert!(!event.is_empty(), "turn must emit events");
     let ThreadTurnEvent {
         thread_id,
+        event_seq: started_seq,
         event: first,
     } = &event[0];
+    let started_seq = *started_seq;
     let (started_turn, started_reply) = match first {
         TurnEvent::Started {
             turn_id,
@@ -370,9 +375,16 @@ fn assert_proto_6_stream(event: &[ThreadTurnEvent]) {
     let mut next_block_index = 0_u32;
     let mut open_block: Option<u32> = None;
     let mut finished = false;
+    let mut previous_seq = started_seq;
 
     for envelope in &event[1..] {
         assert_eq!(&envelope.thread_id, thread_id);
+        assert!(
+            envelope.event_seq >= previous_seq,
+            "turn event seq must be non-decreasing: {} after {previous_seq}",
+            envelope.event_seq
+        );
+        previous_seq = envelope.event_seq;
         match &envelope.event {
             TurnEvent::Started { .. } => {
                 panic!("turn.started must not be emitted twice");
@@ -383,6 +395,10 @@ fn assert_proto_6_stream(event: &[ThreadTurnEvent]) {
                 block_index,
                 block_type,
             } => {
+                assert_eq!(
+                    envelope.event_seq, started_seq,
+                    "ephemeral block.started must reuse the turn start seq"
+                );
                 assert!(!finished, "block.started after terminal event");
                 assert_eq!(turn_id, &started_turn);
                 assert_eq!(reply_message_id, &started_reply);
@@ -400,6 +416,10 @@ fn assert_proto_6_stream(event: &[ThreadTurnEvent]) {
                 block_index,
                 ..
             } => {
+                assert_eq!(
+                    envelope.event_seq, started_seq,
+                    "ephemeral text.delta must reuse the turn start seq"
+                );
                 assert!(!finished, "delta after terminal event");
                 assert_eq!(turn_id, &started_turn);
                 assert_eq!(reply_message_id, &started_reply);
@@ -415,6 +435,10 @@ fn assert_proto_6_stream(event: &[ThreadTurnEvent]) {
                 message,
                 ..
             } => {
+                assert!(
+                    envelope.event_seq > started_seq,
+                    "turn.completed must carry the later model.responded seq"
+                );
                 assert!(!finished, "duplicate terminal event");
                 assert_eq!(turn_id, &started_turn);
                 assert_eq!(reply_message_id, &started_reply);
@@ -423,6 +447,10 @@ fn assert_proto_6_stream(event: &[ThreadTurnEvent]) {
                 open_block = None;
             }
             TurnEvent::Failed { turn_id, .. } => {
+                assert!(
+                    envelope.event_seq > started_seq,
+                    "turn.failed must carry the later model.failed seq"
+                );
                 assert!(!finished, "duplicate terminal event");
                 assert_eq!(turn_id, &started_turn);
                 finished = true;
@@ -603,6 +631,39 @@ fn m1_single_turn_loop_emits_explicit_turn_events_and_commits_step() {
         ]
     );
     assert!(event_log.windows(2).all(|pair| pair[0].seq < pair[1].seq));
+
+    // INV-PERSIST-1: model.requested carries the turn trigger/reply IDs and is
+    // persisted before turn.started is emitted with its global seq.
+    let request_event = event_log
+        .iter()
+        .find(|event| event.kind == EventKind::ModelRequested)
+        .expect("model.requested");
+    assert_eq!(
+        request_event.payload,
+        json!({
+            "turn_id": turn_id.to_string(),
+            "trigger_message_id": input.id().to_string(),
+            "reply_message_id": reply_message_id.to_string(),
+            "message_ids": [input.id().to_string()],
+        })
+    );
+    assert_eq!(events[0].event_seq, request_event.seq);
+    for event in &events[1..4] {
+        assert_eq!(event.event_seq, request_event.seq);
+    }
+    let responded_event = event_log
+        .iter()
+        .find(|event| event.kind == EventKind::ModelResponded)
+        .expect("model.responded");
+    assert_eq!(
+        responded_event.payload["turn_id"].as_str(),
+        Some(turn_id.as_str())
+    );
+    assert_eq!(
+        responded_event.payload["reply_message_id"].as_str(),
+        Some(reply_message_id.as_str())
+    );
+    assert_eq!(events[4].event_seq, responded_event.seq);
 }
 
 struct CommitObservingListener {
@@ -662,6 +723,166 @@ fn turn_completed_notification_observes_committed_message_and_checkpoint() {
     assert_eq!(listener.observed.load(Ordering::SeqCst), 1);
 }
 
+struct StartedPersistenceObservingListener {
+    kernel: Mutex<Weak<Kernel>>,
+    observed: AtomicU64,
+}
+
+impl TurnEventListener for StartedPersistenceObservingListener {
+    fn on_turn_event(&self, event: &ThreadTurnEvent) {
+        let TurnEvent::Started {
+            turn_id,
+            trigger_message_id,
+            reply_message_id,
+        } = &event.event
+        else {
+            return;
+        };
+        let kernel = lock_ignore_poison(&self.kernel)
+            .upgrade()
+            .expect("kernel alive during turn");
+        let persisted = kernel
+            .read_events(&EventQuery {
+                thread_id: Some(event.thread_id.clone()),
+                ..EventQuery::default()
+            })
+            .expect("read events during turn.started")
+            .into_iter()
+            .rev()
+            .find(|record| record.kind == EventKind::ModelRequested)
+            .expect("model.requested must be committed before turn.started");
+        assert_eq!(persisted.seq, event.event_seq);
+        assert_eq!(
+            persisted.payload["turn_id"].as_str(),
+            Some(turn_id.as_str())
+        );
+        assert_eq!(
+            persisted.payload["trigger_message_id"].as_str(),
+            Some(trigger_message_id.as_str())
+        );
+        assert_eq!(
+            persisted.payload["reply_message_id"].as_str(),
+            Some(reply_message_id.as_str())
+        );
+        let message_ids = persisted.payload["message_ids"]
+            .as_array()
+            .expect("message_ids array")
+            .iter()
+            .map(|id| id.as_str().expect("message id string"))
+            .collect::<Vec<_>>();
+        assert!(
+            message_ids.contains(&trigger_message_id.as_str()),
+            "model.requested message_ids must include the trigger message"
+        );
+        self.observed.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn model_requested_is_persisted_before_turn_started_and_batch_selects_actual_trigger() {
+    // INV-PERSIST-1: model.requested commits before turn.started becomes visible.
+    // INV-PROTO-4: turn.started carries the model.requested global seq and
+    // turn.completed carries the later model.responded global seq.
+    let driver = Arc::new(MockDriver::new(MockScript::new(vec![response_step(
+        &["answer"],
+        FinishReason::Stop,
+    )])));
+    let kernel = Arc::new(make_kernel(
+        Storage::open_in_memory().expect("storage"),
+        driver,
+    ));
+    let (_bot, thread) = setup_thread(&kernel);
+    let collector = EventCollector::attach(&kernel);
+    let listener = Arc::new(StartedPersistenceObservingListener {
+        kernel: Mutex::new(Weak::new()),
+        observed: AtomicU64::new(0),
+    });
+    *lock_ignore_poison(&listener.kernel) = Arc::downgrade(&kernel);
+    kernel.add_turn_listener(listener.clone());
+
+    let before_one = send_text(&kernel, thread.id(), "before-1", false);
+    let before_two = send_text(&kernel, thread.id(), "before-2", false);
+    let trigger = send_text(&kernel, thread.id(), "trigger", true);
+    let after = send_text(&kernel, thread.id(), "after", false);
+
+    let outcome = kernel.run_wake_turn(thread.id()).expect("turn");
+    let WakeOutcome::Completed {
+        turn_id,
+        trigger_message_id,
+        reply_message_id,
+        ..
+    } = outcome
+    else {
+        panic!("expected completion, got {outcome:?}");
+    };
+    assert_eq!(trigger_message_id, *trigger.id());
+    assert_eq!(listener.observed.load(Ordering::SeqCst), 1);
+
+    let events = collector.events();
+    assert_proto_6_stream(&events);
+    let request_event = kernel
+        .read_events(&EventQuery {
+            thread_id: Some(thread.id().clone()),
+            ..EventQuery::default()
+        })
+        .expect("thread events")
+        .into_iter()
+        .find(|event| event.kind == EventKind::ModelRequested)
+        .expect("model.requested");
+    assert_eq!(
+        request_event.payload,
+        json!({
+            "turn_id": turn_id.to_string(),
+            "trigger_message_id": trigger.id().to_string(),
+            "reply_message_id": reply_message_id.to_string(),
+            "message_ids": [
+                before_one.id().to_string(),
+                before_two.id().to_string(),
+                trigger.id().to_string(),
+            ],
+        })
+    );
+    assert_eq!(events[0].event_seq, request_event.seq);
+    let TurnEvent::Started {
+        turn_id: started_turn,
+        trigger_message_id: started_trigger,
+        reply_message_id: started_reply,
+    } = &events[0].event
+    else {
+        panic!("first event must be turn.started");
+    };
+    assert_eq!(started_turn, &turn_id);
+    assert_eq!(started_trigger, trigger.id());
+    assert_eq!(started_reply, &reply_message_id);
+    let responded_event = kernel
+        .read_events(&EventQuery {
+            thread_id: Some(thread.id().clone()),
+            ..EventQuery::default()
+        })
+        .expect("thread events")
+        .into_iter()
+        .find(|event| event.kind == EventKind::ModelResponded)
+        .expect("model.responded");
+    assert_eq!(
+        responded_event.payload["turn_id"].as_str(),
+        Some(turn_id.as_str())
+    );
+    assert_eq!(
+        responded_event.payload["reply_message_id"].as_str(),
+        Some(reply_message_id.as_str())
+    );
+    assert_eq!(
+        events.last().expect("terminal event").event_seq,
+        responded_event.seq
+    );
+    let pending = kernel
+        .storage()
+        .inbox_pending(thread.id())
+        .expect("pending inbox");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].message, after);
+}
+
 struct FailedPersistenceObservingListener {
     kernel: Mutex<Weak<Kernel>>,
     observed: AtomicU64,
@@ -679,6 +900,7 @@ impl TurnEventListener for FailedPersistenceObservingListener {
         let persisted = failed
             .last()
             .expect("model.failed must be committed before turn.failed is emitted");
+        assert_eq!(persisted.seq, event.event_seq);
         assert_eq!(
             persisted.payload["turn_id"].as_str(),
             Some(turn_id.as_str())
@@ -765,6 +987,17 @@ fn model_failed_is_persisted_before_turn_failed_notification_and_replay_visible_
         request.seq + 1,
         "model.failed must directly follow model.requested in the log"
     );
+    assert_eq!(
+        request.payload,
+        json!({
+            "turn_id": turn_id.to_string(),
+            "trigger_message_id": input.id().to_string(),
+            "reply_message_id": reply_message_id.to_string(),
+            "message_ids": [input.id().to_string()],
+        })
+    );
+    assert_eq!(events[0].event_seq, request.seq);
+    assert_eq!(events[1].event_seq, failed.seq);
     let replay = kernel
         .read_events(&EventQuery {
             thread_id: Some(thread.id().clone()),
@@ -1895,6 +2128,10 @@ fn text_delta_then_midstream_error_becomes_turn_failed_without_committing_reply(
         .find(|event| event.kind == EventKind::ModelRequested)
         .expect("model.requested");
     assert_eq!(failed_event.seq, request.seq + 1);
+    assert_eq!(events[0].event_seq, request.seq);
+    assert_eq!(events[1].event_seq, request.seq);
+    assert_eq!(events[2].event_seq, request.seq);
+    assert_eq!(events[3].event_seq, failed_event.seq);
     assert!(kinds.contains(&EventKind::ModelRequested));
     assert!(kinds.contains(&EventKind::ModelFailed));
     assert!(!kinds.contains(&EventKind::ModelResponded));
@@ -1956,11 +2193,11 @@ fn panic_in_model_driver_releases_single_flight_guard() {
     let log_after_panic = kernel
         .read_events(&EventQuery::default())
         .expect("events after panic");
-    assert!(
-        log_after_panic
-            .iter()
-            .any(|event| event.kind == EventKind::ModelRequested)
-    );
+    let request_after_panic = log_after_panic
+        .iter()
+        .find(|event| event.kind == EventKind::ModelRequested)
+        .expect("model.requested persisted before panic");
+    assert_eq!(events_after_panic[0].event_seq, request_after_panic.seq);
     assert!(
         log_after_panic
             .iter()
@@ -2533,7 +2770,31 @@ fn clean_restart_rebuilds_views_and_preserves_inbox_history_and_checkpoint() {
             vec![first_input.id().clone()]
         );
         assert_eq!(driver.consumed_steps(), 0);
+        // INV-PERSIST-2: rebuild/restart preserves replayable request fields and
+        // their global seq used as the turn event seq high-water mark.
+        let replayed_request = kernel
+            .read_events(&EventQuery {
+                thread_id: Some(thread.id().clone()),
+                ..EventQuery::default()
+            })
+            .expect("replayed thread events")
+            .into_iter()
+            .find(|event| event.kind == EventKind::ModelRequested)
+            .expect("replayed model.requested");
+        assert_eq!(
+            replayed_request.payload["trigger_message_id"].as_str(),
+            Some(first_input.id().as_str())
+        );
+        assert_eq!(
+            replayed_request.payload["reply_message_id"].as_str(),
+            Some(first_reply.id().as_str())
+        );
+        assert_eq!(
+            replayed_request.payload["message_ids"],
+            json!([first_input.id().to_string()])
+        );
 
+        let collector = EventCollector::attach(&kernel);
         let trigger = send_text(&kernel, thread.id(), "trigger", true);
         let outcome = kernel.run_wake_turn(thread.id()).expect("second turn");
         let WakeOutcome::Completed {
@@ -2546,6 +2807,46 @@ fn clean_restart_rebuilds_views_and_preserves_inbox_history_and_checkpoint() {
         };
         assert_eq!(trigger_message_id, *trigger.id());
         assert_eq!(driver.consumed_steps(), 1);
+        let second_events = collector.events();
+        assert_proto_6_stream(&second_events);
+        let second_thread_events = kernel
+            .read_events(&EventQuery {
+                thread_id: Some(thread.id().clone()),
+                ..EventQuery::default()
+            })
+            .expect("thread events after second turn");
+        let second_request = second_thread_events
+            .iter()
+            .rev()
+            .find(|event| event.kind == EventKind::ModelRequested)
+            .expect("second model.requested");
+        assert_eq!(
+            second_request.payload["trigger_message_id"].as_str(),
+            Some(trigger.id().as_str())
+        );
+        assert_eq!(
+            second_request.payload["reply_message_id"].as_str(),
+            Some(second_reply.id().as_str())
+        );
+        assert_eq!(
+            second_request.payload["message_ids"],
+            json!([
+                first_input.id().to_string(),
+                first_reply.id().to_string(),
+                pending.id().to_string(),
+                trigger.id().to_string(),
+            ])
+        );
+        assert_eq!(second_events[0].event_seq, second_request.seq);
+        let second_responded = second_thread_events
+            .iter()
+            .rev()
+            .find(|event| event.kind == EventKind::ModelResponded)
+            .expect("second model.responded");
+        assert_eq!(
+            second_events.last().expect("terminal event").event_seq,
+            second_responded.seq
+        );
         let snapshot = kernel
             .thread_snapshot(thread.id())
             .expect("snapshot after turn")

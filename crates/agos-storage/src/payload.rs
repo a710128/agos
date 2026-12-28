@@ -24,20 +24,30 @@ pub(crate) struct ThreadCreatedPayload {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ModelRequestPayload {
     pub(crate) turn_id: String,
+    pub(crate) trigger_message_id: String,
+    pub(crate) reply_message_id: String,
     pub(crate) message_ids: Vec<String>,
 }
 
 impl ModelRequestPayload {
-    pub(crate) fn parse(&self) -> Result<(TurnId, Vec<MessageId>), StorageError> {
+    pub(crate) fn parse(
+        &self,
+    ) -> Result<(TurnId, MessageId, MessageId, Vec<MessageId>), StorageError> {
         let turn_id = TurnId::parse(&self.turn_id)
             .map_err(|error| StorageError::InvalidEvent(format!("invalid turn_id: {error}")))?;
+        let trigger_message_id = MessageId::parse(&self.trigger_message_id).map_err(|error| {
+            StorageError::InvalidEvent(format!("invalid trigger_message_id: {error}"))
+        })?;
+        let reply_message_id = MessageId::parse(&self.reply_message_id).map_err(|error| {
+            StorageError::InvalidEvent(format!("invalid reply_message_id: {error}"))
+        })?;
         let mut message_ids = Vec::with_capacity(self.message_ids.len());
         for id in &self.message_ids {
             message_ids.push(MessageId::parse(id).map_err(|error| {
                 StorageError::InvalidEvent(format!("invalid message_id: {error}"))
             })?);
         }
-        Ok((turn_id, message_ids))
+        Ok((turn_id, trigger_message_id, reply_message_id, message_ids))
     }
 }
 
@@ -359,7 +369,24 @@ pub(crate) fn parse_event_payload(
         EventKind::BotCreated => Ok(ParsedPayload::BotCreated(parse(kind, payload)?)),
         EventKind::ThreadCreated => Ok(ParsedPayload::ThreadCreated(parse(kind, payload)?)),
         EventKind::MessageEnqueued => Ok(ParsedPayload::MessageEnqueued(parse(kind, payload)?)),
-        EventKind::ModelRequested => Ok(ParsedPayload::ModelRequested(parse(kind, payload)?)),
+        EventKind::ModelRequested => {
+            if let Some(object) = payload.as_object() {
+                let mut missing = Vec::new();
+                if !object.contains_key("trigger_message_id") {
+                    missing.push("trigger_message_id");
+                }
+                if !object.contains_key("reply_message_id") {
+                    missing.push("reply_message_id");
+                }
+                if !missing.is_empty() {
+                    return Err(StorageError::InvalidEvent(format!(
+                        "incompatible old-version database (pre-P5): model.requested payload is missing {}; create a new data directory and restart",
+                        missing.join(" and ")
+                    )));
+                }
+            }
+            Ok(ParsedPayload::ModelRequested(parse(kind, payload)?))
+        }
         EventKind::ModelResponded => Ok(ParsedPayload::ModelResponded(parse(kind, payload)?)),
         EventKind::ModelFailed => Ok(ParsedPayload::ModelFailed(parse(kind, payload)?)),
         EventKind::MessageAppended => Ok(ParsedPayload::MessageAppended(parse(kind, payload)?)),
