@@ -459,8 +459,11 @@ fn cancellation_mid_stream_emits_cancelled_error_and_drops_pending_events() {
 }
 
 #[test]
-fn pre_cancelled_request_yields_cancelled_error_without_response_events() {
-    let script = MockScript::new(vec![response_step(&["never"], FinishReason::Stop)]);
+fn pre_cancelled_request_yields_cancelled_error_without_consuming_or_asserting_step() {
+    let script = MockScript::new(vec![
+        response_step(&["delivered"], FinishReason::Stop)
+            .with_expect(RequestExpectation::new().with_message_texts(vec!["expected".to_owned()])),
+    ]);
     let driver = MockDriver::new(script);
 
     let token = CancellationToken::new();
@@ -474,6 +477,25 @@ fn pre_cancelled_request_yields_cancelled_error_without_response_events() {
         ModelEvent::Error(error) => assert_eq!(error.kind(), ModelErrorKind::Cancelled),
         other => panic!("expected cancelled error, got {other:?}"),
     }
+    assert_eq!(driver.consumed_steps(), 0);
+    assert_eq!(driver.remaining_steps(), 1);
+
+    let mut next = driver
+        .stream(request_with_texts(&["expected"]))
+        .expect("step remains available and matches after cancellation");
+    assert_eq!(
+        collect(next.as_mut()),
+        vec![
+            ModelEvent::TextDelta {
+                delta: "delivered".to_owned()
+            },
+            ModelEvent::Completed {
+                finish_reason: FinishReason::Stop,
+                usage: None,
+            },
+        ]
+    );
+    assert_eq!(driver.consumed_steps(), 1);
 }
 
 #[test]

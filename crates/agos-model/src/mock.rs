@@ -340,6 +340,12 @@ impl ModelDriver for MockDriver {
     }
 
     fn stream(&self, request: ModelRequest) -> Result<Box<dyn ModelStream>, ModelError> {
+        if request.cancellation().is_cancelled() {
+            return Ok(Box::new(MockModelStream::new(
+                VecDeque::from([ModelEvent::Error(ModelError::cancelled())]),
+                request.cancellation().clone(),
+            )));
+        }
         let mut cursor = self.lock_cursor();
         let step_index = *cursor;
         let Some(step) = self.script.steps.get(step_index) else {
