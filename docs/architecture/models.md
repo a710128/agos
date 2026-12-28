@@ -27,10 +27,32 @@ v0 至少实现三种驱动，共用同一接口：
 
 ## Mock 驱动脚本回放契约
 
-- 脚本是有序、严格的步骤序列。每个步骤可选地断言归一化后的模型请求，并返回文本增量、结束原因、用量或错误。
+脚本是 JSON 对象，包含严格有序的 `steps` 数组；每个步骤二选一：成功响应（`text_chunks` + 封闭枚举 `finish_reason`，可选任意 JSON `usage`）或 `error` 结果（`{agos_code, message, retryable}`）：
+
+```json
+{
+  "steps": [
+    {
+      "expect": {"fingerprint": "request-fingerprint"},
+      "text_chunks": ["hello", " world"],
+      "finish_reason": "stop",
+      "usage": {"input_tokens": 3, "output_tokens": 2}
+    },
+    {
+      "error": {"agos_code": "model_unavailable", "message": "boom", "retryable": true}
+    }
+  ]
+}
+```
+
+规则：
+
+- `expect` 可省略，用于断言归一化后的模型请求；支持请求子集匹配（`subset`）或请求指纹（`fingerprint`）。步骤按顺序消费。
+- `text_chunks` 必须按数组顺序确定性产出文本增量；`finish_reason` 必须是共享封闭枚举 `FinishReason` 的 6 个 wire 值之一（见 [`protocol.md`](protocol.md)）；`usage` 为可选任意 JSON，M1 内核不解释其字段。
 - 请求与当前步骤断言不匹配，或脚本步骤耗尽时，Mock 驱动必须返回硬错误，不得静默降级或自动补全。
+- 请求开始前若已取消，Mock 驱动必须返回取消结果且不消费当前步骤。
 - Mock 驱动必须完全确定性：不睡眠、不使用随机数、不读取真实墙钟；时间与 ID 由内核注入（见 [`threads.md`](threads.md)）。
-- 脚本路径通过内核配置指定（见 [`kernel.md`](kernel.md) 的「运行目录与配置」），仓库内提供示例脚本。
+- 脚本路径通过内核配置指定（见 [`kernel.md`](kernel.md) 的「运行目录与配置」），仓库内提供示例脚本；测试夹具可放在 `crates/agos-model/tests/fixtures/`。
 - 真实驱动的录制/回放（cassette）属于 M4，不纳入 M1 Mock 契约。
 
 ## 调研记录（2026-12，非规范性）
