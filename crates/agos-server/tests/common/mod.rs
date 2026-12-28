@@ -1,22 +1,42 @@
 #![allow(dead_code)]
 
-use agos_server::{CliArgs, EnvVars, Server, ServerConfig};
+use agos_domain::{DeterministicIdGenerator, Timestamp};
+use agos_kernel::Clock;
+use agos_server::{CliArgs, EnvVars, Server, ServerConfig, ServerPorts};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+static NEXT_SERVER_SEED: AtomicU64 = AtomicU64::new(0);
 
+/// Short temporary directory so Unix socket paths stay well below SUN_LEN.
 pub struct TempDir {
     pub path: PathBuf,
 }
 
 impl TempDir {
-    pub fn new(label: &str) -> Self {
-        let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
-        let path =
-            std::env::temp_dir().join(format!("agos-server-{label}-{}-{id}", std::process::id()));
-        fs::create_dir_all(&path).expect("create temp dir");
+    pub fn new(_label: &str) -> Self {
+        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::SeqCst);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let root = if Path::new("/tmp").is_dir() {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let name = format!(
+            "ag{:x}-{:x}-{:x}",
+            std::process::id(),
+            nanos & 0x00ff_ffff,
+            id
+        );
+        let path = root.join(name);
+        fs::create_dir(&path).expect("create short temp dir");
         Self { path }
     }
 
@@ -38,6 +58,26 @@ pub fn write_file(path: &Path, contents: &str) {
     fs::write(path, contents).expect("write test file");
 }
 
+struct FixedClock {
+    millis: u64,
+}
+
+impl Clock for FixedClock {
+    fn now(&self) -> Timestamp {
+        Timestamp::from_unix_millis(self.millis)
+    }
+}
+
+pub fn test_ports() -> ServerPorts {
+    let seed = NEXT_SERVER_SEED.fetch_add(1, Ordering::SeqCst);
+    let base = 1_700_000_000_000_u64;
+    let timestamp = base + seed * 1_000_000;
+    ServerPorts::new(
+        Arc::new(FixedClock { millis: timestamp }),
+        Box::new(DeterministicIdGenerator::new(timestamp)),
+    )
+}
+
 pub fn config_for(home: &Path, script: &str) -> (TempDir, ServerConfig) {
     let script_dir = TempDir::new("script");
     let script_path = script_dir.join("mock.json");
@@ -53,9 +93,13 @@ pub fn config_for(home: &Path, script: &str) -> (TempDir, ServerConfig) {
     (script_dir, config)
 }
 
+pub fn start_config(config: ServerConfig) -> Server {
+    Server::start_with_ports(config, test_ports()).expect("start agos-server")
+}
+
 pub fn start_server(home: &Path, script: &str) -> (TempDir, Server) {
     let (script_guard, config) = config_for(home, script);
-    let server = Server::start(config).expect("start agos-server");
+    let server = start_config(config);
     (script_guard, server)
 }
 

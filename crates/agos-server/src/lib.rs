@@ -10,8 +10,9 @@ mod errors;
 mod hub;
 mod id;
 mod logging;
+mod outbound;
 mod server;
 
 pub use config::{CliArgs, ConfigError, EnvVars, LogLevel, ServerConfig, parse_cli_args};
 pub use logging::Logger;
-pub use server::{Server, ServerError};
+pub use server::{Server, ServerError, ServerPorts};

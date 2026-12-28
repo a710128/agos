@@ -5,21 +5,23 @@
 
 use crate::config::ServerConfig;
 use crate::errors::{internal_error, invalid_params, map_kernel_error, not_found};
-use crate::hub::EventHub;
-use crate::id::SystemIdGenerator;
+use crate::hub::{EventHub, SubscribeError};
+use crate::id::{SharedIdGenerator, SystemIdGenerator};
 use crate::logging::Logger;
-use agos_domain::{BotId, MessageId, MessageSource, Provenance, ThreadId, Timestamp};
+use crate::outbound::{WriterMessage, WriterSender};
+use agos_domain::{BotId, IdGenerator, MessageId, MessageSource, Provenance, ThreadId, Timestamp};
 use agos_kernel::{
-    Kernel, KernelConfig, SendMessageRequest, SystemClock, TurnEventListener, WakeOutcome,
+    Clock, Kernel, KernelConfig, SendMessageRequest, SystemClock, TurnEventListener, WakeOutcome,
 };
 use agos_model::MockDriver;
 use agos_protocol::{
-    BotCreateParams, BotCreateResult, BotDto, BotGetParams, BotGetResult, INVALID_REQUEST,
-    JsonRpcResponse, METHOD_BOT_CREATE, METHOD_BOT_GET, METHOD_NOT_FOUND, METHOD_THREAD_CREATE,
-    METHOD_THREAD_GET, METHOD_THREAD_SEND, METHOD_THREAD_SUBSCRIBE, METHOD_THREAD_UNSUBSCRIBE,
-    PARSE_ERROR, RequestId, RpcError, ThreadCreateParams, ThreadCreateResult, ThreadDto,
-    ThreadGetParams, ThreadGetResult, ThreadSendParams, ThreadSendResult, ThreadSubscribeParams,
-    ThreadUnsubscribeParams, ThreadUnsubscribeResult, encode_line,
+    BotCreateParams, BotCreateResult, BotDto, BotGetParams, BotGetResult, CodecError,
+    INTERNAL_ERROR, INVALID_REQUEST, JsonRpcResponse, METHOD_BOT_CREATE, METHOD_BOT_GET,
+    METHOD_NOT_FOUND, METHOD_THREAD_CREATE, METHOD_THREAD_GET, METHOD_THREAD_SEND,
+    METHOD_THREAD_SUBSCRIBE, METHOD_THREAD_UNSUBSCRIBE, PARSE_ERROR, RequestId, RpcError,
+    ThreadCreateParams, ThreadCreateResult, ThreadDto, ThreadGetParams, ThreadGetResult,
+    ThreadSendParams, ThreadSendResult, ThreadSubscribeParams, ThreadUnsubscribeParams,
+    ThreadUnsubscribeResult, encode_line,
 };
 use agos_storage::Storage;
 use serde::de::DeserializeOwned;
@@ -34,7 +36,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 
 const CLIENT_ID: &str = "cli";
@@ -82,6 +84,36 @@ impl Drop for SocketGuard {
     }
 }
 
+/// Injectable runtime ports for deterministic server tests.
+pub struct ServerPorts {
+    clock: Arc<dyn Clock>,
+    id_generator: Box<dyn IdGenerator + Send>,
+}
+
+impl ServerPorts {
+    /// Production ports using the system wall clock and UUIDv7 generator.
+    pub fn system() -> Self {
+        Self {
+            clock: Arc::new(SystemClock),
+            id_generator: Box::new(SystemIdGenerator::new()),
+        }
+    }
+
+    /// Construct ports with an injected clock and ID generator.
+    pub fn new(clock: Arc<dyn Clock>, id_generator: Box<dyn IdGenerator + Send>) -> Self {
+        Self {
+            clock,
+            id_generator,
+        }
+    }
+}
+
+#[derive(Default)]
+struct LifecycleState {
+    accept_finished: bool,
+    fatal_error: Option<String>,
+}
+
 struct ServerShared {
     kernel: Arc<Kernel>,
     hub: Arc<EventHub>,
@@ -91,6 +123,8 @@ struct ServerShared {
     connections: Mutex<HashMap<u64, UnixStream>>,
     connection_threads: Mutex<Vec<JoinHandle<()>>>,
     wake_tx: Mutex<Option<Sender<ThreadId>>>,
+    lifecycle: Mutex<LifecycleState>,
+    lifecycle_cv: Condvar,
 }
 
 impl ServerShared {
@@ -136,10 +170,19 @@ impl fmt::Debug for Server {
 }
 
 impl Server {
-    /// Start the server foreground runtime: create directories, acquire the
-    /// single-instance lock, open/migrate storage, rebuild projections, bind
-    /// the socket, and start serving.
+    /// Start the server foreground runtime with production clock and IDs:
+    /// create directories, acquire the single-instance lock, open/migrate
+    /// storage, rebuild projections, bind the socket, and start serving.
     pub fn start(config: ServerConfig) -> Result<Self, ServerError> {
+        Self::start_with_ports(config, ServerPorts::system())
+    }
+
+    /// Start the server with injected clock and ID generator ports.
+    pub fn start_with_ports(config: ServerConfig, ports: ServerPorts) -> Result<Self, ServerError> {
+        let ServerPorts {
+            clock,
+            id_generator,
+        } = ports;
         let logger = Logger::new(config.log_level);
         logger.debug(format!(
             "resolved config home={} socket={} config={} mock_script={} log_level={}",
@@ -176,11 +219,12 @@ impl Server {
         enforce_db_permissions(&data_dir)?;
 
         let driver = Arc::new(MockDriver::new(config.mock_script.clone()));
+        let shared_ids = Arc::new(Mutex::new(id_generator));
         let kernel = Arc::new(Kernel::new(KernelConfig::new(
             storage,
             driver,
-            Arc::new(SystemClock),
-            Box::new(SystemIdGenerator::new()),
+            clock,
+            Box::new(SharedIdGenerator::new(Arc::clone(&shared_ids))),
         )));
         kernel.rebuild_projections().map_err(|error| {
             ServerError::new(format!(
@@ -191,7 +235,10 @@ impl Server {
         enforce_db_permissions(&data_dir)?;
         logger.debug("storage migrated and projections rebuilt");
 
-        let hub = Arc::new(EventHub::new());
+        let hub = Arc::new(EventHub::with_parts(
+            logger,
+            Box::new(SharedIdGenerator::new(Arc::clone(&shared_ids))),
+        ));
         kernel.add_turn_listener(Arc::clone(&hub) as Arc<dyn TurnEventListener>);
 
         prepare_socket_path(&config.socket)?;
@@ -228,6 +275,8 @@ impl Server {
             connections: Mutex::new(HashMap::new()),
             connection_threads: Mutex::new(Vec::new()),
             wake_tx: Mutex::new(Some(wake_tx)),
+            lifecycle: Mutex::new(LifecycleState::default()),
+            lifecycle_cv: Condvar::new(),
         });
 
         let accept_shared = Arc::clone(&shared);
@@ -260,6 +309,40 @@ impl Server {
     /// Path of the bound Unix domain socket.
     pub fn socket_path(&self) -> &Path {
         &self.socket
+    }
+
+    /// Wait until the server stops, returning a fatal accept-loop error if any.
+    ///
+    /// A healthy foreground server blocks here until terminated externally.
+    pub fn wait(&self) -> Result<(), ServerError> {
+        let Some(shared) = self.shared.as_ref() else {
+            return Ok(());
+        };
+        let mut state = lock_or_recover(&shared.lifecycle);
+        while !state.accept_finished {
+            state = shared
+                .lifecycle_cv
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        match &state.fatal_error {
+            Some(error) => Err(ServerError::new(error.clone())),
+            None => Ok(()),
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn active_subscription_count(&self) -> usize {
+        self.shared
+            .as_ref()
+            .map_or(0, |shared| shared.hub.active_subscription_count())
+    }
+
+    #[doc(hidden)]
+    pub fn connection_thread_count(&self) -> usize {
+        self.shared.as_ref().map_or(0, |shared| {
+            lock_or_recover(&shared.connection_threads).len()
+        })
     }
 }
 
@@ -312,7 +395,15 @@ fn wake_loop(rx: Receiver<ThreadId>, kernel: Arc<Kernel>) {
 }
 
 fn accept_loop(listener: UnixListener, shared: Arc<ServerShared>) {
+    accept_loop_inner(listener, &shared);
+    let mut lifecycle = lock_or_recover(&shared.lifecycle);
+    lifecycle.accept_finished = true;
+    shared.lifecycle_cv.notify_all();
+}
+
+fn accept_loop_inner(listener: UnixListener, shared: &Arc<ServerShared>) {
     loop {
+        reap_finished_connection_threads(shared);
         if shared.shutdown.load(Ordering::SeqCst) {
             break;
         }
@@ -321,6 +412,7 @@ fn accept_loop(listener: UnixListener, shared: Arc<ServerShared>) {
                 if shared.shutdown.load(Ordering::SeqCst) {
                     break;
                 }
+                reap_finished_connection_threads(shared);
                 let connection_id = shared.next_connection_id.fetch_add(1, Ordering::SeqCst);
                 let writer_stream = match stream.try_clone() {
                     Ok(stream) => stream,
@@ -331,10 +423,17 @@ fn accept_loop(listener: UnixListener, shared: Arc<ServerShared>) {
                         continue;
                     }
                 };
-                if let Ok(registered) = stream.try_clone() {
-                    lock_or_recover(&shared.connections).insert(connection_id, registered);
-                }
-                let connection_shared = Arc::clone(&shared);
+                let registered = match stream.try_clone() {
+                    Ok(registered) => registered,
+                    Err(error) => {
+                        shared.logger.warn(format!(
+                            "failed to register accepted connection {connection_id}: {error}"
+                        ));
+                        continue;
+                    }
+                };
+                lock_or_recover(&shared.connections).insert(connection_id, registered);
+                let connection_shared = Arc::clone(shared);
                 let name = format!("agos-server-conn-{connection_id}");
                 let read_stream = stream;
                 let spawned = thread::Builder::new().name(name).spawn(move || {
@@ -359,12 +458,32 @@ fn accept_loop(listener: UnixListener, shared: Arc<ServerShared>) {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => {
                 if !shared.shutdown.load(Ordering::SeqCst) {
-                    shared.logger.warn(format!("accept error: {error}"));
+                    let message = format!("accept loop failed: {error}");
+                    shared.logger.error(&message);
+                    {
+                        let mut lifecycle = lock_or_recover(&shared.lifecycle);
+                        lifecycle.fatal_error = Some(message);
+                    }
+                    shared.shutdown.store(true, Ordering::SeqCst);
+                    shared.shutdown_connections();
                 }
                 break;
             }
         }
     }
+}
+
+fn reap_finished_connection_threads(shared: &ServerShared) {
+    let mut handles = lock_or_recover(&shared.connection_threads);
+    let mut remaining = Vec::with_capacity(handles.len());
+    for handle in handles.drain(..) {
+        if handle.is_finished() {
+            let _ = handle.join();
+        } else {
+            remaining.push(handle);
+        }
+    }
+    *handles = remaining;
 }
 
 fn connection_loop(
@@ -373,7 +492,7 @@ fn connection_loop(
     connection_id: u64,
     shared: Arc<ServerShared>,
 ) {
-    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    let (tx, rx) = mpsc::channel::<WriterMessage>();
     let writer_handle = match thread::Builder::new()
         .name(format!("agos-server-writer-{connection_id}"))
         .spawn(move || writer_loop(writer_stream, rx))
@@ -386,23 +505,27 @@ fn connection_loop(
             return;
         }
     };
-    let fatal = read_loop(&mut reader, tx.clone(), connection_id, &shared);
+    let _fatal = read_loop(&mut reader, tx.clone(), connection_id, &shared);
     shared.hub.cleanup_connection(connection_id);
     drop(tx);
-    if !fatal {
-        let _ = reader.shutdown(Shutdown::Both);
-    }
+    // Never shutdown the shared socket before joining the writer on EOF: the
+    // writer must drain queued responses/notifications and then close it.
     let _ = writer_handle.join();
 }
 
-fn writer_loop(mut stream: UnixStream, rx: Receiver<Vec<u8>>) {
-    while let Ok(line) = rx.recv() {
-        if stream
-            .write_all(&line)
-            .and_then(|()| stream.flush())
-            .is_err()
-        {
-            break;
+fn writer_loop(mut stream: UnixStream, rx: Receiver<WriterMessage>) {
+    while let Ok(message) = rx.recv() {
+        match message {
+            WriterMessage::Line(line) => {
+                if stream
+                    .write_all(&line)
+                    .and_then(|()| stream.flush())
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            WriterMessage::Close => break,
         }
     }
     let _ = stream.shutdown(Shutdown::Both);
@@ -410,7 +533,7 @@ fn writer_loop(mut stream: UnixStream, rx: Receiver<Vec<u8>>) {
 
 fn read_loop(
     reader: &mut UnixStream,
-    tx: Sender<Vec<u8>>,
+    tx: WriterSender,
     connection_id: u64,
     shared: &Arc<ServerShared>,
 ) -> bool {
@@ -427,10 +550,11 @@ fn read_loop(
                     }
                 }
                 if let Some(error) = batch.error {
-                    queue_error(
+                    send_error(
                         &tx,
                         RequestId::Null,
                         RpcError::new(PARSE_ERROR, format!("Parse error: {error}")),
+                        shared,
                     );
                     return true;
                 }
@@ -443,25 +567,27 @@ fn read_loop(
 
 fn process_line(
     line: &[u8],
-    tx: &Sender<Vec<u8>>,
+    tx: &WriterSender,
     connection_id: u64,
     shared: &Arc<ServerShared>,
 ) -> bool {
     if std::str::from_utf8(line).is_err() {
-        queue_error(
+        send_error(
             tx,
             RequestId::Null,
             RpcError::new(PARSE_ERROR, "Parse error: invalid UTF-8 in NDJSON line"),
+            shared,
         );
         return true;
     }
     let value: Value = match serde_json::from_slice(line) {
         Ok(value) => value,
         Err(error) => {
-            queue_error(
+            send_error(
                 tx,
                 RequestId::Null,
                 RpcError::new(PARSE_ERROR, format!("Parse error: {error}")),
+                shared,
             );
             return false;
         }
@@ -472,21 +598,23 @@ fn process_line(
             false
         }
         Value::Array(_) => {
-            queue_error(
+            send_error(
                 tx,
                 RequestId::Null,
                 RpcError::new(
                     INVALID_REQUEST,
                     "Invalid Request: JSON-RPC batch arrays are not supported",
                 ),
+                shared,
             );
             false
         }
         _ => {
-            queue_error(
+            send_error(
                 tx,
                 RequestId::Null,
                 RpcError::new(INVALID_REQUEST, "Invalid Request: expected a JSON object"),
+                shared,
             );
             false
         }
@@ -504,7 +632,7 @@ fn parse_request_id(value: &Value) -> Option<RequestId> {
 
 fn handle_object(
     map: serde_json::Map<String, Value>,
-    tx: &Sender<Vec<u8>>,
+    tx: &WriterSender,
     connection_id: u64,
     shared: &Arc<ServerShared>,
 ) {
@@ -513,10 +641,11 @@ fn handle_object(
         Some(value) => match parse_request_id(value) {
             Some(id) => Some(id),
             None => {
-                queue_error(
+                send_error(
                     tx,
                     RequestId::Null,
                     RpcError::new(INVALID_REQUEST, "Invalid Request: invalid id type"),
+                    shared,
                 );
                 return;
             }
@@ -525,20 +654,22 @@ fn handle_object(
     let error_id = parsed_id.clone().unwrap_or(RequestId::Null);
     let version_ok = matches!(map.get("jsonrpc"), Some(Value::String(version)) if version == "2.0");
     if !version_ok {
-        queue_error(
+        send_error(
             tx,
             error_id,
             RpcError::new(INVALID_REQUEST, "Invalid Request: jsonrpc must be \"2.0\""),
+            shared,
         );
         return;
     }
     let method = match map.get("method") {
         Some(Value::String(method)) => method.clone(),
         _ => {
-            queue_error(
+            send_error(
                 tx,
                 error_id,
                 RpcError::new(INVALID_REQUEST, "Invalid Request: method must be a string"),
+                shared,
             );
             return;
         }
@@ -549,9 +680,11 @@ fn handle_object(
     };
     let params = map.get("params").cloned();
     match dispatch(connection_id, &request_id, &method, params, tx, shared) {
-        Ok(DispatchOutcome::Response(response)) => queue_response(tx, &response),
+        Ok(DispatchOutcome::Response(response)) => {
+            send_response(tx, request_id, &response, shared);
+        }
         Ok(DispatchOutcome::Handled) => {}
-        Err(error) => queue_error(tx, request_id, error),
+        Err(error) => send_error(tx, request_id, error, shared),
     }
 }
 
@@ -565,7 +698,7 @@ fn dispatch(
     request_id: &RequestId,
     method: &str,
     params: Option<Value>,
-    tx: &Sender<Vec<u8>>,
+    tx: &WriterSender,
     shared: &Arc<ServerShared>,
 ) -> Result<DispatchOutcome, RpcError> {
     match method {
@@ -663,7 +796,7 @@ fn dispatch(
             };
             let response = JsonRpcResponse::success_typed(request_id.clone(), &result)
                 .map_err(|error| internal_error(format!("failed to encode response: {error}")))?;
-            queue_response(tx, &response);
+            send_response(tx, request_id.clone(), &response, shared);
             // Queue the RPC response before signaling the wake worker so any
             // turn notifications for this send are written after its response.
             if !deduplicated && wake {
@@ -686,15 +819,18 @@ fn dispatch(
                     format!("thread not found: {thread_id}"),
                 ));
             }
-            shared.hub.subscribe(
+            match shared.hub.subscribe(
                 shared.kernel.as_ref(),
                 connection_id,
                 tx.clone(),
                 request_id.clone(),
                 thread_id,
                 after_seq,
-            )?;
-            Ok(DispatchOutcome::Handled)
+            ) {
+                Ok(()) => Ok(DispatchOutcome::Handled),
+                Err(SubscribeError::Rpc(error)) => Err(error),
+                Err(SubscribeError::Closed) => Ok(DispatchOutcome::Handled),
+            }
         }
         METHOD_THREAD_UNSUBSCRIBE => {
             let params: ThreadUnsubscribeParams = parse_params(params)?;
@@ -738,14 +874,48 @@ fn parse_params<T: DeserializeOwned>(params: Option<Value>) -> Result<T, RpcErro
     }
 }
 
-fn queue_response(tx: &Sender<Vec<u8>>, response: &JsonRpcResponse) {
-    if let Ok(line) = encode_line(response) {
-        let _ = tx.send(line);
+fn send_response(
+    tx: &WriterSender,
+    request_id: RequestId,
+    response: &JsonRpcResponse,
+    shared: &ServerShared,
+) {
+    match encode_line(response) {
+        Ok(line) => {
+            let _ = tx.send(WriterMessage::Line(line));
+        }
+        Err(error) => {
+            let message = match &error {
+                CodecError::LineTooLong { .. } => "response exceeds 1 MiB line limit".to_owned(),
+                _ => format!("failed to encode response: {error}"),
+            };
+            send_error(
+                tx,
+                request_id,
+                RpcError::new(INTERNAL_ERROR, message),
+                shared,
+            );
+        }
     }
 }
 
-fn queue_error(tx: &Sender<Vec<u8>>, id: RequestId, error: RpcError) {
-    queue_response(tx, &JsonRpcResponse::error(id, error));
+fn send_error(tx: &WriterSender, request_id: RequestId, error: RpcError, shared: &ServerShared) {
+    let response = JsonRpcResponse::error(request_id, error);
+    match encode_line(&response) {
+        Ok(line) => {
+            if tx.send(WriterMessage::Line(line)).is_err() {
+                shared
+                    .logger
+                    .error("failed to write error response: connection writer is closed");
+            }
+        }
+        Err(error) => {
+            shared.logger.error(format!(
+                "failed to encode error response: {error}; closing connection"
+            ));
+            let _ = tx.send(WriterMessage::Close);
+        }
+    }
 }
 
 fn create_private_dir(path: &Path) -> Result<(), ServerError> {

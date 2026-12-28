@@ -71,3 +71,52 @@ fn map_not_found(entity: &'static str, id: &str) -> RpcError {
         other => internal_error(format!("unexpected missing entity {other}: {id}")),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agos_protocol::{
+        APP_CONFLICT, APP_NOT_FOUND, APP_UNAVAILABLE, INTERNAL_ERROR, INVALID_PARAMS,
+    };
+
+    fn assert_application(error: &RpcError, code: i32, agos_code: &str, retryable: bool) {
+        assert_eq!(error.code, code);
+        let data = error.application_data().expect("valid application data");
+        assert_eq!(data.agos_code, agos_code);
+        assert_eq!(data.retryable, retryable);
+    }
+
+    #[test]
+    fn kernel_and_storage_errors_map_to_protocol_codes_and_application_data() {
+        let invalid = map_kernel_error(KernelError::InvalidInput("bad".to_owned()));
+        assert_eq!(invalid.code, INVALID_PARAMS);
+
+        let bot = map_kernel_error(KernelError::NotFound {
+            entity: "bot",
+            id: "bot_x".to_owned(),
+        });
+        assert_application(&bot, APP_NOT_FOUND, "bot_not_found", false);
+
+        let thread = map_kernel_error(KernelError::Storage(StorageError::NotFound {
+            entity: "thread",
+            id: "thr_x".to_owned(),
+        }));
+        assert_application(&thread, APP_NOT_FOUND, "thread_not_found", false);
+
+        // Conflict and unavailable have no M1 trigger path through the public
+        // RPC surface; verify their mapping functions directly.
+        let conflict = map_kernel_error(KernelError::Storage(StorageError::Conflict(
+            "duplicate".to_owned(),
+        )));
+        assert_application(&conflict, APP_CONFLICT, "conflict", false);
+
+        let unavailable = map_kernel_error(KernelError::Storage(StorageError::LockPoisoned));
+        assert_application(&unavailable, APP_UNAVAILABLE, "unavailable", true);
+
+        let internal = map_kernel_error(KernelError::Storage(StorageError::InvalidEvent(
+            "bad".to_owned(),
+        )));
+        assert_eq!(internal.code, INTERNAL_ERROR);
+        assert!(internal.data.is_none());
+    }
+}

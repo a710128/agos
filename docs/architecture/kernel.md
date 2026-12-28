@@ -49,7 +49,7 @@
   - `run/server.lock`：Server 单实例锁。
 - 目录权限为 `0700`；socket 与数据库文件权限为 `0600`。
 - Server 配置项为扁平键 `socket`、`mock_script`、`log_level`；环境变量为 `AGOS_SOCKET`、`AGOS_MOCK_SCRIPT`、`AGOS_LOG_LEVEL`（以及 `AGOS_HOME`）。Server 配置优先级为：命令行参数 > 环境变量 > `config.toml` > 默认值。Server 支持 `--home`、`--socket`、`--config`、`--mock-script`。
-- 路径解析：`config.toml` 中的相对 `socket` 路径相对 home 目录解析；命令行 `--socket` 与环境变量 `AGOS_SOCKET` 中的相对路径按进程当前工作目录解析。`mock_script` 为相对路径时相对于 config 文件所在目录解析，绝对路径直接使用。
+- 路径解析：`config.toml` 中的相对 `socket` 路径相对 home 目录解析；命令行 `--socket` 与环境变量 `AGOS_SOCKET` 中的相对路径按进程当前工作目录解析。`mock_script` 为相对路径时：来自 `config.toml` 的相对于 config 文件所在目录解析，来自命令行 `--mock-script` 或环境变量 `AGOS_MOCK_SCRIPT` 的相对于进程当前工作目录解析；绝对路径直接使用。
 - `mock_script` 指向的脚本缺失或不可读，或文件存在但 JSON 非法、不符合 [`models.md`](models.md) Mock 契约时，Server 启动失败（非零退出并向 stderr 输出清晰错误）。仓库根 `examples/` 提供符合契约的示例脚本，例如 `examples/mock-echo.json`。
 - `log_level` 取值限定为 `error`、`warn`、`info`、`debug`；日志写 stderr，stdout 保留给 CLI JSON 输出。
 - 依赖边界：只有 Server 读取 `config.toml`，Server 可为解析 `config.toml` 引入 `toml` 依赖；CLI 不读 `config.toml`，使用纯 `std` 参数解析，不新增外部 CLI 解析库。

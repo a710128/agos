@@ -51,7 +51,11 @@ fn main() -> ExitCode {
     };
     logger.debug(format!("serving on {}", server.socket_path().display()));
     // Foreground process without signal handlers: default OS termination applies.
-    loop {
-        std::thread::park();
+    match server.wait() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("agos-server: {error}");
+            ExitCode::FAILURE
+        }
     }
 }

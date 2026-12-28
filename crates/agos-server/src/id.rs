@@ -7,6 +7,7 @@ use agos_domain::{
     SUBTHREAD_ID_PREFIX, SubscriptionId, SubthreadId, THREAD_ID_PREFIX, TURN_ID_PREFIX, ThreadId,
     TurnId,
 };
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Production ID generator producing prefixed UUIDv7 identifiers.
@@ -47,6 +48,51 @@ impl SystemIdGenerator {
 impl Default for SystemIdGenerator {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Shared deterministic-injectable generator wrapper.
+///
+/// The kernel and the event hub can each own a `Box<dyn IdGenerator + Send>`
+/// while drawing from one injected generator instance.
+pub(crate) struct SharedIdGenerator {
+    inner: Arc<Mutex<Box<dyn IdGenerator + Send>>>,
+}
+
+impl SharedIdGenerator {
+    /// Wrap a shared generator source.
+    pub(crate) fn new(inner: Arc<Mutex<Box<dyn IdGenerator + Send>>>) -> Self {
+        Self { inner }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Box<dyn IdGenerator + Send>> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl IdGenerator for SharedIdGenerator {
+    fn next_bot_id(&mut self) -> BotId {
+        self.lock().next_bot_id()
+    }
+
+    fn next_thread_id(&mut self) -> ThreadId {
+        self.lock().next_thread_id()
+    }
+
+    fn next_subthread_id(&mut self) -> SubthreadId {
+        self.lock().next_subthread_id()
+    }
+
+    fn next_message_id(&mut self) -> MessageId {
+        self.lock().next_message_id()
+    }
+
+    fn next_turn_id(&mut self) -> TurnId {
+        self.lock().next_turn_id()
+    }
+
+    fn next_subscription_id(&mut self) -> SubscriptionId {
+        self.lock().next_subscription_id()
     }
 }
 

@@ -11,20 +11,28 @@ use agos_client::{
     ThreadCreateParams, ThreadEventDto, ThreadEventParams, ThreadGetParams, ThreadSendParams,
     ThreadSendResult, ThreadSubscribeParams, ThreadUnsubscribeParams, ThreadUnsubscribeResult,
 };
-use agos_domain::FinishReason;
-use agos_server::Server;
+use agos_domain::{
+    Bot, BotId, ContentBlock, DeterministicIdGenerator, FinishReason, Message, MessageId,
+    MessageSource, Provenance, Thread, ThreadId, Timestamp,
+};
+use agos_kernel::Clock;
+use agos_server::{Server, ServerPorts};
 use agos_storage::{EventKind, EventQuery, Storage};
-use common::{TempDir, config_for, error_script, response_script, start_server, write_file};
+use common::{
+    TempDir, config_for, error_script, response_script, start_config, start_server, test_ports,
+    write_file,
+};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
+use std::net::Shutdown;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::Command;
+use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
-const NO_EVENT_TIMEOUT: Duration = Duration::from_millis(250);
 
 fn connect(server: &Server) -> Client {
     Client::connect(server.socket_path()).expect("connect client")
@@ -137,13 +145,6 @@ fn collect_replay(subscription: &Subscription) -> (Vec<ThreadEventParams>, u64) 
     }
 }
 
-fn assert_no_event(subscription: &Subscription) {
-    match subscription.next_event_timeout(NO_EVENT_TIMEOUT) {
-        Err(ClientError::Timeout { .. }) => {}
-        other => panic!("expected no event, got {other:?}"),
-    }
-}
-
 fn assert_rpc_error(
     error: &ClientError,
     code: i32,
@@ -163,6 +164,17 @@ fn assert_rpc_error(
         details.retryable, retryable,
         "unexpected retryable: {error:?}"
     );
+}
+
+fn wait_until(mut condition: impl FnMut() -> bool, description: &str) {
+    let deadline = Instant::now() + TIMEOUT;
+    while !condition() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {description}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]
@@ -366,6 +378,9 @@ fn wake_false_does_not_wake_and_dedup_returns_original_without_events() {
             ]}},
             "text_chunks": ["reply"],
             "finish_reason": "stop"
+        }, {
+            "text_chunks": ["third reply"],
+            "finish_reason": "stop"
         }]
     }"#;
     let (_script_guard, server) = start_server(&home, script);
@@ -377,7 +392,6 @@ fn wake_false_does_not_wake_and_dedup_returns_original_without_events() {
     assert!(!first.deduplicated);
     assert!(!first.message.wake);
     assert_eq!(first.message.dedup_key, "dup");
-    assert_no_event(&subscription);
     let history = client
         .thread_get(&ThreadGetParams {
             thread_id: thread_id.clone(),
@@ -385,6 +399,9 @@ fn wake_false_does_not_wake_and_dedup_returns_original_without_events() {
         .expect("thread.get");
     assert!(history.messages.is_empty());
 
+    // The follow-up waking message batches the earlier wake=false message; if
+    // the first send had incorrectly triggered a turn the script expectation
+    // would fail and no turn.completed would be observed.
     let second = send_text(&client, &thread_id, "second", Some(true), Some("trigger"));
     assert!(!second.deduplicated);
     let events = collect_turn_events(&subscription);
@@ -413,13 +430,34 @@ fn wake_false_does_not_wake_and_dedup_returns_original_without_events() {
         .expect("duplicate send");
     assert!(duplicate.deduplicated);
     assert_eq!(duplicate.message, first.message);
-    assert_no_event(&subscription);
     let history_after = client
         .thread_get(&ThreadGetParams {
             thread_id: thread_id.clone(),
         })
         .expect("thread.get");
     assert_eq!(history_after.messages, history.messages);
+
+    // A subsequent waking send proceeds normally and its turn is triggered by
+    // the new message, not by the deduplicated one.
+    let third = send_text(&client, &thread_id, "third", Some(true), None);
+    let third_events = collect_turn_events(&subscription);
+    match &third_events[0].event {
+        ThreadEventDto::TurnStarted {
+            trigger_message_id, ..
+        } => assert_eq!(trigger_message_id, &third.message.id),
+        other => panic!("expected turn.started, got {other:?}"),
+    }
+    assert!(matches!(
+        third_events.last().expect("terminal").event,
+        ThreadEventDto::TurnCompleted { .. }
+    ));
+    let history_final = client
+        .thread_get(&ThreadGetParams {
+            thread_id: thread_id.clone(),
+        })
+        .expect("thread.get");
+    assert_eq!(history_final.messages.len(), 5);
+    assert_eq!(history_final.messages[3].id, third.message.id);
 
     drop(subscription);
     drop(client);
@@ -772,7 +810,7 @@ fn multiple_subscriptions_connections_unsubscribe_and_errors() {
 
     // After unsubscribe, a1 is locally closed and sees no second-turn events; a2 and b still do.
     let closed = sub_a1
-        .next_event_timeout(NO_EVENT_TIMEOUT)
+        .next_event_timeout(TIMEOUT)
         .expect_err("locally closed subscription");
     assert_eq!(
         closed,
@@ -843,6 +881,22 @@ fn raw_read_value(stream: &mut UnixStream) -> Value {
         }
     }
     serde_json::from_slice(&buffer).expect("response is JSON")
+}
+
+fn raw_read_value_buffered(stream: &mut UnixStream, pending: &mut Vec<u8>) -> Value {
+    loop {
+        if let Some(position) = pending.iter().position(|byte| *byte == b'\n') {
+            let line = pending.drain(..=position).collect::<Vec<_>>();
+            let body = &line[..line.len() - 1];
+            return serde_json::from_slice(body).expect("buffered response is JSON");
+        }
+        let mut chunk = [0_u8; 8192];
+        match stream.read(&mut chunk) {
+            Ok(0) => panic!("connection closed before buffered response line"),
+            Ok(read) => pending.extend_from_slice(&chunk[..read]),
+            Err(error) => panic!("read buffered response failed: {error}"),
+        }
+    }
 }
 
 fn assert_raw_eof(stream: &mut UnixStream) {
@@ -952,6 +1006,27 @@ fn protocol_errors_request_ids_and_notifications() {
             .to_string(),
     );
     assert_eq!(raw_error_code(&raw_read_value(&mut stream)), -32602);
+
+    // subscribe after_seq invalid types (negative, float, string, bool) -> -32602.
+    for invalid_after_seq in [json!(-1), json!(1.5), json!("0"), json!(true)] {
+        raw_send_line(
+            &mut stream,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "bad-after",
+                "method": "v0.thread.subscribe",
+                "params": {"thread_id": thread_id, "after_seq": invalid_after_seq}
+            })
+            .to_string(),
+        );
+        let response = raw_read_value(&mut stream);
+        assert_eq!(
+            raw_error_code(&response),
+            -32602,
+            "after_seq {invalid_after_seq}: {response}"
+        );
+        assert_eq!(response.get("id"), Some(&json!("bad-after")));
+    }
 
     // Client text block carrying provenance is forbidden -> -32602.
     raw_send_line(
@@ -1128,7 +1203,8 @@ fn lifecycle_permissions_single_instance_lock_and_socket_cleanup() {
 
     // Second instance on the same home fails the single-instance lock.
     let (_script2, second_config) = config_for(&home, &script);
-    let error = Server::start(second_config).expect_err("second instance must fail lock");
+    let error = Server::start_with_ports(second_config, test_ports())
+        .expect_err("second instance must fail lock");
     assert!(error.to_string().contains("already running"), "{error}");
 
     // First server remains healthy after failed second start.
@@ -1142,7 +1218,7 @@ fn lifecycle_permissions_single_instance_lock_and_socket_cleanup() {
     assert!(!socket.exists(), "server drop must remove socket");
     // Lock is released after drop; a new instance starts on the same home.
     let (_script3, third_config) = config_for(&home, &script);
-    let server3 = Server::start(third_config).expect("restart after drop");
+    let server3 = start_config(third_config);
     assert!(server3.socket_path().exists());
     drop(server3);
 }
@@ -1179,7 +1255,8 @@ fn stale_socket_is_replaced_and_regular_file_is_refused() {
     let regular_path = home_regular.join("run/agos.sock");
     write_file(&regular_path, "do not delete");
     let (_script_guard2, config) = config_for(&home_regular, &script);
-    let error = Server::start(config).expect_err("regular file must be refused");
+    let error =
+        Server::start_with_ports(config, test_ports()).expect_err("regular file must be refused");
     assert!(
         error.to_string().contains("refusing to remove non-socket"),
         "{error}"
@@ -1283,7 +1360,7 @@ fn restart_rebuilds_projections_and_preserves_inbox_history_checkpoints() {
         ]
     }"#;
     let (_script2, config2) = config_for(&home, script_two);
-    let server2 = Server::start(config2).expect("restart server");
+    let server2 = start_config(config2);
     let client2 = connect(&server2);
     let bot = client2
         .bot_get(&BotGetParams {
@@ -1475,4 +1552,486 @@ fn server_drop_cleans_subscriptions_and_clients_observe_close() {
     );
     drop(subscription);
     drop(client);
+}
+
+#[test]
+fn eof_half_close_drains_queued_responses_without_truncation() {
+    // INV-PROTO-1: request/response interactions flow only through wire lines.
+    let temp = TempDir::new("eof-drain");
+    let home = temp.join("home");
+    let script = response_script("eof-script", &["ok"]);
+    let (_script_guard, server) = start_server(&home, &script);
+
+    let long_name = "n".repeat(80_000);
+    let mut stream = raw_connect(&server);
+    raw_send_line(
+        &mut stream,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "half-close",
+            "method": "v0.bot.create",
+            "params": {"name": long_name}
+        })
+        .to_string(),
+    );
+    stream.shutdown(Shutdown::Write).expect("half-close write");
+    let mut pending = Vec::new();
+    let response = raw_read_value_buffered(&mut stream, &mut pending);
+    assert_eq!(response.get("id"), Some(&json!("half-close")));
+    assert_eq!(response["result"]["bot"]["name"], json!(long_name));
+    assert!(!response["result"]["bot"]["id"].as_str().unwrap().is_empty());
+    assert_raw_eof(&mut stream);
+    drop(stream);
+
+    // Pipeline several requests followed immediately by a write-side shutdown;
+    // every queued response must arrive complete and in request order.
+    let mut stream = raw_connect(&server);
+    let mut expected_names = Vec::new();
+    let mut payload = String::new();
+    for index in 0..6 {
+        let name = format!("pipeline-{index}-{}", "p".repeat(80_000));
+        expected_names.push(name.clone());
+        payload.push_str(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": index,
+                "method": "v0.bot.create",
+                "params": {"name": name}
+            })
+            .to_string(),
+        );
+        payload.push('\n');
+    }
+    stream
+        .write_all(payload.as_bytes())
+        .expect("write pipeline");
+    stream.flush().expect("flush pipeline");
+    stream
+        .shutdown(Shutdown::Write)
+        .expect("half-close pipeline");
+    let mut pending = Vec::new();
+    for (index, expected_name) in expected_names.iter().enumerate() {
+        let response = raw_read_value_buffered(&mut stream, &mut pending);
+        assert_eq!(response.get("id"), Some(&json!(index)));
+        assert_eq!(response["result"]["bot"]["name"], json!(expected_name));
+    }
+    assert_raw_eof(&mut stream);
+    drop(stream);
+}
+
+#[test]
+fn abrupt_disconnect_cleans_up_subscriptions() {
+    let temp = TempDir::new("abrupt-disconnect");
+    let home = temp.join("home");
+    let script = response_script("disconnect-script", &["ok"]);
+    let (_script_guard, server) = start_server(&home, &script);
+    let setup_client = connect(&server);
+    let (_bot_id, thread_id) = create_bot_thread(&setup_client);
+    drop(setup_client);
+
+    let mut stream = raw_connect(&server);
+    raw_send_line(
+        &mut stream,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "sub",
+            "method": "v0.thread.subscribe",
+            "params": {"thread_id": thread_id}
+        })
+        .to_string(),
+    );
+    let response = raw_read_value(&mut stream);
+    let subscription_id = response["result"]["subscription_id"]
+        .as_str()
+        .expect("subscription id");
+    assert!(subscription_id.starts_with("subscription_"));
+    let marker = raw_read_value(&mut stream);
+    assert_eq!(marker["method"], json!("v0.thread.replay_complete"));
+    assert_eq!(server.active_subscription_count(), 1);
+
+    // Abruptly close without unsubscribe or orderly client shutdown.
+    drop(stream);
+    wait_until(
+        || server.active_subscription_count() == 0,
+        "subscription cleanup after abrupt disconnect",
+    );
+
+    let client = connect(&server);
+    client
+        .bot_create(&BotCreateParams {
+            name: Some("after-disconnect".to_owned()),
+        })
+        .expect("server remains usable");
+    drop(client);
+}
+
+#[test]
+fn oversized_response_returns_internal_error_and_connection_stays_usable() {
+    let temp = TempDir::new("big-response");
+    let home = temp.join("home");
+    let script = response_script("big-response-script", &["ok"]);
+    let (_script_guard, server) = start_server(&home, &script);
+    let client = connect(&server);
+    let (bot_id, thread_id) = create_bot_thread(&client);
+    let subscription = subscribe_live(&client, &thread_id);
+    let filler = "f".repeat(16_000);
+    for index in 0..70 {
+        let message = format!("{index}-{filler}");
+        let sent = send_text(&client, &thread_id, &message, Some(false), None);
+        assert!(!sent.deduplicated);
+    }
+    send_text(&client, &thread_id, "trigger", Some(true), None);
+    let events = collect_turn_events(&subscription);
+    assert!(matches!(
+        events.last().expect("terminal").event,
+        ThreadEventDto::TurnCompleted { .. }
+    ));
+
+    let error = client
+        .thread_get(&ThreadGetParams {
+            thread_id: thread_id.clone(),
+        })
+        .expect_err("oversized thread.get response must be rejected");
+    assert_eq!(error.code(), Some(-32603), "unexpected error: {error:?}");
+    assert_eq!(error.agos_code(), None);
+    assert!(
+        error.message().contains("1 MiB"),
+        "unexpected error message: {}",
+        error.message()
+    );
+
+    // Same connection remains usable and follows with another request.
+    let bot = client
+        .bot_get(&BotGetParams {
+            bot_id: bot_id.clone(),
+        })
+        .expect("connection usable after internal error");
+    assert_eq!(bot.bot.id, bot_id);
+
+    drop(subscription);
+    drop(client);
+}
+
+#[test]
+fn oversized_live_notification_closes_connection_and_cleans_subscription() {
+    let temp = TempDir::new("big-notification");
+    let home = temp.join("home");
+    let huge_text = "x".repeat(1_100_000);
+    let script = json!({
+        "name": "huge-notification-script",
+        "steps": [{
+            "text_chunks": [huge_text],
+            "finish_reason": "stop"
+        }]
+    })
+    .to_string();
+    let (_script_guard, server) = start_server(&home, &script);
+    let client = connect(&server);
+    let (bot_id, thread_id) = create_bot_thread(&client);
+    let subscription = subscribe_live(&client, &thread_id);
+
+    let sent = send_text(&client, &thread_id, "go", Some(true), None);
+    assert!(!sent.deduplicated);
+
+    let mut closed_error = None;
+    for _ in 0..16 {
+        match subscription.next_event_timeout(TIMEOUT) {
+            Ok(SubscriptionEvent::Event(_)) => {}
+            Ok(SubscriptionEvent::ReplayComplete(_)) => {
+                panic!("unexpected second replay_complete")
+            }
+            Err(error) => {
+                closed_error = Some(error);
+                break;
+            }
+        }
+    }
+    let error = closed_error.expect("connection must close on oversized notification");
+    assert!(
+        matches!(
+            error,
+            ClientError::UnexpectedEof { .. }
+                | ClientError::Io { .. }
+                | ClientError::ConnectionClosed { .. }
+                | ClientError::SubscriptionClosed { .. }
+                | ClientError::Protocol { .. }
+        ),
+        "unexpected error after oversized notification: {error:?}"
+    );
+    wait_until(
+        || server.active_subscription_count() == 0,
+        "oversized notification subscription cleanup",
+    );
+
+    // Server stays alive and serves new connections.
+    let other = connect(&server);
+    let bot = other
+        .bot_get(&BotGetParams {
+            bot_id: bot_id.clone(),
+        })
+        .expect("server usable after oversized notification");
+    assert_eq!(bot.bot.id, bot_id);
+
+    drop(subscription);
+    drop(client);
+    drop(other);
+}
+
+#[test]
+fn connection_threads_are_reaped() {
+    let temp = TempDir::new("thread-reap");
+    let home = temp.join("home");
+    let script = response_script("reap-script", &["ok"]);
+    let (_script_guard, server) = start_server(&home, &script);
+    let setup = connect(&server);
+    let (bot_id, _thread_id) = create_bot_thread(&setup);
+    drop(setup);
+
+    for _ in 0..25 {
+        let client = connect(&server);
+        client
+            .bot_get(&BotGetParams {
+                bot_id: bot_id.clone(),
+            })
+            .expect("ping");
+        drop(client);
+    }
+
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let probe = connect(&server);
+        probe
+            .bot_get(&BotGetParams {
+                bot_id: bot_id.clone(),
+            })
+            .expect("probe ping");
+        drop(probe);
+        if server.connection_thread_count() <= 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "connection thread handles accumulated: {}",
+            server.connection_thread_count()
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(server.connection_thread_count() <= 2);
+}
+
+#[test]
+fn legacy_incompatible_database_refuses_startup() {
+    // INV-PERSIST-2: startup rebuild from an incompatible pre-P5 log must fail
+    // clearly instead of serving stale or partial projections.
+    let temp = TempDir::new("legacy-db");
+    let home = temp.join("home");
+    let data_dir = home.join("data");
+    std::fs::create_dir_all(&data_dir).expect("data dir");
+    let db_path = data_dir.join("agos.db");
+    let bot_id = BotId::parse("bot_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b").expect("bot id");
+    let thread_id = ThreadId::parse("thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c").expect("thread id");
+    let message_id =
+        MessageId::parse("msg_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d").expect("message id");
+    {
+        let storage = Storage::open(&db_path).expect("initialize schema");
+        let bot = Bot::new(
+            bot_id.clone(),
+            Some("assistant".to_owned()),
+            Timestamp::from_unix_millis(100),
+        );
+        storage.create_bot(&bot).expect("create bot");
+        let thread = Thread::new(
+            thread_id.clone(),
+            bot_id.clone(),
+            Some("main".to_owned()),
+            Timestamp::from_unix_millis(101),
+        );
+        storage.create_thread(&thread).expect("create thread");
+        let message = Message::new(
+            message_id.clone(),
+            thread_id.clone(),
+            MessageSource::Client {
+                client_id: "cli".to_owned(),
+            },
+            vec![ContentBlock::text(
+                "hello",
+                Provenance::Client {
+                    client_id: "cli".to_owned(),
+                },
+            )],
+            true,
+            "dedup-1",
+            Timestamp::from_unix_millis(102),
+        );
+        storage.enqueue_message(&message).expect("enqueue message");
+    }
+    {
+        let connection = rusqlite::Connection::open(&db_path).expect("raw open db");
+        connection
+            .execute(
+                "INSERT INTO event_log (seq, kind, bot_id, thread_id, payload, created_at)
+                 VALUES (4, 'model.requested', ?1, ?2, ?3, 103)",
+                rusqlite::params![
+                    bot_id.as_str(),
+                    thread_id.as_str(),
+                    json!({
+                        "turn_id": "turn_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e",
+                        "message_ids": [message_id.to_string()]
+                    })
+                    .to_string()
+                ],
+            )
+            .expect("insert legacy model.requested event");
+    }
+    let (_script_guard, config) = config_for(&home, &response_script("legacy-script", &["ok"]));
+    let error = Server::start_with_ports(config, test_ports())
+        .expect_err("legacy incompatible database must fail startup");
+    let message = error.to_string();
+    assert!(
+        message.contains("incompatible old-version database"),
+        "unexpected error: {message}"
+    );
+    assert!(message.contains("trigger_message_id"), "{message}");
+    assert!(message.contains("reply_message_id"), "{message}");
+    assert!(message.contains("new data directory"), "{message}");
+    assert!(
+        !home.join("run/agos.sock").exists(),
+        "startup failure must not leave a socket"
+    );
+}
+
+struct FixedTestClock {
+    millis: u64,
+}
+
+impl Clock for FixedTestClock {
+    fn now(&self) -> Timestamp {
+        Timestamp::from_unix_millis(self.millis)
+    }
+}
+
+#[test]
+fn injected_clock_and_id_generator_are_deterministic() {
+    let temp = TempDir::new("injected-ports");
+    let home = temp.join("home");
+    let (_script_guard, config) = config_for(&home, &response_script("injected-script", &["ok"]));
+    let fixed = 1_700_000_000_000_u64;
+    let ports = ServerPorts::new(
+        Arc::new(FixedTestClock { millis: fixed }),
+        Box::new(DeterministicIdGenerator::new(fixed)),
+    );
+    let server = Server::start_with_ports(config, ports).expect("start with injected ports");
+    let client = connect(&server);
+    let bot = client
+        .bot_create(&BotCreateParams {
+            name: Some("deterministic".to_owned()),
+        })
+        .expect("bot.create")
+        .bot;
+    assert_eq!(bot.created_at, fixed);
+    assert_eq!(bot.id, "bot_018bcfe5-6800-7000-8000-000000000000");
+    let thread = client
+        .thread_create(&ThreadCreateParams {
+            bot_id: bot.id.clone(),
+            title: None,
+        })
+        .expect("thread.create")
+        .thread;
+    assert_eq!(thread.created_at, fixed);
+    assert_eq!(thread.id, "thr_018bcfe5-6800-7000-8000-000000000001");
+    let subscription = client.subscribe(&thread.id, None).expect("subscribe");
+    assert_eq!(
+        subscription.subscription_id(),
+        "subscription_018bcfe5-6800-7000-8000-000000000002"
+    );
+    assert!(
+        subscription
+            .next_event_timeout(TIMEOUT)
+            .expect("replay_complete")
+            .is_replay_complete()
+    );
+    drop(subscription);
+    drop(client);
+}
+
+#[test]
+fn binary_logs_oversized_notification_and_closes_connection() {
+    let temp = TempDir::new("bin-big-notify");
+    let home = temp.join("home");
+    let script_path = temp.join("huge.json");
+    let script = json!({
+        "name": "binary-huge-script",
+        "steps": [{
+            "text_chunks": ["x".repeat(1_100_000)],
+            "finish_reason": "stop"
+        }]
+    })
+    .to_string();
+    write_file(&script_path, &script);
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_agos-server"))
+        .args([
+            "--home",
+            home.to_str().expect("home utf8"),
+            "--mock-script",
+            script_path.to_str().expect("script utf8"),
+        ])
+        .env("AGOS_LOG_LEVEL", "error")
+        .env_remove("AGOS_HOME")
+        .env_remove("AGOS_SOCKET")
+        .env_remove("AGOS_MOCK_SCRIPT")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn server binary");
+    let socket_path = home.join("run/agos.sock");
+    let deadline = Instant::now() + TIMEOUT;
+    let client = loop {
+        match Client::connect(&socket_path) {
+            Ok(client) => break client,
+            Err(_) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "server socket did not become usable"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
+    let (_bot_id, thread_id) = create_bot_thread(&client);
+    let subscription = subscribe_live(&client, &thread_id);
+    let sent = send_text(&client, &thread_id, "go", Some(true), None);
+    assert!(!sent.deduplicated);
+    let mut closed = false;
+    for _ in 0..16 {
+        match subscription.next_event_timeout(TIMEOUT) {
+            Ok(SubscriptionEvent::Event(_)) => {}
+            Ok(SubscriptionEvent::ReplayComplete(_)) => {
+                panic!("unexpected second replay_complete")
+            }
+            Err(_) => {
+                closed = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        closed,
+        "client connection must be closed on oversized notification"
+    );
+    drop(subscription);
+    drop(client);
+
+    child.kill().expect("kill server binary");
+    let output = child.wait_with_output().expect("wait server binary");
+    assert!(output.stdout.is_empty(), "stdout must remain empty");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("exceeds 1 MiB line limit"),
+        "stderr must record oversized notification: {stderr}"
+    );
+    assert!(
+        stderr.contains("closing connection"),
+        "stderr must record connection close: {stderr}"
+    );
 }
