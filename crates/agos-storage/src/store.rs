@@ -117,6 +117,9 @@ impl Storage {
 
     /// Append `bot.created` for a caller-constructed Bot.
     pub fn create_bot(&self, bot: &Bot) -> Result<EventEnvelope, StorageError> {
+        // TODO(M3): atomically create the Bot's unique maintainer Thread with bot
+        // creation per docs/architecture/threads.md INV-MEM-3 and roadmap M3;
+        // M1 only records bot.created.
         let payload = payload_value(&BotCreatedPayload {
             name: bot.name().map(str::to_owned),
         })?;
