@@ -338,6 +338,8 @@ fn append_and_read_events_have_monotonic_global_seq_and_filters() {
         .record_model_request(ModelRequestRecord {
             thread_id: thread.id().clone(),
             turn_id: turn_id(1),
+            trigger_message_id: input.id().clone(),
+            reply_message_id: message_id(2),
             message_ids: vec![input.id().clone()],
             created_at: ts(103),
         })
@@ -451,6 +453,8 @@ fn reopen_preserves_projection_views_and_unconsumed_inbox() {
             .record_model_request(ModelRequestRecord {
                 thread_id: thread.id().clone(),
                 turn_id: turn_id(1),
+                trigger_message_id: input.id().clone(),
+                reply_message_id: message_id(3),
                 message_ids: vec![input.id().clone()],
                 created_at: ts(104),
             })
@@ -530,6 +534,8 @@ fn projection_rebuild_is_equivalent_and_survives_reopen() {
         .record_model_request(ModelRequestRecord {
             thread_id: thread.id().clone(),
             turn_id: turn_id(1),
+            trigger_message_id: input.id().clone(),
+            reply_message_id: message_id(3),
             message_ids: vec![input.id().clone()],
             created_at: ts(104),
         })
@@ -816,6 +822,8 @@ fn inbox_consumption_history_trace_and_checkpoint_round_trip() {
         .record_model_request(ModelRequestRecord {
             thread_id: thread.id().clone(),
             turn_id: turn_id(1),
+            trigger_message_id: first.id().clone(),
+            reply_message_id: message_id(4),
             message_ids: vec![first.id().clone(), second.id().clone()],
             created_at: ts(105),
         })
@@ -887,6 +895,8 @@ fn inbox_consumption_history_trace_and_checkpoint_round_trip() {
     match (&trace[0], &trace[1]) {
         (ModelTraceEntry::Request(request), ModelTraceEntry::Response(response)) => {
             assert_eq!(request.turn_id, turn_id(1));
+            assert_eq!(request.trigger_message_id, *first.id());
+            assert_eq!(request.reply_message_id, *reply_one.id());
             assert_eq!(
                 request.message_ids,
                 vec![first.id().clone(), second.id().clone()]
@@ -916,6 +926,8 @@ fn inbox_consumption_history_trace_and_checkpoint_round_trip() {
         .record_model_request(ModelRequestRecord {
             thread_id: thread.id().clone(),
             turn_id: turn_id(2),
+            trigger_message_id: third.id().clone(),
+            reply_message_id: message_id(5),
             message_ids: vec![third.id().clone()],
             created_at: ts(108),
         })
@@ -993,6 +1005,8 @@ fn commit_step_preserves_consumption_order_and_prior_request_order() {
         .record_model_request(ModelRequestRecord {
             thread_id: thread.id().clone(),
             turn_id: turn_id(1),
+            trigger_message_id: second.id().clone(),
+            reply_message_id: message_id(3),
             message_ids: vec![first.id().clone(), second.id().clone()],
             created_at: ts(302),
         })
@@ -1440,6 +1454,242 @@ fn concurrent_multi_instance_enqueue_serializes_seq_and_dedup() {
 }
 
 #[test]
+fn model_requested_payload_carries_trigger_and_reply_ids_and_rebuilds() {
+    // INV-PERSIST-1: model.requested commits its full payload before visibility.
+    // INV-PERSIST-2: the derived model trace rebuilds these fields from the log.
+    let storage = Storage::open_in_memory().expect("open storage");
+    setup_thread(&storage, 1, 1);
+    let thread_one = thread(1, 1, Some("main"), 201);
+    let first = user_message(1, thread_one.id(), "first", false, "d1", 202);
+    let trigger = user_message(2, thread_one.id(), "trigger", true, "d2", 203);
+    storage.enqueue_message(&first).expect("enqueue first");
+    storage.enqueue_message(&trigger).expect("enqueue trigger");
+    let reply_id = message_id(9);
+    let request = storage
+        .record_model_request(ModelRequestRecord {
+            thread_id: thread_one.id().clone(),
+            turn_id: turn_id(1),
+            trigger_message_id: trigger.id().clone(),
+            reply_message_id: reply_id.clone(),
+            message_ids: vec![first.id().clone(), trigger.id().clone()],
+            created_at: ts(204),
+        })
+        .expect("record model request");
+    assert_eq!(request.kind, EventKind::ModelRequested);
+    assert_eq!(
+        request.payload,
+        json!({
+            "turn_id": turn_id(1).to_string(),
+            "trigger_message_id": trigger.id().to_string(),
+            "reply_message_id": reply_id.to_string(),
+            "message_ids": [first.id().to_string(), trigger.id().to_string()],
+        })
+    );
+
+    let trace = storage.model_trace(thread_one.id()).expect("model trace");
+    assert_eq!(trace.len(), 1);
+    match &trace[0] {
+        ModelTraceEntry::Request(entry) => {
+            assert_eq!(entry.seq, request.seq);
+            assert_eq!(entry.turn_id, turn_id(1));
+            assert_eq!(entry.trigger_message_id, *trigger.id());
+            assert_eq!(entry.reply_message_id, reply_id);
+            assert_eq!(
+                entry.message_ids,
+                vec![first.id().clone(), trigger.id().clone()]
+            );
+        }
+        other => panic!("expected request trace entry, got {other:?}"),
+    }
+
+    let before = storage.model_trace(thread_one.id()).expect("trace before");
+    let report = storage.rebuild_projections().expect("rebuild");
+    assert_eq!(
+        report.events_replayed,
+        storage.last_seq().expect("last seq")
+    );
+    assert_eq!(
+        storage.model_trace(thread_one.id()).expect("rebuilt trace"),
+        before
+    );
+}
+
+#[test]
+fn invalid_model_requested_payloads_are_rejected_atomically() {
+    // INV-PERSIST-1: rejected model.requested writes append no event and change no projection.
+    let storage = Storage::open_in_memory().expect("open storage");
+    setup_thread(&storage, 1, 1);
+    let thread_one = thread(1, 1, Some("main"), 201);
+    let thread_two = thread(2, 1, Some("other"), 202);
+    storage
+        .create_thread(&thread_two)
+        .expect("create thread two");
+    let input = user_message(1, thread_one.id(), "trigger", true, "d1", 203);
+    let other_input = user_message(2, thread_two.id(), "other", true, "d2", 204);
+    storage.enqueue_message(&input).expect("enqueue input");
+    storage
+        .enqueue_message(&other_input)
+        .expect("enqueue other");
+
+    let valid = || {
+        json!({
+            "turn_id": turn_id(1).to_string(),
+            "trigger_message_id": input.id().to_string(),
+            "reply_message_id": message_id(9).to_string(),
+            "message_ids": [input.id().to_string()],
+        })
+    };
+    let seq_before = storage.last_seq().expect("last seq");
+
+    for field in [
+        "turn_id",
+        "trigger_message_id",
+        "reply_message_id",
+        "message_ids",
+    ] {
+        let mut payload = valid();
+        payload.as_object_mut().expect("object").remove(field);
+        let result = storage.append_event(NewEvent::new(
+            EventKind::ModelRequested,
+            bot_id(1),
+            Some(thread_one.id().clone()),
+            payload,
+            ts(300),
+        ));
+        assert!(
+            matches!(result, Err(StorageError::InvalidEvent(_))),
+            "expected missing {field} rejection, got {result:?}"
+        );
+    }
+
+    for (field, bad_value) in [
+        ("turn_id", json!("turn_bad")),
+        ("trigger_message_id", json!("msg_bad")),
+        (
+            "reply_message_id",
+            json!("thr_0190a1b2-c3d4-7e5f-8a9b-000000000009"),
+        ),
+        ("message_ids", json!(["msg_bad"])),
+        ("message_ids", json!("not-an-array")),
+    ] {
+        let mut payload = valid();
+        payload[field] = bad_value;
+        let result = storage.append_event(NewEvent::new(
+            EventKind::ModelRequested,
+            bot_id(1),
+            Some(thread_one.id().clone()),
+            payload,
+            ts(300),
+        ));
+        assert!(
+            matches!(result, Err(StorageError::InvalidEvent(_))),
+            "expected invalid {field} rejection, got {result:?}"
+        );
+    }
+
+    let mut missing_trigger = valid();
+    missing_trigger["trigger_message_id"] = json!(message_id(99).to_string());
+    assert!(matches!(
+        storage.append_event(NewEvent::new(
+            EventKind::ModelRequested,
+            bot_id(1),
+            Some(thread_one.id().clone()),
+            missing_trigger,
+            ts(300),
+        )),
+        Err(StorageError::InvalidEvent(_))
+    ));
+
+    let mut other_thread_trigger = valid();
+    other_thread_trigger["trigger_message_id"] = json!(other_input.id().to_string());
+    assert!(matches!(
+        storage.append_event(NewEvent::new(
+            EventKind::ModelRequested,
+            bot_id(1),
+            Some(thread_one.id().clone()),
+            other_thread_trigger,
+            ts(300),
+        )),
+        Err(StorageError::InvalidEvent(_))
+    ));
+
+    let mut other_thread_context = valid();
+    other_thread_context["message_ids"] =
+        json!([input.id().to_string(), other_input.id().to_string()]);
+    assert!(matches!(
+        storage.append_event(NewEvent::new(
+            EventKind::ModelRequested,
+            bot_id(1),
+            Some(thread_one.id().clone()),
+            other_thread_context,
+            ts(300),
+        )),
+        Err(StorageError::InvalidEvent(_))
+    ));
+
+    let missing_thread = storage.append_event(NewEvent::new(
+        EventKind::ModelRequested,
+        bot_id(1),
+        None,
+        valid(),
+        ts(300),
+    ));
+    assert!(matches!(missing_thread, Err(StorageError::InvalidEvent(_))));
+
+    assert!(matches!(
+        storage.record_model_request(ModelRequestRecord {
+            thread_id: thread_id(99),
+            turn_id: turn_id(1),
+            trigger_message_id: input.id().clone(),
+            reply_message_id: message_id(9),
+            message_ids: vec![input.id().clone()],
+            created_at: ts(301),
+        }),
+        Err(StorageError::NotFound {
+            entity: "thread",
+            ..
+        })
+    ));
+
+    assert_eq!(storage.last_seq().expect("last seq"), seq_before);
+    assert!(
+        storage
+            .model_trace(thread_one.id())
+            .expect("trace")
+            .is_empty()
+    );
+
+    // Unknown fields are ignored for additive evolution, matching existing payloads.
+    let mut additive = valid();
+    additive["future_field"] = json!({"nested": true});
+    let event = storage
+        .append_event(NewEvent::new(
+            EventKind::ModelRequested,
+            bot_id(1),
+            Some(thread_one.id().clone()),
+            additive.clone(),
+            ts(302),
+        ))
+        .expect("unknown fields accepted");
+    assert_eq!(event.kind, EventKind::ModelRequested);
+    assert_eq!(event.seq, seq_before + 1);
+    assert_eq!(event.payload, additive);
+    let rebuilt = storage.rebuild_projections().expect("rebuild");
+    assert_eq!(rebuilt.events_replayed, seq_before + 1);
+    let trace = storage.model_trace(thread_one.id()).expect("trace");
+    assert_eq!(trace.len(), 1);
+    match &trace[0] {
+        ModelTraceEntry::Request(entry) => {
+            assert_eq!(entry.turn_id, turn_id(1));
+            assert_eq!(entry.trigger_message_id, *input.id());
+            assert_eq!(entry.reply_message_id, message_id(9));
+            assert_eq!(entry.message_ids, vec![input.id().clone()]);
+        }
+        other => panic!("expected request trace entry, got {other:?}"),
+    }
+}
+
+#[test]
 fn model_failed_persists_audit_event_without_changing_projections_or_inbox() {
     // INV-PERSIST-1: model.failed must commit to the event log before it is visible.
     // INV-PERSIST-2: derived views stay rebuildable from a log containing model.failed.
@@ -1460,6 +1710,8 @@ fn model_failed_persists_audit_event_without_changing_projections_or_inbox() {
         .record_model_request(ModelRequestRecord {
             thread_id: thread.id().clone(),
             turn_id: turn_id(1),
+            trigger_message_id: input.id().clone(),
+            reply_message_id: reply_id.clone(),
             message_ids: vec![input.id().clone()],
             created_at: ts(103),
         })

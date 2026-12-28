@@ -326,15 +326,6 @@ impl Kernel {
         let turn_id = self.next_turn_id();
         let reply_message_id = self.next_message_id();
 
-        self.emit_turn(
-            thread_id,
-            TurnEvent::Started {
-                turn_id: turn_id.clone(),
-                trigger_message_id: trigger_message_id.clone(),
-                reply_message_id: reply_message_id.clone(),
-            },
-        );
-
         self.pre_retrieval.pre_retrieve(PreRetrievalSnapshot {
             thread_id,
             turn_id: &turn_id,
@@ -346,12 +337,27 @@ impl Kernel {
             .iter()
             .map(|message| message.id().clone())
             .collect::<Vec<_>>();
-        self.storage.record_model_request(ModelRequestRecord {
+        // INV-PERSIST-1: model.requested must commit successfully before
+        // turn.started makes the turn observable.
+        let request_event = self.storage.record_model_request(ModelRequestRecord {
             thread_id: thread_id.clone(),
             turn_id: turn_id.clone(),
+            trigger_message_id: trigger_message_id.clone(),
+            reply_message_id: reply_message_id.clone(),
             message_ids,
             created_at: self.clock.now(),
         })?;
+        let request_seq = request_event.seq;
+
+        self.emit_turn(
+            thread_id,
+            request_seq,
+            TurnEvent::Started {
+                turn_id: turn_id.clone(),
+                trigger_message_id: trigger_message_id.clone(),
+                reply_message_id: reply_message_id.clone(),
+            },
+        );
 
         let request = ModelRequest::new(context);
         let mut stream = match self.driver.stream(request) {
@@ -383,8 +389,11 @@ impl Kernel {
                 ModelEvent::TextDelta { delta } => {
                     if !block_started {
                         block_started = true;
+                        // INV-PROTO-4: ephemeral block events reuse the turn's
+                        // model.requested high-water seq and occupy no new seq.
                         self.emit_turn(
                             thread_id,
+                            request_seq,
                             TurnEvent::BlockStarted {
                                 turn_id: turn_id.clone(),
                                 reply_message_id: reply_message_id.clone(),
@@ -396,6 +405,7 @@ impl Kernel {
                     text.push_str(&delta);
                     self.emit_turn(
                         thread_id,
+                        request_seq,
                         TurnEvent::TextDelta {
                             turn_id: turn_id.clone(),
                             reply_message_id: reply_message_id.clone(),
@@ -446,7 +456,7 @@ impl Kernel {
             .iter()
             .map(|message| message.id().clone())
             .collect::<Vec<_>>();
-        self.storage.commit_step(StepCommit {
+        let commit = self.storage.commit_step(StepCommit {
             thread_id: thread_id.clone(),
             turn_id: turn_id.clone(),
             reply: reply.clone(),
@@ -460,6 +470,7 @@ impl Kernel {
         // reply Message and Step checkpoint commit.
         self.emit_turn(
             thread_id,
+            commit.model_responded.seq,
             TurnEvent::Completed {
                 turn_id: turn_id.clone(),
                 reply_message_id: reply_message_id.clone(),
@@ -489,7 +500,7 @@ impl Kernel {
         let failure = TurnFailure::from_model_error(&error);
         // INV-PERSIST-1: model.failed must commit to the event log before the
         // failure becomes observable through turn.failed.
-        self.storage.record_model_failed(ModelFailedRecord {
+        let failed_event = self.storage.record_model_failed(ModelFailedRecord {
             thread_id: thread_id.clone(),
             turn_id: turn_id.clone(),
             trigger_message_id: trigger_message_id.clone(),
@@ -503,6 +514,7 @@ impl Kernel {
         })?;
         self.emit_turn(
             thread_id,
+            failed_event.seq,
             TurnEvent::Failed {
                 turn_id: turn_id.clone(),
                 error: failure.clone(),
@@ -515,9 +527,10 @@ impl Kernel {
         })
     }
 
-    fn emit_turn(&self, thread_id: &ThreadId, event: TurnEvent) {
+    fn emit_turn(&self, thread_id: &ThreadId, event_seq: u64, event: TurnEvent) {
         let envelope = ThreadTurnEvent {
             thread_id: thread_id.clone(),
+            event_seq,
             event,
         };
         let listeners = lock_or_recover(&self.listeners).clone();

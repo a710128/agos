@@ -41,6 +41,10 @@ pub struct ModelRequestRecord {
     pub thread_id: ThreadId,
     /// Wake turn the request belongs to.
     pub turn_id: TurnId,
+    /// Message that actually triggered the wake turn.
+    pub trigger_message_id: MessageId,
+    /// Reply Message identifier allocated for this turn.
+    pub reply_message_id: MessageId,
     /// Ordered Message identifiers included in the request context.
     pub message_ids: Vec<MessageId>,
     /// Injected request timestamp.
@@ -86,6 +90,10 @@ pub struct ModelRequestEntry {
     pub thread_id: ThreadId,
     /// Wake turn the request belongs to.
     pub turn_id: TurnId,
+    /// Message that actually triggered the wake turn.
+    pub trigger_message_id: MessageId,
+    /// Reply Message identifier allocated for this turn.
+    pub reply_message_id: MessageId,
     /// Ordered Message identifiers included in the request context.
     pub message_ids: Vec<MessageId>,
     /// Injected request timestamp.

@@ -309,6 +309,8 @@ impl Storage {
         let bot_id = thread_owner(&tx, &record.thread_id)?;
         let payload = payload_value(&ModelRequestPayload {
             turn_id: record.turn_id.to_string(),
+            trigger_message_id: record.trigger_message_id.to_string(),
+            reply_message_id: record.reply_message_id.to_string(),
             message_ids: record.message_ids.iter().map(ToString::to_string).collect(),
         })?;
         let event = append_event_tx(
@@ -550,7 +552,8 @@ impl Storage {
         let mut entries = Vec::new();
 
         let mut req_stmt = guard.prepare(
-            "SELECT seq, bot_id, thread_id, turn_id, message_ids_json, created_at
+            "SELECT seq, bot_id, thread_id, turn_id, trigger_message_id, reply_message_id,
+                    message_ids_json, created_at
              FROM model_requests WHERE thread_id = ?1 ORDER BY seq ASC",
         )?;
         let req_rows = req_stmt.query_map(params![thread_id.as_str()], |row| {
@@ -560,17 +563,31 @@ impl Storage {
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
                 row.get::<_, String>(4)?,
-                row.get::<_, i64>(5)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, i64>(7)?,
             ))
         })?;
         let raw_reqs = req_rows.collect::<Result<Vec<_>, _>>()?;
         drop(req_stmt);
-        for (seq, bot_id, thread_id, turn_id, message_ids_json, created_at) in raw_reqs {
+        for (
+            seq,
+            bot_id,
+            thread_id,
+            turn_id,
+            trigger_message_id,
+            reply_message_id,
+            message_ids_json,
+            created_at,
+        ) in raw_reqs
+        {
             entries.push(ModelTraceEntry::Request(ModelRequestEntry {
                 seq: u64_from_i64(seq)?,
                 bot_id: payload::parse_bot_id(&bot_id)?,
                 thread_id: payload::parse_thread_id(&thread_id)?,
                 turn_id: parse_turn_id(&turn_id)?,
+                trigger_message_id: parse_message_id(&trigger_message_id)?,
+                reply_message_id: parse_message_id(&reply_message_id)?,
                 message_ids: parse_message_id_list_json(&message_ids_json)?,
                 created_at: Timestamp::from_unix_millis(u64_from_i64(created_at)?),
             }));
@@ -950,7 +967,27 @@ fn apply_projection(
         ParsedPayload::ModelRequested(payload) => {
             let thread_id = require_thread_id(thread_id, EventKind::ModelRequested)?;
             ensure_thread_owner(conn, thread_id, bot_id)?;
-            let (turn_id, message_ids) = payload.parse()?;
+            let (turn_id, trigger_message_id, reply_message_id, message_ids) = payload.parse()?;
+            let owner_thread: Option<String> = conn
+                .query_row(
+                    "SELECT thread_id FROM messages WHERE id = ?1",
+                    params![trigger_message_id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match owner_thread {
+                Some(owner) if owner == thread_id.as_str() => {}
+                Some(owner) => {
+                    return Err(StorageError::InvalidEvent(format!(
+                        "request trigger message {trigger_message_id} belongs to thread {owner}, not {thread_id}"
+                    )));
+                }
+                None => {
+                    return Err(StorageError::InvalidEvent(format!(
+                        "request trigger message {trigger_message_id} does not exist"
+                    )));
+                }
+            }
             for message_id in &message_ids {
                 let owner_thread: Option<String> = conn
                     .query_row(
@@ -976,13 +1013,16 @@ fn apply_projection(
             let message_ids_json = serde_json::to_string(&payload.message_ids)?;
             conn.execute(
                 "INSERT INTO model_requests
-                 (seq, bot_id, thread_id, turn_id, message_ids_json, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                 (seq, bot_id, thread_id, turn_id, trigger_message_id, reply_message_id,
+                  message_ids_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     seq_i64,
                     bot_id.as_str(),
                     thread_id.as_str(),
                     turn_id.as_str(),
+                    trigger_message_id.as_str(),
+                    reply_message_id.as_str(),
                     message_ids_json,
                     created_i64
                 ],
@@ -1428,6 +1468,11 @@ fn query_checkpoints(
 fn parse_turn_id(value: &str) -> Result<TurnId, StorageError> {
     TurnId::parse(value)
         .map_err(|error| StorageError::InvalidEvent(format!("invalid turn_id: {error}")))
+}
+
+fn parse_message_id(value: &str) -> Result<MessageId, StorageError> {
+    MessageId::parse(value)
+        .map_err(|error| StorageError::InvalidEvent(format!("invalid message_id: {error}")))
 }
 
 fn parse_message_id_list_json(value: &str) -> Result<Vec<MessageId>, StorageError> {

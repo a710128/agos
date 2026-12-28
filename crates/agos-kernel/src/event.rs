@@ -121,6 +121,13 @@ pub enum TurnEvent {
 pub struct ThreadTurnEvent {
     /// Thread the event belongs to.
     pub thread_id: ThreadId,
+    /// Global event log sequence for replayable events, or the turn's
+    /// `model.requested` high-water sequence for ephemeral events.
+    ///
+    /// `turn.started` carries the `model.requested` seq, `turn.completed` the
+    /// `model.responded` seq, `turn.failed` the `model.failed` seq, and
+    /// `turn.block.started`/`turn.text.delta` reuse the `model.requested` seq.
+    pub event_seq: u64,
     /// Turn event payload.
     pub event: TurnEvent,
 }
