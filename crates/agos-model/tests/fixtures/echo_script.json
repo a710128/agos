@@ -1,0 +1,34 @@
+{
+  "name": "mock-echo-fixture",
+  "steps": [
+    {
+      "expect": {
+        "message_texts": ["hello"]
+      },
+      "response": {
+        "kind": "response",
+        "text_deltas": ["hel", "lo"],
+        "finish_reason": "stop",
+        "usage": {
+          "input_tokens": 4,
+          "output_tokens": 2
+        }
+      }
+    },
+    {
+      "response": {
+        "kind": "response",
+        "reasoning_deltas": ["considering"],
+        "text_deltas": ["done"],
+        "finish_reason": "length"
+      }
+    },
+    {
+      "response": {
+        "kind": "error",
+        "message": "upstream unavailable",
+        "diagnostic": "mock_provider_error"
+      }
+    }
+  ]
+}
