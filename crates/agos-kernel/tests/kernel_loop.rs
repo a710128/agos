@@ -2885,3 +2885,49 @@ fn clean_restart_rebuilds_views_and_preserves_inbox_history_and_checkpoint() {
     assert_eq!(reopened_thread, thread);
     assert_eq!(reopened_messages.len(), 5);
 }
+
+#[test]
+fn inv_kernel_1_manifest_excludes_ui_channel_transport_and_test_crates() {
+    // INV-KERNEL-1: the kernel must not include UI, channel ingestion, or
+    // userland/transport adapters; its manifest only composes the existing
+    // kernel crates and serde_json, and never depends on server/client/cli/
+    // protocol/testkit crates.
+    let manifest = include_str!("../Cargo.toml");
+    let dependencies = manifest
+        .split("[dependencies]")
+        .nth(1)
+        .expect("agos-kernel manifest must declare [dependencies]")
+        .split('[')
+        .next()
+        .unwrap_or("");
+    let names = dependencies
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| line.split(['=', ' ']).next().unwrap_or(line))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        names,
+        vec!["agos-domain", "agos-model", "agos-storage", "serde_json"],
+        "agos-kernel runtime dependencies must stay limited to kernel crates and serde_json"
+    );
+    for forbidden in [
+        "agos-server",
+        "agos-client",
+        "agos-cli",
+        "agos-protocol",
+        "agos-testkit",
+        "agos-model-openai",
+        "agos-mcp-adapter",
+        "tokio",
+    ] {
+        assert!(
+            !dependencies.contains(forbidden),
+            "forbidden dependency {forbidden} in agos-kernel runtime dependencies"
+        );
+    }
+    assert!(
+        !manifest.contains("[build-dependencies]"),
+        "agos-kernel must not declare build dependencies"
+    );
+}

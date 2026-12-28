@@ -67,7 +67,7 @@ M1 定义以下事件类型：
 | `step.checkpointed` | `{"turn_id": string, "reply_message_id": string, "consumed_message_ids": [string]}` |
 | `model.failed` | 见「模型失败事件」 |
 
-`model.requested` 的 `trigger_message_id` 是实际触发本次唤醒的消息 ID（多消息批次中为触发批次的那条消息，而非批次首条）；`reply_message_id` 是该轮对应回复消息 ID。两者与 `turn_id` 一起使 `turn.started` 能由 `model.requested` 完整重放合成。本阶段不要求兼容 P5 之前缺少新字段的旧数据库：重放遇到缺少 `trigger_message_id` 或 `reply_message_id` 的旧 `model.requested` 事件必须返回清晰的不兼容错误并拒绝重建/启动，需新建数据目录。
+`model.requested` 的 `trigger_message_id` 是实际触发本次唤醒的消息 ID（多消息批次中为触发批次的那条消息，而非批次首条）；`reply_message_id` 是该轮对应回复消息 ID。两者与 `turn_id` 一起使 `turn.started` 能由 `model.requested` 完整重放合成。当前实现不要求兼容引入 `model.requested` 新字段之前的旧版本数据库：重放遇到缺少 `trigger_message_id` 或 `reply_message_id` 的旧 `model.requested` 事件必须返回清晰的不兼容错误并拒绝重建/启动，需新建数据目录。
 
 ### 重放合成
 

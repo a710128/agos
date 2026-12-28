@@ -3,7 +3,9 @@
 Agos is an Agent OS kernel written in safe Rust: a long-running client-server
 system with Bot-scoped memory, persistent Threads, and a slot-based scheduler.
 
-This repository is at the M1 scaffold stage. The authoritative design lives in
+This repository contains the Rust workspace and the M1 implementation
+described in [`docs/roadmap.md`](docs/roadmap.md); M1 end-to-end tests and
+documentation wrap-up are still in progress. The authoritative design lives in
 [`docs/README.md`](docs/README.md); start with [`docs/product.md`](docs/product.md),
 [`docs/architecture/kernel.md`](docs/architecture/kernel.md),
 [`docs/architecture/repository.md`](docs/architecture/repository.md), and
