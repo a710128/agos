@@ -43,7 +43,13 @@ v0 至少实现三种驱动，共用同一接口：
 
 ## 转换语义
 
-- 内部自定义内容块（记忆上下文块、系统注记等）由转换层按供应商能力投影；不得为了适配丢失来源标识或篡改角色语义，规则见 [`threads.md`](threads.md)。
+- 内部自定义内容块（`memory_context`、`MemoryChangeBlock`、系统注记等）由转换层按供应商能力投影；不得为了适配丢失来源标识或篡改角色语义，规则见 [`threads.md`](threads.md)。
+- 动态记忆块由内核追加在 Thread 尾部，转换层不得把它们搬到 system prompt 顶部。当目标协议要求上下文位于当前用户角色消息或请求中（OpenCode 风格）时，ModelDriver **可以**把 `memory_context` 与 `MemoryChangeBlock` 投影到当前用户角色消息或出站请求中，但必须：
+  - 使用显式且稳定的 `<agos_memory_context>` 风格标记并保留 provenance；
+  - 不修改持久化的用户原始文本，也不修改更早轮次；
+  - 使用确定性、稳定的渲染，使相同 canonical 前缀产生相同的字节/token；
+  - 保证先前已提交前缀的投影保持字节/token 稳定，只有显式上下文压缩可以改变旧前缀，见 [`threads.md`](threads.md) 的 `INV-THREAD-8`。
+- 稳定的记忆索引/系统说明可以放在 system prompt（类似 `AGENTS.md`）；其内容改变时接受 KV cache 前缀失效。
 - 模型返回的工具调用以内部工具调用块追加到 thread store，再由工具子系统执行（见 [`tools.md`](tools.md)）。
 - 模型调用失败/超时/限流作为事件记录，重试策略与错误分类待定。
 
@@ -51,6 +57,7 @@ v0 至少实现三种驱动，共用同一接口：
 
 - **INV-MODEL-1**：内核其他模块不得依赖具体供应商协议或 SDK 类型；只通过内部请求/事件类型交互。
 - **INV-MODEL-2**：内部 thread 内容块到模型协议的转换只发生在 ModelDriver 层，见 [`threads.md`](threads.md)。
+- **INV-MODEL-3**：ModelDriver 对记忆块的投影必须保留 provenance、使用显式稳定标记，且不得修改持久化原文或更早轮次；已提交前缀的投影必须字节/token 稳定，渲染确定。
 
 ## 待定问题
 

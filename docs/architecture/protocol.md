@@ -4,71 +4,86 @@
 
 ## 范围
 
-负责：客户端-服务端传输、v0 协议 schema（方法、线格式、事件、错误、版本化）、对外 MCP 适配器的定位。
+负责：客户端-服务端传输、v0 协议 schema（方法、线格式、事件、错误、版本化）、生命周期操作的协议定位、对外 MCP 适配器的定位。
 
 不负责：内核职责划分（见 `kernel.md`）、内部对象语义（见 `threads.md`）、MCP 工具接入细节（见 `tools.md`）、运行目录与 socket 路径（见 `kernel.md`）。
 
 ## 角色与传输
 
 - Server 是长期运行的内核进程，持有全部持久状态；Client 不直接访问内核存储。
-- v0 传输采用 **JSON-RPC 2.0**，消息以换行分隔 JSON（NDJSON）承载在 Unix domain socket 上；**单连接复用**请求、响应与 Server 推送的通知。后续可以增加其他传输，但语义保持同一套协议。
+- v0 传输采用 **JSON-RPC 2.0**，消息以换行分隔 JSON（NDJSON：UTF-8，单条消息以 LF 结尾，禁止 CR/CRLF）承载在 Unix domain socket 上；**单连接复用**请求、响应与 Server 推送的通知。后续可以增加其他传输，但语义保持同一套协议。
 - 禁止使用 JSON-RPC batch 数组；单条 NDJSON 行（含换行符前的内容）上限为 **1 MiB**。
-- 协议中的领域 ID 为不透明字符串，格式为带前缀的 UUIDv7（`bot_`、`thr_`、`msg_`、`turn_`、`sub_`）；Client 必须将其视为不透明值。JSON-RPC 请求 ID 由 Client 提供，Server 原样回传。
+- 协议中的领域 ID 为不透明字符串，格式为带前缀的 UUIDv7：`bot_`（BotId）、`thr_`（ThreadId）、`msg_`（MessageId）、`turn_`（TurnId）、`sub_`（SubthreadId）；Client 必须将其视为不透明值。
+- 订阅 ID 是连接级标识，使用 `subscription_` 前缀，不是领域对象 ID；不得使用 `sub_` 前缀。
+- JSON-RPC 请求 ID 由 Client 提供，可以是任意 JSON 字符串、数字或 `null`，Server 必须原样回传（包括数字/字符串原值与 `null`）；其他 JSON 类型非法。
 - v0 只提供 CLI 客户端，无 UI。后续 Python 等语言绑定通过同一协议接入，不专属依赖 Rust API。
 
 ## 线格式
 
-Message 的线上形状包含以下字段：
+所有 wire 时间戳使用 `created_at` 字段，类型为 **u64 Unix 毫秒（UTC）**。
 
-- `id`（`msg_` ID）、`thread_id`（目标 Thread `thr_` ID）、`source`（消息来源，见 `threads.md`）、`content`（ContentBlock 数组）；
-- `provenance`：按内容块记录的来源元数据；每个内容块必须携带 `provenance`（见 `threads.md`）；
-- `wake`（布尔）、`dedup_key`（字符串，可为空）、`created_at`。
-
-M1 仅支持文本内容块。Client 通过 `v0.thread.send` 提交的文本内容块不得携带 `provenance`，由 Server 统一盖上来源；模型产出的消息 `source` 为 `model`，其 `provenance` 包含驱动类型与模型标识（M1 Mock 为 `mock` 及脚本标识）。
+- **Bot**：`{id, name?, created_at}`；`name` 为可选字符串。
+- **Thread**：`{id, bot_id, title?, created_at}`；`title` 为可选字符串。
+- **Message**：`{id, thread_id, source, content, wake, dedup_key, created_at}`。
+- **ContentBlock**：带类型标签的 JSON 对象，M1 仅支持 `type = "text"`：`{"type":"text","text":"...","provenance":{...}}`。Server 输出的每个块必须携带 `provenance`；Client 通过 `v0.thread.send` 提交的文本块不得携带 `provenance`，由 Server 统一盖章。
+- **`source` / `provenance`**：带 `kind`  discriminator 的 tagged JSON 对象。`source` 的 `kind` 取值为 `user`、`client`（`client_id`）、`model`、`tool`（`name`）、`memory`、`timer`（`timer_id`）、`webhook`（`webhook_id`）、`subthread`（`thread_id`）；`provenance` 额外支持 `system`，`model` provenance 携带 `driver` 与 `model` 标识。示例：`{"kind":"user"}`、`{"kind":"client","client_id":"cli"}`、`{"kind":"model","driver":"mock","model":"script-1"}`、`{"kind":"subthread","thread_id":"thr_..."}`。Client 提交的顶层 `source`/`provenance` 被忽略，Server 按调用身份盖章。
 
 ## 版本化
 
 - 版本化采用**加性演进**：传输方必须忽略未知字段与未知事件；新增可选字段或事件不视为破坏性变更。
 - 破坏性变更必须引入新的方法或事件版本（例如 `v0.thread.send` 的替代版本），不得原地改变既有版本语义。
-- 下文未列出的可选方法（`v0.thread.unsubscribe`、调试用 inbox 查询等）可以在 v0 内以同样规则补充。
+- 下文未列出的可选方法可以在 v0 内以同样规则补充。
 
 ## 方法
 
-| 方法 | 作用 |
+| 方法 | 参数 → 结果 |
 |---|---|
-| `v0.bot.create` / `v0.bot.get` | 创建 Bot / 查询 Bot |
-| `v0.thread.create` / `v0.thread.get` | 创建 Thread / 查询 Thread |
-| `v0.thread.send` | 向 Thread 投递消息（可带 `wake`、`dedup_key`），返回 Message 与 `deduplicated` 布尔值 |
-| `v0.thread.subscribe` | 订阅一个 Thread 的输出事件，参数含 `thread_id` 与可选 `after_seq` |
-| 可选：`v0.thread.unsubscribe`、调试用 inbox/状态查询 | 取消订阅与观测，不属于 M1 闭环必需 |
+| `v0.bot.create` | `{name?}` → `{bot}` |
+| `v0.bot.get` | `{bot_id}` → `{bot}` |
+| `v0.thread.create` | `{bot_id, title?}` → `{thread}` |
+| `v0.thread.get` | `{thread_id}` → `{thread, messages}`（`messages` 为已提交历史） |
+| `v0.thread.send` | `{thread_id, content, wake?, dedup_key?}` → `{message, deduplicated}` |
+| `v0.thread.subscribe` | `{thread_id, after_seq?}` → `{subscription_id, thread_id, cursor}` |
+| 可选 `v0.thread.unsubscribe` | `{subscription_id}` → `{}` |
+| 可选调试 `v0.thread.inbox` | 查询 inbox，不属于 M1 闭环必需 |
 
 `v0.thread.send` 语义：
 
+- `content` 为 M1 文本块数组，块不得携带 `provenance`；Server 分配 Message ID、时间戳、来源与 provenance。
 - Client 可设置 `wake = false`，消息只入持久 inbox 不唤醒；缺省 `wake = true`。
 - 去重键按 `(thread_id, dedup_key)` 生效；未提供 `dedup_key` 时默认使用消息 ID。重复发送返回原始 Message，响应中 `deduplicated = true`，且**不追加任何事件**。
 
 `v0.thread.subscribe` 语义：
 
-- 每个 Thread 的订阅事件按全局事件 `seq` 严格有序。
-- 指定 `after_seq` 时，Server 必须先原子地重放该 Thread 中 `seq > after_seq` 的历史事件，再无缝切换到实时推送；重放与实时之间不得丢失或重复。
-- Server 通过通知方法 `v0.thread.event` 推送事件，通知包含 `thread_id`、全局 `seq` 与事件内容。
+- 订阅是每个 Thread 的输出/turn 事件的过滤视图，按全局事件 `seq` 严格有序。
+- 成功结果返回 `subscription_id`（`subscription_` 前缀）、`thread_id` 与 `cursor`（注册时的全局 `seq` 快照游标）。
+- 未指定 `after_seq` 时，实时事件从返回的 `cursor` 之后开始；指定 `after_seq` 时，Server 必须先原子地重放该 Thread 中 `seq > after_seq` 的历史事件，再无缝切换到实时推送；注册与游标快照必须原子，重放与实时之间不得丢失或重复。
+- Server 通过通知方法 `v0.thread.event` 推送事件，通知参数为 `{subscription_id, thread_id, seq, event}`。
+- `v0.thread.unsubscribe` 以 `{subscription_id}` 取消当前连接上的订阅；成功结果为 `{}`。
+
+## 生命周期操作与 M1 范围
+
+协议语义上支持 Bot 的 create/get/delete 与 Thread 的 create/get/terminate/delete；对象行为与级联规则以 [`threads.md`](threads.md) 为准：Bot 删除级联其全部 Thread，Thread 终止级联其拥有的后代，向 `Terminated` Thread 发送消息返回不可重试 conflict。
+
+- **M1 范围**：M1 保持当前已实现的 create/get 等最小闭环方法（`v0.bot.create/get`、`v0.thread.create/get` 及 send/subscribe），不实现生命周期删除/终止方法与级联。
+- **M2+**：生命周期控制方法与级联属于 M2 或之后里程碑；其具体 RPC 方法名、参数/结果 schema 与落地时机尚未批准，见 `Q-PROTO-5`。
 
 ## 流式事件
 
-M1 事件集合：
+`v0.thread.event` 通知的 `event` 对象以 `type` 区分事件类型。M1 事件集合：
 
-- `turn.started`：一次唤醒轮次开始；
-- `turn.text.delta`：文本增量，**瞬时**事件，不作为真相来源，也不保证被持久化；
-- `turn.completed`：轮次结束，携带已持久化的权威 Message（内容以该持久化 Message 为准，而非增量拼接）；
-- `turn.failed`：轮次异步失败（模型失败等）。
+- `turn.started`：`{turn_id, trigger_message_id, reply_message_id}`，一次唤醒轮次开始；
+- `turn.text.delta`：`{turn_id, reply_message_id, block_index, delta}`，文本增量，**瞬时**事件，不作为真相来源，也不保证被持久化；
+- `turn.completed`：`{turn_id, reply_message_id, message, finish_reason, usage?}`，轮次完成；携带已持久化的权威 Message，该 Message 必须先提交再通知，内容以持久化 Message 为准而非增量拼接；`usage` 可选；
+- `turn.failed`：`{turn_id, error}`，轮次异步失败（模型失败等）；`error` 为 `{agos_code, message, retryable}`。
 
 模型调用等异步失败通过 `turn.failed` 事件表达，不作为对应 RPC 请求的同步错误返回。
 
 ## 错误
 
-- 标准 JSON-RPC 2.0 错误码照常使用（解析错误、非法请求、方法不存在、参数非法、内部错误）。
+- 标准 JSON-RPC 2.0 错误码照常使用（解析错误、非法请求、方法不存在、参数非法、内部错误）；标准错误的 `error.data` 可携带任意 JSON 或省略。
 - 应用错误码：`-32001` not_found、`-32002` conflict、`-32003` forbidden、`-32004` unavailable。
-- 应用错误的 `error.data` 必须包含 `agos_code`（机器可读字符串）与 `retryable`（布尔）。
+- 应用错误的 `error.data` **必须**为包含 `agos_code`（机器可读字符串）与 `retryable`（布尔）的 JSON 对象；缺失或类型错误必须被拒绝，额外字段按加性规则忽略。
 
 ## MCP 适配
 
@@ -81,7 +96,7 @@ M1 事件集合：
 - **INV-PROTO-1**：所有外部交互必须通过该协议进入 Server；Client 不得直接读写内核存储或绕过调度/隔离。
 - **INV-PROTO-2**：协议消息使用 Agos 内部语义（消息、内容块、来源），不得让供应商协议格式泄漏到协议层。
 - **INV-PROTO-3**：v0 协议不提供绕过内核记忆隔离的接口（不暴露真实记忆路径、不暴露跨 Bot 读取）。
-- **INV-PROTO-4**：每个 Thread 订阅必须按全局 `seq` 严格有序，且 `after_seq` 重放到实时推送之间不得丢失或重复事件。
+- **INV-PROTO-4**：每个 Thread 订阅必须按全局 `seq` 严格有序；注册与 `cursor` 快照必须原子，`after_seq` 重放到实时推送之间不得丢失或重复事件。
 - **INV-PROTO-5**：同一 Thread 中重复 `(thread_id, dedup_key)` 的发送不得追加事件或产生新消息。
 
 ## 待定问题
@@ -89,3 +104,4 @@ M1 事件集合：
 - **Q-PROTO-2**：鉴权、多用户与远程 TCP 传输何时引入。
 - **Q-PROTO-3**：MCP 适配器暴露哪些 operation 与资源；是否需要资源订阅。
 - **Q-PROTO-4**：后续里程碑的工具调用状态、记忆注入提示等非 M1 事件的名称与载荷。
+- **Q-PROTO-5**：生命周期 delete/terminate 的 RPC 方法名、参数/结果 schema 与具体落地里程碑（M2+）。

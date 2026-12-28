@@ -24,15 +24,16 @@
 
 ## Thread 运行状态
 
-调度相关的核心状态：
+Thread 的运行生命周期只有 `Active` 与 `Terminated`（由 [`threads.md`](threads.md) 定义）；调度器只为 `Active` Thread 派生以下运行阶段，v0 没有 `Suspended` 状态，`Terminated` Thread 不进入可运行集：
 
 - `Blocked`：没有可处理的消息，等待唤醒；
 - `Ready`：有待处理工作；
 - `QueuedForSlot`：等待模型请求槽位；
 - `RunningModel`：持有槽位，正在执行一次模型调用；
 - `RunningTools`：执行工具调用，不持有槽位；
-- `WaitingChild`：等待 Subthread 结果；
-- `Suspended` / `Terminated`。
+- `WaitingChild`：等待 Subthread 结果。
+
+唤醒后、申请模型槽位之前，内核先按 [`threads.md`](threads.md) 的「唤醒顺序」完成记忆变更同步/`MemoryChangeBlock` 追加与触发消息批次追加；随后的事前检索 Subthread 作为关键路径任务参与槽位调度。终止/删除的 Thread 及其级联后代不再被调度。
 
 每次模型响应结束是一个调度点：若产生工具调用则进入 `RunningTools`，工具结果写回后回到 `Ready` 重新申请槽位。
 

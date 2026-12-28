@@ -140,6 +140,7 @@ def check_adrs() -> None:
     readme = (DECISIONS / "README.md").read_text(encoding="utf-8")
     adr_files = sorted(DECISIONS.glob("ADR-*.md"))
     adr_names = {p.name for p in adr_files}
+    adr_ids = {"-".join(name.split("-")[:2]) for name in adr_names}
     indexed = set(re.findall(r"\(ADR-\d{4}-[a-z0-9-]+\.md\)", readme))
     indexed = {m[1:-1] for m in indexed}
     for missing in sorted(adr_names - indexed):
@@ -167,12 +168,12 @@ def check_adrs() -> None:
             add_error(f"{rel(path)}: an ADR cannot supersede another and be superseded itself")
 
     for adr_id, target in supersedes.items():
-        if target not in adr_names:
+        if target not in adr_ids:
             add_error(f"{adr_id}: Supersedes unknown ADR {target}")
         elif superseded_by.get(target) != adr_id:
             add_error(f"{adr_id}: Supersedes {target}, but {target} status is not 'superseded by {adr_id}'")
     for adr_id, target in superseded_by.items():
-        if target not in adr_names:
+        if target not in adr_ids:
             add_error(f"{adr_id}: superseded by unknown ADR {target}")
         elif supersedes.get(target) != adr_id:
             add_error(f"{adr_id}: superseded by {target}, but {target} does not declare Supersedes {adr_id}")

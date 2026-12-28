@@ -47,3 +47,5 @@ ADR 记录关键架构决策的背景、理由与被考虑过的替代方案。�
 | [ADR-0006](ADR-0006-workspace-layout-and-crate-boundaries.md) | 虚拟 Cargo Workspace 与分层 Crate 边界 | accepted |
 | [ADR-0007](ADR-0007-sqlite-wal-single-writer-storage.md) | SQLite WAL 单写者事件日志与派生视图存储 | accepted |
 | [ADR-0008](ADR-0008-protocol-v0-jsonrpc-ndjson.md) | v0 协议采用单连接多路复用的 JSON-RPC 2.0 over UDS NDJSON | accepted |
+| [ADR-0009](ADR-0009-append-only-prefix-and-level-triggered-memory-sync.md) | Append-only 前缀稳定性与 level-triggered 记忆变更同步 | accepted |
+| [ADR-0010](ADR-0010-bot-thread-ownership-and-cascade-lifecycle.md) | Bot / Thread 所有权与级联生命周期 | accepted |

@@ -1,6 +1,6 @@
 # ADR-0002: Bot 级逻辑记忆隔离与单写者维护
 
-- 状态：accepted（2026-12-28）
+- 状态：superseded by ADR-0009
 - 规范位置：[`../architecture/memory-store.md`](../architecture/memory-store.md)、[`../architecture/memory-retrieval.md`](../architecture/memory-retrieval.md)
 
 ## 背景

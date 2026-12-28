@@ -18,9 +18,11 @@
 | Memory（记忆） | Bot 级长期共享的文本存储，由内核记忆子系统管理与隔离。 |
 | Memory namespace | 每个 Bot 独占的逻辑记忆命名空间；真实磁盘位置不是公开接口。 |
 | Memory maintainer | 每个 Bot 有且只有一个的记忆维护线程，是记忆的唯一写者。 |
-| Memory broadcast | 记忆变更后投递到 Bot 内其他 Thread inbox 的通知，默认不唤醒。 |
-| Pre-retrieval（事前检索） | 用户消息到达后、主 Thread 推理前，由 fork 出的检索子线程查找并注入相关记忆的流程。 |
-| Memory context block | 注入到 Thread 上下文中的、标明来源为记忆子系统的内容块，不是用户消息。 |
+| Memory revision | Bot 级单调递增的记忆修订号；每次记忆写入 commit 原子推进。 |
+| `last_memory_revision` | 每个 Thread 持久化的唯一记忆同步游标，唤醒时据此判断是否需要追加变更块。 |
+| MemoryChangeBlock（记忆变更块） | Thread 唤醒时因记忆修订号落后而追加到 Thread 尾部的不可变内容块，按变更规模三档降级，见 [`architecture/memory-store.md`](architecture/memory-store.md)。 |
+| Pre-retrieval（事前检索） | 用户消息批次唤醒后、主 Thread 推理前，由 fork 出的临时检索子线程以只读方式查找并注入相关记忆索引的流程。 |
+| Memory context block（`memory_context`） | 注入到 Thread 尾部、标明来源为记忆子系统的记忆空间索引内容块，不是用户消息。 |
 | Canonical thread store（内部 thread 金标准格式） | Agos 自己定义的消息与内容块存储格式，与任何模型供应商协议无关。 |
 | Trace | 一次执行过程中产生的原始记录集合，是事件日志的一部分。 |
 | Model driver | 把内部请求转为具体模型协议、并把响应归一化的适配层。 |
