@@ -3,7 +3,7 @@
 //! Spec: docs/architecture/protocol.md
 
 use crate::envelope::JsonRpcNotification;
-use crate::methods::METHOD_THREAD_EVENT;
+use crate::methods::{METHOD_THREAD_EVENT, METHOD_THREAD_REPLAY_COMPLETE};
 use crate::wire::MessageDto;
 use agos_domain::FinishReason;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -342,5 +342,27 @@ impl ThreadEventParams {
     /// Build the JSON-RPC notification envelope carrying these params.
     pub fn into_notification(self) -> Result<JsonRpcNotification, serde_json::Error> {
         JsonRpcNotification::with_params(METHOD_THREAD_EVENT, &self)
+    }
+}
+
+/// Parameters of a `v0.thread.replay_complete` control notification.
+///
+/// This notification marks the end of replay for a subscription. It is a
+/// control marker with no `seq` field and must not be treated as a business
+/// `v0.thread.event`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadReplayCompleteParams {
+    /// Connection-level `subscription_` identifier whose replay completed.
+    pub subscription_id: String,
+    /// Thread whose subscription replay completed.
+    pub thread_id: String,
+    /// Global `seq` snapshot cursor captured when the subscription was registered.
+    pub cursor: u64,
+}
+
+impl ThreadReplayCompleteParams {
+    /// Build the JSON-RPC notification envelope carrying these params.
+    pub fn into_notification(self) -> Result<JsonRpcNotification, serde_json::Error> {
+        JsonRpcNotification::with_params(METHOD_THREAD_REPLAY_COMPLETE, &self)
     }
 }

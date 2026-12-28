@@ -2,7 +2,8 @@
 //!
 //! Spec: docs/architecture/protocol.md
 
-use serde::de::{self, Visitor};
+use crate::codec::CodecError;
+use serde::de::{self, DeserializeOwned, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, to_value};
 use std::fmt;
@@ -182,6 +183,14 @@ impl JsonRpcRequest {
     ) -> Result<Self, serde_json::Error> {
         Ok(Self::new(id, method, Some(to_value(params)?)))
     }
+
+    /// Decode the request params as a typed value.
+    pub fn params_as<T: DeserializeOwned>(&self) -> Result<T, CodecError> {
+        match &self.params {
+            Some(params) => serde_json::from_value(params.clone()).map_err(CodecError::from),
+            None => Err(CodecError::Json("request is missing params".to_owned())),
+        }
+    }
 }
 
 /// JSON-RPC notification envelope (a request without an id).
@@ -212,6 +221,16 @@ impl JsonRpcNotification {
         params: &T,
     ) -> Result<Self, serde_json::Error> {
         Ok(Self::new(method, Some(to_value(params)?)))
+    }
+
+    /// Decode the notification params as a typed value.
+    pub fn params_as<T: DeserializeOwned>(&self) -> Result<T, CodecError> {
+        match &self.params {
+            Some(params) => serde_json::from_value(params.clone()).map_err(CodecError::from),
+            None => Err(CodecError::Json(
+                "notification is missing params".to_owned(),
+            )),
+        }
     }
 }
 
@@ -433,6 +452,21 @@ impl JsonRpcResponse {
     pub fn id(&self) -> &RequestId {
         match self {
             Self::Success { id, .. } | Self::Error { id, .. } => id,
+        }
+    }
+
+    /// Decode a successful response result as a typed value.
+    ///
+    /// Returns a codec error for error responses or when the result does not
+    /// match the requested type.
+    pub fn result_as<T: DeserializeOwned>(&self) -> Result<T, CodecError> {
+        match self {
+            Self::Success { result, .. } => {
+                serde_json::from_value(result.clone()).map_err(CodecError::from)
+            }
+            Self::Error { .. } => Err(CodecError::Json(
+                "response is a JSON-RPC error, not a success result".to_owned(),
+            )),
         }
     }
 }
