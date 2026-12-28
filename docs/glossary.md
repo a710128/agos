@@ -12,7 +12,7 @@
 | Bot | Agent 进程：拥有独立身份、Bot 级记忆边界、Thread 树与数字优先级的执行主体；v0 无 Bot 并发配额。 |
 | Thread（线程） | Bot 内的长期并发执行单元，拥有私有工作上下文、持久 inbox 与 base priority；生命周期状态为 active/terminated/deleted（见 ADR-0015）。 |
 | Subthread（子线程） | 由某个 Thread 通过 `parent_thread_id` 创建并归其管理的 Thread。 |
-| Fork（派生线程） | 以源 Thread 已确定的完整历史创建 Subthread（不含待交付 inbox/未交付通知）；运行中工具在末尾补取消结果，不复制源后台 Job 与子线程，Bot 记忆不受影响。 |
+| Fork（派生线程） | 以源 Thread 在同一提交点的完整已确定历史快照创建 Subthread（不含待交付 inbox/未交付通知）；运行中工具在末尾补取消结果，不复制源后台 Job 与子线程，Bot 记忆不受影响。fork 出的 Thread 是完整普通 Thread（无专门 fork-of-fork 规则）；当前完整复制较重，后续迭代可优化为更轻量 fork。 |
 | 前缀保持 fork（Prefix-preserving fork） | fork 已复制历史前缀的模型投影必须与源线程在 fork 时点一致，所有取消结果/提示仅追加末尾，以复用前缀缓存（KV/prefix cache）；见 `INV-THREAD-8`。 |
 | Inbox（持久收件箱） | Thread 的持久待交付输入队列，保存尚未交付的 `user`/`synthetic` inbox item。 |
 | Inbox item（收件箱项） | 持久 inbox 输入项：`type`（M2 支持 `user`/`synthetic`，预留控制项扩展）、`delivery`（`steer`/`queue`）、`wake`（仅控制是否唤醒）与消息内容；交付事件 `inbox.delivered` 以 `item_type` 显式携带该类型，投影 Message 的 `item_type` 保留同一值（非 inbox 消息为 `null`）。 |
@@ -30,7 +30,7 @@
 | MemoryChangeBlock（记忆变更块） | Thread 唤醒时因记忆修订号落后而追加到 Thread 尾部的不可变内容块，按变更规模三档降级，见 [`architecture/memory-store.md`](architecture/memory-store.md)。 |
 | Pre-retrieval（事前检索） | 用户消息批次唤醒后、主 Thread 推理前，由 fork 出的临时检索子线程以只读方式查找并注入相关记忆索引的流程。 |
 | Memory context block（`memory_context`） | 注入到 Thread 尾部、标明来源为记忆子系统的记忆空间索引内容块，不是用户消息。 |
-| Error context（错误上下文注记） | 投影到 ModelDriver 时以确定性 `<agos_error_context>` 标记附加到对应用户消息的系统注记；只取最近一条持久终态错误、持久化原文不改写，见 [`architecture/threads.md`](architecture/threads.md)。 |
+| Error context（错误上下文注记） | 投影到 ModelDriver 时以确定性 `<agos_error_context>` 标记仅追加到对应用户消息模型投影尾部的系统注记；只取最近一条持久终态错误、不改写更早历史或持久化原文，见 [`architecture/threads.md`](architecture/threads.md)。 |
 | Canonical thread store（内部 thread 金标准格式） | Agos 自己定义的消息与内容块存储格式，与任何模型供应商协议无关；`canonical` 指该金标准格式。 |
 | Source / Provenance（来源 / 来源标记） | Message 的 `source` 与内容块的 `provenance` 字段，标明写入者与来源类型（user/client/model/tool/subthread/system 等）。 |
 | Payload（载荷） | 事件 `payload` 字段内的结构化数据；不重复信封字段。 |
@@ -41,7 +41,8 @@
 | 顶层（top-level） | `parent_thread_id == null` 的根 Thread（与子线程相对）；重启自动恢复只针对顶层未终止 turn。 |
 | Slot（并发槽） | 一次正在进行中的模型请求的许可；所有模型请求必须原子获得全局与匹配模型池许可，见 [`architecture/scheduler.md`](architecture/scheduler.md)。 |
 | Priority | 0–255 整数优先级，0 最高、255 最低；Bot 默认 128，根 Thread 继承 Bot 优先级。 |
-| 调度核心（Scheduler core） | `agos-scheduler` 的纯内存、单线程串行命令循环状态机；只依赖 `agos-domain` 与 `std`，命令处理内禁止任何 I/O/阻塞调用，不启动线程/不 sleep/不等待真实时间，只接收内核内存命令并返回确定性派发指令；存储、模型、工具、真实时钟与工作线程由内核协调层/工作线程负责。 |
+| 调度核心（Scheduler core） | `agos-scheduler` 的纯内存、单线程串行命令循环状态机；只依赖 `agos-domain` 与 `std`，命令处理内禁止任何 I/O/阻塞调用，不启动线程、不 sleep、不轮询、不创建定时线程；空闲时仅阻塞等待内核提供的事件队列，只接收内存事件/命令并返回确定性派发指令；存储、模型、工具、真实时钟与工作线程由内核协调层/工作线程及全局时间事件触发线程负责。 |
+| 时间事件触发线程（Time-based event trigger thread） | 位于 scheduler 线程之外、由内核协调层运行的全局唯一基于时间的定时事件线程；按真实时钟（测试可注入/可控时钟）统一处理等待超时、重试等待到期等所有定时事件，并在对应时间将事件/命令投递到 scheduler 事件队列；取消/清理后的定时项不再触发。scheduler 线程不自行 sleep、不轮询、不创建定时线程。 |
 | Effective priority（有效优先级） | 自身 base priority 与处于 WaitingChild 的等待者祖先有效优先级递归取最小值后的调度优先级。 |
 | WaitingChild | Thread 阻塞等待前台子线程或 `wait` 工具等待子线程后台任务的派生运行阶段；等待边只能由创建者父线程建立并按 `(parent_thread_id, child_thread_id)` 唯一，每个子线程至多一个等待者（其父线程），边内以 `wait_call_ids` 引用计数，只有最后一个等待引用结束才移除边并还原优先级；显式 `wait` 有 `timeout_ms`，前台工具调用无隐式等待超时。 |
 | Retry wait queue（重试等待队列） | 调度器内存中的全局队列，无大小限制且不计入 `max_queued_turns`，按 `next_attempt_at` 排序保存可重试模型失败后的等待项，不持久化。 |
