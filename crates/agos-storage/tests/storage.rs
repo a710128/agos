@@ -8,8 +8,8 @@ use agos_domain::{
 };
 use agos_storage::{
     CURRENT_SCHEMA_VERSION, EnqueueOutcome, EventEnvelope, EventKind, EventQuery, InboxEntry,
-    ModelRequestRecord, ModelTraceEntry, NewEvent, RebuildReport, StepCheckpoint, StepCommit,
-    Storage, StorageError,
+    ModelFailedError, ModelFailedRecord, ModelRequestRecord, ModelTraceEntry, NewEvent,
+    RebuildReport, StepCheckpoint, StepCommit, Storage, StorageError,
 };
 use rusqlite::params;
 use serde_json::json;
@@ -1436,5 +1436,382 @@ fn concurrent_multi_instance_enqueue_serializes_seq_and_dedup() {
     assert_eq!(
         keys,
         expected_keys.iter().map(String::as_str).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn model_failed_persists_audit_event_without_changing_projections_or_inbox() {
+    // INV-PERSIST-1: model.failed must commit to the event log before it is visible.
+    // INV-PERSIST-2: derived views stay rebuildable from a log containing model.failed.
+    // INV-PERSIST-3: a failed turn leaves the trigger message pending across restart
+    // (M1 scope: the unconsumed inbox message is not lost).
+    let temp = TempDb::new("model-failed");
+    let thread = thread(1, 1, Some("main"), 101);
+    let input = user_message(1, thread.id(), "hello", true, "dedup-1", 102);
+    let reply_id = message_id(9);
+
+    let storage = Storage::open(&temp.path).expect("open storage");
+    storage
+        .create_bot(&bot(1, Some("assistant"), 100))
+        .expect("create bot");
+    storage.create_thread(&thread).expect("create thread");
+    storage.enqueue_message(&input).expect("enqueue input");
+    let request = storage
+        .record_model_request(ModelRequestRecord {
+            thread_id: thread.id().clone(),
+            turn_id: turn_id(1),
+            message_ids: vec![input.id().clone()],
+            created_at: ts(103),
+        })
+        .expect("record request");
+
+    let before = snapshot(&storage, &bot_id(1), thread.id());
+    assert_eq!(before.pending.len(), 1);
+    assert!(before.history.is_empty());
+    assert!(before.checkpoints.is_empty());
+    assert_eq!(before.trace.len(), 1);
+
+    let event = storage
+        .record_model_failed(ModelFailedRecord {
+            thread_id: thread.id().clone(),
+            turn_id: turn_id(1),
+            trigger_message_id: input.id().clone(),
+            reply_message_id: reply_id.clone(),
+            error: ModelFailedError {
+                agos_code: "failed".to_owned(),
+                message: "upstream down".to_owned(),
+                retryable: false,
+            },
+            created_at: ts(104),
+        })
+        .expect("record model failed");
+    assert_eq!(event.seq, before.last_seq + 1);
+    assert_eq!(event.kind, EventKind::ModelFailed);
+    assert_eq!(event.kind.as_str(), "model.failed");
+    assert_eq!(
+        EventKind::parse("model.failed").expect("parse"),
+        EventKind::ModelFailed
+    );
+    assert_eq!(event.bot_id, bot_id(1));
+    assert_eq!(event.thread_id.as_ref(), Some(thread.id()));
+    assert_eq!(event.created_at, ts(104));
+    assert_eq!(
+        event.payload,
+        json!({
+            "turn_id": turn_id(1).to_string(),
+            "trigger_message_id": input.id().to_string(),
+            "reply_message_id": reply_id.to_string(),
+            "error": {
+                "agos_code": "failed",
+                "message": "upstream down",
+                "retryable": false,
+            }
+        })
+    );
+    assert!(event.seq > request.seq);
+
+    let after = snapshot(&storage, &bot_id(1), thread.id());
+    assert_eq!(after.last_seq, before.last_seq + 1);
+    assert_eq!(after.events.len(), before.events.len() + 1);
+    assert_eq!(
+        &after.events[..before.events.len()],
+        before.events.as_slice()
+    );
+    assert_eq!(after.events.last(), Some(&event));
+    assert_eq!(after.bots, before.bots);
+    assert_eq!(after.threads, before.threads);
+    assert_eq!(after.history, before.history);
+    assert_eq!(after.inbox, before.inbox);
+    assert_eq!(after.pending, before.pending);
+    assert_eq!(after.trace, before.trace);
+    assert_eq!(after.checkpoints, before.checkpoints);
+    assert!(after.history.is_empty());
+    assert!(after.checkpoints.is_empty());
+    assert_eq!(after.pending.len(), 1);
+    assert!(!after.pending[0].consumed);
+    assert_eq!(after.pending[0].message, input);
+    assert_eq!(after.trace.len(), 1);
+    drop(storage);
+
+    let reopened = Storage::open(&temp.path).expect("reopen storage");
+    assert_eq!(
+        reopened
+            .read_events(&EventQuery::default())
+            .expect("events"),
+        after.events
+    );
+    assert_eq!(reopened.last_seq().expect("last seq"), after.last_seq);
+    assert_eq!(
+        reopened.inbox_pending(thread.id()).expect("pending"),
+        after.pending
+    );
+    assert!(
+        reopened
+            .thread_history(thread.id())
+            .expect("history")
+            .is_empty()
+    );
+    assert!(
+        reopened
+            .checkpoints(thread.id())
+            .expect("checkpoints")
+            .is_empty()
+    );
+    assert_eq!(
+        reopened.model_trace(thread.id()).expect("trace"),
+        after.trace
+    );
+
+    let report = reopened
+        .rebuild_projections()
+        .expect("rebuild with model.failed");
+    assert_eq!(report.events_replayed, after.last_seq);
+    let rebuilt = snapshot(&reopened, &bot_id(1), thread.id());
+    assert_eq!(rebuilt, after);
+}
+
+#[test]
+fn invalid_model_failed_payloads_are_rejected_atomically() {
+    // INV-PERSIST-1: rejected model.failed writes append no event and change no view.
+    let storage = Storage::open_in_memory().expect("open storage");
+    setup_thread(&storage, 1, 1);
+    let thread_one = thread(1, 1, Some("main"), 201);
+    let thread_two = thread(2, 1, Some("other"), 202);
+    storage
+        .create_thread(&thread_two)
+        .expect("create thread two");
+    let input = user_message(1, thread_one.id(), "trigger", true, "d1", 203);
+    let other_input = user_message(2, thread_two.id(), "other", true, "d2", 204);
+    storage.enqueue_message(&input).expect("enqueue input");
+    storage
+        .enqueue_message(&other_input)
+        .expect("enqueue other");
+
+    let valid = || {
+        json!({
+            "turn_id": turn_id(1).to_string(),
+            "trigger_message_id": input.id().to_string(),
+            "reply_message_id": message_id(9).to_string(),
+            "error": {
+                "agos_code": "failed",
+                "message": "upstream down",
+                "retryable": false,
+            }
+        })
+    };
+    let seq_before = storage.last_seq().expect("last seq");
+
+    let mut missing_fields = Vec::new();
+    for field in ["turn_id", "trigger_message_id", "reply_message_id", "error"] {
+        let mut payload = valid();
+        payload.as_object_mut().expect("object").remove(field);
+        missing_fields.push(payload);
+    }
+    for field in ["agos_code", "message", "retryable"] {
+        let mut payload = valid();
+        payload["error"]
+            .as_object_mut()
+            .expect("error object")
+            .remove(field);
+        missing_fields.push(payload);
+    }
+    for payload in missing_fields {
+        let result = storage.append_event(NewEvent::new(
+            EventKind::ModelFailed,
+            bot_id(1),
+            Some(thread_one.id().clone()),
+            payload,
+            ts(300),
+        ));
+        assert!(
+            matches!(result, Err(StorageError::InvalidEvent(_))),
+            "expected missing field rejection, got {result:?}"
+        );
+    }
+
+    for (field, bad_value) in [
+        ("turn_id", json!("turn_bad")),
+        ("trigger_message_id", json!("msg_bad")),
+        (
+            "reply_message_id",
+            json!("thr_0190a1b2-c3d4-7e5f-8a9b-000000000009"),
+        ),
+    ] {
+        let mut payload = valid();
+        payload[field] = bad_value;
+        let result = storage.append_event(NewEvent::new(
+            EventKind::ModelFailed,
+            bot_id(1),
+            Some(thread_one.id().clone()),
+            payload,
+            ts(300),
+        ));
+        assert!(
+            matches!(result, Err(StorageError::InvalidEvent(_))),
+            "expected invalid {field} rejection, got {result:?}"
+        );
+    }
+
+    for (field, bad_value) in [
+        ("agos_code", json!(123)),
+        ("message", json!(["not", "a", "string"])),
+        ("retryable", json!("false")),
+        ("retryable", json!(null)),
+    ] {
+        let mut payload = valid();
+        payload["error"][field] = bad_value;
+        let result = storage.append_event(NewEvent::new(
+            EventKind::ModelFailed,
+            bot_id(1),
+            Some(thread_one.id().clone()),
+            payload,
+            ts(300),
+        ));
+        assert!(
+            matches!(result, Err(StorageError::InvalidEvent(_))),
+            "expected invalid error.{field} rejection, got {result:?}"
+        );
+    }
+
+    let mut non_object_error = valid();
+    non_object_error["error"] = json!("boom");
+    assert!(matches!(
+        storage.append_event(NewEvent::new(
+            EventKind::ModelFailed,
+            bot_id(1),
+            Some(thread_one.id().clone()),
+            non_object_error,
+            ts(300),
+        )),
+        Err(StorageError::InvalidEvent(_))
+    ));
+
+    let missing_thread = storage.append_event(NewEvent::new(
+        EventKind::ModelFailed,
+        bot_id(1),
+        None,
+        valid(),
+        ts(300),
+    ));
+    assert!(matches!(missing_thread, Err(StorageError::InvalidEvent(_))));
+
+    let missing_trigger = {
+        let mut payload = valid();
+        payload["trigger_message_id"] = json!(message_id(99).to_string());
+        payload
+    };
+    assert!(matches!(
+        storage.append_event(NewEvent::new(
+            EventKind::ModelFailed,
+            bot_id(1),
+            Some(thread_one.id().clone()),
+            missing_trigger,
+            ts(300),
+        )),
+        Err(StorageError::InvalidEvent(_))
+    ));
+
+    let other_thread_trigger = {
+        let mut payload = valid();
+        payload["trigger_message_id"] = json!(other_input.id().to_string());
+        payload
+    };
+    assert!(matches!(
+        storage.append_event(NewEvent::new(
+            EventKind::ModelFailed,
+            bot_id(1),
+            Some(thread_one.id().clone()),
+            other_thread_trigger,
+            ts(300),
+        )),
+        Err(StorageError::InvalidEvent(_))
+    ));
+
+    assert!(matches!(
+        storage.record_model_failed(ModelFailedRecord {
+            thread_id: thread_id(99),
+            turn_id: turn_id(1),
+            trigger_message_id: input.id().clone(),
+            reply_message_id: message_id(9),
+            error: ModelFailedError {
+                agos_code: "failed".to_owned(),
+                message: "upstream down".to_owned(),
+                retryable: false,
+            },
+            created_at: ts(301),
+        }),
+        Err(StorageError::NotFound {
+            entity: "thread",
+            ..
+        })
+    ));
+
+    assert_eq!(storage.last_seq().expect("last seq"), seq_before);
+    assert_eq!(
+        storage
+            .read_events(&EventQuery::default())
+            .expect("events")
+            .len(),
+        5
+    );
+    assert_eq!(
+        storage.inbox_pending(thread_one.id()).expect("pending"),
+        vec![InboxEntry {
+            enqueue_seq: 4,
+            bot_id: bot_id(1),
+            message: input.clone(),
+            consumed: false,
+            consumed_seq: None,
+        }]
+    );
+
+    // Unknown fields are ignored for additive evolution, matching existing payloads.
+    let mut additive = valid();
+    additive["future_field"] = json!({"nested": true});
+    additive["error"]["future_detail"] = json!("kept");
+    let event = storage
+        .append_event(NewEvent::new(
+            EventKind::ModelFailed,
+            bot_id(1),
+            Some(thread_one.id().clone()),
+            additive.clone(),
+            ts(302),
+        ))
+        .expect("unknown fields accepted");
+    assert_eq!(event.kind, EventKind::ModelFailed);
+    assert_eq!(event.seq, seq_before + 1);
+    assert_eq!(event.payload, additive);
+    let stored = storage
+        .get_event(event.seq)
+        .expect("get event")
+        .expect("stored event");
+    assert_eq!(stored, event);
+    assert!(
+        storage
+            .inbox_pending(thread_one.id())
+            .expect("pending")
+            .len()
+            == 1
+    );
+
+    let rebuilt = storage.rebuild_projections().expect("rebuild");
+    assert_eq!(rebuilt.events_replayed, seq_before + 1);
+    assert!(
+        storage
+            .thread_history(thread_one.id())
+            .expect("history")
+            .is_empty()
+    );
+    assert!(
+        storage
+            .checkpoints(thread_one.id())
+            .expect("checkpoints")
+            .is_empty()
+    );
+    assert!(
+        storage
+            .model_trace(thread_one.id())
+            .expect("trace")
+            .is_empty()
     );
 }

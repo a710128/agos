@@ -19,6 +19,8 @@ pub enum EventKind {
     ModelRequested,
     /// A model response completed with normalized output.
     ModelResponded,
+    /// A model call failed without a valid completion response.
+    ModelFailed,
     /// A message was appended to the authoritative Thread history.
     MessageAppended,
     /// A batch of inbox messages was acknowledged as consumed.
@@ -36,6 +38,7 @@ impl EventKind {
             Self::MessageEnqueued => "message.enqueued",
             Self::ModelRequested => "model.requested",
             Self::ModelResponded => "model.responded",
+            Self::ModelFailed => "model.failed",
             Self::MessageAppended => "message.appended",
             Self::InboxConsumed => "inbox.consumed",
             Self::StepCheckpointed => "step.checkpointed",
@@ -50,6 +53,7 @@ impl EventKind {
             "message.enqueued" => Ok(Self::MessageEnqueued),
             "model.requested" => Ok(Self::ModelRequested),
             "model.responded" => Ok(Self::ModelResponded),
+            "model.failed" => Ok(Self::ModelFailed),
             "message.appended" => Ok(Self::MessageAppended),
             "inbox.consumed" => Ok(Self::InboxConsumed),
             "step.checkpointed" => Ok(Self::StepCheckpointed),

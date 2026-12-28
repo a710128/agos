@@ -20,6 +20,7 @@ pub use event::{EventEnvelope, EventKind, EventQuery, NewEvent};
 pub use migrations::CURRENT_SCHEMA_VERSION;
 pub use store::Storage;
 pub use view::{
-    CommitStepOutcome, EnqueueOutcome, InboxEntry, ModelRequestEntry, ModelRequestRecord,
-    ModelResponseEntry, ModelTraceEntry, RebuildReport, StepCheckpoint, StepCommit, StoragePragmas,
+    CommitStepOutcome, EnqueueOutcome, InboxEntry, ModelFailedError, ModelFailedRecord,
+    ModelRequestEntry, ModelRequestRecord, ModelResponseEntry, ModelTraceEntry, RebuildReport,
+    StepCheckpoint, StepCommit, StoragePragmas,
 };
