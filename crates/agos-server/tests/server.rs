@@ -8,8 +8,8 @@ mod common;
 use agos_client::{
     APP_NOT_FOUND, BotCreateParams, BotGetParams, Client, ClientError, ContentBlockDto,
     MessageSourceDto, ProvenanceDto, RpcErrorDetails, Subscription, SubscriptionEvent,
-    ThreadCreateParams, ThreadEventDto, ThreadEventParams, ThreadGetParams, ThreadSendParams,
-    ThreadSendResult, ThreadSubscribeParams, ThreadUnsubscribeParams, ThreadUnsubscribeResult,
+    ThreadCreateParams, ThreadEventDto, ThreadEventParams, ThreadGetParams, ThreadSendResult,
+    ThreadSubscribeParams, ThreadUnsubscribeParams, ThreadUnsubscribeResult,
 };
 use agos_domain::{
     Bot, BotId, ContentBlock, DeterministicIdGenerator, FinishReason, Message, MessageId,
@@ -18,19 +18,19 @@ use agos_domain::{
 use agos_kernel::Clock;
 use agos_server::{Server, ServerPorts};
 use agos_storage::{EventKind, EventQuery, Storage};
-use common::{
-    TempDir, config_for, error_script, response_script, start_config, start_server, test_ports,
-    write_file,
+use agos_testkit::{
+    BOT_ID, ChildGuard, MESSAGE_ID, SUBSCRIPTION_ID, THREAD_ID, TURN_ID, TempDir,
+    mock_error_script, mock_response_script, thread_send_params, wait_until, write_file,
 };
+use common::{config_for, start_config, start_server, test_ports};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::Shutdown;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -55,23 +55,6 @@ fn create_bot_thread(client: &Client) -> (String, String) {
     (bot.id, thread.id)
 }
 
-fn text_params(
-    thread_id: &str,
-    text: &str,
-    wake: Option<bool>,
-    dedup_key: Option<&str>,
-) -> ThreadSendParams {
-    ThreadSendParams {
-        thread_id: thread_id.to_owned(),
-        content: vec![ContentBlockDto::Text {
-            text: text.to_owned(),
-            provenance: None,
-        }],
-        wake,
-        dedup_key: dedup_key.map(str::to_owned),
-    }
-}
-
 fn send_text(
     client: &Client,
     thread_id: &str,
@@ -80,7 +63,7 @@ fn send_text(
     dedup_key: Option<&str>,
 ) -> ThreadSendResult {
     client
-        .thread_send(&text_params(thread_id, text, wake, dedup_key))
+        .thread_send(&thread_send_params(thread_id, text, wake, dedup_key))
         .expect("thread.send")
 }
 
@@ -166,17 +149,6 @@ fn assert_rpc_error(
     );
 }
 
-fn wait_until(mut condition: impl FnMut() -> bool, description: &str) {
-    let deadline = Instant::now() + TIMEOUT;
-    while !condition() {
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for {description}"
-        );
-        thread::sleep(Duration::from_millis(5));
-    }
-}
-
 #[test]
 fn end_to_end_turn_stream_and_authoritative_history() {
     // INV-KERNEL-2: all external state changes and event subscriptions enter
@@ -184,7 +156,7 @@ fn end_to_end_turn_stream_and_authoritative_history() {
     // INV-PROTO-6: blocks are explicitly declared with 0-based indices and
     // deltas only reference the open block.
     // INV-PROTO-7: turn.completed carries the closed finish_reason enum.
-    let temp = TempDir::new("e2e");
+    let temp = TempDir::with_prefix("e2e");
     let home = temp.join("home");
     let script = r#"{
         "name": "script-e2e",
@@ -367,7 +339,7 @@ fn end_to_end_turn_stream_and_authoritative_history() {
 fn wake_false_does_not_wake_and_dedup_returns_original_without_events() {
     // INV-THREAD-3: non-waking messages enter durable inbox but never trigger a turn.
     // INV-PROTO-5: duplicate (thread_id, dedup_key) sends append no event/message.
-    let temp = TempDir::new("wake-dedup");
+    let temp = TempDir::with_prefix("wake-dedup");
     let home = temp.join("home");
     let script = r#"{
         "name": "wake-dedup-script",
@@ -421,7 +393,7 @@ fn wake_false_does_not_wake_and_dedup_returns_original_without_events() {
     assert!(history.messages[1].wake);
 
     let duplicate = client
-        .thread_send(&text_params(
+        .thread_send(&thread_send_params(
             &thread_id,
             "ignored content",
             Some(true),
@@ -466,7 +438,7 @@ fn wake_false_does_not_wake_and_dedup_returns_original_without_events() {
 #[test]
 fn multiple_turns_preserve_order_and_non_decreasing_seq() {
     // INV-PROTO-4: live events on a subscription are non-decreasing by global seq.
-    let temp = TempDir::new("multi-turn");
+    let temp = TempDir::with_prefix("multi-turn");
     let home = temp.join("home");
     let script = r#"{
         "name": "multi-turn-script",
@@ -533,7 +505,7 @@ fn multiple_turns_preserve_order_and_non_decreasing_seq() {
 fn subscribe_after_seq_replays_ordered_replayable_events_and_empty_replay_marker() {
     // INV-PROTO-4: replay is ordered by global seq, bounded by cursor, followed
     // by replay_complete before live events; ephemeral events are not replayed.
-    let temp = TempDir::new("replay");
+    let temp = TempDir::with_prefix("replay");
     let home = temp.join("home");
     let script = r#"{
         "name": "replay-script",
@@ -680,9 +652,9 @@ fn subscribe_after_seq_replays_ordered_replayable_events_and_empty_replay_marker
 fn failed_turn_live_and_replay_and_pending_inbox() {
     // INV-PERSIST-3: failed turns leave trigger messages pending in durable inbox.
     // INV-PERSIST-2: failed turn events replay from the event log.
-    let temp = TempDir::new("failed-replay");
+    let temp = TempDir::with_prefix("failed-replay");
     let home = temp.join("home");
-    let script = error_script("model_unavailable", "boom", true);
+    let script = mock_error_script("model_unavailable", "boom", true);
     let (_script_guard, server) = start_server(&home, &script);
     let client = connect(&server);
     let (_bot_id, thread_id) = create_bot_thread(&client);
@@ -741,7 +713,7 @@ fn failed_turn_live_and_replay_and_pending_inbox() {
 fn multiple_subscriptions_connections_unsubscribe_and_errors() {
     // INV-PROTO-4: multiple subscriptions per connection and across connections
     // receive ordered events; unsubscribe stops delivery for only that subscription.
-    let temp = TempDir::new("multi-sub");
+    let temp = TempDir::with_prefix("multi-sub");
     let home = temp.join("home");
     let script = r#"{
         "name": "multi-sub-script",
@@ -776,7 +748,7 @@ fn multiple_subscriptions_connections_unsubscribe_and_errors() {
     assert_eq!(unsubscribed, ThreadUnsubscribeResult::default());
 
     // Unknown subscription id on the same connection -> -32001 subscription_not_found.
-    let unknown_id = "subscription_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a60";
+    let unknown_id = SUBSCRIPTION_ID;
     let error = client_a
         .unsubscribe(unknown_id)
         .expect_err("unknown subscription");
@@ -917,9 +889,9 @@ fn raw_error_code(value: &Value) -> i64 {
 
 #[test]
 fn protocol_errors_request_ids_and_notifications() {
-    let temp = TempDir::new("protocol-errors");
+    let temp = TempDir::with_prefix("protocol-errors");
     let home = temp.join("home");
-    let script = response_script("proto-script", &["ok"]);
+    let script = mock_response_script("proto-script", &["ok"]);
     let (_script_guard, server) = start_server(&home, &script);
     let client = connect(&server);
     let (bot_id, thread_id) = create_bot_thread(&client);
@@ -1050,9 +1022,9 @@ fn protocol_errors_request_ids_and_notifications() {
     assert_eq!(raw_error_code(&response), -32602);
 
     // Application errors carry required {agos_code, retryable} data.
-    let unknown_bot = "bot_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
-    let unknown_thread = "thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c";
-    let unknown_subscription = "subscription_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a60";
+    let unknown_bot = BOT_ID;
+    let unknown_thread = THREAD_ID;
+    let unknown_subscription = SUBSCRIPTION_ID;
     let cases = [
         (
             json!({"jsonrpc": "2.0", "id": "e1", "method": "v0.bot.get", "params": {"bot_id": unknown_bot}}),
@@ -1104,9 +1076,9 @@ fn protocol_errors_request_ids_and_notifications() {
 
 #[test]
 fn fatal_framing_errors_return_parse_error_then_close_connection() {
-    let temp = TempDir::new("framing");
+    let temp = TempDir::with_prefix("framing");
     let home = temp.join("home");
-    let script = response_script("framing-script", &["ok"]);
+    let script = mock_response_script("framing-script", &["ok"]);
     let (_script_guard, server) = start_server(&home, &script);
 
     // CR/CRLF line ending.
@@ -1142,9 +1114,9 @@ fn fatal_framing_errors_return_parse_error_then_close_connection() {
 
 #[test]
 fn lifecycle_permissions_single_instance_lock_and_socket_cleanup() {
-    let temp = TempDir::new("lifecycle");
+    let temp = TempDir::with_prefix("lifecycle");
     let home = temp.join("home");
-    let script = response_script("life-script", &["ok"]);
+    let script = mock_response_script("life-script", &["ok"]);
     let (_script_guard, server) = start_server(&home, &script);
 
     for directory in [home.clone(), home.join("data"), home.join("run")] {
@@ -1225,7 +1197,7 @@ fn lifecycle_permissions_single_instance_lock_and_socket_cleanup() {
 
 #[test]
 fn stale_socket_is_replaced_and_regular_file_is_refused() {
-    let temp = TempDir::new("stale-socket");
+    let temp = TempDir::with_prefix("stale-socket");
     let home = temp.join("home");
     std::fs::create_dir_all(home.join("run")).expect("run dir");
     let socket_path = home.join("run/agos.sock");
@@ -1239,7 +1211,7 @@ fn stale_socket_is_replaced_and_regular_file_is_refused() {
             .file_type()
             .is_socket()
     );
-    let script = response_script("stale-script", &["ok"]);
+    let script = mock_response_script("stale-script", &["ok"]);
     let (_script_guard, server) = start_server(&home, &script);
     assert_eq!(server.socket_path(), socket_path);
     let client = connect(&server);
@@ -1249,7 +1221,7 @@ fn stale_socket_is_replaced_and_regular_file_is_refused() {
     drop(client);
     drop(server);
 
-    let temp_regular = TempDir::new("regular-socket");
+    let temp_regular = TempDir::with_prefix("regular-socket");
     let home_regular = temp_regular.join("home");
     std::fs::create_dir_all(home_regular.join("run")).expect("run dir");
     let regular_path = home_regular.join("run/agos.sock");
@@ -1271,7 +1243,7 @@ fn stale_socket_is_replaced_and_regular_file_is_refused() {
 fn restart_rebuilds_projections_and_preserves_inbox_history_checkpoints() {
     // INV-PERSIST-2: projections rebuild from the event log on startup.
     // INV-PERSIST-3: pending inbox messages and history survive restart.
-    let temp = TempDir::new("restart");
+    let temp = TempDir::with_prefix("restart");
     let home = temp.join("home");
     let script_one = r#"{
         "name": "restart-one",
@@ -1431,7 +1403,7 @@ fn restart_rebuilds_projections_and_preserves_inbox_history_checkpoints() {
 
 #[test]
 fn binary_startup_errors_and_log_level_stderr_contract() {
-    let temp = TempDir::new("binary");
+    let temp = TempDir::with_prefix("binary");
     let home = temp.join("home");
     let bad_script = temp.join("bad.json");
     write_file(&bad_script, "{bad json");
@@ -1460,7 +1432,7 @@ fn binary_startup_errors_and_log_level_stderr_contract() {
 
     // Explicit missing config also fails cleanly.
     let script = temp.join("ok.json");
-    write_file(&script, &response_script("bin-script", &["ok"]));
+    write_file(&script, &mock_response_script("bin-script", &["ok"]));
     let output = Command::new(env!("CARGO_BIN_EXE_agos-server"))
         .args([
             "--home",
@@ -1484,7 +1456,10 @@ fn binary_startup_errors_and_log_level_stderr_contract() {
     let socket_path = home.join("run/agos.sock");
     for (level, expect_listening) in [("error", false), ("info", true)] {
         let _ = std::fs::remove_file(&socket_path);
-        let mut child = Command::new(env!("CARGO_BIN_EXE_agos-server"))
+        let stderr_path = temp.join(&format!("server-{level}.stderr"));
+        let stderr_file = std::fs::File::create(&stderr_path).expect("create stderr log");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_agos-server"));
+        command
             .args([
                 "--home",
                 home.to_str().expect("home utf8"),
@@ -1495,18 +1470,17 @@ fn binary_startup_errors_and_log_level_stderr_contract() {
             .env_remove("AGOS_HOME")
             .env_remove("AGOS_SOCKET")
             .env_remove("AGOS_MOCK_SCRIPT")
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .expect("spawn server binary");
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while UnixStream::connect(&socket_path).is_err() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "server socket did not appear"
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(stderr_file));
+        let mut child = ChildGuard::spawn(command).expect("spawn server binary");
+        wait_until(TIMEOUT, "server binary to listen and log", || {
+            let connectable = UnixStream::connect(&socket_path).is_ok();
+            let log_ready = !expect_listening
+                || std::fs::read_to_string(&stderr_path)
+                    .map(|log| log.contains("listening on"))
+                    .unwrap_or(false);
+            connectable && log_ready
+        });
         child.kill().expect("kill server");
         let output = child.wait_with_output().expect("wait server");
         assert!(
@@ -1514,7 +1488,8 @@ fn binary_startup_errors_and_log_level_stderr_contract() {
             "stdout must be empty: {:?}",
             output.stdout
         );
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr_bytes = std::fs::read(&stderr_path).expect("read server stderr");
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         assert_eq!(
             stderr.contains("listening on"),
             expect_listening,
@@ -1527,9 +1502,9 @@ fn binary_startup_errors_and_log_level_stderr_contract() {
 
 #[test]
 fn server_drop_cleans_subscriptions_and_clients_observe_close() {
-    let temp = TempDir::new("drop");
+    let temp = TempDir::with_prefix("drop");
     let home = temp.join("home");
-    let script = response_script("drop-script", &["ok"]);
+    let script = mock_response_script("drop-script", &["ok"]);
     let (_script_guard, server) = start_server(&home, &script);
     let client = connect(&server);
     let (_bot_id, thread_id) = create_bot_thread(&client);
@@ -1557,9 +1532,9 @@ fn server_drop_cleans_subscriptions_and_clients_observe_close() {
 #[test]
 fn eof_half_close_drains_queued_responses_without_truncation() {
     // INV-PROTO-1: request/response interactions flow only through wire lines.
-    let temp = TempDir::new("eof-drain");
+    let temp = TempDir::with_prefix("eof-drain");
     let home = temp.join("home");
-    let script = response_script("eof-script", &["ok"]);
+    let script = mock_response_script("eof-script", &["ok"]);
     let (_script_guard, server) = start_server(&home, &script);
 
     let long_name = "n".repeat(80_000);
@@ -1621,9 +1596,9 @@ fn eof_half_close_drains_queued_responses_without_truncation() {
 
 #[test]
 fn abrupt_disconnect_cleans_up_subscriptions() {
-    let temp = TempDir::new("abrupt-disconnect");
+    let temp = TempDir::with_prefix("abrupt-disconnect");
     let home = temp.join("home");
-    let script = response_script("disconnect-script", &["ok"]);
+    let script = mock_response_script("disconnect-script", &["ok"]);
     let (_script_guard, server) = start_server(&home, &script);
     let setup_client = connect(&server);
     let (_bot_id, thread_id) = create_bot_thread(&setup_client);
@@ -1652,8 +1627,9 @@ fn abrupt_disconnect_cleans_up_subscriptions() {
     // Abruptly close without unsubscribe or orderly client shutdown.
     drop(stream);
     wait_until(
-        || server.active_subscription_count() == 0,
+        TIMEOUT,
         "subscription cleanup after abrupt disconnect",
+        || server.active_subscription_count() == 0,
     );
 
     let client = connect(&server);
@@ -1667,9 +1643,9 @@ fn abrupt_disconnect_cleans_up_subscriptions() {
 
 #[test]
 fn oversized_response_returns_internal_error_and_connection_stays_usable() {
-    let temp = TempDir::new("big-response");
+    let temp = TempDir::with_prefix("big-response");
     let home = temp.join("home");
-    let script = response_script("big-response-script", &["ok"]);
+    let script = mock_response_script("big-response-script", &["ok"]);
     let (_script_guard, server) = start_server(&home, &script);
     let client = connect(&server);
     let (bot_id, thread_id) = create_bot_thread(&client);
@@ -1714,7 +1690,7 @@ fn oversized_response_returns_internal_error_and_connection_stays_usable() {
 
 #[test]
 fn oversized_live_notification_closes_connection_and_cleans_subscription() {
-    let temp = TempDir::new("big-notification");
+    let temp = TempDir::with_prefix("big-notification");
     let home = temp.join("home");
     let huge_text = "x".repeat(1_100_000);
     let script = json!({
@@ -1759,8 +1735,9 @@ fn oversized_live_notification_closes_connection_and_cleans_subscription() {
         "unexpected error after oversized notification: {error:?}"
     );
     wait_until(
-        || server.active_subscription_count() == 0,
+        TIMEOUT,
         "oversized notification subscription cleanup",
+        || server.active_subscription_count() == 0,
     );
 
     // Server stays alive and serves new connections.
@@ -1779,9 +1756,9 @@ fn oversized_live_notification_closes_connection_and_cleans_subscription() {
 
 #[test]
 fn connection_threads_are_reaped() {
-    let temp = TempDir::new("thread-reap");
+    let temp = TempDir::with_prefix("thread-reap");
     let home = temp.join("home");
-    let script = response_script("reap-script", &["ok"]);
+    let script = mock_response_script("reap-script", &["ok"]);
     let (_script_guard, server) = start_server(&home, &script);
     let setup = connect(&server);
     let (bot_id, _thread_id) = create_bot_thread(&setup);
@@ -1797,8 +1774,7 @@ fn connection_threads_are_reaped() {
         drop(client);
     }
 
-    let deadline = Instant::now() + TIMEOUT;
-    loop {
+    wait_until(TIMEOUT, "connection threads to be reaped", || {
         let probe = connect(&server);
         probe
             .bot_get(&BotGetParams {
@@ -1806,16 +1782,8 @@ fn connection_threads_are_reaped() {
             })
             .expect("probe ping");
         drop(probe);
-        if server.connection_thread_count() <= 2 {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "connection thread handles accumulated: {}",
-            server.connection_thread_count()
-        );
-        thread::sleep(Duration::from_millis(5));
-    }
+        server.connection_thread_count() <= 2
+    });
     assert!(server.connection_thread_count() <= 2);
 }
 
@@ -1823,15 +1791,14 @@ fn connection_threads_are_reaped() {
 fn legacy_incompatible_database_refuses_startup() {
     // INV-PERSIST-2: startup rebuild from an incompatible pre-P5 log must fail
     // clearly instead of serving stale or partial projections.
-    let temp = TempDir::new("legacy-db");
+    let temp = TempDir::with_prefix("legacy-db");
     let home = temp.join("home");
     let data_dir = home.join("data");
     std::fs::create_dir_all(&data_dir).expect("data dir");
     let db_path = data_dir.join("agos.db");
-    let bot_id = BotId::parse("bot_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b").expect("bot id");
-    let thread_id = ThreadId::parse("thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c").expect("thread id");
-    let message_id =
-        MessageId::parse("msg_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d").expect("message id");
+    let bot_id = BotId::parse(BOT_ID).expect("bot id");
+    let thread_id = ThreadId::parse(THREAD_ID).expect("thread id");
+    let message_id = MessageId::parse(MESSAGE_ID).expect("message id");
     {
         let storage = Storage::open(&db_path).expect("initialize schema");
         let bot = Bot::new(
@@ -1875,7 +1842,7 @@ fn legacy_incompatible_database_refuses_startup() {
                     bot_id.as_str(),
                     thread_id.as_str(),
                     json!({
-                        "turn_id": "turn_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e",
+                        "turn_id": TURN_ID,
                         "message_ids": [message_id.to_string()]
                     })
                     .to_string()
@@ -1883,7 +1850,8 @@ fn legacy_incompatible_database_refuses_startup() {
             )
             .expect("insert legacy model.requested event");
     }
-    let (_script_guard, config) = config_for(&home, &response_script("legacy-script", &["ok"]));
+    let (_script_guard, config) =
+        config_for(&home, &mock_response_script("legacy-script", &["ok"]));
     let error = Server::start_with_ports(config, test_ports())
         .expect_err("legacy incompatible database must fail startup");
     let message = error.to_string();
@@ -1912,9 +1880,10 @@ impl Clock for FixedTestClock {
 
 #[test]
 fn injected_clock_and_id_generator_are_deterministic() {
-    let temp = TempDir::new("injected-ports");
+    let temp = TempDir::with_prefix("injected-ports");
     let home = temp.join("home");
-    let (_script_guard, config) = config_for(&home, &response_script("injected-script", &["ok"]));
+    let (_script_guard, config) =
+        config_for(&home, &mock_response_script("injected-script", &["ok"]));
     let fixed = 1_700_000_000_000_u64;
     let ports = ServerPorts::new(
         Arc::new(FixedTestClock { millis: fixed }),
@@ -1956,7 +1925,7 @@ fn injected_clock_and_id_generator_are_deterministic() {
 
 #[test]
 fn binary_logs_oversized_notification_and_closes_connection() {
-    let temp = TempDir::new("bin-big-notify");
+    let temp = TempDir::with_prefix("bin-big-notify");
     let home = temp.join("home");
     let script_path = temp.join("huge.json");
     let script = json!({
@@ -1969,7 +1938,8 @@ fn binary_logs_oversized_notification_and_closes_connection() {
     .to_string();
     write_file(&script_path, &script);
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_agos-server"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_agos-server"));
+    command
         .args([
             "--home",
             home.to_str().expect("home utf8"),
@@ -1979,25 +1949,22 @@ fn binary_logs_oversized_notification_and_closes_connection() {
         .env("AGOS_LOG_LEVEL", "error")
         .env_remove("AGOS_HOME")
         .env_remove("AGOS_SOCKET")
-        .env_remove("AGOS_MOCK_SCRIPT")
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("spawn server binary");
+        .env_remove("AGOS_MOCK_SCRIPT");
+    let mut child = ChildGuard::spawn_piped(command).expect("spawn server binary");
     let socket_path = home.join("run/agos.sock");
-    let deadline = Instant::now() + TIMEOUT;
-    let client = loop {
-        match Client::connect(&socket_path) {
-            Ok(client) => break client,
-            Err(_) => {
-                assert!(
-                    Instant::now() < deadline,
-                    "server socket did not become usable"
-                );
-                thread::sleep(Duration::from_millis(10));
+    let mut connected = None;
+    wait_until(
+        TIMEOUT,
+        "server binary to accept connections",
+        || match Client::connect(&socket_path) {
+            Ok(client) => {
+                connected = Some(client);
+                true
             }
-        }
-    };
+            Err(_) => false,
+        },
+    );
+    let client = connected.expect("server binary accepted a connection");
     let (_bot_id, thread_id) = create_bot_thread(&client);
     let subscription = subscribe_live(&client, &thread_id);
     let sent = send_text(&client, &thread_id, "go", Some(true), None);

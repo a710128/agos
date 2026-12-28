@@ -63,6 +63,7 @@ dependencies = [
  "agos-model",
  "agos-protocol",
  "agos-storage",
+ "agos-testkit",
  "rusqlite",
  "serde",
  "serde_json",

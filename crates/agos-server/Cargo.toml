@@ -26,6 +26,7 @@ toml = { workspace = true }
 
 [dev-dependencies]
 agos-client = { path = "../agos-client" }
+agos-testkit = { path = "../agos-testkit" }
 rusqlite = { version = "0.44", features = ["bundled"] }
 
 [lints]
