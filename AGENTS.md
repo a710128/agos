@@ -29,7 +29,7 @@ No Rust workspace exists yet. Do not invent or guess Rust commands in documentat
 
 Documentation checks available now (run after any docs or AGENTS change):
 
-- `python3 scripts/check_docs.py` validates links, canonical-map coverage, required sections, ID uniqueness, ADR index consistency, and file length.
+- `python3 scripts/check_docs.py [--strict]` validates links, canonical-map coverage, required sections, ID uniqueness, ADR index consistency, and file length; with Rust code, undefined INV references are errors and uncited INV definitions are warnings unless `--strict` is used.
 - `python3 scripts/check_docs_impact.py --base <ref>` checks that product-code changes declare their documentation impact.
 
 Until the Rust workspace exists, changes are documentation-only: run both checks where applicable and verify that no fact is duplicated across documents.
@@ -42,7 +42,7 @@ Until the Rust workspace exists, changes are documentation-only: run both checks
 2. **Write or update docs first.** Behaviour, interfaces, boundaries, state machines, and config semantics MUST match `docs/architecture/`. Update the owning doc in the same change as the code. If implementation reveals a design change, stop and update the docs before continuing.
 3. **Respect single ownership.** One decision lives in exactly one canonical doc. Other docs reference it or its `INV-*` / `Q-*` ID; never copy rules, numbers, state lists, or flows.
 4. **ADR discipline.** Accepted ADRs are immutable. Reversing a decision requires a new ADR with `Supersedes: ADR-NNNN`, changing only the old ADR status line, and updating the canonical spec. Do not rewrite history.
-5. **Invariants are tested.** Every hard constraint has an `INV-<AREA>-<N>` ID in its canonical doc. Tests touching it MUST cite the ID in the test name or comment, and every `INV` MUST have at least one citing test once code exists.
+5. **Invariants are tested.** Every hard constraint has an `INV-<AREA>-<N>` ID in its canonical doc. Tests touching it MUST cite the ID in the test name or comment; once a behavior is implemented its `INV` MUST be cited by a test, and tests must not be weakened to pass checks. Each phase completion and v0 validation MUST run `python3 scripts/check_docs.py --strict` (detailed rule in `docs/README.md`).
 6. **Declare docs impact** in every commit/PR: `Docs-Impact: docs/...` or `Docs-Impact: none - <reason>`. A product-code change without a docs change must carry an explicit `none` reason. Use `.github/pull_request_template.md` as the checklist.
 7. **Stop on conflict.** If code and docs, or two docs, contradict each other, do not silently choose a side. Report the conflict and ask the user. Fix docs or code only after confirmation.
 8. **Run the checks.** Before finishing, run `python3 scripts/check_docs.py` and the relevant tests. Report which docs, ADRs, `INV` tests, and open questions changed.

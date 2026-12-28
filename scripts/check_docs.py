@@ -8,13 +8,15 @@ Checks:
 - INV-* and Q-* definitions are unique and references resolve
 - ADR index matches ADR files and supersede links are consistent
 - architecture docs stay within the length budget
-- if Rust code exists, every defined INV is cited by code/tests and every cited INV exists
+- if Rust code exists, every cited INV exists; uncited INV definitions are warnings by
+  default and errors with --strict
 
 No third-party dependencies.
 """
 
 from __future__ import annotations
 
+import argparse
 import re
 import sys
 from pathlib import Path
@@ -90,7 +92,7 @@ def check_architecture_docs() -> None:
             warnings.append(f"{rel(path)}: {len(lines)} lines exceeds target 200; consider splitting")
 
 
-def check_ids() -> None:
+def check_ids(strict: bool = False) -> None:
     inv_def_re = re.compile(r"\*\*(INV-[A-Z]+-\d+)\*\*")
     q_def_re = re.compile(r"\*\*(Q-[A-Z]+-\d+)\*\*")
     id_re = re.compile(r"\b(?:INV|Q)-[A-Z]+-\d+\b")
@@ -125,7 +127,11 @@ def check_ids() -> None:
             cited.update(id_re.findall(path.read_text(encoding="utf-8", errors="ignore")))
         code_invs = {i for i in cited if i.startswith("INV-")}
         for inv in sorted(set(inv_defs) - code_invs):
-            add_error(f"{inv}: defined in {inv_defs[inv]} but not cited by any Rust test/code")
+            msg = f"{inv}: defined in {inv_defs[inv]} but not cited by any Rust test/code"
+            if strict:
+                add_error(msg)
+            else:
+                warnings.append(msg)
         for inv in sorted(code_invs - set(inv_defs)):
             add_error(f"Rust code cites undefined invariant {inv}")
 
@@ -173,10 +179,18 @@ def check_adrs() -> None:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description="Validate Agos design documentation consistency.")
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="promote uncited INV definitions to errors (require full test citation coverage)",
+    )
+    args = parser.parse_args()
+
     check_links()
     check_map()
     check_architecture_docs()
-    check_ids()
+    check_ids(strict=args.strict)
     check_adrs()
 
     for w in warnings:
