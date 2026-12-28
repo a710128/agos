@@ -21,7 +21,7 @@
 
 | 文档 | 唯一负责（canonical for） |
 |---|---|
-| `architecture/kernel.md` | 内核与用户态边界、内核职责、CS 架构、MCP 在内核中的位置 |
+| `architecture/kernel.md` | 内核与用户态边界、内核职责、CS 架构、Server 运行模型与启动生命周期、运行目录与配置、CLI 表面、MCP 在内核中的位置 |
 | `architecture/threads.md` | Bot / Thread / Subthread 生命周期与所有权级联、消息与唤醒顺序、持久 inbox、内部 thread 金标准格式与内容块、上下文装配与压缩 |
 | `architecture/memory-store.md` | 记忆命名空间与隔离、Markdown 记忆文件、记忆工具权限、记忆维护线程、写入与修订号、记忆变更同步 |
 | `architecture/memory-retrieval.md` | 记忆全文索引、检索工具、事前检索流程、记忆上下文块内容与预算 |

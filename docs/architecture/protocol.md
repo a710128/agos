@@ -16,6 +16,7 @@
 - 协议中的领域 ID 为不透明字符串，格式为带前缀的 UUIDv7：`bot_`（BotId）、`thr_`（ThreadId）、`msg_`（MessageId）、`turn_`（TurnId）、`sub_`（SubthreadId）；Client 必须将其视为不透明值。
 - 订阅 ID 是连接级标识，使用 `subscription_` 前缀，不是领域对象 ID；不得使用 `sub_` 前缀。
 - JSON-RPC 请求 ID 由 Client 提供，可以是任意 JSON 字符串、数字或 `null`，Server 必须原样回传（包括数字/字符串原值与 `null`）；其他 JSON 类型非法。
+- Client 发来的 JSON-RPC 通知（无 `id`）被忽略且不回复；连接断开时 Server 必须自动清理该连接上的全部订阅；同一连接允许多个 Thread 订阅并多路复用。
 - v0 只提供 CLI 客户端，无 UI。后续 Python 等语言绑定通过同一协议接入，不专属依赖 Rust API。
 
 ## 线格式
@@ -44,8 +45,10 @@
 | `v0.thread.get` | `{thread_id}` → `{thread, messages}`（`messages` 为已提交历史） |
 | `v0.thread.send` | `{thread_id, content, wake?, dedup_key?}` → `{message, deduplicated}` |
 | `v0.thread.subscribe` | `{thread_id, after_seq?}` → `{subscription_id, thread_id, cursor}` |
-| 可选 `v0.thread.unsubscribe` | `{subscription_id}` → `{}` |
-| 可选调试 `v0.thread.inbox` | 查询 inbox，不属于 M1 闭环必需 |
+| `v0.thread.unsubscribe`（可选；M1 Server 实现） | `{subscription_id}` → `{}` |
+| 可选调试 `v0.thread.inbox` | 查询 inbox；M1 Server 不实现，后续里程碑再定 |
+| 通知 `v0.thread.event`（Server→Client） | `{subscription_id, thread_id, seq, event}` |
+| 通知 `v0.thread.replay_complete`（Server→Client，可加性） | `{subscription_id, thread_id, cursor}` |
 
 `v0.thread.send` 语义：
 
@@ -55,12 +58,12 @@
 
 `v0.thread.subscribe` 语义：
 
-- 订阅是每个 Thread 的输出/turn 事件的过滤视图，按全局事件 `seq` 严格有序。
+- 订阅是每个 Thread 的输出/turn 事件的过滤视图；每个订阅的通知按全局事件 `seq` 非递减，同一连接内的推送顺序保证先后（seq 关系见「流式事件」）。
 - 成功结果返回 `subscription_id`（`subscription_` 前缀）、`thread_id` 与 `cursor`（注册时的全局 `seq` 快照游标）。
-- 未指定 `after_seq` 时，实时事件从返回的 `cursor` 之后开始；指定 `after_seq` 时，Server 必须先原子地重放该 Thread 中 `seq > after_seq` 的历史事件，再无缝切换到实时推送；注册与游标快照必须原子，重放与实时之间不得丢失或重复。
-- `after_seq` 历史重放只包含可重放的 started 与终止事件：`turn.started` 的 `seq` 取对应持久事件 `model.requested` 的全局 `seq`，`turn.completed` 的 `seq` 取 `model.responded` 的全局 `seq`，`turn.failed` 的 `seq` 取 `model.failed` 的全局 `seq`（持久事件类型与 schema 见 [`persistence.md`](persistence.md)）；重放按各事件 `seq > after_seq` 过滤并按全局 `seq` 升序推送。`turn.block.started` 与 `turn.text.delta` 为瞬时/实时事件，不参与 `after_seq` 历史重放，实时推送仍按全局 `seq` 严格有序；Client 以 `turn.completed` 的权威 Message 对账。
-- Server 通过通知方法 `v0.thread.event` 推送事件，通知参数为 `{subscription_id, thread_id, seq, event}`。
-- `v0.thread.unsubscribe` 以 `{subscription_id}` 取消当前连接上的订阅；成功结果为 `{}`。
+- 原子切换：Server 必须在同一原子临界区（单一事件枢纽锁）内捕获 `cursor = 当前全局 last_seq`、注册订阅，并选取该 Thread 中 `seq > after_seq` 且 `seq <= cursor` 的可重放历史事件；重放事件按全局 `seq` 升序推送。Server 必须先发送 subscribe 成功响应，再推送该订阅的通知。实时推送只发送 `seq > cursor` 的事件；重放与实时之间不得丢失或重复。未指定 `after_seq` 时不重放历史，实时推送从 `cursor` 之后开始。
+- `after_seq` 历史重放只包含可重放事件（`turn.started` 与终止事件），其 `seq` 与 payload 合成见「流式事件」与 [`persistence.md`](persistence.md) 的「重放合成」；瞬时块事件不参与历史重放，Client 以 `turn.completed` 的权威 Message 对账。
+- Server 通过通知方法 `v0.thread.event` 推送事件，通过可加性通知方法 `v0.thread.replay_complete` 标记重放完成（参数见「方法」）。对每个成功订阅，Server 在完成重放（`after_seq` 未指定时重放为空）后必须先发送该订阅的 `v0.thread.replay_complete`，再继续推送实时事件；即使重放为空也必须发送。所有重放事件按 `seq` 升序且全部不晚于该通知；`replay_complete` 的 `subscription_id` 与 `cursor` 指向对应订阅及注册快照。
+- `v0.thread.unsubscribe` 以 `{subscription_id}` 取消当前连接上的订阅；成功结果为 `{}`；未知 `subscription_id` 返回 `-32001`（`agos_code = "subscription_not_found"`）。
 
 ## 生命周期操作与 M1 范围
 
@@ -71,7 +74,12 @@
 
 ## 流式事件
 
-`v0.thread.event` 通知的 `event` 对象以 `type` 区分事件类型。M1 事件集合：
+`v0.thread.event` 通知的 `event` 对象以 `type` 区分事件类型。事件与全局 `seq` 的关系：
+
+- 可重放事件携带真实全局 `seq`：`turn.started` 的 `seq` 取对应持久事件 `model.requested` 的全局 `seq`（内核必须先成功持久化 `model.requested` 再发出 `turn.started`），`turn.completed` 的 `seq` 取 `model.responded` 的全局 `seq`，`turn.failed` 的 `seq` 取 `model.failed` 的全局 `seq`；持久事件 schema 与重放配对规则见 [`persistence.md`](persistence.md)。
+- 瞬时事件 `turn.block.started` 与 `turn.text.delta` 不持久化、不占新全局 `seq`，沿用本轮 `model.requested` 的高水位 `seq`（与本轮 `turn.started` 同 `seq`）；实时推送按全局 `seq` 非递减且同一连接推送顺序保证先后；不参与 `after_seq` 历史重放。
+
+M1 事件集合：
 
 - `turn.started`：`{turn_id, trigger_message_id, reply_message_id}`，一次唤醒轮次开始。
 - `turn.block.started`：`{turn_id, reply_message_id, block_index, block_type}`，声明回复 Message 的某个内容块开始流式产出。
@@ -92,9 +100,21 @@
 
 ## 错误
 
-- 标准 JSON-RPC 2.0 错误码照常使用（解析错误、非法请求、方法不存在、参数非法、内部错误）；标准错误的 `error.data` 可携带任意 JSON 或省略。
-- 应用错误码：`-32001` not_found、`-32002` conflict、`-32003` forbidden、`-32004` unavailable。
-- 应用错误的 `error.data` **必须**为包含 `agos_code`（机器可读字符串）与 `retryable`（布尔）的 JSON 对象；缺失或类型错误必须被拒绝，额外字段按加性规则忽略。
+### 帧错误与关闭策略
+
+- 单行超过 1 MiB、包含 CR/CRLF、非法 UTF-8 属致命 framing 错误：Server 发送 JSON-RPC `-32700` Parse error（`id = null`）后关闭连接。
+- 能按行读出但内容不是合法 JSON：返回 `-32700` Parse error，连接继续。
+- 合法 JSON 但违反请求结构（batch 数组、缺 `jsonrpc`/`method`、`id` 类型非法）：返回 `-32600` Invalid Request，连接继续。
+
+### 错误码
+
+- 标准 JSON-RPC 2.0 错误码：`-32700` Parse error、`-32600` Invalid Request、`-32601` Method not found（未知方法）、`-32602` Invalid params（参数缺失/类型错误、非法 ID 格式、不允许字段如客户端 text 块携带 provenance）、`-32603` Internal error（内部/IO 错误）。标准错误的 `error.data` 可携带任意 JSON 或省略（`-32602` 不强制携带 `data`）。
+- 应用错误码：`-32001` not_found、`-32002` conflict、`-32003` forbidden、`-32004` unavailable。应用错误的 `error.data` **必须**为包含 `agos_code`（机器可读字符串）与 `retryable`（布尔）的 JSON 对象；缺失或类型错误必须被拒绝，额外字段按加性规则忽略：
+  - `-32001`：`agos_code` 取 `bot_not_found`、`thread_not_found` 或 `subscription_not_found`，`retryable = false`。
+  - `-32002`：M1 语义为 `agos_code = "conflict"`，`retryable = false`。
+  - `-32003`：M1 暂无使用场景。
+  - `-32004`：M1 语义为 `agos_code = "unavailable"`，`retryable = true`。
+- `turn.failed` 事件内的 `error` 字段不属于 RPC 错误，其形状见「流式事件」。
 
 ## MCP 适配
 
@@ -107,7 +127,7 @@
 - **INV-PROTO-1**：所有外部交互必须通过该协议进入 Server；Client 不得直接读写内核存储或绕过调度/隔离。
 - **INV-PROTO-2**：协议消息使用 Agos 内部语义（消息、内容块、来源），不得让供应商协议格式泄漏到协议层。
 - **INV-PROTO-3**：v0 协议不提供绕过内核记忆隔离的接口（不暴露真实记忆路径、不暴露跨 Bot 读取）。
-- **INV-PROTO-4**：每个 Thread 订阅必须按全局 `seq` 严格有序；注册与 `cursor` 快照必须原子，`after_seq` 历史重放（仅 `turn.started` 与终止事件等可重放事件）到实时推送之间不得丢失或重复事件；`turn.block.started` 与 `turn.text.delta` 等瞬时块事件不参与历史重放。
+- **INV-PROTO-4**：每个 Thread 订阅的 `v0.thread.event` 事件通知必须按全局 `seq` 非递减且同一连接按推送顺序有序；`v0.thread.replay_complete` 是控制通知、不含 `seq`，不受该排序约束；可重放事件与瞬时事件的 `seq` 定义见「流式事件」正文；注册、`cursor` 快照与重放选取必须原子，subscribe 响应必须先于该订阅通知；`after_seq` 历史重放（仅可重放事件，按全局 `seq` 升序，且只重放 `seq > after_seq` 且 `seq <= cursor` 的事件）后必须先发送该订阅的 `v0.thread.replay_complete`（即使重放为空），之后才可推送实时事件（只推送 `seq > cursor`）；重放、重放完成通知与实时推送之间不得丢失或重复事件；瞬时块事件不参与历史重放。
 - **INV-PROTO-5**：同一 Thread 中重复 `(thread_id, dedup_key)` 的发送不得追加事件或产生新消息。
 - **INV-PROTO-6**：M1 turn 流式块必须由 `turn.block.started` 显式声明；`block_index` 为 0-based u32 且严格递增、无跳号、无复用；块关闭由下一个块开始、`turn.completed` 或 `turn.failed` 隐含；`turn.text.delta` 只可引用已启动且未关闭的块，Server 不得发出非法 delta；`turn.completed` 或 `turn.failed` 之后不得再发出块或 delta 事件；Client 必须能忽略/标记非法 delta 并以 `turn.completed` 的 Message 对账。
 - **INV-PROTO-7**：`turn.completed.finish_reason` 的 wire 值必须属于封闭枚举 `stop`/`length`/`tool_calls`/`content_filter`/`error`/`unknown`，其他字符串必须被反序列化拒绝；`usage` 为可选任意 JSON 值，M1 内核与协议不解释。

@@ -1,0 +1,26 @@
+{
+  "name": "agos-example-mock",
+  "steps": [
+    {
+      "expect": {
+        "subset": {
+          "messages": [
+            {
+              "content": [
+                {
+                  "text": "hello"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "text_chunks": ["hello", " from agos"],
+      "finish_reason": "stop",
+      "usage": {
+        "input_tokens": 3,
+        "output_tokens": 2
+      }
+    }
+  ]
+}
