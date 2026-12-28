@@ -7,12 +7,13 @@ use crate::event::{EventEnvelope, EventKind, EventQuery, NewEvent};
 use crate::migrations;
 use crate::payload::{
     self, BotCreatedPayload, ContentBlockPayload, InboxConsumedPayload, MessagePayload,
-    ModelRequestPayload, ModelResponsePayload, ParsedPayload, StepCheckpointPayload,
-    ThreadCreatedPayload, effective_dedup_key,
+    ModelFailedErrorPayload, ModelFailedPayload, ModelRequestPayload, ModelResponsePayload,
+    ParsedPayload, StepCheckpointPayload, ThreadCreatedPayload, effective_dedup_key,
 };
 use crate::view::{
-    CommitStepOutcome, EnqueueOutcome, InboxEntry, ModelRequestEntry, ModelRequestRecord,
-    ModelResponseEntry, ModelTraceEntry, RebuildReport, StepCheckpoint, StepCommit, StoragePragmas,
+    CommitStepOutcome, EnqueueOutcome, InboxEntry, ModelFailedRecord, ModelRequestEntry,
+    ModelRequestRecord, ModelResponseEntry, ModelTraceEntry, RebuildReport, StepCheckpoint,
+    StepCommit, StoragePragmas,
 };
 use agos_domain::{
     Bot, BotId, ContentBlock, FinishReason, Message, MessageId, Thread, ThreadId, Timestamp, TurnId,
@@ -314,6 +315,39 @@ impl Storage {
             &tx,
             NewEvent::new(
                 EventKind::ModelRequested,
+                bot_id,
+                Some(record.thread_id),
+                payload,
+                record.created_at,
+            ),
+        )?;
+        tx.commit()?;
+        Ok(event)
+    }
+
+    /// Append `model.failed` for a failed model call without consuming inbox or
+    /// committing a reply or Step checkpoint.
+    pub fn record_model_failed(
+        &self,
+        record: ModelFailedRecord,
+    ) -> Result<EventEnvelope, StorageError> {
+        let mut guard = self.lock()?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let bot_id = thread_owner(&tx, &record.thread_id)?;
+        let payload = payload_value(&ModelFailedPayload {
+            turn_id: record.turn_id.to_string(),
+            trigger_message_id: record.trigger_message_id.to_string(),
+            reply_message_id: record.reply_message_id.to_string(),
+            error: ModelFailedErrorPayload {
+                agos_code: record.error.agos_code,
+                message: record.error.message,
+                retryable: record.error.retryable,
+            },
+        })?;
+        let event = append_event_tx(
+            &tx,
+            NewEvent::new(
+                EventKind::ModelFailed,
                 bot_id,
                 Some(record.thread_id),
                 payload,
@@ -991,6 +1025,31 @@ fn apply_projection(
                     created_i64
                 ],
             )?;
+        }
+        ParsedPayload::ModelFailed(payload) => {
+            let thread_id = require_thread_id(thread_id, EventKind::ModelFailed)?;
+            ensure_thread_owner(conn, thread_id, bot_id)?;
+            let (_, trigger_message_id, _) = payload.parse()?;
+            let owner_thread: Option<String> = conn
+                .query_row(
+                    "SELECT thread_id FROM messages WHERE id = ?1",
+                    params![trigger_message_id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match owner_thread {
+                Some(owner) if owner == thread_id.as_str() => {}
+                Some(owner) => {
+                    return Err(StorageError::InvalidEvent(format!(
+                        "failed trigger message {trigger_message_id} belongs to thread {owner}, not {thread_id}"
+                    )));
+                }
+                None => {
+                    return Err(StorageError::InvalidEvent(format!(
+                        "failed trigger message {trigger_message_id} does not exist"
+                    )));
+                }
+            }
         }
         ParsedPayload::MessageAppended(payload) => {
             let thread_id = require_thread_id(thread_id, EventKind::MessageAppended)?;

@@ -47,6 +47,34 @@ pub struct ModelRequestRecord {
     pub created_at: Timestamp,
 }
 
+/// Error details persisted with a `model.failed` event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelFailedError {
+    /// Machine-readable failure code.
+    pub agos_code: String,
+    /// Human-readable failure message.
+    pub message: String,
+    /// Whether retrying the failed call may succeed.
+    pub retryable: bool,
+}
+
+/// Input record for appending a `model.failed` event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelFailedRecord {
+    /// Thread whose model call failed.
+    pub thread_id: ThreadId,
+    /// Wake turn the failed call belongs to.
+    pub turn_id: TurnId,
+    /// Message that triggered the wake turn.
+    pub trigger_message_id: MessageId,
+    /// Reply Message identifier allocated for the failed turn.
+    pub reply_message_id: MessageId,
+    /// Normalized failure details.
+    pub error: ModelFailedError,
+    /// Injected failure timestamp.
+    pub created_at: Timestamp,
+}
+
 /// A normalized model request entry in a Thread's model trace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelRequestEntry {

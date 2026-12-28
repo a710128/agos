@@ -36,6 +36,7 @@ M1 定义以下事件类型：
 | `message.enqueued` | 消息进入 Thread 持久 inbox |
 | `model.requested` | 发起一次模型请求 |
 | `model.responded` | 模型响应完成（含归一化输出） |
+| `model.failed` | 模型调用失败（无有效完成响应） |
 | `message.appended` | 消息追加到 Thread 权威历史 |
 | `inbox.consumed` | 消费确认一批 inbox 消息 |
 | `step.checkpointed` | 一个完成 Step 的检查点提交 |
@@ -49,6 +50,19 @@ M1 定义以下事件类型：
 | `bot.deleted` | Bot 删除 tombstone；同一事务为级联的全部 Thread 记录终止/删除 tombstone |
 | `thread.terminated` | Thread 终止 tombstone（含级联后代） |
 | `thread.deleted` | Thread 删除 tombstone；历史仍保留在事件日志中只读可查 |
+
+## 模型失败事件
+
+模型调用失败（没有有效完成响应，判定见 [`protocol.md`](protocol.md) 的「流式事件」）时，内核必须先将 `model.failed` 成功提交到事件日志，再向订阅方发出 `turn.failed`。事件信封已含 `bot_id`、`thread_id`、`created_at` 与 `seq`，payload 不重复这些字段：
+
+```json
+{"turn_id":"turn_...","trigger_message_id":"msg_...","reply_message_id":"msg_...","error":{"agos_code":"...","message":"...","retryable":false}}
+```
+
+- `turn_id`、`trigger_message_id`、`reply_message_id` 为各自领域 ID 格式（见 [`threads.md`](threads.md) 的「对象模型与生命周期」）；`error` 形状与 `turn.failed` 一致（见 [`protocol.md`](protocol.md) 的「流式事件」）。
+- 失败轮次不消费 inbox（相关消息保持 pending）、不提交 reply/Thread 权威历史、不生成 Step checkpoint。模型失败不新增投影表；`model.failed` 仅作为事件日志审计记录，并供后续 `after_seq` 重放。
+- 重建/重放必须识别并校验 `model.failed`，但不改变任何现有投影视图。
+- panic 不由 storage 处理，内核不写失败事件。
 
 ## 消息与检查点
 
