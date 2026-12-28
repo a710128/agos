@@ -30,6 +30,7 @@
 | `architecture/models.md` | 模型驱动边界、内部格式到模型协议的转换、真实驱动与 Mock 驱动 |
 | `architecture/tools.md` | 工具执行模型、MCP client、工具调用记录、v0 工具权限边界 |
 | `architecture/protocol.md` | 客户端-服务端传输、RPC 表面、流式事件、对外 MCP 适配器 |
+| `architecture/repository.md` | 仓库目录与 Cargo workspace 结构、crate 划分与依赖方向、分阶段创建计划、测试与源码布局约定 |
 | `roadmap.md` | v0 范围、里程碑、明确推迟的内容 |
 
 ## 维护规则
@@ -57,6 +58,8 @@
 | 跨子系统、有替代方案、未来可能被质疑的选择 | 新增 ADR 记录理由，同时把当前行为写进规范正文 |
 | 尚无结论 | 在归属文档末尾新增 `Q-<领域>-<编号>` |
 | 新主题/新子系统 | 按 `docs/templates/architecture.md` 新建文档，更新上面的地图，必要时补 ADR |
+| 普通目录/crate 增删、重命名、文件移动或模块重组 | 只更新 `architecture/repository.md`，不新建 ADR |
+| 改变 workspace 模型、依赖方向或公共/系统边界 | 新建或取代 ADR，并同步更新 `architecture/repository.md` |
 
 变更流程：先判断归属并更新规范 → 确认设计 → 实现 → 测试引用 `INV` → 运行校验。
 
@@ -75,8 +78,9 @@
 
 ## 推荐阅读顺序
 
-- 第一次接触项目：`product.md` → `glossary.md` → `architecture/kernel.md` → `roadmap.md`
+- 第一次接触项目：`product.md` → `glossary.md` → `architecture/kernel.md` → `architecture/repository.md` → `roadmap.md`
 - 改调度：`architecture/scheduler.md` + `architecture/persistence.md` + `architecture/threads.md`
 - 改记忆：`architecture/memory-store.md` + `architecture/memory-retrieval.md` + `architecture/scheduler.md`
 - 接模型或工具：`architecture/models.md` + `architecture/tools.md` + `architecture/threads.md`
 - 改对外接口：`architecture/protocol.md` + `architecture/kernel.md`
+- 改仓库结构、crate 划分或新增 crate：`architecture/repository.md` + `AGENTS.md`

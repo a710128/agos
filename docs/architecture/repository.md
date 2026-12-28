@@ -1,0 +1,84 @@
+# 仓库布局与 Crate 边界
+
+状态：accepted（2026-12-28）
+
+## 范围
+
+负责：仓库目录与 Cargo workspace 结构、crate 划分与依赖方向、分阶段创建计划、测试与源码布局约定。
+
+不负责：各子系统的行为与接口（分别见 `kernel.md`、`protocol.md`、`persistence.md`、`models.md`、`tools.md`、`scheduler.md`、`memory-store.md`、`memory-retrieval.md`、`threads.md`）；通用编码与提交规范（见 `AGENTS.md`）；文档维护与决策分流（见 [`../README.md`](../README.md)）。
+
+## Workspace 根
+
+- 仓库根是**虚拟 Cargo workspace**：根 `Cargo.toml` 只声明 workspace，`members = ["crates/*", "xtask"]`，整个仓库只有一份 `Cargo.lock`。
+- 根目录工具文件：`rust-toolchain.toml`、`rustfmt.toml`、`clippy.toml`、`deny.toml`、`.cargo/config.toml`、`.gitignore`、`README.md`、`SECURITY.md`、`AGENTS.md`。
+- 根目录目录：`docs/`、`scripts/`、`xtask/`、`examples/`、`.github/`、`crates/`。
+- 运行数据与配置目录位于仓库之外，不提交进仓库；精确路径约定见待定问题。
+
+## Crate 布局
+
+v0 目标布局如下；创建阶段指该 crate 首次落地里程碑，未到阶段不得提前创建空 crate。
+
+| Crate | 职责 | 创建阶段 |
+|---|---|---|
+| `agos-domain` | 纯领域类型 | M1 |
+| `agos-protocol` | JSON-RPC 2.0 DTO 与 NDJSON 编解码；独立 wire DTO 与 domain 显式互转 | M1 |
+| `agos-storage` | 事件日志、派生视图、恢复、检查点；存储引擎实现限定在此 crate，选型见 `persistence.md` 的 Q-PERSIST-1；`migrations/` 位于此 crate | M1 |
+| `agos-model` | `ModelDriver` trait、归一化请求与流式事件、确定性 Mock 驱动 | M1 |
+| `agos-kernel` | 组合各子系统并按内核职责编排 | M1 |
+| `agos-server` | `agos-server` 二进制；薄组合根、UDS 监听、配置与启动 | M1 |
+| `agos-client` | 客户端协议实现 | M1 |
+| `agos-cli` | `agos` 二进制，只依赖 `agos-client` | M1 |
+| `agos-testkit` | 测试专用辅助与固定测试夹具，`publish = false` | M1 |
+| `xtask` | 包装仓库校验与开发任务；`scripts/check_docs.py` 仍是文档校验权威 | M1 |
+| `agos-scheduler` | 调度器 | M2 |
+| `agos-memory` | 记忆存储与检索逻辑 | M3 |
+| `agos-tools` | 工具执行模型 | M4 |
+| `agos-mcp` | MCP client 与 MCP wire 类型隔离 | M4 |
+| `agos-model-openai` | OpenAI 兼容模型驱动 | M4 |
+| `agos-mcp-adapter` | 未来薄 MCP server 适配器，只依赖客户端 | 后续 |
+
+## 依赖边界
+
+- `agos-domain`：不依赖 I/O、`tokio`、存储、协议或任何供应商 SDK，只含纯领域类型。
+- `agos-protocol`：只依赖 `serde` 与纯类型/领域转换；不依赖 `tokio`、UDS、Server、存储或供应商 SDK。wire DTO 与 domain 类型分离并显式转换。
+- `agos-storage`：不依赖协议、Server 或供应商 SDK。
+- `agos-scheduler`：使用注入的时钟与 ID 保证确定性；不依赖供应商 SDK 或传输层。
+- `agos-memory`：依赖 `agos-domain` 与存储接口；公开 API 只暴露逻辑命名空间，不暴露真实磁盘路径（见 `memory-store.md` 的 INV-MEM-2）。
+- `agos-model`：不包含任何供应商 SDK 类型。
+- `agos-model-openai`：唯一允许接触 HTTP 与供应商 wire 形状的 crate；模型语义边界见 `models.md`。
+- `agos-tools`、`agos-mcp`：隔离 MCP wire 类型，不让其泄漏到内核对象模型。
+- `agos-kernel`：组合各子系统，但不依赖 UDS、CLI 或供应商 SDK。
+- `agos-server`：薄组合根，不承载内核业务语义。
+- `agos-client`：只依赖 `agos-protocol`，不依赖 `agos-kernel` 或内核内部 crate。
+- `agos-cli`：只依赖 `agos-client`。
+- `agos-testkit`：仅用于 dev/test，不进入产品运行依赖。
+- 所有内部 crate 设置 `publish = false`。
+
+## 布局与测试约定
+
+- 单元测试内联在源文件 `#[cfg(test)]` 模块中；crate 级集成测试放在各 crate `tests/`；端到端测试放在 server/cli 测试中。
+- 共享测试夹具固定在 `agos-testkit`，测试不依赖仓库外或本机可变文件。
+- 默认测试必须确定性运行并使用 Mock 驱动；真实模型与真实 MCP 测试必须显式门控，默认不执行。
+- 数据库迁移文件只能放在 `agos-storage/migrations/`。
+- 每个内核 crate/module 顶部文档注释必须以 `Spec: docs/architecture/<file>.md` 指向归属规范；所有 crate 启用 `#![forbid(unsafe_code)]`；触及约束的测试引用对应 `INV-*` 编号。
+
+## 约束
+
+- **INV-REPO-1**：仓库只有一个虚拟 Cargo workspace 与一份 `Cargo.lock`，成员只能是 `crates/*` 与 `xtask`，不得建立嵌套独立 workspace 或第二份锁文件。
+- **INV-REPO-2**：`agos-domain` 不得依赖 I/O、`tokio`、存储、协议或供应商 SDK。
+- **INV-REPO-3**：`agos-cli` 只依赖 `agos-client`；`agos-client` 只依赖 `agos-protocol`，不得依赖 `agos-kernel` 或内核内部 crate。
+- **INV-REPO-4**：只有 `agos-model-openai` 可以依赖供应商 SDK 或接触 HTTP/wire 形状；`agos-model` 及其他内核 crate 不得包含这些依赖。
+- **INV-REPO-5**：所有 workspace crate 必须设置 `publish = false`，不得发布到公共 registry。
+- **INV-REPO-6**：`agos-protocol` 只依赖 `serde` 与纯类型/领域转换，wire DTO 与 domain 类型分离并显式转换，不得依赖 `tokio`、UDS、Server、存储或供应商 SDK。
+- **INV-REPO-7**：`agos-kernel` 不得依赖 UDS、CLI 或供应商 SDK；`agos-server` 只是薄组合根。
+
+## 实现入口
+
+（代码建立后填写）
+
+- 根 `Cargo.toml`、各 crate 的 `Cargo.toml` 与 `src/` 顶部注释 `Spec: docs/architecture/<文件>.md`。
+
+## 待定问题
+
+- 本规范不重复其他归属文档的未决问题：运行数据/配置目录的精确路径与覆盖方式见 `kernel.md` 的 Q-KERNEL-1；协议 DTO schema 与版本化细节见 `protocol.md` 的 Q-PROTO-1、Q-PROTO-4。

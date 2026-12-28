@@ -34,9 +34,9 @@ v0 包含：
 ## 建议里程碑
 
 - **M0 文档与规则**：完成 `docs/` 与 `AGENTS.md`，建立文档维护规则。
-- **M1 骨架与 Mock 闭环**：Rust workspace、协议/CLI、Thread 与消息、Mock 驱动、事件日志，能完成一轮对话回放。
-- **M2 调度与恢复**：槽位、优先级、inbox 持久化、检查点与恢复测试。
-- **M3 记忆闭环**：记忆命名空间、maintainer、提取、广播、事前检索、上下文压缩。
-- **M4 真实模型与 MCP**：接入真实模型驱动、工具执行与 MCP，端到端跑通 v0 目标。
+- **M1 骨架与 Mock 闭环**：按 [`architecture/repository.md`](architecture/repository.md) 创建 M1 阶段 crate，完成 Rust workspace、协议/CLI、Thread 与消息、Mock 驱动、事件日志，能完成一轮对话回放。
+- **M2 调度与恢复**：按 [`architecture/repository.md`](architecture/repository.md) 创建调度器 crate，完成槽位、优先级、inbox 持久化、检查点与恢复测试。
+- **M3 记忆闭环**：按 [`architecture/repository.md`](architecture/repository.md) 创建记忆 crate，完成记忆命名空间、maintainer、提取、广播、事前检索、上下文压缩。
+- **M4 真实模型与 MCP**：按 [`architecture/repository.md`](architecture/repository.md) 创建模型驱动/MCP/工具 crate，接入真实模型驱动、工具执行与 MCP，端到端跑通 v0 目标。
 
-具体 crate 划分、任务拆解与版本节点在 M1 开始前补充。
+crate 划分、依赖边界、分阶段创建计划与测试布局统一见 [`architecture/repository.md`](architecture/repository.md)，本文不复述。

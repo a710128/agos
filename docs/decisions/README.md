@@ -44,3 +44,4 @@ ADR 记录关键架构决策的背景、理由与被考虑过的替代方案。�
 | [ADR-0003](ADR-0003-unified-message-and-thread-store.md) | 统一消息模型与内部 thread 金标准格式 | accepted |
 | [ADR-0004](ADR-0004-slot-based-concurrency-scheduling.md) | 以模型请求为单位的并发槽调度 | accepted |
 | [ADR-0005](ADR-0005-model-driver-abstraction.md) | 独立 ModelDriver 抽象 | accepted |
+| [ADR-0006](ADR-0006-workspace-layout-and-crate-boundaries.md) | 虚拟 Cargo Workspace 与分层 Crate 边界 | accepted |
