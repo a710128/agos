@@ -3,31 +3,35 @@
   "steps": [
     {
       "expect": {
-        "message_texts": ["hello"]
-      },
-      "response": {
-        "kind": "response",
-        "text_deltas": ["hel", "lo"],
-        "finish_reason": "stop",
-        "usage": {
-          "input_tokens": 4,
-          "output_tokens": 2
+        "subset": {
+          "messages": [
+            {
+              "content": [
+                {
+                  "text": "hello"
+                }
+              ]
+            }
+          ]
         }
+      },
+      "text_chunks": ["hel", "lo"],
+      "finish_reason": "stop",
+      "usage": {
+        "input_tokens": 4,
+        "output_tokens": 2
       }
     },
     {
-      "response": {
-        "kind": "response",
-        "reasoning_deltas": ["considering"],
-        "text_deltas": ["done"],
-        "finish_reason": "length"
-      }
+      "reasoning_deltas": ["considering"],
+      "text_chunks": ["done"],
+      "finish_reason": "length"
     },
     {
-      "response": {
-        "kind": "error",
+      "error": {
+        "agos_code": "model_unavailable",
         "message": "upstream unavailable",
-        "diagnostic": "mock_provider_error"
+        "retryable": true
       }
     }
   ]

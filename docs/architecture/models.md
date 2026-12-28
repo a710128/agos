@@ -14,6 +14,7 @@
 
 - 输入：Agos 内部格式装配出的模型请求，包括内容块序列、工具定义、模型参数与取消令牌。
 - 输出：归一化的流式事件——文本增量、推理/思考内容（如有）、工具调用参数增量、用量统计（可选任意 JSON，M1 内核不解释其字段）、共享强类型枚举的结束原因、错误。
+- 错误：`ModelError` 携带粗分类 `kind`（`cancelled`/`failed`/`driver`）、`message`、可选 `retryable` 与可选机器可读失败码 `agos_code`（驱动可提供时填写，例如 Mock 脚本的 `error.agos_code`，未提供为 `None`）。内核把模型错误映射为 `turn.failed` 的 `error` 时，`agos_code` 优先使用 `ModelError.agos_code`，为 `None` 时回退 `kind` 字符串；`retryable` 为 `None` 时取 `false`。`turn.failed` 的线格式见 [`protocol.md`](protocol.md)。
 - 支持取消正在进行的请求；取消后立即释放并发槽。
 - 供应商 SDK 类型、HTTP 形状、鉴权细节只能存在于 ModelDriver 实现内部。
 - 接口暴露驱动标识 `driver_name()` 与模型/脚本标识 `model_name()`；`model_name()` 默认返回 `driver_name()`，具体驱动可覆盖（Mock 返回脚本可选 `name`，缺失时返回驱动名）。内核用这两个标识为模型产出内容块写入 `Provenance::Model{driver, model}`。
@@ -28,13 +29,14 @@ v0 至少实现三种驱动，共用同一接口：
 
 ## Mock 驱动脚本回放契约
 
-脚本是 JSON 对象，包含可选 `name` 字符串与严格有序的 `steps` 数组；每个步骤二选一：成功响应（`text_chunks` + 封闭枚举 `finish_reason`，可选任意 JSON `usage`）或 `error` 结果（`{agos_code, message, retryable}`）：
+脚本是 JSON 对象，顶层只允许可选 `name` 字符串与必填的严格有序 `steps` 数组：
 
 ```json
 {
+  "name": "example-script",
   "steps": [
     {
-      "expect": {"fingerprint": "request-fingerprint"},
+      "expect": {"subset": {"messages": [{"content": [{"text": "hello"}]}]}},
       "text_chunks": ["hello", " world"],
       "finish_reason": "stop",
       "usage": {"input_tokens": 3, "output_tokens": 2}
@@ -46,11 +48,38 @@ v0 至少实现三种驱动，共用同一接口：
 }
 ```
 
+每个步骤对象可省略 `expect`，并在以下两种结果中二选一（成功字段与 `error` 不得混用）：
+
+- **成功响应**：必填 `text_chunks`（`string[]`，按数组顺序确定性产出文本增量）与 `finish_reason`（共享封闭枚举 `FinishReason` 的 6 个 wire 值之一，见 [`protocol.md`](protocol.md)）；可选 `usage`（任意 JSON，M1 内核不解释其字段）；可选 `reasoning_deltas`（`string[]`，在文本前产出推理增量）；可选 `tool_call_deltas`（`{index: u32, call_id?: string, name?: string, arguments_delta: string}` 数组，在文本后产出工具调用增量）。事件顺序固定为推理增量、文本增量、工具调用增量、终止 `Completed`；M1 内核忽略 `reasoning_deltas` 与 `tool_call_deltas`。
+- **失败响应**：必填 `error` 对象 `{agos_code: string, message: string, retryable: bool}`，三个字段均不可省略，不得包含其他字段（包括旧 `diagnostic` 字段）；产出终止错误事件，`ModelError.kind` 为 `failed`、`message` 为脚本 `message`、`agos_code` 为脚本 `agos_code`、`retryable` 为 `Some(script.retryable)`。
+
+`expect` 只允许以下两种形状之一：`{"fingerprint": string}` 或 `{"subset": <JSON>}`；同时出现、两者皆缺或其他字段均被拒绝。`fingerprint` 精确比较 `ModelRequest::fingerprint()`；`subset` 对归一化请求 JSON（见下）递归匹配：对象只匹配脚本中出现的键（请求可含多余键），数组必须等长并逐项递归匹配，标量必须相等。
+
+归一化请求 JSON 是 `ModelRequest::normalized_json()` 的确定性投影，只包含模型相关字段：
+
+```json
+{
+  "messages": [
+    {
+      "source": {"kind": "client", "client_id": "cli"},
+      "content": [
+        {"type": "text", "text": "hello", "provenance": {"kind": "client", "client_id": "cli"}}
+      ]
+    }
+  ],
+  "tools": [
+    {"name": "lookup", "description": "Look up a value", "parameters": {"type": "object"}}
+  ],
+  "options": {"temperature": 0}
+}
+```
+
+其中 `source` 与 `provenance` 复用 [`protocol.md`](protocol.md) 的 `kind` tagged 形状（`provenance` 另含 `system`，`model` provenance 携带 `driver` 与 `model`）；`description` 缺失时省略，`parameters` 与 `options` 为原样 JSON；消息 ID、Thread ID、时间戳、`wake`、`dedup_key` 与取消状态均不进入该投影。
+
 规则：
 
 - 可选 `name` 字段标识脚本；Mock 的 `model_name()` 优先返回它，缺失时返回驱动名 `mock`。该标识与 `driver_name()` 一起由内核写入回复块的 `Provenance::Model{driver, model}`。
-- `expect` 可省略，用于断言归一化后的模型请求；支持请求子集匹配（`subset`）或请求指纹（`fingerprint`）。步骤按顺序消费。
-- `text_chunks` 必须按数组顺序确定性产出文本增量；`finish_reason` 必须是共享封闭枚举 `FinishReason` 的 6 个 wire 值之一（见 [`protocol.md`](protocol.md)）；`usage` 为可选任意 JSON，M1 内核不解释其字段。
+- 步骤按顺序消费；未知字段、缺失必填字段、成功/失败字段混用、`expect` 双选/空对象或其他形状均作为脚本解析错误拒绝。
 - 请求与当前步骤断言不匹配，或脚本步骤耗尽时，Mock 驱动必须返回硬错误，不得静默降级或自动补全。
 - 请求开始前若已取消，Mock 驱动必须返回取消结果且不消费当前步骤。
 - Mock 驱动必须完全确定性：不睡眠、不使用随机数、不读取真实墙钟；时间与 ID 由内核注入（见 [`threads.md`](threads.md)）。

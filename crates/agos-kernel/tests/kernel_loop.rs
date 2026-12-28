@@ -96,11 +96,20 @@ fn make_kernel(storage: Storage, driver: Arc<dyn ModelDriver>) -> Kernel {
     Kernel::new(kernel_config(storage, driver))
 }
 
-fn response_step(text_deltas: &[&str], finish_reason: FinishReason) -> MockStep {
+fn response_step(text_chunks: &[&str], finish_reason: FinishReason) -> MockStep {
     MockStep::new(MockOutcome::response(
-        text_deltas.iter().map(|delta| (*delta).to_owned()),
+        text_chunks.iter().map(|chunk| (*chunk).to_owned()),
         finish_reason,
     ))
+}
+
+fn expect_message_texts(texts: &[&str]) -> agos_model::RequestExpectation {
+    agos_model::RequestExpectation::subset(json!({
+        "messages": texts
+            .iter()
+            .map(|text| json!({"content": [{"type": "text", "text": text}]}))
+            .collect::<Vec<_>>(),
+    }))
 }
 
 fn setup_thread(kernel: &Kernel) -> (Bot, Thread) {
@@ -630,21 +639,16 @@ fn inv_thread_8_wake_batch_is_independent_ordered_and_history_prefix_stays_stabl
     // INV-THREAD-1: the kernel and model boundary only pass canonical Agos
     // Message/ContentBlock values, never provider protocol formats.
     let script = MockScript::new(vec![
-        MockStep::new(MockOutcome::response(["reply-1"], FinishReason::Stop)).with_expect(
-            agos_model::RequestExpectation::new().with_message_texts(vec![
-                "before-1".to_owned(),
-                "before-2".to_owned(),
-                "trigger".to_owned(),
-            ]),
-        ),
+        MockStep::new(MockOutcome::response(["reply-1"], FinishReason::Stop))
+            .with_expect(expect_message_texts(&["before-1", "before-2", "trigger"])),
         MockStep::new(MockOutcome::response(["reply-2"], FinishReason::Stop)).with_expect(
-            agos_model::RequestExpectation::new().with_message_texts(vec![
-                "before-1".to_owned(),
-                "before-2".to_owned(),
-                "trigger".to_owned(),
-                "reply-1".to_owned(),
-                "after-trigger".to_owned(),
-                "second-trigger".to_owned(),
+            expect_message_texts(&[
+                "before-1",
+                "before-2",
+                "trigger",
+                "reply-1",
+                "after-trigger",
+                "second-trigger",
             ]),
         ),
     ])
@@ -923,7 +927,11 @@ fn model_driver_failure_emits_turn_failed_and_keeps_inbox_unconsumed_until_commi
     // INV-PERSIST-1: consumption acknowledgement is recorded only in the Step
     // commit transaction after a valid response is committed.
     let script = MockScript::new(vec![
-        MockStep::new(MockOutcome::error("upstream down").with_retryable(true)),
+        MockStep::new(MockOutcome::error(
+            "model_unavailable",
+            "upstream down",
+            true,
+        )),
         response_step(&["recovered"], FinishReason::Stop),
     ])
     .with_name("script-1");
@@ -943,7 +951,7 @@ fn model_driver_failure_emits_turn_failed_and_keeps_inbox_unconsumed_until_commi
         panic!("expected failed turn, got {first:?}");
     };
     assert_eq!(trigger_message_id, *input.id());
-    assert_eq!(error.agos_code, "failed");
+    assert_eq!(error.agos_code, "model_unavailable");
     assert_eq!(error.message, "upstream down");
     assert!(error.retryable);
     let events = collector.events();
@@ -1100,10 +1108,10 @@ fn cancelled_model_error_maps_to_turn_failed_cancelled() {
 fn unclassified_failed_model_error_defaults_retryable_to_false() {
     // INV-PERSIST-1: an error outcome with no valid completion does not commit
     // a Step or consume the pending trigger.
-    let script =
-        MockScript::new(vec![MockStep::new(MockOutcome::error("boom"))]).with_name("script-1");
-    let driver = Arc::new(MockDriver::new(script));
-    let kernel = make_kernel(Storage::open_in_memory().expect("storage"), driver.clone());
+    let driver = Arc::new(EventsDriver::new(vec![vec![ModelEvent::Error(
+        ModelError::failed("boom"),
+    )]]));
+    let kernel = make_kernel(Storage::open_in_memory().expect("storage"), driver);
     let (_bot, thread) = setup_thread(&kernel);
     let collector = EventCollector::attach(&kernel);
     let input = send_text(&kernel, thread.id(), "hello", true);
@@ -1112,7 +1120,6 @@ fn unclassified_failed_model_error_defaults_retryable_to_false() {
     let WakeOutcome::Failed { error, .. } = outcome else {
         panic!("expected failure, got {outcome:?}");
     };
-    assert_eq!(driver.consumed_steps(), 1);
     assert_eq!(error.agos_code, "failed");
     assert_eq!(error.message, "boom");
     assert!(!error.retryable);
@@ -1805,12 +1812,7 @@ fn clean_restart_rebuilds_views_and_preserves_inbox_history_and_checkpoint() {
     let (reopened_bot, reopened_thread, reopened_messages) = {
         let script = MockScript::new(vec![
             MockStep::new(MockOutcome::response(["reply-2"], FinishReason::Stop)).with_expect(
-                agos_model::RequestExpectation::new().with_message_texts(vec![
-                    "m1".to_owned(),
-                    "reply-1".to_owned(),
-                    "pending".to_owned(),
-                    "trigger".to_owned(),
-                ]),
+                expect_message_texts(&["m1", "reply-1", "pending", "trigger"]),
             ),
         ])
         .with_name("script-1");
