@@ -169,12 +169,50 @@ mod tests {
         parts
     }
 
-    /// Returns dependency keys from inline tables (`[dependencies]`) and
-    /// table-style declarations (`[dependencies.foo]`), including dev/build,
-    /// target-specific, and workspace-prefixed dependency tables.
-    fn dependency_names(manifest_text: &str) -> BTreeSet<String> {
-        let mut dependency_key_table = false;
-        let mut names = BTreeSet::new();
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum DependencyKind {
+        Runtime,
+        Dev,
+        Build,
+    }
+
+    #[derive(Debug, Default)]
+    struct DependencyTables {
+        runtime: BTreeSet<String>,
+        dev: BTreeSet<String>,
+        build: BTreeSet<String>,
+    }
+
+    impl DependencyTables {
+        fn insert(&mut self, kind: DependencyKind, name: String) {
+            self.set_mut(kind).insert(name);
+        }
+
+        fn set_mut(&mut self, kind: DependencyKind) -> &mut BTreeSet<String> {
+            match kind {
+                DependencyKind::Runtime => &mut self.runtime,
+                DependencyKind::Dev => &mut self.dev,
+                DependencyKind::Build => &mut self.build,
+            }
+        }
+    }
+
+    fn dependency_kind(part: &str) -> Option<DependencyKind> {
+        match part {
+            "dependencies" => Some(DependencyKind::Runtime),
+            "dev-dependencies" => Some(DependencyKind::Dev),
+            "build-dependencies" => Some(DependencyKind::Build),
+            _ => None,
+        }
+    }
+
+    /// Parses dependency keys from inline tables (`[dependencies]`),
+    /// table-style declarations (`[dependencies.foo]`), and target-specific
+    /// tables, classified by dependency kind. Workspace-level dependency
+    /// declarations are ignored because boundary checks apply to crate manifests.
+    fn dependency_tables(manifest_text: &str) -> DependencyTables {
+        let mut tables = DependencyTables::default();
+        let mut current_kind: Option<DependencyKind> = None;
         for line in manifest_text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -183,31 +221,47 @@ mod tests {
             if let Some(rest) = line.strip_prefix('[') {
                 let header = rest.split(']').next().unwrap_or("").trim();
                 let parts = table_parts(header);
-                let dependency_pos = parts.iter().position(|part| {
-                    matches!(
-                        part.as_str(),
-                        "dependencies" | "dev-dependencies" | "build-dependencies"
-                    )
-                });
-                dependency_key_table = false;
-                if let Some(pos) = dependency_pos {
-                    if pos + 2 == parts.len() {
-                        names.insert(parts[pos + 1].clone());
-                    } else if pos + 1 == parts.len() {
-                        dependency_key_table = true;
-                    }
+                current_kind = None;
+                if parts.first().map(String::as_str) == Some("workspace") {
+                    continue;
+                }
+                let Some(pos) = parts
+                    .iter()
+                    .position(|part| dependency_kind(part).is_some())
+                else {
+                    continue;
+                };
+                let Some(kind) = dependency_kind(&parts[pos]) else {
+                    continue;
+                };
+                if pos + 2 == parts.len() {
+                    tables.insert(kind, parts[pos + 1].clone());
+                } else if pos + 1 == parts.len() {
+                    current_kind = Some(kind);
                 }
                 continue;
             }
-            if dependency_key_table && let Some((key, _)) = line.split_once('=') {
-                names.insert(key.trim().to_owned());
+            if let Some(kind) = current_kind
+                && let Some((key, _)) = line.split_once('=')
+            {
+                tables.insert(kind, key.trim().to_owned());
             }
         }
-        names
+        tables
+    }
+
+    /// Runtime `[dependencies]` keys only; `[dev-dependencies]` are test-only.
+    fn runtime_dependencies(manifest_text: &str) -> BTreeSet<String> {
+        dependency_tables(manifest_text).runtime
+    }
+
+    /// Test-only `[dev-dependencies]` keys; these may use `agos-testkit`.
+    fn dev_dependencies(manifest_text: &str) -> BTreeSet<String> {
+        dependency_tables(manifest_text).dev
     }
 
     #[test]
-    fn dependency_names_parses_inline_table_and_workspace_dependencies() {
+    fn dependency_tables_classify_inline_workspace_and_target_tables() {
         let manifest_text = r#"
 [package]
 name = "demo"
@@ -224,22 +278,41 @@ workspace = true
 [dev-dependencies.tokio]
 version = "1"
 
+[dev-dependencies]
+agos-testkit = { path = "../agos-testkit" }
+
+[build-dependencies.cc]
+version = "1"
+
 [target.'cfg(unix)'.dependencies.reqwest]
 version = "1"
+
+[target.'cfg(unix)'.dev-dependencies.libc]
+version = "0.2"
 
 [workspace.dependencies.tokio]
 version = "1"
 "#;
+        let tables = dependency_tables(manifest_text);
         assert_eq!(
-            dependency_names(manifest_text),
+            tables.runtime,
             BTreeSet::from([
                 "agos-storage".to_owned(),
                 "reqwest".to_owned(),
                 "serde".to_owned(),
                 "serde_json".to_owned(),
+            ])
+        );
+        assert_eq!(
+            tables.dev,
+            BTreeSet::from([
+                "agos-testkit".to_owned(),
+                "libc".to_owned(),
                 "tokio".to_owned(),
             ])
         );
+        assert_eq!(tables.build, BTreeSet::from(["cc".to_owned()]));
+        assert!(!tables.runtime.contains("agos-testkit"));
     }
 
     fn has_section(manifest_text: &str, wanted: &str) -> bool {
@@ -321,7 +394,7 @@ version = "1"
     fn inv_repo_2_domain_has_no_io_protocol_or_storage_dependencies() {
         // INV-REPO-2
         let root = repo_root();
-        let deps = dependency_names(&manifest(&root, "agos-domain"));
+        let deps = runtime_dependencies(&manifest(&root, "agos-domain"));
         let forbidden = [
             "tokio",
             "reqwest",
@@ -350,13 +423,13 @@ version = "1"
     fn inv_repo_3_cli_and_client_dependency_boundaries() {
         // INV-REPO-3
         let root = repo_root();
-        let cli_deps = dependency_names(&manifest(&root, "agos-cli"));
+        let cli_deps = runtime_dependencies(&manifest(&root, "agos-cli"));
         assert_eq!(
             cli_deps,
             BTreeSet::from(["agos-client".to_owned()]),
             "agos-cli may only depend on agos-client"
         );
-        let client_deps = dependency_names(&manifest(&root, "agos-client"));
+        let client_deps = runtime_dependencies(&manifest(&root, "agos-client"));
         assert_eq!(
             client_deps,
             BTreeSet::from(["agos-protocol".to_owned()]),
@@ -382,7 +455,7 @@ version = "1"
             "genai",
         ];
         for name in ["agos-model", "agos-kernel", "agos-storage"] {
-            for dep in dependency_names(&manifest(&root, name)) {
+            for dep in runtime_dependencies(&manifest(&root, name)) {
                 assert!(
                     !forbidden.contains(&dep.as_str()),
                     "{name} must not depend on {dep}"
@@ -427,7 +500,7 @@ version = "1"
             "serde_json".to_owned(),
             "agos-domain".to_owned(),
         ]);
-        let deps = dependency_names(&manifest(&root, "agos-protocol"));
+        let deps = runtime_dependencies(&manifest(&root, "agos-protocol"));
         for dep in &deps {
             assert!(
                 allowed.contains(dep),
@@ -448,11 +521,51 @@ version = "1"
             "tokio-uds",
             "uds",
         ];
-        for dep in dependency_names(&manifest(&root, "agos-kernel")) {
+        for dep in runtime_dependencies(&manifest(&root, "agos-kernel")) {
             assert!(
                 !forbidden.contains(&dep.as_str()),
                 "agos-kernel must not depend on {dep}"
             );
         }
+    }
+
+    fn workspace_crate_names(root: &Path) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut crates = fs::read_dir(root.join("crates"))
+            .expect("read crates directory")
+            .flatten()
+            .filter(|entry| entry.path().is_dir())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        crates.sort();
+        names.push("xtask".to_owned());
+        names.extend(crates);
+        names
+    }
+
+    #[test]
+    fn inv_repo_8_testkit_is_test_only_and_minimal() {
+        // INV-REPO-8: agos-testkit depends only on agos-protocol and serde_json;
+        // it may be used only as a dev-dependency and never as a runtime dependency.
+        let root = repo_root();
+        let testkit_runtime = runtime_dependencies(&manifest(&root, "agos-testkit"));
+        assert_eq!(
+            testkit_runtime,
+            BTreeSet::from(["agos-protocol".to_owned(), "serde_json".to_owned()]),
+            "agos-testkit may only depend on agos-protocol and serde_json"
+        );
+        for name in workspace_crate_names(&root) {
+            let text = manifest(&root, &name);
+            assert!(
+                !runtime_dependencies(&text).contains("agos-testkit"),
+                "{name} must not depend on agos-testkit in [dependencies]"
+            );
+        }
+        let sample = r#"
+[dev-dependencies]
+agos-testkit = { path = "../agos-testkit" }
+"#;
+        assert!(dev_dependencies(sample).contains("agos-testkit"));
+        assert!(runtime_dependencies(sample).is_empty());
     }
 }
