@@ -1,0 +1,46 @@
+# 决策记录（ADR）
+
+ADR 记录关键架构决策的背景、理由与被考虑过的替代方案。它解释“为什么”，不是当前行为的规范来源；当前行为只看 `docs/architecture/`。遵循 [`../README.md`](../README.md) 的维护规则。
+
+## 规则
+
+- 文件名：`ADR-NNNN-kebab-case-title.md`，编号递增，不复用。
+- 一旦接受，正文不可修改。决策被推翻时：新增 ADR 并写 `Supersedes: ADR-NNNN`，旧 ADR 的状态行改为 `Superseded by ADR-MMMM`，并更新架构规范。
+- 只记录有替代方案、会被未来质疑或跨子系统的重要决策；小改动直接写规范。
+- ADR 中的 Decision 只写一句结论，具体行为链接到架构规范，避免与规范重复。
+
+## 模板
+
+```markdown
+# ADR-NNNN: 标题
+
+- 状态：accepted（日期） | superseded by ADR-MMMM
+- Supersedes：（若有）
+- 规范位置：`../architecture/xxx.md`（相关小节）
+
+## 背景
+
+需要解决什么问题，有哪些约束。
+
+## 决策
+
+一句话结论；细节链接到规范文档，不在此复述。
+
+## 考虑过的替代方案
+
+- 方案：为什么没选。
+
+## 后果
+
+正面与负面后果、未来需要重新评估的条件。
+```
+
+## 索引
+
+| ADR | 标题 | 状态 |
+|---|---|---|
+| [ADR-0001](ADR-0001-minimal-kernel-cs-architecture.md) | 最小内核与客户端-服务端架构 | accepted |
+| [ADR-0002](ADR-0002-bot-scoped-memory-isolation.md) | Bot 级逻辑记忆隔离与单写者维护 | accepted |
+| [ADR-0003](ADR-0003-unified-message-and-thread-store.md) | 统一消息模型与内部 thread 金标准格式 | accepted |
+| [ADR-0004](ADR-0004-slot-based-concurrency-scheduling.md) | 以模型请求为单位的并发槽调度 | accepted |
+| [ADR-0005](ADR-0005-model-driver-abstraction.md) | 独立 ModelDriver 抽象 | accepted |

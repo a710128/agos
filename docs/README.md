@@ -1,0 +1,82 @@
+# Agos 设计文档
+
+本目录是 Agos 设计的唯一规范来源。代码、测试、提交说明与后续文档都必须与本目录一致。
+本文档是写给未来维护者（包括 AI Agent）的操作手册，不只是目录索引。
+
+## 文档模型与权威顺序
+
+| 类型 | 位置 | 作用 | 是否规范 |
+|---|---|---|---|
+| 产品说明 | `product.md` | 产品假设、目标、非目标、设计原则 | 是 |
+| 术语表 | `glossary.md` | 全项目统一术语 | 是 |
+| 架构规范 | `architecture/*.md` | 当前已接受的行为与系统边界 | 是 |
+| 决策记录（ADR） | `decisions/ADR-*.md` | 为什么做出某个关键决策、考虑过哪些替代方案 | 历史记录，解释性 |
+| 路线图 | `roadmap.md` | 版本范围与里程碑，可调整 | 计划 |
+
+- 当前行为以 `architecture/` 为准；ADR 只解释历史原因，不定义当前行为。若 ADR 与架构规范冲突，说明 ADR 需要被取代，必须修正，不能忽略。
+- 规范文档中的关键词：**MUST / MUST NOT** 是硬约束，**SHOULD** 是默认做法，偏离需要说明理由。
+- 产品级取舍看 `product.md`；实现与接口看对应的架构文档；术语含义只看 `glossary.md`。
+
+## 文档地图（每个主题只有一个家）
+
+| 文档 | 唯一负责（canonical for） |
+|---|---|
+| `architecture/kernel.md` | 内核与用户态边界、内核职责、CS 架构、MCP 在内核中的位置 |
+| `architecture/threads.md` | Bot / Thread / Subthread、消息与唤醒、持久 inbox、内部 thread 金标准格式、上下文装配与压缩 |
+| `architecture/memory-store.md` | 记忆命名空间与隔离、Markdown 记忆文件、记忆工具权限、记忆维护线程、写入与广播 |
+| `architecture/memory-retrieval.md` | 记忆全文索引、检索工具、事前检索流程、记忆上下文块注入 |
+| `architecture/scheduler.md` | 并发槽位模型、线程运行状态、优先级、公平性、配额、调度可恢复性 |
+| `architecture/persistence.md` | 事件日志、状态真相、检查点、崩溃恢复、幂等性 |
+| `architecture/models.md` | 模型驱动边界、内部格式到模型协议的转换、真实驱动与 Mock 驱动 |
+| `architecture/tools.md` | 工具执行模型、MCP client、工具调用记录、v0 工具权限边界 |
+| `architecture/protocol.md` | 客户端-服务端传输、RPC 表面、流式事件、对外 MCP 适配器 |
+| `roadmap.md` | v0 范围、里程碑、明确推迟的内容 |
+
+## 维护规则
+
+1. **单一归属**：一个关键决策只在一个规范文档中定义。其他文档只能链接到它，不得复述规则、数字、状态列表或流程。需要引用时写“见 `memory-store.md` 的「隔离」”。发现重复立即删掉其中一处并改成链接。
+2. **文档大小**：每份文档只负责一个领域，目标不超过约 200 行。超过时按子问题拆分，并更新上面的地图。不要把所有内容塞进一个文件。
+3. **只写当前事实**：架构规范使用现在时描述当前已接受设计，不写变更历史、不写“以前是……”。历史与理由放 ADR。规范里不要保留已废弃的方案，除非明确标为 Open Question。
+4. **ADR 不可变**：已接受的 ADR 不改正文。决策被推翻时新增一条 ADR，写明 `Supersedes: ADR-xxxx`，只改动旧 ADR 的状态行为 `Superseded by ADR-xxxx`，同时更新对应架构规范。小修订直接改规范，不需要 ADR。
+5. **待定问题就地维护**：未决问题写在其归属文档末尾，编号 `Q-<领域>-<序号>`。问题解决后，把结论写进规范正文并删除该问题；重要取舍同时补 ADR。不要建立集中的 FAQ/待定列表，避免多处过时。
+6. **可测试的约束带编号**：架构文档中的硬约束编号为 `INV-<领域>-<序号>`。测试名称或注释必须引用对应编号，例如 `INV-SCHED-2`。修改约束时同步修改编号定义与测试。
+7. **文档与代码同一变更**：改变行为、接口、边界、状态机或配置语义时，必须在同一个变更中更新归属文档。只改代码不改规范视为未完成。
+8. **冲突时停止**：若代码与规范不一致，或两份文档矛盾，不要自行选择一边。先指出冲突并请求确认，再把规范改对或把代码改对。
+9. **文档先于实现**：新子系统或跨子系统改动先更新规范与必要的 ADR，再写代码。实现中的新发现如果改变设计，先改文档。
+9.1 **不清楚必须问用户，禁止自行决策**：开发过程中遇到任何设计上不清楚或有歧义的地方——无论产品功能/行为还是技术方案/架构——必须停下来询问用户，不得假设、猜测或自行选定默认方案。未确认前只能作为归属文档中的 `Q-<领域>-<编号>` 记录并等待用户决定。
+10. **链接可用**：跨文档引用使用相对 Markdown 链接，尽量带小节名。不要复制粘贴整段内容。
+
+## 决策如何进入文档
+
+新结论出现时按下表分流，不允许只停留在聊天、提交说明或代码注释里：
+
+| 情况 | 必须做什么 |
+|---|---|
+| 结论属于已有主题 | 直接修改对应 `architecture/*.md` 的规范正文；同步更新或新增 `INV`，解决并删除对应 `Q` |
+| 推翻一条已接受的关键决策 | 新增 ADR 写 `Supersedes`，旧 ADR 只改状态行，并修改规范正文 |
+| 跨子系统、有替代方案、未来可能被质疑的选择 | 新增 ADR 记录理由，同时把当前行为写进规范正文 |
+| 尚无结论 | 在归属文档末尾新增 `Q-<领域>-<编号>` |
+| 新主题/新子系统 | 按 `docs/templates/architecture.md` 新建文档，更新上面的地图，必要时补 ADR |
+
+变更流程：先判断归属并更新规范 → 确认设计 → 实现 → 测试引用 `INV` → 运行校验。
+
+每次提交/PR 必须声明文档影响（提交信息正文或 PR 描述中的一行）：
+
+- 有文档变更：`Docs-Impact: docs/architecture/xxx.md, docs/decisions/ADR-xxxx-xxx.md`
+- 确实无需文档：`Docs-Impact: none - <具体理由>`
+
+产品代码（未来 `crates/`、`src/` 下的 Rust 文件）发生变更却没有 `docs/` 变更时，必须显式写 `Docs-Impact: none - <理由>`，否则检查失败。该声明强制每次改动显式回答“文档是否变”，语义正确性仍由评审与测试保证。
+
+## 模板与校验
+
+- 架构文档统一使用 [`templates/architecture.md`](templates/architecture.md)：状态行、范围（负责/不负责）、模型与规则、约束 `INV-*`、待定问题 `Q-*`；有代码后补充实现入口。
+- 本地/CI 校验命令：`python3 scripts/check_docs.py`。检查相对链接、地图与文件对应、必填章节、ID 唯一性、ADR 索引一致性、文件长度；当仓库出现 Rust 文件后，额外检查每个 `INV` 至少被一处代码/测试引用且引用 ID 存在。
+- 文档影响检查：`python3 scripts/check_docs_impact.py --base <ref>`（CI/提交前使用；`<ref>` 为比较基线）。
+
+## 推荐阅读顺序
+
+- 第一次接触项目：`product.md` → `glossary.md` → `architecture/kernel.md` → `roadmap.md`
+- 改调度：`architecture/scheduler.md` + `architecture/persistence.md` + `architecture/threads.md`
+- 改记忆：`architecture/memory-store.md` + `architecture/memory-retrieval.md` + `architecture/scheduler.md`
+- 接模型或工具：`architecture/models.md` + `architecture/tools.md` + `architecture/threads.md`
+- 改对外接口：`architecture/protocol.md` + `architecture/kernel.md`
