@@ -968,6 +968,16 @@ fn apply_projection(
             let thread_id = require_thread_id(thread_id, EventKind::ModelRequested)?;
             ensure_thread_owner(conn, thread_id, bot_id)?;
             let (turn_id, trigger_message_id, reply_message_id, message_ids) = payload.parse()?;
+            if message_ids.is_empty() {
+                return Err(StorageError::InvalidEvent(
+                    "model.requested requires at least one message id".to_owned(),
+                ));
+            }
+            if !message_ids.contains(&trigger_message_id) {
+                return Err(StorageError::InvalidEvent(format!(
+                    "model.requested trigger message {trigger_message_id} is not included in message_ids"
+                )));
+            }
             let owner_thread: Option<String> = conn
                 .query_row(
                     "SELECT thread_id FROM messages WHERE id = ?1",

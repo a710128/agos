@@ -15,7 +15,7 @@ use rusqlite::params;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -44,6 +44,96 @@ impl Drop for TempDb {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.dir);
     }
+}
+
+const V1_MIGRATION_SQL: &str = include_str!("../migrations/0001_initial.sql");
+const V2_MIGRATION_SQL: &str = include_str!("../migrations/0002_harden_event_log_triggers.sql");
+
+fn create_v2_database(path: &Path) {
+    let conn = rusqlite::Connection::open(path).expect("raw open v2");
+    conn.execute_batch(V1_MIGRATION_SQL)
+        .expect("apply v1 schema");
+    conn.execute_batch(V2_MIGRATION_SQL)
+        .expect("apply v2 schema");
+    conn.execute_batch(
+        "CREATE TABLE schema_migrations (
+            version INTEGER PRIMARY KEY,
+            name TEXT NOT NULL
+        );
+        INSERT INTO schema_migrations (version, name) VALUES (1, '0001_initial');
+        INSERT INTO schema_migrations (version, name) VALUES (2, '0002_harden_event_log_triggers');",
+    )
+    .expect("seed schema_migrations");
+    conn.pragma_update(None, "user_version", 2_i64)
+        .expect("set v2 user_version");
+}
+
+fn insert_v2_event(
+    conn: &rusqlite::Connection,
+    seq: i64,
+    kind: &str,
+    bot: &BotId,
+    thread: Option<&ThreadId>,
+    payload: &serde_json::Value,
+    created_at: u64,
+) {
+    conn.execute(
+        "INSERT INTO event_log (seq, kind, bot_id, thread_id, payload, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            seq,
+            kind,
+            bot.as_str(),
+            thread.map(ThreadId::as_str),
+            payload.to_string(),
+            i64::try_from(created_at).expect("timestamp fits i64"),
+        ],
+    )
+    .expect("insert v2 event");
+}
+
+fn seed_v2_bot_thread_message(conn: &rusqlite::Connection, input: &Message) {
+    let bot_one = bot_id(1);
+    let thread_one = thread_id(1);
+    insert_v2_event(
+        conn,
+        1,
+        "bot.created",
+        &bot_one,
+        None,
+        &json!({"name": "assistant"}),
+        100,
+    );
+    insert_v2_event(
+        conn,
+        2,
+        "thread.created",
+        &bot_one,
+        Some(&thread_one),
+        &json!({"title": "main"}),
+        101,
+    );
+    insert_v2_event(
+        conn,
+        3,
+        "message.enqueued",
+        &bot_one,
+        Some(&thread_one),
+        &json!({
+            "id": input.id().to_string(),
+            "thread_id": input.thread_id().to_string(),
+            "source": {"kind": "client", "client_id": "cli"},
+            "content": [{
+                "type": "text",
+                "text": "hello",
+                "provenance": {"kind": "client", "client_id": "cli"}
+            }],
+            "wake": true,
+            "dedup_key": "dedup-1",
+            "created_at": 102
+        }),
+        102,
+    );
 }
 
 fn bot_id(n: u16) -> BotId {
@@ -1526,10 +1616,14 @@ fn invalid_model_requested_payloads_are_rejected_atomically() {
         .expect("create thread two");
     let input = user_message(1, thread_one.id(), "trigger", true, "d1", 203);
     let other_input = user_message(2, thread_two.id(), "other", true, "d2", 204);
+    let second_input = user_message(3, thread_one.id(), "second", false, "d3", 205);
     storage.enqueue_message(&input).expect("enqueue input");
     storage
         .enqueue_message(&other_input)
         .expect("enqueue other");
+    storage
+        .enqueue_message(&second_input)
+        .expect("enqueue second input");
 
     let valid = || {
         json!({
@@ -1627,6 +1721,98 @@ fn invalid_model_requested_payloads_are_rejected_atomically() {
         Err(StorageError::InvalidEvent(_))
     ));
 
+    let mut empty_context = valid();
+    empty_context["message_ids"] = json!([]);
+    match storage.append_event(NewEvent::new(
+        EventKind::ModelRequested,
+        bot_id(1),
+        Some(thread_one.id().clone()),
+        empty_context,
+        ts(300),
+    )) {
+        Err(StorageError::InvalidEvent(detail)) => {
+            assert!(
+                detail.contains("at least one"),
+                "unexpected detail: {detail}"
+            );
+        }
+        other => panic!("expected empty message_ids rejection, got {other:?}"),
+    }
+
+    let mut trigger_not_in_context = valid();
+    trigger_not_in_context["message_ids"] = json!([second_input.id().to_string()]);
+    match storage.append_event(NewEvent::new(
+        EventKind::ModelRequested,
+        bot_id(1),
+        Some(thread_one.id().clone()),
+        trigger_not_in_context,
+        ts(300),
+    )) {
+        Err(StorageError::InvalidEvent(detail)) => {
+            assert!(
+                detail.contains("not included in message_ids"),
+                "unexpected detail: {detail}"
+            );
+        }
+        other => panic!("expected trigger membership rejection, got {other:?}"),
+    }
+
+    let missing_trigger_field = {
+        let mut payload = valid();
+        payload
+            .as_object_mut()
+            .expect("object")
+            .remove("trigger_message_id");
+        payload
+    };
+    match storage.append_event(NewEvent::new(
+        EventKind::ModelRequested,
+        bot_id(1),
+        Some(thread_one.id().clone()),
+        missing_trigger_field,
+        ts(300),
+    )) {
+        Err(StorageError::InvalidEvent(detail)) => {
+            assert!(
+                detail.contains("incompatible old-version database"),
+                "unexpected detail: {detail}"
+            );
+            assert!(
+                detail.contains("new data directory"),
+                "unexpected detail: {detail}"
+            );
+        }
+        other => panic!("expected incompatible legacy payload rejection, got {other:?}"),
+    }
+
+    let missing_reply_field = {
+        let mut payload = valid();
+        payload
+            .as_object_mut()
+            .expect("object")
+            .remove("reply_message_id");
+        payload
+    };
+    match storage.append_event(NewEvent::new(
+        EventKind::ModelRequested,
+        bot_id(1),
+        Some(thread_one.id().clone()),
+        missing_reply_field,
+        ts(300),
+    )) {
+        Err(StorageError::InvalidEvent(detail)) => {
+            assert!(
+                detail.contains("incompatible old-version database"),
+                "unexpected detail: {detail}"
+            );
+            assert!(
+                detail.contains("reply_message_id"),
+                "unexpected detail: {detail}"
+            );
+        }
+        other => panic!("expected incompatible legacy payload rejection, got {other:?}"),
+    }
+
     let missing_thread = storage.append_event(NewEvent::new(
         EventKind::ModelRequested,
         bot_id(1),
@@ -1635,6 +1821,40 @@ fn invalid_model_requested_payloads_are_rejected_atomically() {
         ts(300),
     ));
     assert!(matches!(missing_thread, Err(StorageError::InvalidEvent(_))));
+
+    match storage.record_model_request(ModelRequestRecord {
+        thread_id: thread_one.id().clone(),
+        turn_id: turn_id(1),
+        trigger_message_id: input.id().clone(),
+        reply_message_id: message_id(9),
+        message_ids: Vec::new(),
+        created_at: ts(301),
+    }) {
+        Err(StorageError::InvalidEvent(detail)) => {
+            assert!(
+                detail.contains("at least one"),
+                "unexpected detail: {detail}"
+            );
+        }
+        other => panic!("expected empty message_ids rejection, got {other:?}"),
+    }
+
+    match storage.record_model_request(ModelRequestRecord {
+        thread_id: thread_one.id().clone(),
+        turn_id: turn_id(1),
+        trigger_message_id: input.id().clone(),
+        reply_message_id: message_id(9),
+        message_ids: vec![second_input.id().clone()],
+        created_at: ts(301),
+    }) {
+        Err(StorageError::InvalidEvent(detail)) => {
+            assert!(
+                detail.contains("not included in message_ids"),
+                "unexpected detail: {detail}"
+            );
+        }
+        other => panic!("expected trigger membership rejection, got {other:?}"),
+    }
 
     assert!(matches!(
         storage.record_model_request(ModelRequestRecord {
@@ -1687,6 +1907,148 @@ fn invalid_model_requested_payloads_are_rejected_atomically() {
         }
         other => panic!("expected request trace entry, got {other:?}"),
     }
+}
+
+#[test]
+fn schema_v2_database_upgrades_to_v3_and_accepts_new_model_requested_payload() {
+    // INV-PERSIST-2: an upgraded v2 database rebuilds derived views from its log
+    // and accepts new-schema model.requested events whose trace is rebuildable.
+    let temp = TempDb::new("v2-upgrade-ok");
+    let thread_one = thread(1, 1, Some("main"), 101);
+    let input = user_message(1, thread_one.id(), "hello", true, "dedup-1", 102);
+    {
+        create_v2_database(&temp.path);
+        let conn = rusqlite::Connection::open(&temp.path).expect("raw open v2");
+        seed_v2_bot_thread_message(&conn, &input);
+    }
+
+    let storage = Storage::open(&temp.path).expect("upgrade v2 database");
+    assert_eq!(
+        storage.schema_version().expect("schema version"),
+        CURRENT_SCHEMA_VERSION
+    );
+    assert_eq!(CURRENT_SCHEMA_VERSION, 3);
+    let report = storage
+        .rebuild_projections()
+        .expect("rebuild upgraded v2 database");
+    assert_eq!(report.events_replayed, 3);
+    assert_eq!(
+        storage.list_bots().expect("bots"),
+        vec![bot(1, Some("assistant"), 100)]
+    );
+    assert_eq!(
+        storage.list_threads(&bot_id(1)).expect("threads"),
+        vec![thread(1, 1, Some("main"), 101)]
+    );
+    let pending = storage.inbox_pending(thread_one.id()).expect("pending");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].message, input);
+
+    let request = storage
+        .record_model_request(ModelRequestRecord {
+            thread_id: thread_one.id().clone(),
+            turn_id: turn_id(1),
+            trigger_message_id: input.id().clone(),
+            reply_message_id: message_id(2),
+            message_ids: vec![input.id().clone()],
+            created_at: ts(103),
+        })
+        .expect("new-schema model.requested after upgrade");
+    assert_eq!(request.seq, 4);
+    assert_eq!(
+        request.payload,
+        json!({
+            "turn_id": turn_id(1).to_string(),
+            "trigger_message_id": input.id().to_string(),
+            "reply_message_id": message_id(2).to_string(),
+            "message_ids": [input.id().to_string()],
+        })
+    );
+
+    let rebuilt = storage
+        .rebuild_projections()
+        .expect("rebuild after new model.requested");
+    assert_eq!(rebuilt.events_replayed, 4);
+    let trace = storage.model_trace(thread_one.id()).expect("trace");
+    assert_eq!(trace.len(), 1);
+    match &trace[0] {
+        ModelTraceEntry::Request(entry) => {
+            assert_eq!(entry.seq, 4);
+            assert_eq!(entry.turn_id, turn_id(1));
+            assert_eq!(entry.trigger_message_id, *input.id());
+            assert_eq!(entry.reply_message_id, message_id(2));
+            assert_eq!(entry.message_ids, vec![input.id().clone()]);
+        }
+        other => panic!("expected request trace entry, got {other:?}"),
+    }
+}
+
+#[test]
+fn schema_v2_database_with_legacy_model_requested_fails_rebuild_with_clear_error() {
+    // INV-PERSIST-1: migration completes, but rebuilding from a legacy log that
+    // lacks new model.requested fields must fail atomically with a clear error.
+    let temp = TempDb::new("v2-upgrade-legacy-request");
+    let thread_one = thread(1, 1, Some("main"), 101);
+    let input = user_message(1, thread_one.id(), "hello", true, "dedup-1", 102);
+    {
+        create_v2_database(&temp.path);
+        let conn = rusqlite::Connection::open(&temp.path).expect("raw open v2");
+        seed_v2_bot_thread_message(&conn, &input);
+        insert_v2_event(
+            &conn,
+            4,
+            "model.requested",
+            &bot_id(1),
+            Some(thread_one.id()),
+            &json!({
+                "turn_id": turn_id(1).to_string(),
+                "message_ids": [input.id().to_string()],
+            }),
+            103,
+        );
+    }
+
+    let storage = Storage::open(&temp.path).expect("migration itself succeeds");
+    assert_eq!(
+        storage.schema_version().expect("schema version"),
+        CURRENT_SCHEMA_VERSION
+    );
+    assert_eq!(
+        storage.last_seq().expect("last seq"),
+        4,
+        "legacy event log remains readable after schema migration"
+    );
+    let error = storage
+        .rebuild_projections()
+        .expect_err("legacy model.requested must be rejected by rebuild");
+    match error {
+        StorageError::InvalidEvent(detail) => {
+            assert!(
+                detail.contains("incompatible old-version database"),
+                "unexpected detail: {detail}"
+            );
+            assert!(
+                detail.contains("trigger_message_id"),
+                "unexpected detail: {detail}"
+            );
+            assert!(
+                detail.contains("reply_message_id"),
+                "unexpected detail: {detail}"
+            );
+            assert!(
+                detail.contains("new data directory"),
+                "unexpected detail: {detail}"
+            );
+        }
+        other => panic!("expected incompatible legacy database error, got {other:?}"),
+    }
+    assert!(
+        storage
+            .rebuild_projections()
+            .expect_err("replay rejection is deterministic")
+            .to_string()
+            .contains("new data directory")
+    );
 }
 
 #[test]

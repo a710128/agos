@@ -369,7 +369,24 @@ pub(crate) fn parse_event_payload(
         EventKind::BotCreated => Ok(ParsedPayload::BotCreated(parse(kind, payload)?)),
         EventKind::ThreadCreated => Ok(ParsedPayload::ThreadCreated(parse(kind, payload)?)),
         EventKind::MessageEnqueued => Ok(ParsedPayload::MessageEnqueued(parse(kind, payload)?)),
-        EventKind::ModelRequested => Ok(ParsedPayload::ModelRequested(parse(kind, payload)?)),
+        EventKind::ModelRequested => {
+            if let Some(object) = payload.as_object() {
+                let mut missing = Vec::new();
+                if !object.contains_key("trigger_message_id") {
+                    missing.push("trigger_message_id");
+                }
+                if !object.contains_key("reply_message_id") {
+                    missing.push("reply_message_id");
+                }
+                if !missing.is_empty() {
+                    return Err(StorageError::InvalidEvent(format!(
+                        "incompatible old-version database (pre-P5): model.requested payload is missing {}; create a new data directory and restart",
+                        missing.join(" and ")
+                    )));
+                }
+            }
+            Ok(ParsedPayload::ModelRequested(parse(kind, payload)?))
+        }
         EventKind::ModelResponded => Ok(ParsedPayload::ModelResponded(parse(kind, payload)?)),
         EventKind::ModelFailed => Ok(ParsedPayload::ModelFailed(parse(kind, payload)?)),
         EventKind::MessageAppended => Ok(ParsedPayload::MessageAppended(parse(kind, payload)?)),
