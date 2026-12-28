@@ -1,6 +1,6 @@
 # ADR-0004: 以模型请求为单位的并发槽调度
 
-- 状态：accepted（2026-12-28）
+- 状态：superseded by ADR-0013
 - 规范位置：[`../architecture/scheduler.md`](../architecture/scheduler.md)
 
 ## 背景

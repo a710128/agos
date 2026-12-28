@@ -4,73 +4,146 @@
 
 ## 范围
 
-负责：并发槽位定义与分池、Thread 调度状态、优先级与公平性、优先级继承、调度相关的恢复与观测。
+负责：模型请求并发槽与模型池、Thread 派生运行阶段、数字优先级与优先级继承、排队顺序与准入、全局重试等待队列、调度器策略核心边界、强制终止与取消交互、调度可观测指标。
 
-不负责：Thread 生命周期与消息语义（见 `threads.md`）、事件日志与检查点格式（见 `persistence.md`）、模型请求协议转换（见 `models.md`）。
+不负责：Thread 生命周期与消息语义（见 [`threads.md`](threads.md)）、事件日志与检查点格式（见 [`persistence.md`](persistence.md)）、模型错误分类与退避公式（见 [`models.md`](models.md)）、协议 RPC 与配置解析（见 [`protocol.md`](protocol.md) 与 [`kernel.md`](kernel.md)）。
 
-## 并发槽模型
+## 槽位与并发许可
 
-- **Slot（并发槽）** 是一次**正在进行中的模型请求**的许可。所有模型请求必须持有槽位才能开始。
-- 同时存在的槽位总数有限，对应“按并发计费，像 CPU 核心数一样”的资源模型。
-- 模型请求完成、失败或被取消时释放槽位。
-- **工具调用、等待子线程结果、等待用户消息不占用槽位**：这些是 I/O/等待阶段，不消耗模型并发。
-- 一个 Step 由一次模型调用和其后的工具调用阶段组成；Step 是调度与检查点的边界。
+- **Slot（并发槽）** 是一次正在进行中的模型请求的许可。所有模型请求在开始前必须**原子获得**全局许可与（若匹配）所属模型池许可，不得超卖。
+- 槽位约束只有两处：**全局上限**与**模型池上限**；`0` 表示该约束不限制。v0 不提供 Bot 并发配额配置或约束。
+- 模型池按 `(driver, model)` 规则有序首匹配单池：`driver` 与 `model` 为字面量或含 `*` 通配符的模式（`*` 匹配任意长度字符序列，整串匹配，纯 `std` 实现）；未匹配任何池的请求只受全局约束。每条请求最多命中一个池。
+- 模型请求完成、失败、被强制取消或 worker panic 时释放槽位；释放必须幂等并由 RAII guard 防止泄漏。
+- **工具调用、RunningTools、等待子线程（WaitingChild）、等待用户消息与 RetryWait 均不占用槽位**（`INV-SCHED-2`）。一个 Step 由一次模型调用及其后的工具调用阶段组成，Step 是调度与检查点边界；模型响应结束是调度点，产生工具调用时释放槽位进入 `RunningTools`，工具结果全部终态后回到 `Ready` 重新申请槽位。
 
-槽位约束分池生效，取最严格者：
+## 配置与准入
 
-- 全局槽位上限；
-- 按 provider/model（或模型池）的上限；
-- 每个 Bot 的并发配额。
+- 调度配置使用嵌套 TOML，一次到位、无旧扁平键兼容：
 
-## Thread 运行状态
+```toml
+[scheduler]
+max_concurrent_requests = 0   # 全局并发上限；0 = 不限制
+max_queued_turns = 1024       # 全局排队 turn 上限
 
-Thread 的运行生命周期只有 `Active` 与 `Terminated`（由 [`threads.md`](threads.md) 定义）；调度器只为 `Active` Thread 派生以下运行阶段，v0 没有 `Suspended` 状态，`Terminated` Thread 不进入可运行集：
+[[scheduler.model_pools]]
+name = "mock"                 # 唯一非空名称
+driver = "mock"               # driver 模式
+model = "*"                   # model 模式
+max_concurrent_requests = 0   # 该池上限；0 = 不限制
+```
 
-- `Blocked`：没有可处理的消息，等待唤醒；
-- `Ready`：有待处理工作；
-- `QueuedForSlot`：等待模型请求槽位；
+- `max_concurrent_requests` 默认 `0`；`max_queued_turns` 默认 `1024`；`model_pools` 可省略。校验：`max_concurrent_requests >= 0`、`max_queued_turns` 为非负整数、池名称唯一非空、`driver`/`model` 非空、未知键报错。配置优先级与环境变量/CLI 覆盖见 [`kernel.md`](kernel.md) 的「运行目录与配置」。
+- 每个 Thread 同时最多有一个待调度、等待重试或正在执行的 turn；同一 Thread 的后续消息留在 durable inbox，不新增排队条目。
+- 全局排队 turn 数按 `Ready` + `QueuedForSlot` + `RetryWait` 的 turn 数计（不含 `RunningModel`/`RunningTools`/`WaitingChild`）。当 `v0.thread.send` 会为当前没有调度 turn 的 Active Thread 新建排队条目且全局排队 turn 数已达 `max_queued_turns` 时，`thread.send` 必须返回可重试错误 `-32004`、`agos_code="quota_exceeded"`、`retryable=true`，且不写消息/事件。`wake = false` 的发送与只追加到已有 turn 的 inbox 消息不新建排队条目，不受该上限拒绝；已入队消息不受后续上限影响。
+
+## Thread 运行阶段
+
+Thread 生命周期状态为 `Active` / `Terminated` / `Deleted`（见 [`threads.md`](threads.md)）。调度器只为 `Active` Thread 派生以下阶段：
+
+- `Blocked`：没有可处理消息，等待唤醒；
+- `Ready`：有待处理工作，尚未申请槽位；
+- `QueuedForSlot`：已申请槽位，等待许可或重新排序；
 - `RunningModel`：持有槽位，正在执行一次模型调用；
-- `RunningTools`：执行工具调用，不持有槽位；
-- `WaitingChild`：等待 Subthread 结果。
+- `RunningTools`：执行工具调用阶段，不持有槽位；
+- `WaitingChild`：等待直接或间接子线程结果，不持有槽位；
+- `RetryWait`：模型可重试失败后的内部派生等待阶段，等待 `next_attempt_at` 到期，不持有槽位。
 
-唤醒后、申请模型槽位之前，内核先按 [`threads.md`](threads.md) 的「唤醒顺序」完成记忆变更同步/`MemoryChangeBlock` 追加与触发消息批次追加；随后的事前检索 Subthread 作为关键路径任务参与槽位调度。终止/删除的 Thread 及其级联后代不再被调度。
+`Terminated` / `Deleted` Thread 不进入可运行集。唤醒后、申请槽位前的记忆变更同步与事前检索步骤见 [`threads.md`](threads.md)（M2 为阶段占位）。
 
-每次模型响应结束是一个调度点：若产生工具调用则进入 `RunningTools`，工具结果写回后回到 `Ready` 重新申请槽位。
+## 优先级与继承
 
-## 优先级与公平性
+- 优先级是 **0–255 整数，0 最高、255 最低**；默认 Bot 优先级为 `128`。Bot 创建时可指定优先级，M2 不提供修改 Bot 优先级 API（见 [`protocol.md`](protocol.md) 与 [`kernel.md`](kernel.md)）。
+- Bot 创建的根 Thread 继承 Bot 优先级；内部创建 Subthread 时可指定一个**更低**优先级（即更大的数值，范围 `0–255`），不传则继承父 Thread 的 base priority；非法值返回 invalid input / invalid params。每个 Thread 有自己的 `base_priority`。
+- **等待关系运行时状态**：每个 Thread 在调度状态中维护双向等待关系：`waiting_on`（它正在等待的子线程集合）与 `waiters`（正在等待它的父/祖先线程集合）。等待边只在父 Thread 处于 `WaitingChild` 阻塞等待子线程期间有效，且必须与 `parent_thread_id` 层级一致（只能沿父子树向下等待）且无环；等待边属于运行时/调度状态，不持久化。
+- 优先级继承：当线程 `w` 正在 `WaitingChild` 等待线程 `t` 时，`t` 继承 `w` 的有效优先级；可递归定义为：
 
-优先级类别从高到低：
+```text
+effective_priority(t) = min(
+  base_priority(t),
+  min(effective_priority(w) for w in waiters(t) 且 w 当前正在等待 t)
+)
+```
 
-1. **Interactive**：用户消息触发的 Thread 工作，以及其事前检索等关键路径任务。
-2. **Critical-path**：父 Thread 正在等待其结果的 Subthread；通过优先级继承获得父 Thread 的优先级（父为 Interactive 时子为 Interactive 级别）。
-3. **Background**：记忆维护、逐轮提取、定期重提取、空闲整理等后台任务。
+数值越小优先级越高，支持多级祖先等待传播。当等待边建立/解除、等待超时、强制终止，或任一祖先优先级变化时，在受影响子树上**递归重算**有效优先级；所有有效优先级发生变化的排队/重试等待项必须从当前队列移除并按新优先级重新插入（保留原 wake 序号，保证同级更早 wake 仍在前）。正在 `RunningModel` 的请求不因优先级变化被抢占（A5），但更新其记录的优先级供后续等待/下一次调度使用。`INV-SCHED-4` 与 [`threads.md`](threads.md) 的 `INV-THREAD-5` 按此规则实现。
+- **等待超时**：等待操作超时只结束该次等待并让父 Thread 退出 `WaitingChild`，父线程按等待超时结果继续其流程；**子线程不被超时取消、继续运行**（除非另有强制终止）。移除等待边后递归重算子树优先级，子线程在无其他等待者时恢复原有效优先级。
+- 子线程正常完成或终止时，父线程的等待结束，同样移除等待边并递归重算优先级。
 
-调度规则：
+## 调度顺序与不抢占
 
-- 同优先级内公平排队（FIFO 或轮转公平队列）。
-- Background 采用 work-conserving：有剩余槽位时可以使用；Interactive 出现后新请求优先获得槽位。
-- 必须防止 Background 饿死：通过最小份额或 aging 机制保证后台任务最终能推进。
-- **抢占只发生在 Step 边界**：已经开始的模型请求默认不中断；确需取消时由 ModelDriver 取消请求并释放槽位，该 Step 重跑。具体取消策略待定。
-- 子线程数量与排队任务数受准入控制/配额限制，避免递归创建耗尽槽位。
+- 所有待调度请求按 **effective_priority 升序（0 最高）**排序；同等有效优先级按**更早 wake**（调度核心分配的确定性 wake 序号，先到先服务）排序。
+- **不做 aging、最小份额或跨优先级防饿死**；同有效优先级内按 wake 序号 FIFO 公平，不承诺低优先级不被持续到达的高优先级延后（`INV-SCHED-3`、`INV-SCHED-5`）。
+- **不抢占在途模型请求**：槽位只在 Step 边界、模型请求完成、失败或取消后释放，再按上述顺序分配给等待者；低优先级排队项按优先级自然重排，不取消已开始请求。调度器内部保留策略接缝，但 v0 抢占策略固定为 `none`。取消只用于生命周期强制终止或驱动自身错误/超时。
 
-## 可恢复性与观测
+## 全局重试等待队列
 
-- 调度队列不是独立真相：可运行工作由持久 inbox/事件日志重建，见 [`persistence.md`](persistence.md)。
-- 崩溃后未提交的模型 Step 可以重试；已完成并记录的工具调用不得重复产生副作用。
-- 内核应暴露可观测指标：各优先级队列长度、槽位利用率、等待时间、取消/重试次数。
+- 模型可重试失败由内核报告给调度核心；调度核心在内存中记录 `attempt_count` 与仅最后一条 `last_error`（供指标与调试日志，不进入持久投影，投影到 ModelDriver 时忽略），按 [`models.md`](models.md) 的退避规则以注入时钟计算 `next_attempt_at`（不 sleep、不使用真随机数）。
+- 调度核心维护单一**全局重试等待队列**，按 `next_attempt_at` 升序、同时间按 wake 序号排序；到期项提升回 `Ready` 队列并保留原 wake 序号与优先级。`RetryWait` 不占槽。
+- 可重试失败不写事件日志、不落库（见 [`persistence.md`](persistence.md)）；重启后这些内存重试状态丢失，内核从最后持久化检查点重新发起模型请求（退避与计数重置）。这是刻意取舍。
+- 生命周期强制终止必须把受影响 Thread 从 `Ready`、`QueuedForSlot`、`RetryWait` 与 `RunningModel` 中移除。
+
+## 调度器策略核心（实现要素）
+
+- `agos-scheduler` 是纯策略库，只依赖 `agos-domain` 与 `std`，不接触 storage、IO、协议、线程/时间系统调用或供应商 SDK；时钟与 ID 由内核注入，确定性可测。依赖边界与实现入口见 [`repository.md`](repository.md)。
+- 策略核心为**单线程确定性状态机**：输入是内核从 storage 查询得到的可运行工作集与状态变更事件（wake、模型完成/失败/取消、等待子线程、强制终止、时钟 tick）；输出是已获得槽位的模型请求与状态快照。队列全部**仅内存、不持久化**；重启时由内核按持久事件序重建可运行集合并喂给调度核心，wake 序号按该确定性顺序分配。
+- 内部结构：按 `(effective_priority, wake_seq)` 排序的 `Ready` 优先队列；按 `next_attempt_at` 排序的全局重试等待队列；全局与模型池槽位计数；Thread 派生阶段表。槽位许可是原子 acquire（全局 + 匹配池；`0` = 无限），释放幂等/RAII 防泄漏。工作线程只在取得许可后执行模型调用，完成/失败/取消回报策略核心。
+- 单向 `WaitingChild` 支持：内核通知父 Thread 开始/结束等待某子线程，调度核心按继承规则重算有效优先级；父 Thread 退出 WaitingChild（子线程结果、失败或终止）时恢复后代有效优先级并重排。
+
+## 强制终止与取消
+
+- 生命周期操作（`v0.thread.terminate`、`v0.thread.delete`、`v0.bot.delete`）在同一 SQLite 写事务内先关闭受影响 Thread 的未终态工作并写 tombstone、更新投影状态后提交；RPC 返回时 tombstone 已提交，**不等待在途 Step**。事件顺序与事务细节见 [`persistence.md`](persistence.md)，生命周期语义见 [`threads.md`](threads.md)。
+- 强制终止沿 `parent_thread_id` 子树递归，覆盖目标 Thread 的全部 Subthread；所有受影响 Thread 的等待关系、排队/重试项、在途模型/工具调用一并收敛。提交后内核立即通知调度核心移除受影响 Thread 的全部队列/重试/运行项并幂等释放槽位，同时清除子树内及子树外所有相关等待边（外部父线程若正在等待被终止后代，也必须结束等待并递归重算优先级）；`RunningModel` 通过 `CancellationToken.cancel()` 尽快停止，迟到结果在提交事务中因 Thread 非 Active 被 storage 拒绝或丢弃，不重试；`RunningTools` 尽力取消、不等待、已发生副作用不回滚（v0 无补偿）；pending inbox 保留只读、不消费、不再调度。
+- 等待关系与调度队列均为运行时内存状态，不持久化；崩溃恢复按 [`persistence.md`](persistence.md) 的持久化节点、工具调用策略与可运行工作集合重建，不得把内存等待边当作持久真相（恢复后由重建的父子关系与工作集重新推导等待/调度状态）。
+- 调度核心必须可取消 ready、retry-wait、running 请求，忽略迟到结果，且取消与槽位释放幂等；取消竞态以 tombstone 事务提交为权威边界。M2 不新增独立 cancel/abort RPC，强制终止经生命周期操作表达。
+
+## 可观测指标
+
+- 协议 RPC `v0.scheduler.metrics` 与 CLI `agos scheduler metrics` 返回 `SchedulerMetrics` 快照（见 [`protocol.md`](protocol.md)、[`kernel.md`](kernel.md)）。快照是调度核心内存计数的确定性 JSON 投影，服务重启后清零重建，不持久化。字段一次列全：
+
+```json
+{
+  "queues": {
+    "ready": 0,
+    "queued_for_slot": 0,
+    "retry_wait": 0,
+    "waiting_child": 0,
+    "by_priority": [
+      {"priority": 0, "ready": 0, "queued_for_slot": 0, "retry_wait": 0}
+    ]
+  },
+  "slots": {
+    "global": {"used": 0, "limit": 0},
+    "pools": [
+      {"name": "mock", "used": 0, "limit": 0}
+    ]
+  },
+  "threads": {
+    "running_model": 0,
+    "running_tools": 0,
+    "waiting_child": 0,
+    "blocked": 0
+  },
+  "wait_ms": {"total": 0, "max": 0, "current_max": 0},
+  "cancel_count": 0,
+  "retry_count": 0,
+  "admission_rejected": 0
+}
+```
+
+- `by_priority` 仅列出当前计数非零的优先级，按 `priority` 升序；`pools` 按配置声明顺序列出全部池，`limit=0` 表示不限制。`threads` 统计当前各阶段 Thread 数。
+- `wait_ms` 使用注入时钟：`total` 为自启动以来已获槽 turn 从进入 `Ready` 到取得槽位的等待毫秒累计和，`max` 为其中最大值，`current_max` 为快照时仍排队 turn 的最长当前等待毫秒（无排队为 `0`）。`cancel_count` 为因生命周期强制终止而被取消的 turn 数累计；`retry_count` 为可重试失败转入重试等待队列的次数累计；`admission_rejected` 为因 `max_queued_turns` 拒绝 `thread.send` 的次数累计。
+
+## 测试计划（后续 WP 实现时引用）
+
+- `INV-SCHED-4` / `INV-THREAD-5` 必须由确定性调度器/内核测试覆盖：多级继承传播；`waiters`/`waiting_on` 双向维护与无环校验；祖先优先级变化导致后代有效优先级变化后，排队/重试等待项按新优先级重新入队且保持原 wake 序号；等待超时后退出 `WaitingChild`、子线程继续运行且优先级恢复（无其他等待者时）；强制终止沿 `parent_thread_id` 递归子树、清理子树内外等待边、释放槽位并忽略迟到结果；`RunningModel` 不被优先级变化抢占但更新记录优先级。`INV-SCHED-1/2/3/5` 的槽位原子许可、不占槽、排序/不抢占与同级 FIFO 测试同批补齐。
 
 ## 约束
 
-- **INV-SCHED-1**：任何模型请求在开始前必须获得其所需的所有槽位许可；槽位总数不可超卖。
-- **INV-SCHED-2**：工具执行与等待阶段不得占用并发槽。
-- **INV-SCHED-3**：Interactive 请求不得被 Background 请求插队；Background 只能在无更高优先级等待者时占用槽位（保留的最小份额除外）。
-- **INV-SCHED-4**：父 Thread 在 `WaitingChild` 等待子线程时，子线程必须继承父优先级。
-- **INV-SCHED-5**：调度不得永久饿死 Background 任务，也不得无条件饿死任何可运行 Thread。
+- **INV-SCHED-1**：任何模型请求开始前必须原子获得全局许可与（若匹配）所属模型池许可；任何时刻在途模型请求数不得超过对应上限（`0` 不限），槽位不得超卖；不存在 Bot 并发配额约束。
+- **INV-SCHED-2**：工具执行、WaitingChild、等待用户消息与 RetryWait 阶段不得占用模型并发槽。
+- **INV-SCHED-3**：待调度请求必须按 `effective_priority` 升序（`0` 最高）选择，同有效优先级按更早 wake 序号先到先服务；不得抢占已开始的在途模型请求，槽位只在 Step 边界或请求完成/失败/取消后释放并重新分配；取消只用于生命周期强制终止或驱动自身错误/超时。
+- **INV-SCHED-4**：等待关系 `waiting_on`/`waiters` 仅在 `WaitingChild` 期间双向维护且与 `parent_thread_id` 层级一致无环；父 Thread 处于 `WaitingChild` 时，被等待后代 `effective_priority` 必须按 `min(base_priority, 等待祖先的 effective_priority)` 递归计算并在等待关系/祖先优先级变化、超时、强制终止时递归重算，变化项按新优先级重新入队且保留 wake 序号；祖先不再等待且无其他等待者时恢复原有效优先级。`RunningModel` 不因优先级变化被抢占。
+- **INV-SCHED-5**：同有效优先级按 wake 序号 FIFO 公平调度、不得插队；不提供 aging、最小份额或跨优先级防饿死保证。
 
 ## 待定问题
 
-- **Q-SCHED-1**：具体公平队列算法（如 DRR/WFQ）与 Background 最小份额/aging 参数。
-- **Q-SCHED-2**：槽位配置模型：provider 池如何划分、Bot 配额如何配置与动态调整。
-- **Q-SCHED-3**：是否允许高优先级请求取消正在进行的低优先级模型调用；若允许，触发条件是什么。
-- **Q-SCHED-4**：Thread 准入控制的具体上限（活跃子线程数、排队消息数）与背压返回方式。
-- **Q-SCHED-5**：空闲整理任务如何定义低优先级与空闲条件。
+- **Q-SCHED-5**：记忆维护/后台整理任务（M3）如何映射到数字优先级及空闲条件。

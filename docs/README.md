@@ -25,8 +25,8 @@
 | `architecture/threads.md` | Bot / Thread / Subthread 生命周期与所有权级联、消息与唤醒顺序、持久 inbox、内部 thread 金标准格式与内容块、上下文装配与压缩 |
 | `architecture/memory-store.md` | 记忆命名空间与隔离、Markdown 记忆文件、记忆工具权限、记忆维护线程、写入与修订号、记忆变更同步 |
 | `architecture/memory-retrieval.md` | 记忆全文索引、检索工具、事前检索流程、记忆上下文块内容与预算 |
-| `architecture/scheduler.md` | 并发槽位模型、线程运行状态、优先级、公平性、配额、调度可恢复性 |
-| `architecture/persistence.md` | 事件日志、状态真相、检查点、崩溃恢复、幂等性 |
+| `architecture/scheduler.md` | 全局与模型池并发槽、线程派生运行状态、数字优先级与等待关系继承、排队顺序与准入、全局重试等待队列、终止/取消与调度指标 |
+| `architecture/persistence.md` | 事件日志、状态真相、事件 payload schema、检查点与持久化节点、崩溃恢复、工具调用 ledger 与幂等性、tombstone 事务 |
 | `architecture/models.md` | 模型驱动边界、内部格式到模型协议的转换、真实驱动与 Mock 驱动 |
 | `architecture/tools.md` | 工具执行模型、MCP client、工具调用记录、v0 工具权限边界 |
 | `architecture/protocol.md` | 客户端-服务端传输、RPC 表面、流式事件、对外 MCP 适配器 |

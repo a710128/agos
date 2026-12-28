@@ -4,7 +4,7 @@
 
 ## 范围
 
-负责：仓库目录与 Cargo workspace 结构、crate 划分与依赖方向、分阶段创建计划、测试与源码布局约定。
+负责：仓库目录与 Cargo workspace 结构、crate 划分与依赖方向、分阶段创建计划、测试与源码布局约定、M2 实现入口与模块位置。
 
 不负责：各子系统的行为与接口（分别见 `kernel.md`、`protocol.md`、`persistence.md`、`models.md`、`tools.md`、`scheduler.md`、`memory-store.md`、`memory-retrieval.md`、`threads.md`）；通用编码与提交规范（见 `AGENTS.md`）；文档维护与决策分流（见 [`../README.md`](../README.md)）。
 
@@ -21,19 +21,19 @@ v0 目标布局如下；创建阶段指该 crate 首次落地里程碑，未到�
 
 | Crate | 职责 | 创建阶段 |
 |---|---|---|
-| `agos-domain` | 纯领域类型 | M1 |
+| `agos-domain` | 纯领域类型（含 Bot/Thread 状态、优先级、父线程关系、ToolCallId、ToolCall/ToolResult 内容块） | M1 |
 | `agos-protocol` | JSON-RPC 2.0 DTO 与 NDJSON 编解码；独立 wire DTO 与 domain 显式互转 | M1 |
-| `agos-storage` | 事件日志、派生视图、恢复、检查点；存储引擎实现限定在此 crate，选型见 `persistence.md`；`migrations/` 位于此 crate | M1 |
-| `agos-model` | `ModelDriver` trait、归一化请求与流式事件、确定性 Mock 驱动 | M1 |
-| `agos-kernel` | 组合各子系统并按内核职责编排 | M1 |
+| `agos-storage` | 事件日志、派生视图、恢复、检查点、工具 ledger 与幂等查询；存储引擎实现限定在此 crate，选型见 `persistence.md`；`migrations/` 位于此 crate | M1 |
+| `agos-model` | `ModelDriver` trait、归一化请求与流式事件、错误分类、确定性 Mock 驱动 | M1 |
+| `agos-kernel` | 组合各子系统并按内核职责编排；调度集成、重试/恢复、生命周期级联与工具幂等端口 | M1 |
 | `agos-server` | `agos-server` 二进制；薄组合根、UDS 监听、配置与启动 | M1 |
 | `agos-client` | 客户端协议实现 | M1 |
 | `agos-cli` | `agos` 二进制，只依赖 `agos-client` | M1 |
 | `agos-testkit` | 测试专用辅助与固定测试夹具，`publish = false` | M1 |
 | `xtask` | 包装仓库校验与开发任务；`scripts/check_docs.py` 仍是文档校验权威 | M1 |
-| `agos-scheduler` | 调度器 | M2 |
+| `agos-scheduler` | 调度器纯策略库：内存队列、槽位许可、优先级与继承、全局重试等待队列、确定性指标 | M2 |
 | `agos-memory` | 记忆存储与检索逻辑 | M3 |
-| `agos-tools` | 工具执行模型 | M4 |
+| `agos-tools` | 工具执行模型与真实执行器 | M4 |
 | `agos-mcp` | MCP client 与 MCP wire 类型隔离 | M4 |
 | `agos-model-openai` | OpenAI 兼容模型驱动 | M4 |
 | `agos-mcp-adapter` | 未来薄 MCP server 适配器，只依赖客户端 | 后续 |
@@ -43,15 +43,16 @@ v0 目标布局如下；创建阶段指该 crate 首次落地里程碑，未到�
 - `agos-domain`：只依赖 `serde`（纯序列化 derive，不引入 I/O）与纯领域类型；不得依赖 I/O、`tokio`、直接存储引擎 crate、协议 wire 类型或任何供应商 SDK。
 - `agos-protocol`：只依赖 `serde`、`serde_json` 与纯类型/领域转换；不依赖 `tokio`、UDS、Server、直接存储引擎 crate（如 `rusqlite`、`sqlx`、`sled`、`redb`）或供应商 SDK。wire DTO 与 domain 类型分离并显式转换。
 - `agos-storage`：不依赖协议、Server 或供应商 SDK。
-- `agos-scheduler`：使用注入的时钟与 ID 保证确定性；不依赖供应商 SDK 或传输层。
+- `agos-scheduler`：**纯策略库**，只依赖 `agos-domain` 与 `std`；使用内核注入的时钟/ID 保证确定性；不接触 storage/IO/网络/线程调度/协议/Server/传输层/供应商 SDK，不引入 `tokio` 或第三方依赖；队列与计数全部内存、不持久化，重启从 storage 重建由内核驱动。实现入口与测试布局见下方「实现入口」。
 - `agos-memory`：依赖 `agos-domain` 与存储接口；公开 API 只暴露逻辑命名空间，不暴露真实磁盘路径（见 `memory-store.md` 的 INV-MEM-2）。
 - `agos-model`：只允许依赖 `agos-domain` 与纯序列化 `serde`/`serde_json`；不得依赖供应商 SDK、HTTP client、存储/协议/Server crate 或 `tokio` 运行时（后续另行批准前禁止），不包含供应商协议/wire 类型。
 - `agos-model-openai`：唯一允许接触 HTTP 与供应商 wire 形状的 crate；模型语义边界见 `models.md`。
 - `agos-tools`、`agos-mcp`：隔离 MCP wire 类型，不让其泄漏到内核对象模型。
-- `agos-kernel`：组合各子系统，但不依赖 UDS、CLI 或供应商 SDK。
+- `agos-kernel`：组合各子系统（含 `agos-scheduler`、`agos-storage`、`agos-model`、`agos-domain` 等），但不依赖 UDS、CLI 或供应商 SDK；内核持有调度集成与工具幂等端口，不把 storage/IO 塞进 `agos-scheduler`。
 - `agos-server`：薄组合根，不承载内核业务语义。
 - `agos-client`：只依赖 `agos-protocol`，不依赖 `agos-kernel` 或内核内部 crate。
 - `agos-cli`：只依赖 `agos-client`。
+- `agos-kernel` 公开的工具端口 `ToolInvoker` 与 `ToolIdempotencyGuard` 见 [`tools.md`](tools.md)；M2 只提供 fake/gate 测试实现，真实执行器由 M4 的 `agos-tools`/`agos-mcp` 实现。
 - `agos-testkit`：test-only 辅助 crate，只依赖 `agos-protocol` 与 `serde_json`，提供临时目录、等待、Mock 脚本、协议 DTO 夹具、fake UDS peer 与子进程守卫。
 - 依赖边界约束适用于各 crate 的 `[dependencies]` 运行依赖；`agos-testkit` 只允许出现在任何 workspace crate 的 `[dev-dependencies]`，所有 crate 的 `[dependencies]` 与 `[build-dependencies]` 均不得出现 `agos-testkit`（见 `INV-REPO-8` 与 ADR-0012）。
 - 所有内部 crate 设置 `publish = false`。
@@ -80,6 +81,8 @@ v0 目标布局如下；创建阶段指该 crate 首次落地里程碑，未到�
 - 根 `Cargo.toml` 是虚拟 workspace（resolver 3，`members = ["crates/*", "xtask"]`），统一版本、edition、license、`publish = false` 与 lints；单份 `Cargo.lock` 位于仓库根。
 - 根工具文件：`rust-toolchain.toml`、`rustfmt.toml`、`clippy.toml`、`deny.toml`、`.cargo/config.toml`（`cargo xtask` alias）、`.gitignore`、`README.md`、`SECURITY.md`、`.github/workflows/ci.yml`、`.github/dependabot.yml`。
 - M1 crate 骨架位于 `crates/`（`agos-domain`、`agos-protocol`、`agos-storage`、`agos-model`、`agos-kernel`、`agos-server`、`agos-client`、`agos-cli`、`agos-testkit`）与 `xtask/`；各 `src/` 顶部注释以 `Spec: docs/architecture/<文件>.md` 指向归属规范，并启用 `#![forbid(unsafe_code)]`。
+- M2 新增 `agos-scheduler` 入口位于 `crates/agos-scheduler/`（后续 WP 创建）：`src/lib.rs` 暴露纯策略核心（`Spec: docs/architecture/scheduler.md`），单元测试内联、crate 级集成测试位于 `crates/agos-scheduler/tests/`，覆盖槽位不超卖、优先级与继承、FIFO 排序、重试等待队列、取消/释放幂等与指标快照；测试使用注入时钟/ID 与纯 `std`，无需 storage/IO。`agos-kernel` 的 manifest 依赖边界测试（后续 WP 更新测试代码）必须断言 `agos-scheduler` 的 `[dependencies]` 只有 `agos-domain`（及必要的 workspace 内部纯类型）与 `std`，不出现 storage/IO/协议/Server/供应商 SDK/`tokio` 或第三方 crate，并断言 `agos-kernel` 依赖方向不绕过该边界。
+- M2 其他模块与测试位置（后续 WP 实现）：`crates/agos-domain/src/`（Bot/Thread 状态、priority、`parent_thread_id`、`ToolCallId`、ToolCall/ToolResult 内容块）；`crates/agos-storage/migrations/`（M2 终态 schema，无旧库兼容迁移）与 `crates/agos-storage/src/`（生命周期 tombstone 级联、工具 ledger 与查询、可运行集合查询、错误/恢复事件）；`crates/agos-protocol/src/`（生命周期方法、status DTO、工具/生命周期事件、SchedulerMetrics RPC、错误码）；`crates/agos-kernel/src/`（调度集成、`ToolInvoker`/`ToolIdempotencyGuard` 端口与 fake 测试实现、恢复与生命周期编排）；`crates/agos-server/src/`（`[scheduler]` 配置、启动恢复与调度 worker）；`crates/agos-client/` 与 `crates/agos-cli/`（生命周期与 `scheduler metrics` 子命令）。测试分别位于对应 crate 的 `tests/`（调度器/存储/协议/内核/Server e2e）。
 - `xtask` 提供 `cargo xtask check-docs`（调用 `python3 scripts/check_docs.py`）与 `cargo xtask check`（依次运行 check-docs、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`）。
 - 已验证命令：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`python3 scripts/check_docs.py`、`python3 scripts/check_docs_impact.py --base HEAD`。
 
