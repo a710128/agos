@@ -49,3 +49,4 @@ ADR 记录关键架构决策的背景、理由与被考虑过的替代方案。�
 | [ADR-0008](ADR-0008-protocol-v0-jsonrpc-ndjson.md) | v0 协议采用单连接多路复用的 JSON-RPC 2.0 over UDS NDJSON | accepted |
 | [ADR-0009](ADR-0009-append-only-prefix-and-level-triggered-memory-sync.md) | Append-only 前缀稳定性与 level-triggered 记忆变更同步 | accepted |
 | [ADR-0010](ADR-0010-bot-thread-ownership-and-cascade-lifecycle.md) | Bot / Thread 所有权与级联生命周期 | accepted |
+| [ADR-0011](ADR-0011-explicit-block-streaming-and-closed-finish-reason.md) | 显式块级流式事件与封闭 finish_reason 枚举 | accepted |

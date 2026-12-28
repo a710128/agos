@@ -13,7 +13,7 @@
 内核通过统一的 `ModelDriver` 接口调用模型：
 
 - 输入：Agos 内部格式装配出的模型请求，包括内容块序列、工具定义、模型参数与取消令牌。
-- 输出：归一化的流式事件——文本增量、推理/思考内容（如有）、工具调用参数增量、用量统计、结束原因、错误。
+- 输出：归一化的流式事件——文本增量、推理/思考内容（如有）、工具调用参数增量、用量统计（可选任意 JSON，M1 内核不解释其字段）、共享强类型枚举的结束原因、错误。
 - 支持取消正在进行的请求；取消后立即释放并发槽。
 - 供应商 SDK 类型、HTTP 形状、鉴权细节只能存在于 ModelDriver 实现内部。
 
@@ -51,13 +51,15 @@ v0 至少实现三种驱动，共用同一接口：
   - 保证先前已提交前缀的投影保持字节/token 稳定，只有显式上下文压缩可以改变旧前缀，见 [`threads.md`](threads.md) 的 `INV-THREAD-8`。
 - 稳定的记忆索引/系统说明可以放在 system prompt（类似 `AGENTS.md`）；其内容改变时接受 KV cache 前缀失效。
 - 模型返回的工具调用以内部工具调用块追加到 thread store，再由工具子系统执行（见 [`tools.md`](tools.md)）。
-- 模型调用失败/超时/限流作为事件记录，重试策略与错误分类待定。
+- ModelDriver 必须把供应商特定结束原因归一化为领域与协议共享的强类型封闭枚举 `FinishReason`（wire snake_case 值为 `stop`、`length`、`tool_calls`、`content_filter`、`error`、`unknown`，见 [`protocol.md`](protocol.md)）；未识别的供应商值必须映射为 `unknown`，原始供应商值只可保留在内部 provenance/诊断信息中，不得作为任意 wire 字符串输出。
+- 模型返回有效响应时（即使归一化 `finish_reason` 为 `content_filter`、`error` 或 `unknown`）产生完成结果并携带归一化结束原因；仅当调用失败、超时、取消或传输/协议错误且没有有效完成响应时产生错误结果（协议层映射为 `turn.failed`）。重试策略与错误分类细则待定。
 
 ## 约束
 
 - **INV-MODEL-1**：内核其他模块不得依赖具体供应商协议或 SDK 类型；只通过内部请求/事件类型交互。
 - **INV-MODEL-2**：内部 thread 内容块到模型协议的转换只发生在 ModelDriver 层，见 [`threads.md`](threads.md)。
 - **INV-MODEL-3**：ModelDriver 对记忆块的投影必须保留 provenance、使用显式稳定标记，且不得修改持久化原文或更早轮次；已提交前缀的投影必须字节/token 稳定，渲染确定。
+- **INV-MODEL-4**：ModelDriver 必须把供应商结束原因归一化为共享封闭枚举 `FinishReason` 的 6 个 wire 值之一；未识别值必须映射为 `unknown`，原始值仅可保留在内部诊断/provenance，不得作为任意 wire 字符串泄漏。
 
 ## 待定问题
 

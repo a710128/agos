@@ -72,10 +72,20 @@
 
 `v0.thread.event` 通知的 `event` 对象以 `type` 区分事件类型。M1 事件集合：
 
-- `turn.started`：`{turn_id, trigger_message_id, reply_message_id}`，一次唤醒轮次开始；
-- `turn.text.delta`：`{turn_id, reply_message_id, block_index, delta}`，文本增量，**瞬时**事件，不作为真相来源，也不保证被持久化；
-- `turn.completed`：`{turn_id, reply_message_id, message, finish_reason, usage?}`，轮次完成；携带已持久化的权威 Message，该 Message 必须先提交再通知，内容以持久化 Message 为准而非增量拼接；`usage` 可选；
-- `turn.failed`：`{turn_id, error}`，轮次异步失败（模型失败等）；`error` 为 `{agos_code, message, retryable}`。
+- `turn.started`：`{turn_id, trigger_message_id, reply_message_id}`，一次唤醒轮次开始。
+- `turn.block.started`：`{turn_id, reply_message_id, block_index, block_type}`，声明回复 Message 的某个内容块开始流式产出。
+  - `block_index` 是该回复 Message `content` 数组的 **0-based** 下标（覆盖所有块类型），类型为 **u32**；块启动必须按 `block_index` 严格递增，不得跳号或复用。
+  - 不存在隐式创建，也不存在“追加到最后一个文本块”的语义；块必须先由 `turn.block.started` 显式声明。
+  - `block_type` 取值与 ContentBlock JSON 的 `type` 值一致：M1 为 `text`；未来块类型按加性演进，Client 必须容忍未知未来类型，并以 `turn.completed` 的权威 Message 为准。
+- `turn.text.delta`：`{turn_id, reply_message_id, block_index, delta}`，文本增量，**瞬时**事件，不作为真相来源，也不保证被持久化。
+  - 仅可追加到已通过 `turn.block.started` 启动且尚未关闭的 `block_index`；Server 不得对未启动、未知、已关闭或不存在的 index 发出 delta。
+  - Client 必须忽略/标记非法 delta，并以 `turn.completed` 中持久化的权威 Message 对账。
+  - 当前没有 `turn.block.completed` 事件；块关闭由下一个块开始或 `turn.completed` 隐含。
+- `turn.completed`：`{turn_id, reply_message_id, message, finish_reason, usage?}`，轮次完成；携带已持久化的权威 Message，该 Message 必须先提交再通知，内容以持久化 Message 为准而非增量拼接。
+  - `finish_reason` 是封闭 enum，wire snake_case 值仅允许：`stop`、`length`、`tool_calls`、`content_filter`、`error`、`unknown`；wire 反序列化必须只接受这 6 个值，其他字符串非法。领域与协议共享同一强类型枚举语义，供应商特定结束原因的归一化见 [`models.md`](models.md)。
+  - `content_filter`、`error`、`unknown` 在模型仍返回有效响应时是合法的完成原因。
+  - `usage` 可选，类型为任意 JSON 值；M1 内核与协议不解释其内容。
+- `turn.failed`：`{turn_id, error}`，仅用于调用失败、超时、取消或传输/协议错误且**没有有效完成响应**的情况；`error` 为 `{agos_code, message, retryable}`。模型返回了有效响应时即使 `finish_reason` 为 `content_filter`、`error` 或 `unknown` 也必须走 `turn.completed`，不得用 `turn.failed` 代替。
 
 模型调用等异步失败通过 `turn.failed` 事件表达，不作为对应 RPC 请求的同步错误返回。
 
@@ -98,6 +108,8 @@
 - **INV-PROTO-3**：v0 协议不提供绕过内核记忆隔离的接口（不暴露真实记忆路径、不暴露跨 Bot 读取）。
 - **INV-PROTO-4**：每个 Thread 订阅必须按全局 `seq` 严格有序；注册与 `cursor` 快照必须原子，`after_seq` 重放到实时推送之间不得丢失或重复事件。
 - **INV-PROTO-5**：同一 Thread 中重复 `(thread_id, dedup_key)` 的发送不得追加事件或产生新消息。
+- **INV-PROTO-6**：M1 turn 流式块必须由 `turn.block.started` 显式声明；`block_index` 为 0-based u32 且严格递增、无跳号、无复用；`turn.text.delta` 只可引用已启动且未关闭的块，Server 不得发出非法 delta，Client 必须能忽略/标记非法 delta 并以 `turn.completed` 的 Message 对账。
+- **INV-PROTO-7**：`turn.completed.finish_reason` 的 wire 值必须属于封闭枚举 `stop`/`length`/`tool_calls`/`content_filter`/`error`/`unknown`，其他字符串必须被反序列化拒绝；`usage` 为可选任意 JSON 值，M1 内核与协议不解释。
 
 ## 待定问题
 
