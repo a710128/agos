@@ -104,34 +104,35 @@ impl Harness {
         Captured::spawn(self.cli_command(args)).finish(TIMEOUT, &description)
     }
 
+    fn run_cli_env(&self, args: &[&str], envs: &[(&str, &str)]) -> ProcessOutput {
+        let mut command = self.cli_command(args);
+        for (key, value) in envs {
+            command.env(key, value);
+        }
+        let description = format!("agos CLI command {args:?}");
+        Captured::spawn(command).finish(TIMEOUT, &description)
+    }
+
     fn spawn_cli(&self, args: &[&str]) -> Captured {
         Captured::spawn(self.cli_command(args))
     }
 
     fn cli_success_output(&self, args: &[&str]) -> ProcessOutput {
         let output = self.run_cli(args);
-        assert_eq!(
-            output.status.code(),
-            Some(0),
-            "agos {args:?} failed: stderr: {}",
-            output.stderr
-        );
-        assert_eq!(
-            output.stderr, "",
-            "agos {args:?} wrote stderr: {}",
-            output.stderr
-        );
-        assert!(
-            !output.stdout.contains('\r'),
-            "agos {args:?} stdout must be LF-only: {:?}",
-            output.stdout
-        );
-        assert!(
-            output.stdout.ends_with('\n'),
-            "agos {args:?} success stdout must end with LF: {:?}",
-            output.stdout
-        );
+        assert_success_output(&output, &format!("agos {args:?}"));
         output
+    }
+
+    fn cli_ok_env_single(&self, args: &[&str], envs: &[(&str, &str)]) -> Value {
+        let output = self.run_cli_env(args, envs);
+        assert_success_output(&output, &format!("agos {args:?} env {envs:?}"));
+        let mut lines = parse_json_lines(&output.stdout);
+        assert_eq!(
+            lines.len(),
+            1,
+            "agos {args:?} env {envs:?} expected one JSON result line, got {lines:?}"
+        );
+        lines.remove(0)
     }
 
     fn cli_ok(&self, args: &[&str]) -> Vec<Value> {
@@ -205,6 +206,16 @@ impl Harness {
         let socket = self.socket.clone();
         self.start_server_with(label, &socket, move |command| {
             command.arg("--home").arg(&home);
+        })
+    }
+
+    fn start_server_from_env_home(&self, label: &str, script: &Path) -> TestServer {
+        let home = self.home.clone();
+        let socket = self.socket.clone();
+        let script = script.to_path_buf();
+        self.start_server_with(label, &socket, move |command| {
+            command.env("AGOS_HOME", &home);
+            command.env("AGOS_MOCK_SCRIPT", &script);
         })
     }
 
@@ -434,6 +445,30 @@ fn parse_json_lines(stdout: &str) -> Vec<Value> {
         return Vec::new();
     }
     complete.split('\n').map(parse_json_line).collect()
+}
+
+fn assert_success_output(output: &ProcessOutput, context: &str) {
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{context} failed: stderr: {}",
+        output.stderr
+    );
+    assert_eq!(
+        output.stderr, "",
+        "{context} wrote stderr: {}",
+        output.stderr
+    );
+    assert!(
+        !output.stdout.contains('\r'),
+        "{context} stdout must be LF-only: {:?}",
+        output.stdout
+    );
+    assert!(
+        output.stdout.ends_with('\n'),
+        "{context} success stdout must end with LF: {:?}",
+        output.stdout
+    );
 }
 
 fn str_value<'a>(value: &'a Value, context: &str) -> &'a str {
@@ -1377,6 +1412,111 @@ fn real_binary_cli_errors_and_server_config_resolution() {
         "agos-server stdout must stay clean: {:?}",
         server.stdout()
     );
+}
+
+#[test]
+fn real_binary_cli_and_server_derive_socket_from_agos_home() {
+    // Both real binaries derive <home>/run/agos.sock from AGOS_HOME when no
+    // --home/--socket flag is given; CLI --home/--socket and AGOS_SOCKET keep
+    // their documented precedence over AGOS_HOME in real processes.
+    let harness = Harness::new("e2e-home");
+    let script_path = harness.write_script(
+        "mock.json",
+        &json!({
+            "name": "e2e-agos-home",
+            "steps": [{"text_chunks": ["unused"], "finish_reason": "stop"}]
+        })
+        .to_string(),
+    );
+    let mut server = harness.start_server_from_env_home("env-home", &script_path);
+    let derived_socket = harness.home.join("run").join("agos.sock");
+    assert_eq!(
+        harness.socket, derived_socket,
+        "expected socket under <home>/run/agos.sock"
+    );
+    assert_eq!(server.socket_path(), derived_socket.as_path());
+    assert!(
+        fs::symlink_metadata(server.socket_path())
+            .expect("derived socket metadata")
+            .file_type()
+            .is_socket(),
+        "expected socket at {}",
+        server.socket_path().display()
+    );
+
+    let home = harness.home_arg();
+    let agos_home_env = [("AGOS_HOME", home)];
+    let created =
+        harness.cli_ok_env_single(&["bot", "create", "--name", "home-derived"], &agos_home_env);
+    assert_plain_result(&created, "bot.create via AGOS_HOME");
+    let created_bot = created["bot"].clone();
+    let bot_id = str_value(&created_bot["id"], "bot.id").to_owned();
+    assert!(bot_id.starts_with("bot_"));
+    assert_eq!(created_bot["name"], json!("home-derived"));
+    let fetched = harness.cli_ok_env_single(&["bot", "get", &bot_id], &agos_home_env);
+    assert_plain_result(&fetched, "bot.get via AGOS_HOME");
+    assert_eq!(fetched["bot"], created_bot);
+
+    let thread = harness.cli_ok_env_single(
+        &["thread", "create", &bot_id, "--title", "home-thread"],
+        &agos_home_env,
+    );
+    assert_plain_result(&thread, "thread.create via AGOS_HOME");
+    let thread_id = str_value(&thread["thread"]["id"], "thread.id").to_owned();
+    let fetched_thread = harness.cli_ok_env_single(&["thread", "get", &thread_id], &agos_home_env);
+    assert_plain_result(&fetched_thread, "thread.get via AGOS_HOME");
+    assert_eq!(fetched_thread["thread"], thread["thread"]);
+    assert_eq!(fetched_thread["messages"], json!([]));
+
+    let wrong_home = harness.temp.path().join("missing-home");
+    let wrong_home_str = wrong_home.to_str().expect("wrong home path utf8");
+    let socket_str = harness.socket.to_str().expect("socket path utf8");
+    let wrong_socket = harness.temp.path().join("missing.sock");
+    let wrong_socket_str = wrong_socket.to_str().expect("wrong socket path utf8");
+
+    let via_cli_home = harness.cli_ok_env_single(
+        &["--home", home, "bot", "get", &bot_id],
+        &[("AGOS_HOME", wrong_home_str)],
+    );
+    assert_eq!(via_cli_home["bot"], created_bot);
+
+    let via_env_socket = harness.cli_ok_env_single(
+        &["bot", "get", &bot_id],
+        &[("AGOS_HOME", wrong_home_str), ("AGOS_SOCKET", socket_str)],
+    );
+    assert_eq!(via_env_socket["bot"], created_bot);
+    let via_env_socket_over_home_flag = harness.cli_ok_env_single(
+        &["--home", wrong_home_str, "bot", "get", &bot_id],
+        &[("AGOS_SOCKET", socket_str)],
+    );
+    assert_eq!(via_env_socket_over_home_flag["bot"], created_bot);
+
+    let via_cli_socket = harness.cli_ok_env_single(
+        &["--socket", socket_str, "bot", "get", &bot_id],
+        &[
+            ("AGOS_HOME", wrong_home_str),
+            ("AGOS_SOCKET", wrong_socket_str),
+        ],
+    );
+    assert_eq!(via_cli_socket["bot"], created_bot);
+
+    let missing_output =
+        harness.run_cli_env(&["bot", "get", &bot_id], &[("AGOS_HOME", wrong_home_str)]);
+    assert_eq!(missing_output.status.code(), Some(1));
+    assert_eq!(missing_output.stdout, "");
+    assert!(
+        missing_output.stderr.contains("I/O error during connect"),
+        "stderr: {}",
+        missing_output.stderr
+    );
+    assert!(
+        missing_output.stderr.contains(wrong_home_str),
+        "stderr should name the derived socket under wrong AGOS_HOME: {}",
+        missing_output.stderr
+    );
+
+    server.kill_hard();
+    assert!(server.stdout().is_empty());
 }
 
 #[test]
