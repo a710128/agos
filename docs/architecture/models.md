@@ -50,7 +50,7 @@ v0 至少实现三种驱动，共用同一接口：
 
 每个步骤对象可省略 `expect`，并在以下两种结果中二选一（成功字段与 `error` 不得混用）：
 
-- **成功响应**：必填 `text_chunks`（`string[]`，按数组顺序确定性产出文本增量）与 `finish_reason`（共享封闭枚举 `FinishReason` 的 6 个 wire 值之一，见 [`protocol.md`](protocol.md)）；可选 `usage`（任意 JSON，M1 内核不解释其字段）；可选 `reasoning_deltas`（`string[]`，在文本前产出推理增量）；可选 `tool_call_deltas`（`{index: u32, call_id?: string, name?: string, arguments_delta: string}` 数组，在文本后产出工具调用增量）。事件顺序固定为推理增量、文本增量、工具调用增量、终止 `Completed`；M1 内核忽略 `reasoning_deltas` 与 `tool_call_deltas`。
+- **成功响应**：必填 `text_chunks`（`string[]`，按数组顺序确定性产出文本增量）与 `finish_reason`（共享封闭枚举 `FinishReason` 的 6 个 wire 值之一，见 [`protocol.md`](protocol.md)）；可选 `usage`（任意 JSON，M1 内核不解释其字段）；可选 `reasoning_deltas`（`string[]`，在文本前产出推理增量）；可选 `tool_call_deltas`（`{index: u32, call_id?: string, name?: string, arguments_delta?: string}` 数组，在文本后产出工具调用增量；`arguments_delta` 省略时默认为空字符串）。事件顺序固定为推理增量、文本增量、工具调用增量、终止 `Completed`；M1 内核忽略 `reasoning_deltas` 与 `tool_call_deltas`。
 - **失败响应**：必填 `error` 对象 `{agos_code: string, message: string, retryable: bool}`，三个字段均不可省略，不得包含其他字段（包括旧 `diagnostic` 字段）；产出终止错误事件，`ModelError.kind` 为 `failed`、`message` 为脚本 `message`、`agos_code` 为脚本 `agos_code`、`retryable` 为 `Some(script.retryable)`。
 
 `expect` 只允许以下两种形状之一：`{"fingerprint": string}` 或 `{"subset": <JSON>}`；同时出现、两者皆缺或其他字段均被拒绝。`fingerprint` 精确比较 `ModelRequest::fingerprint()`；`subset` 对归一化请求 JSON（见下）递归匹配：对象只匹配脚本中出现的键（请求可含多余键），数组必须等长并逐项递归匹配，标量必须相等。

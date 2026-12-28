@@ -278,6 +278,39 @@ fn script_json_accepts_optional_reasoning_and_tool_call_deltas() {
 }
 
 #[test]
+fn script_json_defaults_omitted_arguments_delta_to_empty_string() {
+    let script = MockScript::from_json_str(
+        r#"{
+            "steps": [{
+                "text_chunks": [],
+                "finish_reason": "tool_calls",
+                "tool_call_deltas": [{"index": 0, "name": "echo"}]
+            }]
+        }"#,
+    )
+    .expect("arguments_delta is optional");
+    let driver = MockDriver::new(script);
+    let mut stream = driver
+        .stream(request_with_texts(&["use a tool"]))
+        .expect("stream starts");
+    assert_eq!(
+        collect(stream.as_mut()),
+        vec![
+            ModelEvent::ToolCallDelta(ToolCallDelta {
+                index: 0,
+                call_id: None,
+                name: Some("echo".to_owned()),
+                arguments_delta: String::new(),
+            }),
+            ModelEvent::Completed {
+                finish_reason: FinishReason::ToolCalls,
+                usage: None,
+            },
+        ]
+    );
+}
+
+#[test]
 fn inv_model_4_all_six_finish_reasons_are_normalized_and_unknown_provider_values_are_rejected() {
     // INV-MODEL-4: normalized finish reason is the shared closed six-variant
     // enum; raw provider strings never flow through as arbitrary wire values.
@@ -673,6 +706,7 @@ fn script_rejects_unknown_fields_missing_fields_mixed_outcomes_and_invalid_expec
         r#"{"steps":[{"expect":null,"text_chunks":[],"finish_reason":"stop"}]}"#,
         // Top-level shape validation.
         r#"{"name":1,"steps":[]}"#,
+        r#"{"name":null,"steps":[]}"#,
         r#"{"steps":[],"unexpected":true}"#,
         r#"{"name":"missing-steps"}"#,
         r#"{"steps":[{"text_chunks":[],"finish_reason":"stop","unexpected":true}]}"#,

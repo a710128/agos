@@ -432,12 +432,27 @@ impl<'de> Deserialize<'de> for MockStep {
     }
 }
 
+fn deserialize_optional_name<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match Value::deserialize(deserializer)? {
+        Value::String(name) => Ok(Some(name)),
+        Value::Null => Err(serde::de::Error::custom("name must be a string, not null")),
+        _ => Err(serde::de::Error::custom("name must be a string")),
+    }
+}
+
 /// Strict ordered Mock script.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MockScript {
     /// Optional script name used as the Mock `model_name()`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_name"
+    )]
     pub name: Option<String>,
     /// Ordered response steps.
     pub steps: Vec<MockStep>,
@@ -673,6 +688,26 @@ mod tests {
         let parsed = MockScript::from_json_str(&json).expect("parse");
         assert_eq!(parsed, script);
         assert_eq!(parsed.to_json_string().expect("serialize again"), json);
+    }
+
+    #[test]
+    fn script_name_accepts_absent_or_string_and_rejects_null() {
+        assert_eq!(
+            MockScript::from_json_str(r#"{"steps":[]}"#)
+                .expect("absent name is valid")
+                .name,
+            None
+        );
+        assert_eq!(
+            MockScript::from_json_str(r#"{"name":"script-1","steps":[]}"#)
+                .expect("string name is valid")
+                .name
+                .as_deref(),
+            Some("script-1")
+        );
+        let error = MockScript::from_json_str(r#"{"name":null,"steps":[]}"#)
+            .expect_err("null name must be rejected");
+        assert!(error.to_string().contains("name"), "{error}");
     }
 
     #[test]
