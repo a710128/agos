@@ -4,7 +4,7 @@
 
 use agos_domain::{ContentBlock, Message, MessageSource, Provenance};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -219,6 +219,51 @@ impl ModelRequest {
         self.tools.iter().map(|tool| tool.name.clone()).collect()
     }
 
+    /// Deterministic JSON projection of the model-relevant request content.
+    ///
+    /// The projection carries `messages` (each with `source` and `content`
+    /// blocks including `type`, `text` or future block fields, and
+    /// `provenance`), `tools` (name, optional description, and parameters),
+    /// and `options`. `source` and `provenance` use the kind-tagged JSON shape
+    /// documented in `protocol.md`. Message IDs, thread IDs, timestamps, wake
+    /// flags, deduplication keys, and cancellation state are excluded so the
+    /// projection stays deterministic and suitable for Mock `subset`
+    /// assertions.
+    pub fn normalized_json(&self) -> Value {
+        let messages = self
+            .messages
+            .iter()
+            .map(|message| {
+                json!({
+                    "source": source_to_json(message.source()),
+                    "content": message
+                        .content()
+                        .iter()
+                        .map(content_block_to_json)
+                        .collect::<Vec<_>>(),
+                })
+            })
+            .collect::<Vec<_>>();
+        let tools = self
+            .tools
+            .iter()
+            .map(|tool| {
+                let mut object = serde_json::Map::new();
+                object.insert("name".to_owned(), Value::String(tool.name.clone()));
+                if let Some(description) = &tool.description {
+                    object.insert("description".to_owned(), Value::String(description.clone()));
+                }
+                object.insert("parameters".to_owned(), tool.parameters.clone());
+                Value::Object(object)
+            })
+            .collect::<Vec<_>>();
+        json!({
+            "messages": messages,
+            "tools": tools,
+            "options": self.options.as_value(),
+        })
+    }
+
     /// Stable deterministic fingerprint of the model-relevant request projection.
     ///
     /// The fingerprint covers message sources, content block provenance and
@@ -257,6 +302,58 @@ impl ModelRequest {
         }
         hasher.write_str(&self.options.as_value().to_string());
         format!("{:016x}", hasher.finish())
+    }
+}
+
+fn source_to_json(source: &MessageSource) -> Value {
+    match source {
+        MessageSource::User => json!({"kind": "user"}),
+        MessageSource::Client { client_id } => json!({"kind": "client", "client_id": client_id}),
+        MessageSource::Model => json!({"kind": "model"}),
+        MessageSource::Tool { name } => json!({"kind": "tool", "name": name}),
+        MessageSource::Memory => json!({"kind": "memory"}),
+        MessageSource::Timer { timer_id } => json!({"kind": "timer", "timer_id": timer_id}),
+        MessageSource::Webhook { webhook_id } => {
+            json!({"kind": "webhook", "webhook_id": webhook_id})
+        }
+        MessageSource::Subthread { thread_id } => {
+            json!({"kind": "subthread", "thread_id": thread_id.as_str()})
+        }
+        _ => json!({"kind": "other"}),
+    }
+}
+
+fn provenance_to_json(provenance: &Provenance) -> Value {
+    match provenance {
+        Provenance::User => json!({"kind": "user"}),
+        Provenance::Client { client_id } => {
+            json!({"kind": "client", "client_id": client_id})
+        }
+        Provenance::Model { driver, model } => {
+            json!({"kind": "model", "driver": driver, "model": model})
+        }
+        Provenance::Tool { name } => json!({"kind": "tool", "name": name}),
+        Provenance::Memory => json!({"kind": "memory"}),
+        Provenance::Timer { timer_id } => json!({"kind": "timer", "timer_id": timer_id}),
+        Provenance::Webhook { webhook_id } => {
+            json!({"kind": "webhook", "webhook_id": webhook_id})
+        }
+        Provenance::Subthread { thread_id } => {
+            json!({"kind": "subthread", "thread_id": thread_id.as_str()})
+        }
+        Provenance::System => json!({"kind": "system"}),
+        _ => json!({"kind": "other"}),
+    }
+}
+
+fn content_block_to_json(block: &ContentBlock) -> Value {
+    match block {
+        ContentBlock::Text { text, provenance } => json!({
+            "type": "text",
+            "text": text,
+            "provenance": provenance_to_json(provenance),
+        }),
+        _ => json!({"type": "other"}),
     }
 }
 
@@ -387,6 +484,84 @@ mod tests {
             serde_json::json!({"limit": 4})
         );
         assert_ne!(base.fingerprint(), with_options.fingerprint());
+    }
+
+    #[test]
+    fn normalized_json_projects_model_relevant_fields_deterministically() {
+        // INV-MODEL-2: the normalized request projection stays provider-neutral
+        // and carries canonical messages with source, content, and provenance.
+        let request = ModelRequest::new(vec![message(
+            "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c",
+            MessageSource::Client {
+                client_id: "cli".to_owned(),
+            },
+            "hello",
+            Provenance::Client {
+                client_id: "cli".to_owned(),
+            },
+        )])
+        .with_tools(vec![
+            ToolDefinition::new("lookup", json!({"type": "object"}))
+                .with_description("Look up a value"),
+            ToolDefinition::new("echo", json!({"type": "object"})),
+        ])
+        .with_options(ModelOptions::new().with("temperature", 0));
+
+        assert_eq!(
+            request.normalized_json(),
+            json!({
+                "messages": [{
+                    "source": {"kind": "client", "client_id": "cli"},
+                    "content": [{
+                        "type": "text",
+                        "text": "hello",
+                        "provenance": {"kind": "client", "client_id": "cli"},
+                    }],
+                }],
+                "tools": [
+                    {
+                        "name": "lookup",
+                        "description": "Look up a value",
+                        "parameters": {"type": "object"},
+                    },
+                    {
+                        "name": "echo",
+                        "parameters": {"type": "object"},
+                    },
+                ],
+                "options": {"temperature": 0},
+            })
+        );
+
+        // Ephemeral message fields and cancellation state are excluded from the
+        // deterministic projection.
+        let same_projection_with_other_ephemeral_fields = ModelRequest::new(vec![Message::new(
+            MessageId::parse("msg_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a9f").expect("message id"),
+            thread_id(),
+            MessageSource::Client {
+                client_id: "cli".to_owned(),
+            },
+            vec![ContentBlock::text(
+                "hello",
+                Provenance::Client {
+                    client_id: "cli".to_owned(),
+                },
+            )],
+            false,
+            "different-dedup",
+            Timestamp::from_unix_millis(999),
+        )])
+        .with_tools(vec![
+            ToolDefinition::new("lookup", json!({"type": "object"}))
+                .with_description("Look up a value"),
+            ToolDefinition::new("echo", json!({"type": "object"})),
+        ])
+        .with_options(ModelOptions::new().with("temperature", 0))
+        .with_cancellation(CancellationToken::new());
+        assert_eq!(
+            request.normalized_json(),
+            same_projection_with_other_ephemeral_fields.normalized_json()
+        );
     }
 
     #[test]

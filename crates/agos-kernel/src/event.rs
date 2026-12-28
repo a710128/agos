@@ -12,7 +12,7 @@ use serde_json::Value;
 /// of the wire transport.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnFailure {
-    /// Machine-readable failure code derived from the model error kind.
+    /// Machine-readable failure code (explicit model error code or error kind).
     pub agos_code: String,
     /// Human-readable failure message.
     pub message: String,
@@ -23,11 +23,14 @@ pub struct TurnFailure {
 impl TurnFailure {
     /// Normalize an internal model error into kernel turn failure details.
     ///
-    /// `agos_code` is the model error kind string (`cancelled`, `failed`, or
-    /// `driver`). Unclassified retryability defaults to `false`.
+    /// `agos_code` prefers the explicit [`ModelError::agos_code`] when present
+    /// and otherwise falls back to the model error kind string (`cancelled`,
+    /// `failed`, or `driver`). Unclassified retryability defaults to `false`.
     pub fn from_model_error(error: &ModelError) -> Self {
         Self {
-            agos_code: error.kind().to_string(),
+            agos_code: error
+                .agos_code()
+                .map_or_else(|| error.kind().to_string(), str::to_owned),
             message: error.message().to_owned(),
             retryable: error.retryable().unwrap_or(false),
         }

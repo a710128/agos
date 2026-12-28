@@ -57,17 +57,29 @@ fn collect(stream: &mut dyn ModelStream) -> Vec<ModelEvent> {
     events
 }
 
-fn response_step(text_deltas: &[&str], finish_reason: FinishReason) -> MockStep {
+fn response_step(text_chunks: &[&str], finish_reason: FinishReason) -> MockStep {
     MockStep::new(MockOutcome::response(
-        text_deltas.iter().map(|delta| (*delta).to_owned()),
+        text_chunks.iter().map(|chunk| (*chunk).to_owned()),
         finish_reason,
     ))
+}
+
+fn expect_texts(texts: &[&str]) -> RequestExpectation {
+    RequestExpectation::subset(json!({
+        "messages": texts
+            .iter()
+            .map(|text| json!({
+                "content": [{"type": "text", "text": text}],
+            }))
+            .collect::<Vec<_>>(),
+    }))
 }
 
 #[test]
 fn inv_model_2_driver_matches_canonical_request_projection_without_wire_types() {
     // INV-MODEL-2: model protocol conversion happens inside the ModelDriver
-    // layer; the boundary request carries canonical Agos content blocks.
+    // layer; the boundary request carries canonical Agos content blocks and
+    // Mock subset matching uses the deterministic normalized request projection.
     let options = ModelOptions::new().with("temperature", 0);
     let request = request_with_texts(&["hello", "world"])
         .with_tools(vec![
@@ -76,13 +88,39 @@ fn inv_model_2_driver_matches_canonical_request_projection_without_wire_types() 
             ToolDefinition::new("echo", json!({"type": "object"})),
         ])
         .with_options(options);
-    let fingerprint = request.fingerprint();
 
-    let expect = RequestExpectation::new()
-        .with_message_texts(vec!["hello".to_owned(), "world".to_owned()])
-        .with_tool_names(vec!["lookup".to_owned(), "echo".to_owned()])
-        .with_options(json!({"temperature": 0}))
-        .with_fingerprint(fingerprint);
+    let expect = RequestExpectation::subset(json!({
+        "messages": [
+            {
+                "source": {"kind": "client", "client_id": "cli"},
+                "content": [{
+                    "type": "text",
+                    "text": "hello",
+                    "provenance": {"kind": "client", "client_id": "cli"},
+                }],
+            },
+            {
+                "source": {"kind": "client", "client_id": "cli"},
+                "content": [{
+                    "type": "text",
+                    "text": "world",
+                    "provenance": {"kind": "client", "client_id": "cli"},
+                }],
+            },
+        ],
+        "tools": [
+            {
+                "name": "lookup",
+                "description": "Look up a value",
+                "parameters": {"type": "object"},
+            },
+            {
+                "name": "echo",
+                "parameters": {"type": "object"},
+            },
+        ],
+        "options": {"temperature": 0},
+    }));
     let script = MockScript::new(vec![
         response_step(&[], FinishReason::Stop).with_expect(expect),
     ]);
@@ -108,7 +146,7 @@ fn inv_model_2_driver_matches_canonical_request_projection_without_wire_types() 
 }
 
 #[test]
-fn text_deltas_usage_and_completion_are_yielded_in_order() {
+fn text_chunks_usage_and_completion_are_yielded_in_order() {
     let usage = json!({
         "input_tokens": 12,
         "output_tokens": 3,
@@ -149,7 +187,7 @@ fn text_deltas_usage_and_completion_are_yielded_in_order() {
 #[test]
 fn reasoning_text_and_tool_call_deltas_keep_deterministic_order() {
     let script = MockScript::new(vec![MockStep::new(MockOutcome::Response {
-        text_deltas: vec!["an".to_owned(), "swer".to_owned()],
+        text_chunks: vec!["an".to_owned(), "swer".to_owned()],
         reasoning_deltas: vec!["think".to_owned()],
         tool_call_deltas: vec![
             ToolCallDelta::new(0, "{")
@@ -198,6 +236,81 @@ fn reasoning_text_and_tool_call_deltas_keep_deterministic_order() {
 }
 
 #[test]
+fn script_json_accepts_optional_reasoning_and_tool_call_deltas() {
+    let script = MockScript::from_json_str(
+        r#"{
+            "steps": [{
+                "text_chunks": ["answer"],
+                "finish_reason": "tool_calls",
+                "reasoning_deltas": ["think"],
+                "tool_call_deltas": [
+                    {"index": 0, "call_id": "call_1", "name": "echo", "arguments_delta": "{}"}
+                ]
+            }]
+        }"#,
+    )
+    .expect("optional delta fields parse");
+    let driver = MockDriver::new(script);
+    let mut stream = driver
+        .stream(request_with_texts(&["use a tool"]))
+        .expect("stream starts");
+    assert_eq!(
+        collect(stream.as_mut()),
+        vec![
+            ModelEvent::ReasoningDelta {
+                delta: "think".to_owned()
+            },
+            ModelEvent::TextDelta {
+                delta: "answer".to_owned()
+            },
+            ModelEvent::ToolCallDelta(ToolCallDelta {
+                index: 0,
+                call_id: Some("call_1".to_owned()),
+                name: Some("echo".to_owned()),
+                arguments_delta: "{}".to_owned(),
+            }),
+            ModelEvent::Completed {
+                finish_reason: FinishReason::ToolCalls,
+                usage: None,
+            },
+        ]
+    );
+}
+
+#[test]
+fn script_json_defaults_omitted_arguments_delta_to_empty_string() {
+    let script = MockScript::from_json_str(
+        r#"{
+            "steps": [{
+                "text_chunks": [],
+                "finish_reason": "tool_calls",
+                "tool_call_deltas": [{"index": 0, "name": "echo"}]
+            }]
+        }"#,
+    )
+    .expect("arguments_delta is optional");
+    let driver = MockDriver::new(script);
+    let mut stream = driver
+        .stream(request_with_texts(&["use a tool"]))
+        .expect("stream starts");
+    assert_eq!(
+        collect(stream.as_mut()),
+        vec![
+            ModelEvent::ToolCallDelta(ToolCallDelta {
+                index: 0,
+                call_id: None,
+                name: Some("echo".to_owned()),
+                arguments_delta: String::new(),
+            }),
+            ModelEvent::Completed {
+                finish_reason: FinishReason::ToolCalls,
+                usage: None,
+            },
+        ]
+    );
+}
+
+#[test]
 fn inv_model_4_all_six_finish_reasons_are_normalized_and_unknown_provider_values_are_rejected() {
     // INV-MODEL-4: normalized finish reason is the shared closed six-variant
     // enum; raw provider strings never flow through as arbitrary wire values.
@@ -211,9 +324,8 @@ fn inv_model_4_all_six_finish_reasons_are_normalized_and_unknown_provider_values
     ];
     for (wire, expected) in variants {
         assert_eq!(expected.as_str(), wire);
-        let script_json = format!(
-            r#"{{"steps":[{{"response":{{"kind":"response","text_deltas":["x"],"finish_reason":"{wire}"}}}}]}}"#
-        );
+        let script_json =
+            format!(r#"{{"steps":[{{"text_chunks":["x"],"finish_reason":"{wire}"}}]}}"#);
         let driver = MockDriver::from_json_str(&script_json).expect("closed finish reason parses");
         let mut stream = driver
             .stream(request_with_texts(&["finish"]))
@@ -233,9 +345,8 @@ fn inv_model_4_all_six_finish_reasons_are_normalized_and_unknown_provider_values
     }
 
     for raw in ["end_turn", "stop_sequence", "max_tokens", "vendor_specific"] {
-        let script_json = format!(
-            r#"{{"steps":[{{"response":{{"kind":"response","finish_reason":"{raw}"}}}}]}}"#
-        );
+        let script_json =
+            format!(r#"{{"steps":[{{"text_chunks":["x"],"finish_reason":"{raw}"}}]}}"#);
         let error = MockScript::from_json_str(&script_json)
             .expect_err("unrecognized provider finish reason must not leak into the boundary");
         assert!(error.to_string().contains(raw), "{error}");
@@ -245,8 +356,7 @@ fn inv_model_4_all_six_finish_reasons_are_normalized_and_unknown_provider_values
 #[test]
 fn request_mismatch_is_a_hard_error_and_keeps_the_current_step() {
     let script = MockScript::new(vec![
-        response_step(&["matched"], FinishReason::Stop)
-            .with_expect(RequestExpectation::new().with_message_texts(vec!["expected".to_owned()])),
+        response_step(&["matched"], FinishReason::Stop).with_expect(expect_texts(&["expected"])),
     ]);
     let driver = MockDriver::new(script);
 
@@ -257,7 +367,7 @@ fn request_mismatch_is_a_hard_error_and_keeps_the_current_step() {
     assert_eq!(error.kind(), ModelErrorKind::Driver);
     assert!(error.message().contains("step 0"), "{}", error.message());
     assert!(
-        error.message().contains("message_texts mismatch"),
+        error.message().contains("subset mismatch"),
         "{}",
         error.message()
     );
@@ -285,19 +395,35 @@ fn request_mismatch_is_a_hard_error_and_keeps_the_current_step() {
 }
 
 #[test]
-fn expectation_mismatch_for_tools_options_and_fingerprint_is_hard_error() {
-    let base = request_with_texts(&["hello"]);
+fn expectation_mismatch_for_tools_options_arrays_and_scalars_is_hard_error() {
+    let base = request_with_texts(&["hello"])
+        .with_tools(vec![ToolDefinition::new("echo", json!({"type": "object"}))])
+        .with_options(ModelOptions::new().with("temperature", 0));
     let cases = [
         (
-            RequestExpectation::new().with_tool_names(vec!["missing".to_owned()]),
-            "tool_names mismatch",
+            RequestExpectation::subset(json!({"tools": [{"name": "missing"}]})),
+            "subset mismatch",
         ),
         (
-            RequestExpectation::new().with_options(json!({"temperature": 1})),
-            "options mismatch",
+            RequestExpectation::subset(json!({"options": {"temperature": 1}})),
+            "subset mismatch",
         ),
         (
-            RequestExpectation::new().with_fingerprint("deadbeef"),
+            RequestExpectation::subset(json!({"options": {"missing": true}})),
+            "subset mismatch",
+        ),
+        (
+            RequestExpectation::subset(json!({"messages": []})),
+            "subset mismatch",
+        ),
+        (
+            RequestExpectation::subset(
+                json!({"messages": [{"content": [{"text": "hello"}]}, {"content": []}]}),
+            ),
+            "subset mismatch",
+        ),
+        (
+            RequestExpectation::fingerprint("deadbeef"),
             "fingerprint mismatch",
         ),
     ];
@@ -313,6 +439,114 @@ fn expectation_mismatch_for_tools_options_and_fingerprint_is_hard_error() {
         assert_eq!(error.kind(), ModelErrorKind::Driver);
         assert!(error.message().contains(needle), "{}", error.message());
     }
+}
+
+#[test]
+fn subset_matching_is_recursive_with_open_object_keys_and_exact_arrays() {
+    let request = request_with_texts(&["hello"])
+        .with_tools(vec![
+            ToolDefinition::new("lookup", json!({"type": "object"})).with_description("lookup"),
+            ToolDefinition::new("echo", json!({"type": "object"})),
+        ])
+        .with_options(
+            ModelOptions::new()
+                .with("temperature", 0)
+                .with("nested", json!({"a": 1, "b": 2})),
+        );
+
+    let matching = MockDriver::new(MockScript::new(vec![
+        response_step(&["ok"], FinishReason::Stop).with_expect(RequestExpectation::subset(json!({
+            "messages": [{"content": [{"text": "hello"}]}],
+            "tools": [{"name": "lookup"}, {"parameters": {"type": "object"}}],
+            "options": {"nested": {"a": 1}},
+        }))),
+    ]));
+    let mut stream = matching
+        .stream(request.clone())
+        .expect("recursive subset matches");
+    assert_eq!(
+        collect(stream.as_mut()),
+        vec![
+            ModelEvent::TextDelta {
+                delta: "ok".to_owned()
+            },
+            ModelEvent::Completed {
+                finish_reason: FinishReason::Stop,
+                usage: None,
+            },
+        ]
+    );
+
+    let mismatches = [
+        json!({"messages": [{"content": [{"text": "hello"}]}, {"content": []}]}),
+        json!({"messages": [{"content": [{"text": "hello"}, {"text": "extra"}]}]}),
+        json!({"tools": [{"name": "lookup"}]}),
+        json!({"options": {"nested": {"a": 2}}}),
+        json!({"options": {"nested": [1, 2]}}),
+    ];
+    for expected in mismatches {
+        let script = MockScript::new(vec![
+            response_step(&["unused"], FinishReason::Stop)
+                .with_expect(RequestExpectation::subset(expected.clone())),
+        ]);
+        let driver = MockDriver::new(script);
+        let error = driver
+            .stream(request.clone())
+            .err()
+            .expect("mismatched subset must fail");
+        assert_eq!(error.kind(), ModelErrorKind::Driver);
+        assert!(
+            error.message().contains("subset mismatch"),
+            "expected {expected} should not match: {}",
+            error.message()
+        );
+    }
+
+    // Scalar equality at a nested key succeeds even when sibling keys are extra.
+    let scalar = MockDriver::new(MockScript::new(vec![
+        response_step(&["ok"], FinishReason::Stop).with_expect(RequestExpectation::subset(json!({
+            "options": {"nested": {"a": 1, "b": 2}},
+        }))),
+    ]));
+    let mut stream = scalar.stream(request).expect("scalar subset matches");
+    assert_eq!(collect(stream.as_mut()).len(), 2);
+}
+
+#[test]
+fn fingerprint_expectation_matches_exact_request_fingerprint() {
+    let request = request_with_texts(&["hello"]);
+    let fingerprint = request.fingerprint();
+
+    // INV-MODEL-2: the fingerprint ignores ephemeral message fields and keeps
+    // covering the canonical model-relevant projection.
+    let same_projection = ModelRequest::new(vec![user_message(1, "hello")]);
+    assert_eq!(fingerprint, same_projection.fingerprint());
+
+    let driver = MockDriver::new(MockScript::new(vec![
+        response_step(&["ok"], FinishReason::Stop)
+            .with_expect(RequestExpectation::fingerprint(fingerprint)),
+    ]));
+    let mut stream = driver
+        .stream(request.clone())
+        .expect("fingerprint expectation matches");
+    assert_eq!(collect(stream.as_mut()).len(), 2);
+    assert_eq!(driver.consumed_steps(), 1);
+
+    let wrong = MockDriver::new(MockScript::new(vec![
+        response_step(&["unused"], FinishReason::Stop)
+            .with_expect(RequestExpectation::fingerprint("deadbeef")),
+    ]));
+    let error = wrong
+        .stream(request)
+        .err()
+        .expect("fingerprint mismatch is an error");
+    assert_eq!(error.kind(), ModelErrorKind::Driver);
+    assert!(
+        error.message().contains("fingerprint mismatch"),
+        "{}",
+        error.message()
+    );
+    assert_eq!(wrong.consumed_steps(), 0);
 }
 
 #[test]
@@ -349,14 +583,14 @@ fn script_exhaustion_is_a_hard_error_with_no_silent_default() {
 }
 
 #[test]
-fn error_outcome_is_terminal_and_preserves_unclassified_error_seam() {
+fn error_outcome_is_terminal_and_preserves_agos_code_and_retryable() {
     let script = MockScript::new(vec![
-        MockStep::new(MockOutcome::error("upstream unavailable")),
-        MockStep::new(
-            MockOutcome::error("rate limited")
-                .with_retryable(false)
-                .with_diagnostic("provider_raw_code=429"),
-        ),
+        MockStep::new(MockOutcome::error(
+            "model_unavailable",
+            "upstream unavailable",
+            false,
+        )),
+        MockStep::new(MockOutcome::error("rate_limited", "rate limited", true)),
         response_step(&["recovered"], FinishReason::Stop),
     ]);
     let driver = MockDriver::new(script);
@@ -370,7 +604,8 @@ fn error_outcome_is_terminal_and_preserves_unclassified_error_seam() {
         ModelEvent::Error(error) => {
             assert_eq!(error.kind(), ModelErrorKind::Failed);
             assert_eq!(error.message(), "upstream unavailable");
-            assert_eq!(error.retryable(), None);
+            assert_eq!(error.agos_code(), Some("model_unavailable"));
+            assert_eq!(error.retryable(), Some(false));
             assert_eq!(error.diagnostic(), None);
         }
         other => panic!("expected terminal error event, got {other:?}"),
@@ -385,8 +620,10 @@ fn error_outcome_is_terminal_and_preserves_unclassified_error_seam() {
     match &second_events[0] {
         ModelEvent::Error(error) => {
             assert_eq!(error.kind(), ModelErrorKind::Failed);
-            assert_eq!(error.retryable(), Some(false));
-            assert_eq!(error.diagnostic(), Some("provider_raw_code=429"));
+            assert_eq!(error.message(), "rate limited");
+            assert_eq!(error.agos_code(), Some("rate_limited"));
+            assert_eq!(error.retryable(), Some(true));
+            assert_eq!(error.diagnostic(), None);
         }
         other => panic!("expected error event, got {other:?}"),
     }
@@ -405,6 +642,98 @@ fn error_outcome_is_terminal_and_preserves_unclassified_error_seam() {
                 usage: None,
             },
         ]
+    );
+}
+
+#[test]
+fn script_json_error_shape_requires_agos_code_message_and_retryable() {
+    let script = MockScript::from_json_str(
+        r#"{
+            "steps": [{
+                "error": {
+                    "agos_code": "model_unavailable",
+                    "message": "boom",
+                    "retryable": true
+                }
+            }]
+        }"#,
+    )
+    .expect("new error shape parses");
+    let driver = MockDriver::new(script);
+    let mut stream = driver
+        .stream(request_with_texts(&["hello"]))
+        .expect("stream starts");
+    let events = collect(stream.as_mut());
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        ModelEvent::Error(error) => {
+            assert_eq!(error.kind(), ModelErrorKind::Failed);
+            assert_eq!(error.message(), "boom");
+            assert_eq!(error.agos_code(), Some("model_unavailable"));
+            assert_eq!(error.retryable(), Some(true));
+            assert_eq!(error.diagnostic(), None);
+        }
+        other => panic!("expected error event, got {other:?}"),
+    }
+}
+
+#[test]
+fn script_rejects_unknown_fields_missing_fields_mixed_outcomes_and_invalid_expect() {
+    let invalid_scripts = [
+        // Old wrapped response/kind/text_deltas shapes are no longer accepted.
+        r#"{"steps":[{"response":{"text_chunks":[],"finish_reason":"stop"}}]}"#,
+        r#"{"steps":[{"kind":"response","text_chunks":[],"finish_reason":"stop"}]}"#,
+        r#"{"steps":[{"text_deltas":[],"finish_reason":"stop"}]}"#,
+        // Missing required response fields.
+        r#"{"steps":[{"finish_reason":"stop"}]}"#,
+        r#"{"steps":[{"text_chunks":[]}]}"#,
+        // Success and error fields are mutually exclusive.
+        r#"{"steps":[{"text_chunks":[],"finish_reason":"stop","error":{"agos_code":"x","message":"y","retryable":false}}]}"#,
+        r#"{"steps":[{"usage":{},"error":{"agos_code":"x","message":"y","retryable":false}}]}"#,
+        // Error object requires all three fields and rejects unknown fields
+        // including the removed diagnostic field.
+        r#"{"steps":[{"error":{"message":"y","retryable":false}}]}"#,
+        r#"{"steps":[{"error":{"agos_code":"x","retryable":false}}]}"#,
+        r#"{"steps":[{"error":{"agos_code":"x","message":"y"}}]}"#,
+        r#"{"steps":[{"error":{"agos_code":"x","message":"y","retryable":false,"diagnostic":"d"}}]}"#,
+        r#"{"steps":[{"error":"boom"}]}"#,
+        // Expect must be exactly one of fingerprint or subset.
+        r#"{"steps":[{"expect":{"fingerprint":"x","subset":{}},"text_chunks":[],"finish_reason":"stop"}]}"#,
+        r#"{"steps":[{"expect":{},"text_chunks":[],"finish_reason":"stop"}]}"#,
+        r#"{"steps":[{"expect":{"message_texts":["x"]},"text_chunks":[],"finish_reason":"stop"}]}"#,
+        r#"{"steps":[{"expect":{"subset":{},"tool_names":[]},"text_chunks":[],"finish_reason":"stop"}]}"#,
+        r#"{"steps":[{"expect":{"fingerprint":1},"text_chunks":[],"finish_reason":"stop"}]}"#,
+        r#"{"steps":[{"expect":null,"text_chunks":[],"finish_reason":"stop"}]}"#,
+        // Top-level shape validation.
+        r#"{"name":1,"steps":[]}"#,
+        r#"{"name":null,"steps":[]}"#,
+        r#"{"steps":[],"unexpected":true}"#,
+        r#"{"name":"missing-steps"}"#,
+        r#"{"steps":[{"text_chunks":[],"finish_reason":"stop","unexpected":true}]}"#,
+    ];
+    for script in invalid_scripts {
+        assert!(
+            MockScript::from_json_str(script).is_err(),
+            "script must be rejected: {script}"
+        );
+    }
+}
+
+#[test]
+fn script_json_accepts_empty_text_chunks_and_emits_completion() {
+    let script =
+        MockScript::from_json_str(r#"{"steps":[{"text_chunks":[],"finish_reason":"stop"}]}"#)
+            .expect("empty text_chunks is valid");
+    let driver = MockDriver::new(script);
+    let mut stream = driver
+        .stream(request_with_texts(&["hello"]))
+        .expect("stream starts");
+    assert_eq!(
+        collect(stream.as_mut()),
+        vec![ModelEvent::Completed {
+            finish_reason: FinishReason::Stop,
+            usage: None,
+        }]
     );
 }
 
@@ -435,6 +764,7 @@ fn cancellation_mid_stream_emits_cancelled_error_and_drops_pending_events() {
         ModelEvent::Error(error) => {
             assert_eq!(error.kind(), ModelErrorKind::Cancelled);
             assert_eq!(error.retryable(), None);
+            assert_eq!(error.agos_code(), None);
         }
         other => panic!("expected cancelled error, got {other:?}"),
     }
@@ -461,8 +791,7 @@ fn cancellation_mid_stream_emits_cancelled_error_and_drops_pending_events() {
 #[test]
 fn pre_cancelled_request_yields_cancelled_error_without_consuming_or_asserting_step() {
     let script = MockScript::new(vec![
-        response_step(&["delivered"], FinishReason::Stop)
-            .with_expect(RequestExpectation::new().with_message_texts(vec!["expected".to_owned()])),
+        response_step(&["delivered"], FinishReason::Stop).with_expect(expect_texts(&["expected"])),
     ]);
     let driver = MockDriver::new(script);
 
@@ -592,7 +921,9 @@ fn fixture_script_loads_serializes_and_replays_deterministically() {
         ModelEvent::Error(error) => {
             assert_eq!(error.kind(), ModelErrorKind::Failed);
             assert_eq!(error.message(), "upstream unavailable");
-            assert_eq!(error.diagnostic(), Some("mock_provider_error"));
+            assert_eq!(error.agos_code(), Some("model_unavailable"));
+            assert_eq!(error.retryable(), Some(true));
+            assert_eq!(error.diagnostic(), None);
         }
         other => panic!("expected error event, got {other:?}"),
     }

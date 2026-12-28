@@ -5,7 +5,8 @@
 use crate::event::{ModelDriver, ModelError, ModelEvent, ModelStream, ToolCallDelta};
 use crate::request::ModelRequest;
 use agos_domain::FinishReason;
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -13,141 +14,164 @@ use std::sync::{Arc, Mutex};
 /// Driver identifier reported by [`MockDriver`].
 pub const MOCK_DRIVER_NAME: &str = "mock";
 
-/// Optional subset assertions checked against a normalized model request.
+/// Assertion checked against a normalized model request.
 ///
-/// Each populated field must match exactly; unset fields are unconstrained.
-/// `{}` therefore matches any request.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RequestExpectation {
-    /// Expected per-message concatenated text sequence.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub message_texts: Option<Vec<String>>,
-    /// Expected tool names in order.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_names: Option<Vec<String>>,
-    /// Expected options JSON object, compared exactly.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub options: Option<Value>,
-    /// Expected [`ModelRequest::fingerprint`] value.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fingerprint: Option<String>,
+/// A step expectation is exactly one of an exact request fingerprint or a
+/// recursive JSON subset match against [`ModelRequest::normalized_json`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum RequestExpectation {
+    /// Compare [`ModelRequest::fingerprint`] against this exact string.
+    Fingerprint(String),
+    /// Recursively match the normalized request JSON against this subset.
+    Subset(Value),
 }
 
 impl RequestExpectation {
-    /// Construct an empty expectation that matches any request.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Expect exact per-message text values.
-    pub fn with_message_texts(mut self, message_texts: Vec<String>) -> Self {
-        self.message_texts = Some(message_texts);
-        self
-    }
-
-    /// Expect exact tool names in order.
-    pub fn with_tool_names(mut self, tool_names: Vec<String>) -> Self {
-        self.tool_names = Some(tool_names);
-        self
-    }
-
-    /// Expect an exact options JSON object.
-    pub fn with_options(mut self, options: Value) -> Self {
-        self.options = Some(options);
-        self
-    }
-
     /// Expect an exact request fingerprint.
-    pub fn with_fingerprint(mut self, fingerprint: impl Into<String>) -> Self {
-        self.fingerprint = Some(fingerprint.into());
-        self
+    pub fn fingerprint(fingerprint: impl Into<String>) -> Self {
+        Self::Fingerprint(fingerprint.into())
+    }
+
+    /// Expect a recursive subset of the normalized request JSON.
+    pub fn subset(subset: Value) -> Self {
+        Self::Subset(subset)
     }
 
     fn mismatch(&self, request: &ModelRequest) -> Option<String> {
-        if let Some(expected) = &self.message_texts {
-            let actual = request.message_texts();
-            if &actual != expected {
-                return Some(format!(
-                    "message_texts mismatch: expected {expected:?}, got {actual:?}"
-                ));
+        match self {
+            Self::Fingerprint(expected) => {
+                let actual = request.fingerprint();
+                (actual != *expected)
+                    .then(|| format!("fingerprint mismatch: expected {expected:?}, got {actual:?}"))
+            }
+            Self::Subset(expected) => {
+                let actual = request.normalized_json();
+                (!json_subset_matches(expected, &actual))
+                    .then(|| format!("subset mismatch: expected {expected}, got {actual}"))
             }
         }
-        if let Some(expected) = &self.tool_names {
-            let actual = request.tool_names();
-            if &actual != expected {
-                return Some(format!(
-                    "tool_names mismatch: expected {expected:?}, got {actual:?}"
-                ));
+    }
+}
+
+impl Serialize for RequestExpectation {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut map = serializer.serialize_map(Some(1))?;
+        match self {
+            Self::Fingerprint(fingerprint) => map.serialize_entry("fingerprint", fingerprint)?,
+            Self::Subset(subset) => map.serialize_entry("subset", subset)?,
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for RequestExpectation {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        let Some(map) = value.as_object() else {
+            return Err(serde::de::Error::custom(
+                "expect must be a JSON object with fingerprint or subset",
+            ));
+        };
+        for key in map.keys() {
+            if key != "fingerprint" && key != "subset" {
+                return Err(serde::de::Error::custom(format!(
+                    "unknown expect field {key:?}"
+                )));
             }
         }
-        if let Some(expected) = &self.options {
-            let actual = request.options().as_value();
-            if &actual != expected {
-                return Some(format!(
-                    "options mismatch: expected {expected}, got {actual}"
-                ));
+        match (map.get("fingerprint"), map.get("subset")) {
+            (Some(fingerprint), None) => {
+                let Some(fingerprint) = fingerprint.as_str() else {
+                    return Err(serde::de::Error::custom(
+                        "expect.fingerprint must be a string",
+                    ));
+                };
+                Ok(Self::Fingerprint(fingerprint.to_owned()))
             }
+            (None, Some(subset)) => Ok(Self::Subset(subset.clone())),
+            (Some(_), Some(_)) => Err(serde::de::Error::custom(
+                "expect must contain exactly one of fingerprint or subset, not both",
+            )),
+            (None, None) => Err(serde::de::Error::custom(
+                "expect must contain exactly one of fingerprint or subset",
+            )),
         }
-        if let Some(expected) = &self.fingerprint {
-            let actual = request.fingerprint();
-            if &actual != expected {
-                return Some(format!(
-                    "fingerprint mismatch: expected {expected:?}, got {actual:?}"
-                ));
-            }
+    }
+}
+
+fn json_subset_matches(expected: &Value, actual: &Value) -> bool {
+    match (expected, actual) {
+        (Value::Object(expected_map), Value::Object(actual_map)) => {
+            expected_map.iter().all(|(key, expected_value)| {
+                actual_map
+                    .get(key)
+                    .is_some_and(|actual_value| json_subset_matches(expected_value, actual_value))
+            })
         }
-        None
+        (Value::Array(expected_array), Value::Array(actual_array)) => {
+            expected_array.len() == actual_array.len()
+                && expected_array
+                    .iter()
+                    .zip(actual_array)
+                    .all(|(expected_value, actual_value)| {
+                        json_subset_matches(expected_value, actual_value)
+                    })
+        }
+        _ => expected == actual,
     }
 }
 
 /// Outcome of one Mock script step.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+///
+/// In script JSON a step embeds either the success response fields
+/// (`text_chunks`, `finish_reason`, and optional fields) or the `error`
+/// object directly; the two forms are mutually exclusive.
+#[derive(Debug, Clone, PartialEq)]
 pub enum MockOutcome {
     /// A valid completion response.
     ///
     /// Events are emitted in deterministic order: reasoning deltas, text
-    /// deltas, tool-call deltas, then a terminal `Completed` event carrying
+    /// chunks, tool-call deltas, then a terminal `Completed` event carrying
     /// the finish reason and optional opaque usage.
     Response {
         /// Incremental text chunks in order.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        text_deltas: Vec<String>,
+        text_chunks: Vec<String>,
         /// Incremental reasoning chunks in order.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         reasoning_deltas: Vec<String>,
         /// Incremental tool-call argument chunks in order.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tool_call_deltas: Vec<ToolCallDelta>,
         /// Normalized closed finish reason.
         finish_reason: FinishReason,
         /// Optional opaque usage JSON.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<Value>,
     },
     /// A failed model call with no valid completion response.
     Error {
+        /// Machine-readable failure code forwarded as
+        /// [`ModelError::agos_code`].
+        agos_code: String,
         /// Failure message.
         message: String,
-        /// Optional retryability classification (unclassified while `Q-MODEL-3` is open).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        retryable: Option<bool>,
-        /// Optional internal provider diagnostic detail.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        diagnostic: Option<String>,
+        /// Retryability classification.
+        retryable: bool,
     },
 }
 
 impl MockOutcome {
-    /// Construct a text completion outcome with ordered text deltas.
-    pub fn response<I, S>(text_deltas: I, finish_reason: FinishReason) -> Self
+    /// Construct a text completion outcome with ordered text chunks.
+    pub fn response<I, S>(text_chunks: I, finish_reason: FinishReason) -> Self
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
         Self::Response {
-            text_deltas: text_deltas.into_iter().map(Into::into).collect(),
+            text_chunks: text_chunks.into_iter().map(Into::into).collect(),
             reasoning_deltas: Vec::new(),
             tool_call_deltas: Vec::new(),
             finish_reason,
@@ -156,11 +180,15 @@ impl MockOutcome {
     }
 
     /// Construct an error outcome.
-    pub fn error(message: impl Into<String>) -> Self {
+    pub fn error(
+        agos_code: impl Into<String>,
+        message: impl Into<String>,
+        retryable: bool,
+    ) -> Self {
         Self::Error {
+            agos_code: agos_code.into(),
             message: message.into(),
-            retryable: None,
-            diagnostic: None,
+            retryable,
         }
     }
 
@@ -200,47 +228,23 @@ impl MockOutcome {
         }
         self
     }
-
-    /// Attach a retryability classification to an error outcome.
-    pub fn with_retryable(mut self, retryable: bool) -> Self {
-        if let Self::Error {
-            retryable: slot, ..
-        } = &mut self
-        {
-            *slot = Some(retryable);
-        }
-        self
-    }
-
-    /// Attach internal diagnostics to an error outcome.
-    pub fn with_diagnostic(mut self, diagnostic: impl Into<String>) -> Self {
-        if let Self::Error {
-            diagnostic: slot, ..
-        } = &mut self
-        {
-            *slot = Some(diagnostic.into());
-        }
-        self
-    }
 }
 
 /// One ordered step in a Mock script.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MockStep {
     /// Optional assertion against the normalized request.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expect: Option<RequestExpectation>,
     /// Response or error returned for the matched request.
-    pub response: MockOutcome,
+    pub outcome: MockOutcome,
 }
 
 impl MockStep {
     /// Construct an unconditional step.
-    pub fn new(response: MockOutcome) -> Self {
+    pub fn new(outcome: MockOutcome) -> Self {
         Self {
             expect: None,
-            response,
+            outcome,
         }
     }
 
@@ -251,12 +255,204 @@ impl MockStep {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MockErrorWire {
+    agos_code: String,
+    message: String,
+    retryable: bool,
+}
+
+#[derive(Serialize)]
+struct MockErrorSerialize<'a> {
+    agos_code: &'a str,
+    message: &'a str,
+    retryable: bool,
+}
+
+impl Serialize for MockStep {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let outcome_fields = match &self.outcome {
+            MockOutcome::Response {
+                reasoning_deltas,
+                tool_call_deltas,
+                usage,
+                ..
+            } => {
+                2 + usize::from(usage.is_some())
+                    + usize::from(!reasoning_deltas.is_empty())
+                    + usize::from(!tool_call_deltas.is_empty())
+            }
+            MockOutcome::Error { .. } => 1,
+        };
+        let len = usize::from(self.expect.is_some()) + outcome_fields;
+        let mut map = serializer.serialize_map(Some(len))?;
+        if let Some(expect) = &self.expect {
+            map.serialize_entry("expect", expect)?;
+        }
+        match &self.outcome {
+            MockOutcome::Response {
+                text_chunks,
+                reasoning_deltas,
+                tool_call_deltas,
+                finish_reason,
+                usage,
+            } => {
+                map.serialize_entry("text_chunks", text_chunks)?;
+                map.serialize_entry("finish_reason", finish_reason)?;
+                if let Some(usage) = usage {
+                    map.serialize_entry("usage", usage)?;
+                }
+                if !reasoning_deltas.is_empty() {
+                    map.serialize_entry("reasoning_deltas", reasoning_deltas)?;
+                }
+                if !tool_call_deltas.is_empty() {
+                    map.serialize_entry("tool_call_deltas", tool_call_deltas)?;
+                }
+            }
+            MockOutcome::Error {
+                agos_code,
+                message,
+                retryable,
+            } => {
+                map.serialize_entry(
+                    "error",
+                    &MockErrorSerialize {
+                        agos_code,
+                        message,
+                        retryable: *retryable,
+                    },
+                )?;
+            }
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for MockStep {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        let Some(map) = value.as_object() else {
+            return Err(serde::de::Error::custom("mock step must be a JSON object"));
+        };
+        for key in map.keys() {
+            if !matches!(
+                key.as_str(),
+                "expect"
+                    | "text_chunks"
+                    | "finish_reason"
+                    | "usage"
+                    | "reasoning_deltas"
+                    | "tool_call_deltas"
+                    | "error"
+            ) {
+                return Err(serde::de::Error::custom(format!(
+                    "unknown mock step field {key:?}"
+                )));
+            }
+        }
+        let expect = match map.get("expect") {
+            Some(value) => Some(
+                serde_json::from_value::<RequestExpectation>(value.clone())
+                    .map_err(serde::de::Error::custom)?,
+            ),
+            None => None,
+        };
+        if map.contains_key("error") {
+            let success_fields = [
+                "text_chunks",
+                "finish_reason",
+                "usage",
+                "reasoning_deltas",
+                "tool_call_deltas",
+            ];
+            let combined = success_fields
+                .into_iter()
+                .filter(|key| map.contains_key(*key))
+                .collect::<Vec<_>>();
+            if !combined.is_empty() {
+                return Err(serde::de::Error::custom(format!(
+                    "mock step error cannot be combined with response fields: {}",
+                    combined.join(", ")
+                )));
+            }
+            let error_value = map.get("error").expect("checked error key presence");
+            let error = serde_json::from_value::<MockErrorWire>(error_value.clone())
+                .map_err(serde::de::Error::custom)?;
+            return Ok(Self {
+                expect,
+                outcome: MockOutcome::Error {
+                    agos_code: error.agos_code,
+                    message: error.message,
+                    retryable: error.retryable,
+                },
+            });
+        }
+        let Some(text_chunks_value) = map.get("text_chunks") else {
+            return Err(serde::de::Error::custom(
+                "mock step response requires text_chunks",
+            ));
+        };
+        let Some(finish_reason_value) = map.get("finish_reason") else {
+            return Err(serde::de::Error::custom(
+                "mock step response requires finish_reason",
+            ));
+        };
+        let text_chunks = serde_json::from_value::<Vec<String>>(text_chunks_value.clone())
+            .map_err(serde::de::Error::custom)?;
+        let finish_reason = serde_json::from_value::<FinishReason>(finish_reason_value.clone())
+            .map_err(serde::de::Error::custom)?;
+        let usage = map.get("usage").cloned();
+        let reasoning_deltas = match map.get("reasoning_deltas") {
+            Some(value) => serde_json::from_value::<Vec<String>>(value.clone())
+                .map_err(serde::de::Error::custom)?,
+            None => Vec::new(),
+        };
+        let tool_call_deltas = match map.get("tool_call_deltas") {
+            Some(value) => serde_json::from_value::<Vec<ToolCallDelta>>(value.clone())
+                .map_err(serde::de::Error::custom)?,
+            None => Vec::new(),
+        };
+        Ok(Self {
+            expect,
+            outcome: MockOutcome::Response {
+                text_chunks,
+                reasoning_deltas,
+                tool_call_deltas,
+                finish_reason,
+                usage,
+            },
+        })
+    }
+}
+
+fn deserialize_optional_name<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match Value::deserialize(deserializer)? {
+        Value::String(name) => Ok(Some(name)),
+        Value::Null => Err(serde::de::Error::custom("name must be a string, not null")),
+        _ => Err(serde::de::Error::custom("name must be a string")),
+    }
+}
+
 /// Strict ordered Mock script.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MockScript {
-    /// Optional diagnostic script name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Optional script name used as the Mock `model_name()`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_name"
+    )]
     pub name: Option<String>,
     /// Ordered response steps.
     pub steps: Vec<MockStep>,
@@ -268,7 +464,7 @@ impl MockScript {
         Self { name: None, steps }
     }
 
-    /// Attach a diagnostic script name.
+    /// Attach a script name.
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
         self.name = Some(name.into());
         self
@@ -367,7 +563,7 @@ impl ModelDriver for MockDriver {
             )));
         }
         *cursor = step_index + 1;
-        let events = build_events(&step.response);
+        let events = build_events(&step.outcome);
         Ok(Box::new(MockModelStream::new(
             events,
             request.cancellation().clone(),
@@ -379,7 +575,7 @@ fn build_events(outcome: &MockOutcome) -> VecDeque<ModelEvent> {
     let mut events = VecDeque::new();
     match outcome {
         MockOutcome::Response {
-            text_deltas,
+            text_chunks,
             reasoning_deltas,
             tool_call_deltas,
             finish_reason,
@@ -390,7 +586,7 @@ fn build_events(outcome: &MockOutcome) -> VecDeque<ModelEvent> {
                     delta: delta.clone(),
                 });
             }
-            for delta in text_deltas {
+            for delta in text_chunks {
                 events.push_back(ModelEvent::TextDelta {
                     delta: delta.clone(),
                 });
@@ -404,14 +600,13 @@ fn build_events(outcome: &MockOutcome) -> VecDeque<ModelEvent> {
             });
         }
         MockOutcome::Error {
+            agos_code,
             message,
             retryable,
-            diagnostic,
         } => {
-            let mut error = ModelError::failed(message.clone()).with_optional_retryable(*retryable);
-            if let Some(diagnostic) = diagnostic {
-                error = error.with_diagnostic(diagnostic.clone());
-            }
+            let error = ModelError::failed(message.clone())
+                .with_agos_code(agos_code.clone())
+                .with_optional_retryable(Some(*retryable));
             events.push_back(ModelEvent::Error(error));
         }
     }
@@ -478,15 +673,17 @@ mod tests {
                 MockOutcome::response(["hel", "lo"], FinishReason::Stop)
                     .with_usage(json!({"input_tokens": 3})),
             )
-            .with_expect(RequestExpectation::new().with_message_texts(vec!["hello".to_owned()])),
-            MockStep::new(MockOutcome::error("boom").with_retryable(false)),
+            .with_expect(RequestExpectation::subset(
+                json!({"messages": [{"content": [{"text": "hello"}]}]}),
+            )),
+            MockStep::new(MockOutcome::error("model_unavailable", "boom", false)),
         ])
         .with_name("fixture");
 
         let json = script.to_json_string().expect("serialize");
         assert_eq!(
             json,
-            r#"{"name":"fixture","steps":[{"expect":{"message_texts":["hello"]},"response":{"kind":"response","text_deltas":["hel","lo"],"finish_reason":"stop","usage":{"input_tokens":3}}},{"response":{"kind":"error","message":"boom","retryable":false}}]}"#
+            r#"{"name":"fixture","steps":[{"expect":{"subset":{"messages":[{"content":[{"text":"hello"}]}]}},"text_chunks":["hel","lo"],"finish_reason":"stop","usage":{"input_tokens":3}},{"error":{"agos_code":"model_unavailable","message":"boom","retryable":false}}]}"#
         );
         let parsed = MockScript::from_json_str(&json).expect("parse");
         assert_eq!(parsed, script);
@@ -494,17 +691,37 @@ mod tests {
     }
 
     #[test]
+    fn script_name_accepts_absent_or_string_and_rejects_null() {
+        assert_eq!(
+            MockScript::from_json_str(r#"{"steps":[]}"#)
+                .expect("absent name is valid")
+                .name,
+            None
+        );
+        assert_eq!(
+            MockScript::from_json_str(r#"{"name":"script-1","steps":[]}"#)
+                .expect("string name is valid")
+                .name
+                .as_deref(),
+            Some("script-1")
+        );
+        let error = MockScript::from_json_str(r#"{"name":null,"steps":[]}"#)
+            .expect_err("null name must be rejected");
+        assert!(error.to_string().contains("name"), "{error}");
+    }
+
+    #[test]
     fn script_rejects_unknown_finish_reason_and_unknown_fields() {
         // INV-MODEL-4: only the closed six-variant finish reason enum is accepted.
-        let unknown_reason =
-            r#"{"steps":[{"response":{"kind":"response","finish_reason":"end_turn"}}]}"#;
+        let unknown_reason = r#"{"steps":[{"text_chunks":[],"finish_reason":"end_turn"}]}"#;
         let err = MockScript::from_json_str(unknown_reason).expect_err("reject unknown reason");
         assert!(err.to_string().contains("end_turn"), "{err}");
 
         let unknown_field = r#"{"steps":[],"unexpected":true}"#;
         assert!(MockScript::from_json_str(unknown_field).is_err());
 
-        let unknown_outcome_kind = r#"{"steps":[{"response":{"kind":"teleport","message":"x"}}]}"#;
-        assert!(MockScript::from_json_str(unknown_outcome_kind).is_err());
+        let unknown_step_field =
+            r#"{"steps":[{"text_chunks":[],"finish_reason":"stop","unexpected":true}]}"#;
+        assert!(MockScript::from_json_str(unknown_step_field).is_err());
     }
 }

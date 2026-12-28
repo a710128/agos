@@ -78,12 +78,16 @@ impl fmt::Display for ModelErrorKind {
 ///
 /// Diagnostic provider details are kept only on this internal error type and
 /// are not a wire value. Retryability is left unclassified while `Q-MODEL-3`
-/// is open.
+/// is open. `agos_code` is an optional machine-readable failure code supplied
+/// by the driver (for example the Mock script `error.agos_code`); when present
+/// the kernel maps it to `turn.failed.error.agos_code` instead of the coarse
+/// [`ModelErrorKind`] string.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelError {
     kind: ModelErrorKind,
     message: String,
     retryable: Option<bool>,
+    agos_code: Option<String>,
     diagnostic: Option<String>,
 }
 
@@ -93,6 +97,7 @@ impl ModelError {
             kind,
             message: message.into(),
             retryable: None,
+            agos_code: None,
             diagnostic: None,
         }
     }
@@ -118,6 +123,18 @@ impl ModelError {
         self
     }
 
+    /// Attach an explicit machine-readable failure code.
+    pub fn with_agos_code(mut self, agos_code: impl Into<String>) -> Self {
+        self.agos_code = Some(agos_code.into());
+        self
+    }
+
+    /// Attach an optional machine-readable failure code.
+    pub fn with_optional_agos_code(mut self, agos_code: Option<String>) -> Self {
+        self.agos_code = agos_code;
+        self
+    }
+
     /// Attach internal provider diagnostics.
     pub fn with_diagnostic(mut self, diagnostic: impl Into<String>) -> Self {
         self.diagnostic = Some(diagnostic.into());
@@ -137,6 +154,11 @@ impl ModelError {
     /// Retryability when classified, otherwise `None` while `Q-MODEL-3` is open.
     pub fn retryable(&self) -> Option<bool> {
         self.retryable
+    }
+
+    /// Explicit machine-readable failure code when provided by the driver.
+    pub fn agos_code(&self) -> Option<&str> {
+        self.agos_code.as_deref()
     }
 
     /// Internal provider diagnostic detail, if any.
