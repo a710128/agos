@@ -25,14 +25,17 @@ Agos is an Agent OS kernel written in safe Rust: a long-running client-server sy
 
 ## Run / Build / Lint / Test
 
-No Rust workspace exists yet. Do not invent or guess Rust commands in documentation or CI. Once the workspace is bootstrapped, replace this section with exact verified commands (build, lint, test, single-test invocation) and keep them current.
+Verified commands from repository root (do not invent unverified commands):
 
-Documentation checks available now (run after any docs or AGENTS change):
+- Format check: `cargo fmt --check`
+- Lint: `cargo clippy --workspace --all-targets -- -D warnings`
+- Tests: `cargo test --workspace`
+- Docs check: `cargo xtask check-docs` (wraps `python3 scripts/check_docs.py`)
+- Full check: `cargo xtask check` (runs docs check, format, clippy, tests)
+- Strict docs check (v0/full release only): `python3 scripts/check_docs.py --strict`
+- Docs impact: `python3 scripts/check_docs_impact.py --base <ref>` (use `--base HEAD` for working-tree changes)
 
-- `python3 scripts/check_docs.py [--strict]` validates links, canonical-map coverage, required sections, ID uniqueness, ADR index consistency, and file length; with Rust code, undefined INV references are errors and uncited INV definitions are warnings unless `--strict` is used.
-- `python3 scripts/check_docs_impact.py --base <ref>` checks that product-code changes declare their documentation impact.
-
-Until the Rust workspace exists, changes are documentation-only: run both checks where applicable and verify that no fact is duplicated across documents.
+Documentation checks validate links, canonical-map coverage, required sections, ID uniqueness, ADR index consistency, and file length; with Rust code, undefined INV references are errors and uncited INV definitions are warnings unless `--strict` is used.
 
 ## Code Style
 

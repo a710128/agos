@@ -13,7 +13,7 @@
 - 仓库根是**虚拟 Cargo workspace**：根 `Cargo.toml` 只声明 workspace，`members = ["crates/*", "xtask"]`，整个仓库只有一份 `Cargo.lock`。
 - 根目录工具文件：`rust-toolchain.toml`、`rustfmt.toml`、`clippy.toml`、`deny.toml`、`.cargo/config.toml`、`.gitignore`、`README.md`、`SECURITY.md`、`AGENTS.md`。
 - 根目录目录：`docs/`、`scripts/`、`xtask/`、`examples/`、`.github/`、`crates/`。
-- 运行数据与配置目录位于仓库之外，不提交进仓库；精确路径约定见待定问题。
+- 运行数据与配置目录位于仓库之外，不提交进仓库；路径约定见 [`kernel.md`](kernel.md) 的「运行目录与配置」。
 
 ## Crate 布局
 
@@ -23,7 +23,7 @@ v0 目标布局如下；创建阶段指该 crate 首次落地里程碑，未到�
 |---|---|---|
 | `agos-domain` | 纯领域类型 | M1 |
 | `agos-protocol` | JSON-RPC 2.0 DTO 与 NDJSON 编解码；独立 wire DTO 与 domain 显式互转 | M1 |
-| `agos-storage` | 事件日志、派生视图、恢复、检查点；存储引擎实现限定在此 crate，选型见 `persistence.md` 的 Q-PERSIST-1；`migrations/` 位于此 crate | M1 |
+| `agos-storage` | 事件日志、派生视图、恢复、检查点；存储引擎实现限定在此 crate，选型见 `persistence.md`；`migrations/` 位于此 crate | M1 |
 | `agos-model` | `ModelDriver` trait、归一化请求与流式事件、确定性 Mock 驱动 | M1 |
 | `agos-kernel` | 组合各子系统并按内核职责编排 | M1 |
 | `agos-server` | `agos-server` 二进制；薄组合根、UDS 监听、配置与启动 | M1 |
@@ -83,4 +83,4 @@ v0 目标布局如下；创建阶段指该 crate 首次落地里程碑，未到�
 
 ## 待定问题
 
-- 本规范不重复其他归属文档的未决问题：运行数据/配置目录的精确路径与覆盖方式见 `kernel.md` 的 Q-KERNEL-1；协议 DTO schema 与版本化细节见 `protocol.md` 的 Q-PROTO-1、Q-PROTO-4。
+- 本规范不重复其他归属文档的未决问题：运行配置与其他内核未决细节见 `kernel.md` 的待定问题；协议未决细节见 `protocol.md` 的待定问题。
