@@ -6,5 +6,11 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[dependencies]
+agos-domain = { path = "../agos-domain" }
+agos-model = { path = "../agos-model" }
+agos-storage = { path = "../agos-storage" }
+serde_json = { workspace = true }
+
 [lints]
 workspace = true

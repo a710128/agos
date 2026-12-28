@@ -199,6 +199,14 @@ pub trait ModelDriver: Send + Sync {
     /// Stable driver identifier used for diagnostics and provenance.
     fn driver_name(&self) -> &str;
 
+    /// Stable model or script identifier used for content provenance.
+    ///
+    /// Drivers that expose a more specific model/script identity should
+    /// override this; the default falls back to [`ModelDriver::driver_name`].
+    fn model_name(&self) -> &str {
+        self.driver_name()
+    }
+
     /// Start one model request and return its normalized event stream.
     ///
     /// Hard driver errors (for example Mock script mismatches or exhaustion)

@@ -26,6 +26,12 @@ dependencies = [
 [[package]]
 name = "agos-kernel"
 version = "0.0.0"
+dependencies = [
+ "agos-domain",
+ "agos-model",
+ "agos-storage",
+ "serde_json",
+]
 
 [[package]]
 name = "agos-model"

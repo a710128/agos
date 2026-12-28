@@ -339,6 +339,10 @@ impl ModelDriver for MockDriver {
         MOCK_DRIVER_NAME
     }
 
+    fn model_name(&self) -> &str {
+        self.script.name.as_deref().unwrap_or(MOCK_DRIVER_NAME)
+    }
+
     fn stream(&self, request: ModelRequest) -> Result<Box<dyn ModelStream>, ModelError> {
         if request.cancellation().is_cancelled() {
             return Ok(Box::new(MockModelStream::new(
@@ -457,6 +461,15 @@ impl ModelStream for MockModelStream {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn model_name_prefers_script_name_and_falls_back_to_driver_name() {
+        let named = MockDriver::new(MockScript::new(Vec::new()).with_name("script-1"));
+        assert_eq!(named.driver_name(), MOCK_DRIVER_NAME);
+        assert_eq!(named.model_name(), "script-1");
+        let unnamed = MockDriver::new(MockScript::new(Vec::new()));
+        assert_eq!(unnamed.model_name(), MOCK_DRIVER_NAME);
+    }
 
     #[test]
     fn script_json_round_trips_deterministically() {
