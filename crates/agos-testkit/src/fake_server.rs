@@ -6,17 +6,42 @@ use agos_protocol::{
     JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, LineFramer,
     decode_message, encode_line,
 };
+use std::any::Any;
 use std::collections::VecDeque;
 use std::io::{Read, Write};
+use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const DEFAULT_ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+type PanicPayload = Box<dyn Any + Send + 'static>;
+
+#[derive(Default)]
+struct FakeServerShared {
+    stop: AtomicBool,
+    streams: Mutex<Vec<UnixStream>>,
+    handlers: Mutex<Vec<JoinHandle<()>>>,
+    panic: Mutex<Option<PanicPayload>>,
+}
+
+impl FakeServerShared {
+    fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        mutex
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn take_handlers(&self) -> Vec<JoinHandle<()>> {
+        std::mem::take(&mut *Self::lock(&self.handlers))
+    }
+}
 
 /// Scripted fake UDS JSON-RPC server for client and CLI tests.
 ///
@@ -24,10 +49,12 @@ const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// connection runs `script(peer, index)` on its own thread, so multiple
 /// connections are served concurrently and each peer can issue ordered
 /// responses, notifications, or raw lines. Call [`finish`] to join all
-/// handler threads and propagate panics.
+/// handler threads and propagate panics. Dropping without `finish` performs
+/// best-effort cleanup: stop the acceptor, shut down active streams to unblock
+/// handlers, and remove the socket file.
 pub struct FakeUdsServer {
     path: PathBuf,
-    stop: Arc<AtomicBool>,
+    shared: Arc<FakeServerShared>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -47,15 +74,14 @@ impl FakeUdsServer {
             .set_nonblocking(true)
             .expect("set fake server listener nonblocking");
         let path = socket_path.to_path_buf();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_thread = Arc::clone(&stop);
+        let shared = Arc::new(FakeServerShared::default());
+        let shared_acceptor = Arc::clone(&shared);
         let script = Arc::new(script);
         let join = thread::spawn(move || {
-            let mut handlers: Vec<JoinHandle<()>> = Vec::with_capacity(connections);
             for index in 0..connections {
                 let deadline = Instant::now() + DEFAULT_ACCEPT_TIMEOUT;
                 let stream = loop {
-                    if stop_thread.load(Ordering::Relaxed) {
+                    if shared_acceptor.stop.load(Ordering::Relaxed) {
                         return;
                     }
                     match listener.accept() {
@@ -67,6 +93,9 @@ impl FakeUdsServer {
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             if Instant::now() >= deadline {
+                                if shared_acceptor.stop.load(Ordering::Relaxed) {
+                                    return;
+                                }
                                 panic!("timed out waiting for fake server connection {index}");
                             }
                             thread::sleep(Duration::from_millis(1));
@@ -75,24 +104,28 @@ impl FakeUdsServer {
                         Err(error) => panic!("accept fake server connection {index}: {error}"),
                     }
                 };
-                let script = Arc::clone(&script);
-                handlers.push(thread::spawn(move || script(FakePeer::new(stream), index)));
-            }
-            let mut panic_payload = None;
-            for handler in handlers {
-                if let Err(payload) = handler.join()
-                    && panic_payload.is_none()
-                {
-                    panic_payload = Some(payload);
+                if let Ok(shutdown_stream) = stream.try_clone() {
+                    FakeServerShared::lock(&shared_acceptor.streams).push(shutdown_stream);
                 }
-            }
-            if let Some(payload) = panic_payload {
-                std::panic::resume_unwind(payload);
+                let script = Arc::clone(&script);
+                let shared_handler = Arc::clone(&shared_acceptor);
+                let handle = thread::spawn(move || {
+                    let outcome = catch_unwind(AssertUnwindSafe(|| {
+                        script(FakePeer::new(stream), index);
+                    }));
+                    if let Err(payload) = outcome {
+                        let mut slot = FakeServerShared::lock(&shared_handler.panic);
+                        if slot.is_none() {
+                            *slot = Some(payload);
+                        }
+                    }
+                });
+                FakeServerShared::lock(&shared_acceptor.handlers).push(handle);
             }
         });
         Self {
             path,
-            stop,
+            shared,
             join: Some(join),
         }
     }
@@ -104,9 +137,22 @@ impl FakeUdsServer {
 
     /// Wait for all scripted connections and handlers, propagating panics.
     pub fn finish(mut self) {
-        if let Some(handle) = self.join.take()
-            && let Err(payload) = handle.join()
-        {
+        let mut panic_payload = match self.join.take() {
+            Some(handle) => handle.join().err(),
+            None => None,
+        };
+        let handlers = self.shared.take_handlers();
+        for handler in handlers {
+            if let Err(payload) = handler.join()
+                && panic_payload.is_none()
+            {
+                panic_payload = Some(payload);
+            }
+        }
+        if panic_payload.is_none() {
+            panic_payload = FakeServerShared::lock(&self.shared.panic).take();
+        }
+        if let Some(payload) = panic_payload {
             std::panic::resume_unwind(payload);
         }
     }
@@ -114,7 +160,24 @@ impl FakeUdsServer {
 
 impl Drop for FakeUdsServer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.shared.stop.store(true, Ordering::SeqCst);
+        {
+            let streams = FakeServerShared::lock(&self.shared.streams);
+            for stream in streams.iter() {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        }
+        if let Some(handle) = self.join.take() {
+            // The acceptor only polls a nonblocking listener and never joins
+            // handlers itself, so observing stop and dropping the listener is
+            // bounded even if a scripted handler is still running.
+            let _ = handle.join();
+        }
+        // Detach remaining handlers; stream shutdown unblocks their I/O and
+        // the wrapper suppresses panics on drop. Explicit finish still joins
+        // handlers and propagates panics.
+        let _ = self.shared.take_handlers();
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 

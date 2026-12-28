@@ -53,7 +53,7 @@ v0 目标布局如下；创建阶段指该 crate 首次落地里程碑，未到�
 - `agos-client`：只依赖 `agos-protocol`，不依赖 `agos-kernel` 或内核内部 crate。
 - `agos-cli`：只依赖 `agos-client`。
 - `agos-testkit`：test-only 辅助 crate，只依赖 `agos-protocol` 与 `serde_json`，提供临时目录、等待、Mock 脚本、协议 DTO 夹具、fake UDS peer 与子进程守卫。
-- 依赖边界约束适用于各 crate 的 `[dependencies]` 运行依赖；所有 workspace crate 允许在 `[dev-dependencies]` 使用 `agos-testkit`，但任何 crate 的 `[dependencies]` 不得依赖 `agos-testkit`（见 `INV-REPO-8` 与 ADR-0012）。
+- 依赖边界约束适用于各 crate 的 `[dependencies]` 运行依赖；`agos-testkit` 只允许出现在任何 workspace crate 的 `[dev-dependencies]`，所有 crate 的 `[dependencies]` 与 `[build-dependencies]` 均不得出现 `agos-testkit`（见 `INV-REPO-8` 与 ADR-0012）。
 - 所有内部 crate 设置 `publish = false`。
 
 ## 布局与测试约定
@@ -73,7 +73,7 @@ v0 目标布局如下；创建阶段指该 crate 首次落地里程碑，未到�
 - **INV-REPO-5**：所有 workspace crate 必须设置 `publish = false`，不得发布到公共 registry。
 - **INV-REPO-6**：`agos-protocol` 只依赖 `serde`、`serde_json` 与纯类型/领域转换，wire DTO 与 domain 类型分离并显式转换，不得依赖 `tokio`、UDS、Server、直接存储引擎 crate（如 `rusqlite`、`sqlx`、`sled`、`redb`）或供应商 SDK。
 - **INV-REPO-7**：`agos-kernel` 不得依赖 UDS、CLI 或供应商 SDK；`agos-server` 只是薄组合根。
-- **INV-REPO-8**：`agos-testkit` 仅依赖 `agos-protocol` 与 `serde_json`，是 test-only 辅助 crate；所有 workspace crate 仅允许在 `[dev-dependencies]` 使用 `agos-testkit`，任何 crate 的 `[dependencies]` 运行依赖不得出现 `agos-testkit`。
+- **INV-REPO-8**：`agos-testkit` 仅依赖 `agos-protocol` 与 `serde_json`，是 test-only 辅助 crate；所有 workspace crate 仅允许在 `[dev-dependencies]` 使用 `agos-testkit`，任何 crate 的 `[dependencies]` 与 `[build-dependencies]` 均不得出现 `agos-testkit`。
 
 ## 实现入口
 

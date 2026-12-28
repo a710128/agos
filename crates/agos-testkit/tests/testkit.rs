@@ -4,10 +4,10 @@
 //! docs/architecture/models.md
 
 use agos_protocol::{
-    BlockTypeDto, BotGetResult, ContentBlockDto, JsonRpcMessage, JsonRpcRequest, JsonRpcResponse,
-    METHOD_BOT_GET, METHOD_THREAD_EVENT, METHOD_THREAD_REPLAY_COMPLETE, MessageDto,
-    MessageSourceDto, RequestId, ThreadEventDto, ThreadEventParams, ThreadReplayCompleteParams,
-    TurnFailedErrorDto, decode_message, encode_line,
+    BlockTypeDto, BotGetResult, ContentBlockDto, FinishReason, JsonRpcMessage, JsonRpcRequest,
+    JsonRpcResponse, METHOD_BOT_GET, METHOD_THREAD_EVENT, METHOD_THREAD_REPLAY_COMPLETE,
+    MessageDto, MessageSourceDto, RequestId, ThreadEventDto, ThreadEventParams,
+    ThreadReplayCompleteParams, TurnFailedErrorDto, decode_message, encode_line,
 };
 use agos_testkit::{
     BOT_ID, ChildGuard, MockScript, MockStep, MockToolCallDelta, REPLY_MESSAGE_ID, SUBSCRIPTION_ID,
@@ -26,7 +26,22 @@ use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 use std::time::{Duration, Instant};
+
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| {
+            payload
+                .downcast_ref::<&str>()
+                .map(|text| (*text).to_owned())
+        })
+        .unwrap_or_default()
+}
 
 #[test]
 fn inv_repo_8_testkit_manifest_stays_minimal() {
@@ -47,6 +62,10 @@ fn inv_repo_8_testkit_manifest_stays_minimal() {
         .collect::<Vec<_>>();
     assert_eq!(names, vec!["agos-protocol", "serde_json"]);
     assert!(!dependencies.contains("agos-testkit"));
+    assert!(
+        !manifest.contains("[build-dependencies]"),
+        "agos-testkit must not declare build dependencies"
+    );
 }
 
 #[test]
@@ -155,12 +174,12 @@ fn wait_for_socket_accepts_bound_socket_and_times_out_on_missing_path() {
 fn mock_script_builder_matches_models_contract_shape() {
     let script = MockScript::named("example-script")
         .with_step(
-            MockStep::response(["hello", " world"], "stop")
+            MockStep::response(["hello", " world"], FinishReason::Stop)
                 .with_expect_subset(json!({"messages": [{"content": [{"text": "hello"}]}]}))
                 .with_usage(json!({"input_tokens": 3, "output_tokens": 2})),
         )
         .with_step(
-            MockStep::response(["tool"], "tool_calls")
+            MockStep::response(["tool"], FinishReason::ToolCalls)
                 .with_reasoning_deltas(["think"])
                 .with_tool_call_delta(
                     MockToolCallDelta::new(0)
@@ -233,7 +252,9 @@ fn mock_script_convenience_helpers_emit_single_step_scripts() {
     let built = MockScript::new()
         .with_response(["ok"])
         .with_error("code", "msg", true)
-        .with_step(MockStep::response(["x"], "stop").with_expect_fingerprint("fingerprint-1"));
+        .with_step(
+            MockStep::response(["x"], FinishReason::Stop).with_expect_fingerprint("fingerprint-1"),
+        );
     assert_eq!(
         built.to_value(),
         json!({
@@ -248,6 +269,18 @@ fn mock_script_convenience_helpers_emit_single_step_scripts() {
             ]
         })
     );
+    let all_reasons = [
+        (FinishReason::Stop, "stop"),
+        (FinishReason::Length, "length"),
+        (FinishReason::ToolCalls, "tool_calls"),
+        (FinishReason::ContentFilter, "content_filter"),
+        (FinishReason::Error, "error"),
+        (FinishReason::Unknown, "unknown"),
+    ];
+    for (reason, wire) in all_reasons {
+        let step = MockStep::response(["x"], reason);
+        assert_eq!(step.to_value()["finish_reason"], json!(wire));
+    }
 }
 
 #[test]
@@ -536,6 +569,104 @@ fn fake_peer_reads_raw_client_bytes_and_detects_eof() {
     assert_eq!(&buffer, b"pong\n");
     drop(stream);
     server.finish();
+}
+
+#[test]
+fn fake_peer_handles_partial_lines_and_multiple_lines_per_read() {
+    let (server_stream, mut client_stream) = UnixStream::pair().expect("socket pair");
+    let mut peer = agos_testkit::FakePeer::new(server_stream);
+    let first =
+        JsonRpcRequest::with_params(RequestId::from(1_u64), METHOD_BOT_GET, &bot_get_params())
+            .expect("first request");
+    let second =
+        JsonRpcRequest::with_params(RequestId::from(2_u64), METHOD_BOT_GET, &bot_get_params())
+            .expect("second request");
+    let first_line = encode_line(&first).expect("encode first");
+    let second_line = encode_line(&second).expect("encode second");
+    let writer = thread::spawn(move || {
+        let split = first_line.len() / 2;
+        client_stream
+            .write_all(&first_line[..split])
+            .expect("write partial line");
+        client_stream.flush().expect("flush partial line");
+        thread::sleep(Duration::from_millis(20));
+        let mut rest = first_line[split..].to_vec();
+        rest.extend_from_slice(&second_line);
+        client_stream
+            .write_all(&rest)
+            .expect("write rest and second line");
+        client_stream.flush().expect("flush rest");
+    });
+    let got_first = peer.read_request();
+    let got_second = peer.read_request();
+    writer.join().expect("writer thread");
+    assert_eq!(got_first, first);
+    assert_eq!(got_second, second);
+}
+
+#[test]
+fn fake_uds_server_finish_propagates_handler_panic() {
+    let dir = TempDir::new();
+    let socket_path = dir.join("panic.sock");
+    let server = agos_testkit::FakeUdsServer::start_at(&socket_path, 1, |_peer, _| {
+        panic!("scripted handler failure");
+    });
+    let _client = UnixStream::connect(server.path()).expect("connect");
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        server.finish();
+    }));
+    let panic = result.expect_err("finish must propagate handler panic");
+    let message = panic_text(panic.as_ref());
+    assert!(
+        message.contains("scripted handler failure"),
+        "panic: {message}"
+    );
+}
+
+#[test]
+fn fake_uds_server_drop_without_finish_cleans_socket_and_unblocks_handler() {
+    let dir = TempDir::new();
+    let socket_path = dir.join("drop.sock");
+    let started = Arc::new(AtomicBool::new(false));
+    let finished = Arc::new(AtomicBool::new(false));
+    let started_handler = Arc::clone(&started);
+    let finished_handler = Arc::clone(&finished);
+    let client;
+    {
+        let server = agos_testkit::FakeUdsServer::start_at(&socket_path, 1, move |mut peer, _| {
+            started_handler.store(true, Ordering::SeqCst);
+            let mut buffer = [0_u8; 8];
+            let _ = peer.stream_mut().read(&mut buffer);
+            finished_handler.store(true, Ordering::SeqCst);
+        });
+        client = UnixStream::connect(server.path()).expect("connect");
+        wait_until(Duration::from_secs(1), "handler started", || {
+            started.load(Ordering::SeqCst)
+        });
+    }
+    assert!(
+        !socket_path.exists(),
+        "drop without finish must remove socket"
+    );
+    wait_until(
+        Duration::from_secs(1),
+        "handler unblocked after drop",
+        || finished.load(Ordering::SeqCst),
+    );
+    drop(client);
+
+    let idle_socket = dir.join("idle.sock");
+    let started_at = Instant::now();
+    {
+        let server = agos_testkit::FakeUdsServer::start_at(&idle_socket, 1, |_, _| {});
+        assert!(server.path().exists());
+    }
+    assert!(!idle_socket.exists(), "idle drop must remove socket");
+    assert!(
+        started_at.elapsed() < Duration::from_secs(1),
+        "drop without finish must stop acceptor promptly, took {:?}",
+        started_at.elapsed()
+    );
 }
 
 #[test]

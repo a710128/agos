@@ -141,32 +141,258 @@ mod tests {
         fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
     }
 
-    fn table_parts(header: &str) -> Vec<String> {
-        let mut parts = Vec::new();
-        let mut current = String::new();
-        let mut quote: Option<char> = None;
-        for ch in header.chars() {
-            if let Some(open) = quote {
-                if ch == open {
-                    quote = None;
-                } else {
-                    current.push(ch);
-                }
-            } else {
-                match ch {
-                    '\'' | '"' => quote = Some(ch),
-                    '.' => {
-                        parts.push(current.trim().to_owned());
-                        current.clear();
+    /// Parse a TOML dotted key or table header into unquoted segments.
+    ///
+    /// Supports bare keys, dotted keys (`agos-testkit.workspace`), basic
+    /// quoted keys (`"agos-testkit".workspace`), and literal quoted keys
+    /// (`'agos-testkit'`), rejecting malformed trailing syntax.
+    fn parse_key_segments(input: &str) -> Option<Vec<String>> {
+        let chars: Vec<char> = input.chars().collect();
+        let mut index = 0;
+        let mut segments = Vec::new();
+        loop {
+            while index < chars.len() && matches!(chars[index], ' ' | '\t') {
+                index += 1;
+            }
+            if index >= chars.len() {
+                break;
+            }
+            let segment = match chars[index] {
+                '"' => {
+                    index += 1;
+                    let mut segment = String::new();
+                    let mut closed = false;
+                    while index < chars.len() {
+                        match chars[index] {
+                            '\\' => {
+                                index += 1;
+                                let escaped = *chars.get(index)?;
+                                match escaped {
+                                    'n' => segment.push('\n'),
+                                    't' => segment.push('\t'),
+                                    'r' => segment.push('\r'),
+                                    '"' => segment.push('"'),
+                                    '\\' => segment.push('\\'),
+                                    other => segment.push(other),
+                                }
+                                index += 1;
+                            }
+                            '"' => {
+                                index += 1;
+                                closed = true;
+                                break;
+                            }
+                            other => {
+                                segment.push(other);
+                                index += 1;
+                            }
+                        }
                     }
-                    _ => current.push(ch),
+                    if !closed {
+                        return None;
+                    }
+                    segment
+                }
+                '\'' => {
+                    index += 1;
+                    let start = index;
+                    while index < chars.len() && chars[index] != '\'' {
+                        index += 1;
+                    }
+                    if index >= chars.len() {
+                        return None;
+                    }
+                    let segment = chars[start..index].iter().collect();
+                    index += 1;
+                    segment
+                }
+                _ => {
+                    let start = index;
+                    while index < chars.len()
+                        && !matches!(
+                            chars[index],
+                            '.' | ' ' | '\t' | '=' | '"' | '\'' | '[' | ']' | '{' | '}'
+                        )
+                    {
+                        index += 1;
+                    }
+                    if start == index {
+                        return None;
+                    }
+                    chars[start..index].iter().collect()
+                }
+            };
+            if segment.is_empty() {
+                return None;
+            }
+            segments.push(segment);
+            while index < chars.len() && matches!(chars[index], ' ' | '\t') {
+                index += 1;
+            }
+            if index < chars.len() && chars[index] == '.' {
+                index += 1;
+                continue;
+            }
+            if index < chars.len() {
+                return None;
+            }
+            break;
+        }
+        if segments.is_empty() {
+            None
+        } else {
+            Some(segments)
+        }
+    }
+
+    /// Split a TOML key/value line at the first `=` outside quoted keys.
+    fn split_key_value(line: &str) -> Option<(&str, &str)> {
+        let mut quote: Option<char> = None;
+        let mut escaped = false;
+        for (index, ch) in line.char_indices() {
+            if let Some(active) = quote {
+                if escaped {
+                    escaped = false;
+                } else if active == '"' && ch == '\\' {
+                    escaped = true;
+                } else if ch == active {
+                    quote = None;
+                }
+                continue;
+            }
+            match ch {
+                '"' | '\'' => quote = Some(ch),
+                '=' => return Some((&line[..index], &line[index + 1..])),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Extract the inside of a `[table]` or `[[array-of-tables]]` header.
+    fn table_header_content(line: &str) -> Option<&str> {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("[[") {
+            return rest.strip_suffix("]]");
+        }
+        let rest = trimmed.strip_prefix('[')?;
+        let mut quote: Option<char> = None;
+        let mut escaped = false;
+        for (index, ch) in rest.char_indices() {
+            if let Some(active) = quote {
+                if escaped {
+                    escaped = false;
+                } else if active == '"' && ch == '\\' {
+                    escaped = true;
+                } else if ch == active {
+                    quote = None;
+                }
+                continue;
+            }
+            match ch {
+                '"' | '\'' => quote = Some(ch),
+                ']' => return Some(&rest[..index]),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Track multi-line arrays, inline tables, and strings so value lines are
+    /// never mistaken for dependency keys.
+    #[derive(Debug, Default)]
+    struct ValueState {
+        array_depth: usize,
+        brace_depth: usize,
+        triple_quote: Option<char>,
+    }
+
+    impl ValueState {
+        fn is_continuous(&self) -> bool {
+            self.array_depth > 0 || self.brace_depth > 0 || self.triple_quote.is_some()
+        }
+
+        fn scan_line(&mut self, line: &str) {
+            let chars: Vec<char> = line.chars().collect();
+            let mut index = 0;
+            while index < chars.len() {
+                if let Some(quote) = self.triple_quote {
+                    if quote == '"' && chars[index] == '\\' {
+                        index += 2;
+                        continue;
+                    }
+                    if index + 2 < chars.len()
+                        && chars[index] == quote
+                        && chars[index + 1] == quote
+                        && chars[index + 2] == quote
+                    {
+                        self.triple_quote = None;
+                        index += 3;
+                        continue;
+                    }
+                    index += 1;
+                    continue;
+                }
+                match chars[index] {
+                    '#' => break,
+                    '"' => {
+                        if index + 2 < chars.len()
+                            && chars[index + 1] == '"'
+                            && chars[index + 2] == '"'
+                        {
+                            self.triple_quote = Some('"');
+                            index += 3;
+                        } else {
+                            index += 1;
+                            while index < chars.len() {
+                                if chars[index] == '\\' {
+                                    index += 2;
+                                } else if chars[index] == '"' {
+                                    index += 1;
+                                    break;
+                                } else {
+                                    index += 1;
+                                }
+                            }
+                        }
+                    }
+                    '\'' => {
+                        if index + 2 < chars.len()
+                            && chars[index + 1] == '\''
+                            && chars[index + 2] == '\''
+                        {
+                            self.triple_quote = Some('\'');
+                            index += 3;
+                        } else {
+                            index += 1;
+                            while index < chars.len() && chars[index] != '\'' {
+                                index += 1;
+                            }
+                            if index < chars.len() {
+                                index += 1;
+                            }
+                        }
+                    }
+                    '[' => {
+                        self.array_depth += 1;
+                        index += 1;
+                    }
+                    ']' => {
+                        self.array_depth = self.array_depth.saturating_sub(1);
+                        index += 1;
+                    }
+                    '{' => {
+                        self.brace_depth += 1;
+                        index += 1;
+                    }
+                    '}' => {
+                        self.brace_depth = self.brace_depth.saturating_sub(1);
+                        index += 1;
+                    }
+                    _ => index += 1,
                 }
             }
         }
-        if !current.trim().is_empty() {
-            parts.push(current.trim().to_owned());
-        }
-        parts
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,44 +433,50 @@ mod tests {
     }
 
     /// Parses dependency keys from inline tables (`[dependencies]`),
-    /// table-style declarations (`[dependencies.foo]`), and target-specific
-    /// tables, classified by dependency kind. Workspace-level dependency
-    /// declarations are ignored because boundary checks apply to crate manifests.
+    /// table-style declarations (`[dependencies.foo]`), dotted keys, quoted
+    /// keys, and target-specific tables, classified by dependency kind.
+    /// Multi-line array/table/string values are skipped as values. Workspace
+    /// dependency declarations are ignored because boundary checks apply to
+    /// crate manifests.
     fn dependency_tables(manifest_text: &str) -> DependencyTables {
         let mut tables = DependencyTables::default();
         let mut current_kind: Option<DependencyKind> = None;
-        for line in manifest_text.lines() {
-            let line = line.trim();
+        let mut value_state = ValueState::default();
+        for raw_line in manifest_text.lines() {
+            let line = raw_line.trim();
+            if value_state.is_continuous() {
+                value_state.scan_line(line);
+                continue;
+            }
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            if let Some(rest) = line.strip_prefix('[') {
-                let header = rest.split(']').next().unwrap_or("").trim();
-                let parts = table_parts(header);
+            if line.starts_with('[') {
                 current_kind = None;
-                if parts.first().map(String::as_str) == Some("workspace") {
-                    continue;
-                }
-                let Some(pos) = parts
-                    .iter()
-                    .position(|part| dependency_kind(part).is_some())
-                else {
-                    continue;
-                };
-                let Some(kind) = dependency_kind(&parts[pos]) else {
-                    continue;
-                };
-                if pos + 2 == parts.len() {
-                    tables.insert(kind, parts[pos + 1].clone());
-                } else if pos + 1 == parts.len() {
-                    current_kind = Some(kind);
+                if let Some(header) = table_header_content(line)
+                    && let Some(parts) = parse_key_segments(header)
+                    && parts.first().map(String::as_str) != Some("workspace")
+                    && let Some(pos) = parts
+                        .iter()
+                        .position(|part| dependency_kind(part).is_some())
+                    && let Some(kind) = dependency_kind(&parts[pos])
+                {
+                    if pos + 1 == parts.len() {
+                        current_kind = Some(kind);
+                    } else if let Some(name) = parts.get(pos + 1) {
+                        tables.insert(kind, name.clone());
+                    }
                 }
                 continue;
             }
-            if let Some(kind) = current_kind
-                && let Some((key, _)) = line.split_once('=')
-            {
-                tables.insert(kind, key.trim().to_owned());
+            if let Some((key_text, value_text)) = split_key_value(line) {
+                if let Some(kind) = current_kind
+                    && let Some(parts) = parse_key_segments(key_text)
+                    && let Some(name) = parts.first()
+                {
+                    tables.insert(kind, name.clone());
+                }
+                value_state.scan_line(value_text);
             }
         }
         tables
@@ -313,6 +545,51 @@ version = "1"
         );
         assert_eq!(tables.build, BTreeSet::from(["cc".to_owned()]));
         assert!(!tables.runtime.contains("agos-testkit"));
+    }
+
+    #[test]
+    fn dependency_tables_handle_multiline_values_and_quoted_or_dotted_keys() {
+        let manifest_text = r#"
+[package]
+description = """
+[dependencies]
+agos-testkit = "not a real table"
+"""
+keywords = [
+  { name = "a=b" },
+  { name = "c" },
+]
+
+[dependencies]
+serde = [
+  { version = "1", features = ["derive"] },
+  { package = "serde_alias" },
+]
+"agos-testkit".workspace = true
+"quoted-dep" = "1"
+
+[build-dependencies]
+agos-testkit.workspace = true
+"quoted-build" = { version = "2" }
+"#;
+        let tables = dependency_tables(manifest_text);
+        assert_eq!(
+            tables.runtime,
+            BTreeSet::from([
+                "agos-testkit".to_owned(),
+                "quoted-dep".to_owned(),
+                "serde".to_owned(),
+            ])
+        );
+        assert_eq!(
+            tables.build,
+            BTreeSet::from(["agos-testkit".to_owned(), "quoted-build".to_owned()])
+        );
+        assert!(tables.dev.is_empty());
+        assert!(!tables.runtime.contains("package"));
+        assert!(!tables.runtime.contains("{ package"));
+        assert!(!tables.runtime.contains("version"));
+        assert!(!tables.runtime.contains("agos-testkit ="));
     }
 
     fn has_section(manifest_text: &str, wanted: &str) -> bool {
@@ -543,23 +820,47 @@ version = "1"
         names
     }
 
+    fn forbidden_testkit_table(tables: &DependencyTables) -> Option<&'static str> {
+        if tables.runtime.contains("agos-testkit") {
+            Some("[dependencies]")
+        } else if tables.build.contains("agos-testkit") {
+            Some("[build-dependencies]")
+        } else {
+            None
+        }
+    }
+
+    fn validate_testkit_dependency_placement(
+        crate_name: &str,
+        manifest_text: &str,
+    ) -> Result<(), String> {
+        if let Some(table) = forbidden_testkit_table(&dependency_tables(manifest_text)) {
+            return Err(format!(
+                "{crate_name} must not depend on agos-testkit in {table}"
+            ));
+        }
+        Ok(())
+    }
+
     #[test]
     fn inv_repo_8_testkit_is_test_only_and_minimal() {
         // INV-REPO-8: agos-testkit depends only on agos-protocol and serde_json;
-        // it may be used only as a dev-dependency and never as a runtime dependency.
+        // it may be used only as a dev-dependency and never in runtime or build
+        // dependency tables.
         let root = repo_root();
-        let testkit_runtime = runtime_dependencies(&manifest(&root, "agos-testkit"));
+        let testkit_tables = dependency_tables(&manifest(&root, "agos-testkit"));
         assert_eq!(
-            testkit_runtime,
+            testkit_tables.runtime,
             BTreeSet::from(["agos-protocol".to_owned(), "serde_json".to_owned()]),
             "agos-testkit may only depend on agos-protocol and serde_json"
         );
+        assert!(
+            testkit_tables.build.is_empty(),
+            "agos-testkit must not add build dependencies"
+        );
         for name in workspace_crate_names(&root) {
-            let text = manifest(&root, &name);
-            assert!(
-                !runtime_dependencies(&text).contains("agos-testkit"),
-                "{name} must not depend on agos-testkit in [dependencies]"
-            );
+            validate_testkit_dependency_placement(&name, &manifest(&root, &name))
+                .unwrap_or_else(|message| panic!("{message}"));
         }
         let sample = r#"
 [dev-dependencies]
@@ -567,5 +868,104 @@ agos-testkit = { path = "../agos-testkit" }
 "#;
         assert!(dev_dependencies(sample).contains("agos-testkit"));
         assert!(runtime_dependencies(sample).is_empty());
+    }
+
+    #[test]
+    fn inv_repo_8_rejects_testkit_in_runtime_and_build_dependency_key_forms() {
+        // INV-REPO-8: the guard must catch plain, dotted, quoted, table-style,
+        // and target-specific keys in [dependencies] and [build-dependencies].
+        let cases = [
+            (
+                "plain-runtime",
+                "[dependencies]\nagos-testkit = { path = \"../agos-testkit\" }\n",
+            ),
+            (
+                "dotted-runtime",
+                "[dependencies]\nagos-testkit.workspace = true\n",
+            ),
+            (
+                "double-quoted-runtime",
+                "[dependencies]\n\"agos-testkit\" = { path = \"../agos-testkit\" }\n",
+            ),
+            (
+                "single-quoted-runtime",
+                "[dependencies]\n'agos-testkit' = { path = \"../agos-testkit\" }\n",
+            ),
+            (
+                "quoted-dotted-runtime",
+                "[dependencies]\n\"agos-testkit\".workspace = true\n",
+            ),
+            (
+                "table-runtime",
+                "[dependencies.\"agos-testkit\"]\npath = \"../agos-testkit\"\n",
+            ),
+            (
+                "nested-table-runtime",
+                "[dependencies.agos-testkit.metadata]\nnote = \"nested\"\n",
+            ),
+            (
+                "target-runtime",
+                "[target.'cfg(unix)'.dependencies]\nagos-testkit = { path = \"../agos-testkit\" }\n",
+            ),
+            (
+                "plain-build",
+                "[build-dependencies]\nagos-testkit = { path = \"../agos-testkit\" }\n",
+            ),
+            (
+                "dotted-build",
+                "[build-dependencies]\nagos-testkit.workspace = true\n",
+            ),
+            (
+                "quoted-build",
+                "[build-dependencies]\n\"agos-testkit\" = { path = \"../agos-testkit\" }\n",
+            ),
+            (
+                "table-build",
+                "[build-dependencies.'agos-testkit']\npath = \"../agos-testkit\"\n",
+            ),
+            (
+                "nested-table-build",
+                "[build-dependencies.\"agos-testkit\".metadata]\nnote = \"nested\"\n",
+            ),
+            (
+                "target-build",
+                "[target.'cfg(unix)'.build-dependencies]\n\"agos-testkit\" = { path = \"../agos-testkit\" }\n",
+            ),
+        ];
+        for (label, manifest_text) in cases {
+            assert!(
+                forbidden_testkit_table(&dependency_tables(manifest_text)).is_some(),
+                "{label}: parser must capture agos-testkit"
+            );
+            let error = validate_testkit_dependency_placement("demo", manifest_text)
+                .expect_err(&format!("{label}: guard must reject agos-testkit"));
+            assert!(error.contains("agos-testkit"), "{label}: {error}");
+            assert!(error.contains("must not depend"), "{label}: {error}");
+        }
+        for (label, manifest_text) in [
+            (
+                "plain-dev",
+                "[dev-dependencies]\nagos-testkit = { path = \"../agos-testkit\" }\n",
+            ),
+            (
+                "dotted-dev",
+                "[dev-dependencies]\nagos-testkit.workspace = true\n",
+            ),
+            (
+                "quoted-dev",
+                "[dev-dependencies]\n\"agos-testkit\" = { path = \"../agos-testkit\" }\n",
+            ),
+            (
+                "target-dev",
+                "[target.'cfg(unix)'.dev-dependencies]\nagos-testkit = { path = \"../agos-testkit\" }\n",
+            ),
+        ] {
+            assert!(
+                forbidden_testkit_table(&dependency_tables(manifest_text)).is_none(),
+                "{label}: dev-dependency must stay allowed"
+            );
+            validate_testkit_dependency_placement("demo", manifest_text)
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+        }
     }
 }

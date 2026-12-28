@@ -2,6 +2,7 @@
 //!
 //! Spec: docs/architecture/models.md
 
+use agos_protocol::FinishReason;
 use serde_json::{Map, Value};
 
 /// Request expectation attached to a Mock script step.
@@ -93,7 +94,7 @@ impl MockToolCallDelta {
 enum MockOutcome {
     Response {
         text_chunks: Vec<String>,
-        finish_reason: String,
+        finish_reason: FinishReason,
         usage: Option<Value>,
         reasoning_deltas: Vec<String>,
         tool_call_deltas: Vec<MockToolCallDelta>,
@@ -113,8 +114,8 @@ pub struct MockStep {
 }
 
 impl MockStep {
-    /// Build a successful response step with text chunks and finish reason.
-    pub fn response<I, S>(text_chunks: I, finish_reason: impl Into<String>) -> Self
+    /// Build a successful response step with text chunks and closed finish reason.
+    pub fn response<I, S>(text_chunks: I, finish_reason: FinishReason) -> Self
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
@@ -123,7 +124,7 @@ impl MockStep {
             expect: None,
             outcome: MockOutcome::Response {
                 text_chunks: text_chunks.into_iter().map(Into::into).collect(),
-                finish_reason: finish_reason.into(),
+                finish_reason,
                 usage: None,
                 reasoning_deltas: Vec::new(),
                 tool_call_deltas: Vec::new(),
@@ -220,7 +221,7 @@ impl MockStep {
                 );
                 map.insert(
                     "finish_reason".to_owned(),
-                    Value::String(finish_reason.clone()),
+                    Value::String(finish_reason.as_str().to_owned()),
                 );
                 if let Some(usage) = usage {
                     map.insert("usage".to_owned(), usage.clone());
@@ -303,7 +304,7 @@ impl MockScript {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        self.with_step(MockStep::response(text_chunks, "stop"))
+        self.with_step(MockStep::response(text_chunks, FinishReason::Stop))
     }
 
     /// Append a failing step with the given error fields.
@@ -343,7 +344,10 @@ impl MockScript {
 /// Build a single-step successful Mock script JSON string (finish reason `stop`).
 pub fn mock_response_script(name: &str, chunks: &[&str]) -> String {
     MockScript::named(name)
-        .with_step(MockStep::response(chunks.iter().copied(), "stop"))
+        .with_step(MockStep::response(
+            chunks.iter().copied(),
+            FinishReason::Stop,
+        ))
         .to_json_string()
 }
 
