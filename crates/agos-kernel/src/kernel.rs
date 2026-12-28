@@ -15,7 +15,8 @@ use agos_domain::{
 };
 use agos_model::{ModelDriver, ModelError, ModelEvent, ModelRequest};
 use agos_storage::{
-    EventEnvelope, EventQuery, ModelRequestRecord, RebuildReport, StepCommit, Storage,
+    EventEnvelope, EventQuery, ModelFailedError, ModelFailedRecord, ModelRequestRecord,
+    RebuildReport, StepCommit, Storage,
 };
 use serde_json::Value;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -356,7 +357,13 @@ impl Kernel {
         let mut stream = match self.driver.stream(request) {
             Ok(stream) => stream,
             Err(error) => {
-                return Ok(self.fail_turn(thread_id, &turn_id, &trigger_message_id, error));
+                return self.fail_turn(
+                    thread_id,
+                    &turn_id,
+                    &trigger_message_id,
+                    &reply_message_id,
+                    error,
+                );
             }
         };
 
@@ -364,12 +371,13 @@ impl Kernel {
         let mut text = String::new();
         let (finish_reason, usage) = loop {
             let Some(event) = stream.next_event() else {
-                return Ok(self.fail_turn(
+                return self.fail_turn(
                     thread_id,
                     &turn_id,
                     &trigger_message_id,
+                    &reply_message_id,
                     ModelError::failed("model stream ended without a terminal event"),
-                ));
+                );
             };
             match event {
                 ModelEvent::TextDelta { delta } => {
@@ -403,7 +411,13 @@ impl Kernel {
                     usage,
                 } => break (finish_reason, usage),
                 ModelEvent::Error(error) => {
-                    return Ok(self.fail_turn(thread_id, &turn_id, &trigger_message_id, error));
+                    return self.fail_turn(
+                        thread_id,
+                        &turn_id,
+                        &trigger_message_id,
+                        &reply_message_id,
+                        error,
+                    );
                 }
                 _ => {}
             }
@@ -469,9 +483,24 @@ impl Kernel {
         thread_id: &ThreadId,
         turn_id: &TurnId,
         trigger_message_id: &MessageId,
+        reply_message_id: &MessageId,
         error: ModelError,
-    ) -> WakeOutcome {
+    ) -> Result<WakeOutcome, KernelError> {
         let failure = TurnFailure::from_model_error(&error);
+        // INV-PERSIST-1: model.failed must commit to the event log before the
+        // failure becomes observable through turn.failed.
+        self.storage.record_model_failed(ModelFailedRecord {
+            thread_id: thread_id.clone(),
+            turn_id: turn_id.clone(),
+            trigger_message_id: trigger_message_id.clone(),
+            reply_message_id: reply_message_id.clone(),
+            error: ModelFailedError {
+                agos_code: failure.agos_code.clone(),
+                message: failure.message.clone(),
+                retryable: failure.retryable,
+            },
+            created_at: self.clock.now(),
+        })?;
         self.emit_turn(
             thread_id,
             TurnEvent::Failed {
@@ -479,11 +508,11 @@ impl Kernel {
                 error: failure.clone(),
             },
         );
-        WakeOutcome::Failed {
+        Ok(WakeOutcome::Failed {
             turn_id: turn_id.clone(),
             trigger_message_id: trigger_message_id.clone(),
             error: failure,
-        }
+        })
     }
 
     fn emit_turn(&self, thread_id: &ThreadId, event: TurnEvent) {
@@ -528,4 +557,65 @@ fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clock::SystemClock;
+    use crate::event::{ThreadTurnEvent, TurnEventListener};
+    use agos_domain::{DeterministicIdGenerator, IdGenerator};
+    use agos_model::{MockDriver, MockScript};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FailedListener(AtomicUsize);
+
+    impl TurnEventListener for FailedListener {
+        fn on_turn_event(&self, event: &ThreadTurnEvent) {
+            if matches!(event.event, TurnEvent::Failed { .. }) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    #[test]
+    fn fail_turn_returns_storage_error_without_emitting_unpersisted_turn_failed() {
+        // INV-PERSIST-1: turn.failed must not be emitted when model.failed
+        // persistence fails.
+        let kernel = Kernel::new(KernelConfig::new(
+            Storage::open_in_memory().expect("storage"),
+            Arc::new(MockDriver::new(MockScript::new(Vec::new()))),
+            Arc::new(SystemClock),
+            Box::new(DeterministicIdGenerator::new(1_700_000_000_000)),
+        ));
+        let listener = Arc::new(FailedListener(AtomicUsize::new(0)));
+        kernel.add_turn_listener(listener.clone());
+
+        let mut ids = DeterministicIdGenerator::new(1_700_000_000_000);
+        let thread_id = ids.next_thread_id();
+        let turn_id = ids.next_turn_id();
+        let trigger_message_id = ids.next_message_id();
+        let reply_message_id = ids.next_message_id();
+        let result = kernel.fail_turn(
+            &thread_id,
+            &turn_id,
+            &trigger_message_id,
+            &reply_message_id,
+            ModelError::failed("boom"),
+        );
+        assert!(matches!(
+            result,
+            Err(KernelError::NotFound {
+                entity: "thread",
+                ..
+            })
+        ));
+        assert_eq!(listener.0.load(Ordering::SeqCst), 0);
+        assert!(
+            kernel
+                .read_events(&EventQuery::default())
+                .expect("events")
+                .is_empty()
+        );
+    }
 }

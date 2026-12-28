@@ -10,7 +10,8 @@ use agos_domain::{
 };
 use agos_kernel::{
     Clock, Kernel, KernelConfig, KernelError, PreRetrievalHook, PreRetrievalSnapshot,
-    SendMessageRequest, ThreadTurnEvent, TurnBlockType, TurnEvent, TurnEventListener, WakeOutcome,
+    SendMessageRequest, ThreadTurnEvent, TurnBlockType, TurnEvent, TurnEventListener, TurnFailure,
+    WakeOutcome,
 };
 use agos_model::{
     MockDriver, MockOutcome, MockScript, MockStep, ModelDriver, ModelError, ModelEvent,
@@ -165,6 +166,75 @@ impl TurnEventListener for EventCollector {
     fn on_turn_event(&self, event: &ThreadTurnEvent) {
         lock_ignore_poison(&self.events).push(event.clone());
     }
+}
+
+fn model_failed_events(kernel: &Kernel, thread_id: &ThreadId) -> Vec<agos_storage::EventEnvelope> {
+    kernel
+        .read_events(&EventQuery {
+            thread_id: Some(thread_id.clone()),
+            ..EventQuery::default()
+        })
+        .expect("read thread events")
+        .into_iter()
+        .filter(|event| event.kind == EventKind::ModelFailed)
+        .collect()
+}
+
+fn started_reply_message_id(events: &[ThreadTurnEvent]) -> MessageId {
+    match &events.first().expect("turn must emit events").event {
+        TurnEvent::Started {
+            reply_message_id, ..
+        } => reply_message_id.clone(),
+        other => panic!("first event must be turn.started, got {other:?}"),
+    }
+}
+
+fn assert_model_failed_payload(
+    event: &agos_storage::EventEnvelope,
+    thread_id: &ThreadId,
+    turn_id: &TurnId,
+    trigger_message_id: &MessageId,
+    reply_message_id: &MessageId,
+    error: &TurnFailure,
+) {
+    assert_eq!(event.kind, EventKind::ModelFailed);
+    assert_eq!(event.kind.as_str(), "model.failed");
+    assert_eq!(event.thread_id.as_ref(), Some(thread_id));
+    assert_eq!(
+        event.payload,
+        json!({
+            "turn_id": turn_id.to_string(),
+            "trigger_message_id": trigger_message_id.to_string(),
+            "reply_message_id": reply_message_id.to_string(),
+            "error": {
+                "agos_code": error.agos_code,
+                "message": error.message,
+                "retryable": error.retryable,
+            },
+        })
+    );
+}
+
+fn assert_exactly_one_model_failed(
+    kernel: &Kernel,
+    thread_id: &ThreadId,
+    turn_id: &TurnId,
+    trigger_message_id: &MessageId,
+    reply_message_id: &MessageId,
+    error: &TurnFailure,
+) -> agos_storage::EventEnvelope {
+    let failed = model_failed_events(kernel, thread_id);
+    assert_eq!(failed.len(), 1, "expected exactly one model.failed event");
+    let event = failed.into_iter().next().expect("one model.failed event");
+    assert_model_failed_payload(
+        &event,
+        thread_id,
+        turn_id,
+        trigger_message_id,
+        reply_message_id,
+        error,
+    );
+    event
 }
 
 struct RecordingDriver {
@@ -592,6 +662,501 @@ fn turn_completed_notification_observes_committed_message_and_checkpoint() {
     assert_eq!(listener.observed.load(Ordering::SeqCst), 1);
 }
 
+struct FailedPersistenceObservingListener {
+    kernel: Mutex<Weak<Kernel>>,
+    observed: AtomicU64,
+}
+
+impl TurnEventListener for FailedPersistenceObservingListener {
+    fn on_turn_event(&self, event: &ThreadTurnEvent) {
+        let TurnEvent::Failed { turn_id, error } = &event.event else {
+            return;
+        };
+        let kernel = lock_ignore_poison(&self.kernel)
+            .upgrade()
+            .expect("kernel alive during turn");
+        let failed = model_failed_events(&kernel, &event.thread_id);
+        let persisted = failed
+            .last()
+            .expect("model.failed must be committed before turn.failed is emitted");
+        assert_eq!(
+            persisted.payload["turn_id"].as_str(),
+            Some(turn_id.as_str())
+        );
+        assert_eq!(
+            persisted.payload["error"]["agos_code"].as_str(),
+            Some(error.agos_code.as_str())
+        );
+        assert_eq!(
+            persisted.payload["error"]["message"].as_str(),
+            Some(error.message.as_str())
+        );
+        assert_eq!(
+            persisted.payload["error"]["retryable"].as_bool(),
+            Some(error.retryable)
+        );
+        self.observed.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn model_failed_is_persisted_before_turn_failed_notification_and_replay_visible_by_seq() {
+    // INV-PERSIST-1: model.failed commits to the event log before turn.failed is
+    // emitted to listeners.
+    // INV-PERSIST-2: model.failed stays a readable audit event with a global seq
+    // usable by after_seq replay without changing projections.
+    let script = MockScript::new(vec![MockStep::new(MockOutcome::error(
+        "model_unavailable",
+        "upstream down",
+        true,
+    ))]);
+    let driver = Arc::new(MockDriver::new(script));
+    let kernel = Arc::new(make_kernel(
+        Storage::open_in_memory().expect("storage"),
+        driver,
+    ));
+    let (_bot, thread) = setup_thread(&kernel);
+    let collector = EventCollector::attach(&kernel);
+    let listener = Arc::new(FailedPersistenceObservingListener {
+        kernel: Mutex::new(Weak::new()),
+        observed: AtomicU64::new(0),
+    });
+    *lock_ignore_poison(&listener.kernel) = Arc::downgrade(&kernel);
+    kernel.add_turn_listener(listener.clone());
+
+    let input = send_text(&kernel, thread.id(), "hello", true);
+    let outcome = kernel.run_wake_turn(thread.id()).expect("turn");
+    let WakeOutcome::Failed {
+        turn_id,
+        trigger_message_id,
+        error,
+    } = outcome
+    else {
+        panic!("expected failed turn, got {outcome:?}");
+    };
+    assert_eq!(trigger_message_id, *input.id());
+    assert_eq!(listener.observed.load(Ordering::SeqCst), 1);
+
+    let events = collector.events();
+    assert_proto_6_stream(&events);
+    assert_eq!(events.len(), 2);
+    let reply_message_id = started_reply_message_id(&events);
+    let failed = assert_exactly_one_model_failed(
+        &kernel,
+        thread.id(),
+        &turn_id,
+        input.id(),
+        &reply_message_id,
+        &error,
+    );
+
+    let thread_events = kernel
+        .read_events(&EventQuery {
+            thread_id: Some(thread.id().clone()),
+            ..EventQuery::default()
+        })
+        .expect("thread events");
+    let request = thread_events
+        .iter()
+        .find(|event| event.kind == EventKind::ModelRequested)
+        .expect("model.requested");
+    assert_eq!(
+        failed.seq,
+        request.seq + 1,
+        "model.failed must directly follow model.requested in the log"
+    );
+    let replay = kernel
+        .read_events(&EventQuery {
+            thread_id: Some(thread.id().clone()),
+            after_seq: Some(request.seq),
+            ..EventQuery::default()
+        })
+        .expect("replay after request seq");
+    assert_eq!(replay, vec![failed.clone()]);
+
+    let pending = kernel
+        .storage()
+        .inbox_pending(thread.id())
+        .expect("pending inbox");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].message, input);
+    assert!(
+        kernel
+            .thread_history(thread.id())
+            .expect("history")
+            .is_empty()
+    );
+    assert!(
+        kernel
+            .storage()
+            .latest_checkpoint(thread.id())
+            .expect("checkpoint")
+            .is_none()
+    );
+}
+
+#[test]
+fn failed_turn_keeps_multi_message_batch_pending_and_uses_actual_trigger_in_model_failed() {
+    // INV-PERSIST-1: a failed model call persists model.failed without changing
+    // any projection or consuming inbox messages.
+    // INV-PERSIST-3: unconsumed inbox messages remain pending after failure.
+    let script = MockScript::new(vec![MockStep::new(MockOutcome::error(
+        "model_unavailable",
+        "upstream down",
+        true,
+    ))]);
+    let driver = Arc::new(MockDriver::new(script));
+    let kernel = make_kernel(Storage::open_in_memory().expect("storage"), driver);
+    let (_bot, thread) = setup_thread(&kernel);
+    let collector = EventCollector::attach(&kernel);
+
+    let before = send_text(&kernel, thread.id(), "before", false);
+    let trigger = send_text(&kernel, thread.id(), "trigger", true);
+    let after = send_text(&kernel, thread.id(), "after", false);
+
+    let outcome = kernel.run_wake_turn(thread.id()).expect("turn");
+    let WakeOutcome::Failed {
+        turn_id,
+        trigger_message_id,
+        error,
+    } = outcome
+    else {
+        panic!("expected failed turn, got {outcome:?}");
+    };
+    assert_eq!(trigger_message_id, *trigger.id());
+
+    let events = collector.events();
+    assert_proto_6_stream(&events);
+    assert_eq!(events.len(), 2);
+    let reply_message_id = started_reply_message_id(&events);
+    assert_exactly_one_model_failed(
+        &kernel,
+        thread.id(),
+        &turn_id,
+        trigger.id(),
+        &reply_message_id,
+        &error,
+    );
+
+    let pending = kernel
+        .storage()
+        .inbox_pending(thread.id())
+        .expect("pending inbox");
+    assert_eq!(
+        pending
+            .iter()
+            .map(|entry| entry.message.id().clone())
+            .collect::<Vec<_>>(),
+        vec![
+            before.id().clone(),
+            trigger.id().clone(),
+            after.id().clone()
+        ]
+    );
+    assert!(pending.iter().all(|entry| !entry.consumed));
+    assert!(
+        kernel
+            .thread_history(thread.id())
+            .expect("history")
+            .is_empty()
+    );
+    assert!(
+        kernel
+            .storage()
+            .latest_checkpoint(thread.id())
+            .expect("checkpoint")
+            .is_none()
+    );
+    assert!(
+        kernel
+            .storage()
+            .get_message(&reply_message_id)
+            .expect("reply lookup")
+            .is_none(),
+        "failed turn must not create a reply Message"
+    );
+    let trace = kernel
+        .storage()
+        .model_trace(thread.id())
+        .expect("model trace");
+    assert_eq!(trace.len(), 1);
+    assert!(matches!(
+        trace[0],
+        agos_storage::ModelTraceEntry::Request(_)
+    ));
+
+    let kinds = kernel
+        .read_events(&EventQuery {
+            thread_id: Some(thread.id().clone()),
+            ..EventQuery::default()
+        })
+        .expect("thread events")
+        .iter()
+        .map(|event| event.kind)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        kinds,
+        vec![
+            EventKind::ThreadCreated,
+            EventKind::MessageEnqueued,
+            EventKind::MessageEnqueued,
+            EventKind::MessageEnqueued,
+            EventKind::ModelRequested,
+            EventKind::ModelFailed,
+        ]
+    );
+}
+
+#[test]
+fn failed_retries_append_new_model_failed_events_then_success_consumes_pending_message() {
+    // INV-PERSIST-1: each failed attempt commits its own model.failed before
+    // turn.failed, and only a later successful Step consumes the pending message.
+    let script = MockScript::new(vec![
+        MockStep::new(MockOutcome::error("first_failure", "first boom", true)),
+        MockStep::new(MockOutcome::error("second_failure", "second boom", false)),
+        response_step(&["recovered"], FinishReason::Stop),
+    ]);
+    let driver = Arc::new(MockDriver::new(script));
+    let kernel = make_kernel(Storage::open_in_memory().expect("storage"), driver);
+    let (_bot, thread) = setup_thread(&kernel);
+    let collector = EventCollector::attach(&kernel);
+    let input = send_text(&kernel, thread.id(), "hello", true);
+
+    let first = kernel.run_wake_turn(thread.id()).expect("first turn");
+    let WakeOutcome::Failed {
+        turn_id: first_turn,
+        trigger_message_id: first_trigger,
+        error: first_error,
+    } = first
+    else {
+        panic!("expected first failure, got {first:?}");
+    };
+    assert_eq!(first_trigger, *input.id());
+    let second = kernel.run_wake_turn(thread.id()).expect("second turn");
+    let WakeOutcome::Failed {
+        turn_id: second_turn,
+        trigger_message_id: second_trigger,
+        error: second_error,
+    } = second
+    else {
+        panic!("expected second failure, got {second:?}");
+    };
+    assert_eq!(second_trigger, *input.id());
+    assert_ne!(second_turn, first_turn);
+
+    let failed_events = model_failed_events(&kernel, thread.id());
+    assert_eq!(failed_events.len(), 2);
+    assert!(failed_events[0].seq < failed_events[1].seq);
+    assert_ne!(
+        failed_events[0].payload["turn_id"],
+        failed_events[1].payload["turn_id"]
+    );
+    assert_ne!(
+        failed_events[0].payload["reply_message_id"],
+        failed_events[1].payload["reply_message_id"]
+    );
+
+    let events = collector.events();
+    assert_proto_6_stream(&events[..2]);
+    let first_reply = started_reply_message_id(&events[..2]);
+    assert_model_failed_payload(
+        &failed_events[0],
+        thread.id(),
+        &first_turn,
+        input.id(),
+        &first_reply,
+        &first_error,
+    );
+    assert_proto_6_stream(&events[2..]);
+    let second_reply = started_reply_message_id(&events[2..]);
+    assert_model_failed_payload(
+        &failed_events[1],
+        thread.id(),
+        &second_turn,
+        input.id(),
+        &second_reply,
+        &second_error,
+    );
+    assert_eq!(
+        kernel
+            .storage()
+            .inbox_pending(thread.id())
+            .expect("pending")
+            .len(),
+        1
+    );
+
+    let third = kernel.run_wake_turn(thread.id()).expect("third turn");
+    let WakeOutcome::Completed {
+        turn_id: third_turn,
+        trigger_message_id,
+        message: reply,
+        ..
+    } = third
+    else {
+        panic!("expected success, got {third:?}");
+    };
+    assert_ne!(third_turn, first_turn);
+    assert_ne!(third_turn, second_turn);
+    assert_eq!(trigger_message_id, *input.id());
+    let history = kernel.thread_history(thread.id()).expect("history");
+    assert_eq!(history, vec![input.clone(), reply]);
+    assert!(
+        kernel
+            .storage()
+            .inbox_pending(thread.id())
+            .expect("pending")
+            .is_empty()
+    );
+    let checkpoint = kernel
+        .storage()
+        .latest_checkpoint(thread.id())
+        .expect("checkpoint")
+        .expect("checkpoint committed");
+    assert_eq!(checkpoint.consumed_message_ids, vec![input.id().clone()]);
+    assert_eq!(model_failed_events(&kernel, thread.id()).len(), 2);
+}
+
+#[test]
+fn clean_restart_and_rebuild_preserve_model_failed_events_and_allow_retry() {
+    // INV-PERSIST-2: derived views rebuild from a log containing model.failed
+    // without changing projections.
+    // INV-PERSIST-3: the unconsumed trigger message survives restart and is
+    // consumed by the successful retry.
+    let temp = TempDir::new("model-failed-restart");
+    let db_path = temp.db_path();
+
+    let (bot, thread, input, failed_turn, failed_reply, error, failed_event) = {
+        let driver = Arc::new(MockDriver::new(MockScript::new(vec![MockStep::new(
+            MockOutcome::error("model_unavailable", "upstream down", true),
+        )])));
+        let kernel = make_kernel(Storage::open(&db_path).expect("open storage"), driver);
+        let (bot, thread) = setup_thread(&kernel);
+        let collector = EventCollector::attach(&kernel);
+        let input = send_text(&kernel, thread.id(), "retry-me", true);
+        let outcome = kernel.run_wake_turn(thread.id()).expect("turn");
+        let WakeOutcome::Failed {
+            turn_id,
+            trigger_message_id,
+            error,
+        } = outcome
+        else {
+            panic!("expected failure, got {outcome:?}");
+        };
+        assert_eq!(trigger_message_id, *input.id());
+        let events = collector.events();
+        assert_proto_6_stream(&events);
+        let reply_message_id = started_reply_message_id(&events);
+        let failed_event = assert_exactly_one_model_failed(
+            &kernel,
+            thread.id(),
+            &turn_id,
+            input.id(),
+            &reply_message_id,
+            &error,
+        );
+        (
+            bot,
+            thread,
+            input,
+            turn_id,
+            reply_message_id,
+            error,
+            failed_event,
+        )
+    };
+
+    let driver = Arc::new(MockDriver::new(
+        MockScript::new(vec![
+            MockStep::new(MockOutcome::response(["recovered"], FinishReason::Stop))
+                .with_expect(expect_message_texts(&["retry-me"])),
+        ])
+        .with_name("script-retry"),
+    ));
+    let storage = Storage::open(&db_path).expect("reopen storage");
+    let kernel = Kernel::new(kernel_config_with_seed(storage, driver, 1_700_000_001_000));
+    let report = kernel.rebuild_projections().expect("rebuild projections");
+    assert_eq!(
+        report.events_replayed,
+        kernel.storage().last_seq().expect("last seq")
+    );
+
+    let restored_bot = kernel
+        .get_bot(bot.id())
+        .expect("get bot")
+        .expect("bot restored");
+    assert_eq!(restored_bot, bot);
+    let snapshot = kernel
+        .thread_snapshot(thread.id())
+        .expect("snapshot")
+        .expect("thread restored");
+    assert_eq!(snapshot.thread, thread);
+    assert!(snapshot.messages.is_empty());
+
+    let replayed_events = kernel
+        .read_events(&EventQuery {
+            thread_id: Some(thread.id().clone()),
+            ..EventQuery::default()
+        })
+        .expect("read thread events");
+    let replayed_failed = replayed_events
+        .iter()
+        .filter(|event| event.kind == EventKind::ModelFailed)
+        .collect::<Vec<_>>();
+    assert_eq!(replayed_failed.len(), 1);
+    assert_eq!(replayed_failed[0], &failed_event);
+    assert_model_failed_payload(
+        replayed_failed[0],
+        thread.id(),
+        &failed_turn,
+        input.id(),
+        &failed_reply,
+        &error,
+    );
+
+    let pending = kernel
+        .storage()
+        .inbox_pending(thread.id())
+        .expect("pending inbox");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].message, input);
+    assert!(
+        kernel
+            .storage()
+            .latest_checkpoint(thread.id())
+            .expect("checkpoint")
+            .is_none()
+    );
+
+    let outcome = kernel.run_wake_turn(thread.id()).expect("retry turn");
+    let WakeOutcome::Completed {
+        message: reply,
+        trigger_message_id,
+        ..
+    } = outcome
+    else {
+        panic!("expected retry completion, got {outcome:?}");
+    };
+    assert_ne!(reply.id(), &failed_reply);
+    assert_eq!(trigger_message_id, *input.id());
+    let history = kernel.thread_history(thread.id()).expect("history");
+    assert_eq!(history, vec![input.clone(), reply]);
+    assert!(
+        kernel
+            .storage()
+            .inbox_pending(thread.id())
+            .expect("pending")
+            .is_empty()
+    );
+    let checkpoint = kernel
+        .storage()
+        .latest_checkpoint(thread.id())
+        .expect("checkpoint")
+        .expect("checkpoint committed");
+    assert_eq!(checkpoint.consumed_message_ids, vec![input.id().clone()]);
+    assert_eq!(model_failed_events(&kernel, thread.id()).len(), 1);
+}
+
 #[test]
 fn inv_thread_3_wake_false_only_enqueues_without_model_call() {
     // INV-THREAD-3: non-waking messages enter the durable inbox but never
@@ -962,6 +1527,15 @@ fn model_driver_failure_emits_turn_failed_and_keeps_inbox_unconsumed_until_commi
         TurnEvent::Failed { turn_id: event_turn, error: event_error }
             if event_turn == &turn_id && event_error == &error
     ));
+    let reply_message_id = started_reply_message_id(&events);
+    assert_exactly_one_model_failed(
+        &kernel,
+        thread.id(),
+        &turn_id,
+        input.id(),
+        &reply_message_id,
+        &error,
+    );
 
     let pending = kernel
         .storage()
@@ -988,6 +1562,7 @@ fn model_driver_failure_emits_turn_failed_and_keeps_inbox_unconsumed_until_commi
         .map(|event| event.kind)
         .collect::<Vec<_>>();
     assert!(kinds.contains(&EventKind::ModelRequested));
+    assert!(kinds.contains(&EventKind::ModelFailed));
     assert!(!kinds.contains(&EventKind::ModelResponded));
     assert!(!kinds.contains(&EventKind::MessageAppended));
     assert!(!kinds.contains(&EventKind::InboxConsumed));
@@ -1030,12 +1605,18 @@ fn hard_driver_error_becomes_turn_failed_with_driver_code_and_unclassified_retry
     let kernel = make_kernel(Storage::open_in_memory().expect("storage"), driver);
     let (_bot, thread) = setup_thread(&kernel);
     let collector = EventCollector::attach(&kernel);
-    send_text(&kernel, thread.id(), "hello", true);
+    let input = send_text(&kernel, thread.id(), "hello", true);
 
     let outcome = kernel.run_wake_turn(thread.id()).expect("turn");
-    let WakeOutcome::Failed { error, .. } = outcome else {
+    let WakeOutcome::Failed {
+        turn_id,
+        trigger_message_id,
+        error,
+    } = outcome
+    else {
         panic!("expected failure, got {outcome:?}");
     };
+    assert_eq!(trigger_message_id, *input.id());
     assert_eq!(error.agos_code, "driver");
     assert!(!error.retryable);
     assert!(error.message.contains("exhausted"), "{}", error.message);
@@ -1045,6 +1626,15 @@ fn hard_driver_error_becomes_turn_failed_with_driver_code_and_unclassified_retry
         events.last().map(|event| &event.event),
         Some(TurnEvent::Failed { .. })
     ));
+    let reply_message_id = started_reply_message_id(&events);
+    assert_exactly_one_model_failed(
+        &kernel,
+        thread.id(),
+        &turn_id,
+        input.id(),
+        &reply_message_id,
+        &error,
+    );
 }
 
 #[test]
@@ -1083,6 +1673,15 @@ fn cancelled_model_error_maps_to_turn_failed_cancelled() {
             error: event_error
         } if event_turn == &turn_id && event_error == &error
     ));
+    let reply_message_id = started_reply_message_id(&events);
+    assert_exactly_one_model_failed(
+        &kernel,
+        thread.id(),
+        &turn_id,
+        input.id(),
+        &reply_message_id,
+        &error,
+    );
     let pending = kernel
         .storage()
         .inbox_pending(thread.id())
@@ -1117,9 +1716,15 @@ fn unclassified_failed_model_error_defaults_retryable_to_false() {
     let input = send_text(&kernel, thread.id(), "hello", true);
 
     let outcome = kernel.run_wake_turn(thread.id()).expect("turn");
-    let WakeOutcome::Failed { error, .. } = outcome else {
+    let WakeOutcome::Failed {
+        turn_id,
+        trigger_message_id,
+        error,
+    } = outcome
+    else {
         panic!("expected failure, got {outcome:?}");
     };
+    assert_eq!(trigger_message_id, *input.id());
     assert_eq!(error.agos_code, "failed");
     assert_eq!(error.message, "boom");
     assert!(!error.retryable);
@@ -1129,6 +1734,15 @@ fn unclassified_failed_model_error_defaults_retryable_to_false() {
         events.last().map(|event| &event.event),
         Some(TurnEvent::Failed { .. })
     ));
+    let reply_message_id = started_reply_message_id(&events);
+    assert_exactly_one_model_failed(
+        &kernel,
+        thread.id(),
+        &turn_id,
+        input.id(),
+        &reply_message_id,
+        &error,
+    );
     let pending = kernel
         .storage()
         .inbox_pending(thread.id())
@@ -1148,9 +1762,15 @@ fn stream_without_terminal_event_becomes_turn_failed() {
     let input = send_text(&kernel, thread.id(), "hello", true);
 
     let outcome = kernel.run_wake_turn(thread.id()).expect("turn");
-    let WakeOutcome::Failed { error, .. } = outcome else {
+    let WakeOutcome::Failed {
+        turn_id,
+        trigger_message_id,
+        error,
+    } = outcome
+    else {
         panic!("expected failure, got {outcome:?}");
     };
+    assert_eq!(trigger_message_id, *input.id());
     assert_eq!(error.agos_code, "failed");
     assert!(error.message.contains("terminal"), "{}", error.message);
     assert!(!error.retryable);
@@ -1161,6 +1781,15 @@ fn stream_without_terminal_event_becomes_turn_failed() {
         events.last().map(|event| &event.event),
         Some(TurnEvent::Failed { .. })
     ));
+    let reply_message_id = started_reply_message_id(&events);
+    assert_exactly_one_model_failed(
+        &kernel,
+        thread.id(),
+        &turn_id,
+        input.id(),
+        &reply_message_id,
+        &error,
+    );
     let pending = kernel
         .storage()
         .inbox_pending(thread.id())
@@ -1201,9 +1830,15 @@ fn text_delta_then_midstream_error_becomes_turn_failed_without_committing_reply(
     let input = send_text(&kernel, thread.id(), "hello", true);
 
     let outcome = kernel.run_wake_turn(thread.id()).expect("turn");
-    let WakeOutcome::Failed { error, .. } = outcome else {
+    let WakeOutcome::Failed {
+        turn_id,
+        trigger_message_id,
+        error,
+    } = outcome
+    else {
         panic!("expected failure, got {outcome:?}");
     };
+    assert_eq!(trigger_message_id, *input.id());
     assert_eq!(error.agos_code, "failed");
     assert_eq!(error.message, "stream broke");
     assert!(!error.retryable);
@@ -1224,6 +1859,15 @@ fn text_delta_then_midstream_error_becomes_turn_failed_without_committing_reply(
         TurnEvent::TextDelta { block_index: 0, delta, .. } if delta == "par"
     ));
     assert!(matches!(&events[3].event, TurnEvent::Failed { .. }));
+    let reply_message_id = started_reply_message_id(&events);
+    let failed_event = assert_exactly_one_model_failed(
+        &kernel,
+        thread.id(),
+        &turn_id,
+        input.id(),
+        &reply_message_id,
+        &error,
+    );
 
     let pending = kernel
         .storage()
@@ -1246,7 +1890,13 @@ fn text_delta_then_midstream_error_becomes_turn_failed_without_committing_reply(
     );
     let event_log = kernel.read_events(&EventQuery::default()).expect("events");
     let kinds = event_log.iter().map(|event| event.kind).collect::<Vec<_>>();
+    let request = event_log
+        .iter()
+        .find(|event| event.kind == EventKind::ModelRequested)
+        .expect("model.requested");
+    assert_eq!(failed_event.seq, request.seq + 1);
     assert!(kinds.contains(&EventKind::ModelRequested));
+    assert!(kinds.contains(&EventKind::ModelFailed));
     assert!(!kinds.contains(&EventKind::ModelResponded));
     assert!(!kinds.contains(&EventKind::MessageAppended));
     assert!(!kinds.contains(&EventKind::InboxConsumed));
@@ -1284,6 +1934,8 @@ impl ModelDriver for PanicOnceDriver {
 fn panic_in_model_driver_releases_single_flight_guard() {
     // INV-KERNEL-5: a panic while holding the single-flight guard unwinds and
     // releases it, so later model requests proceed without oversubscription.
+    // INV-PERSIST-1: panic is not handled as a model failure and writes no
+    // model.failed event or unpersisted turn.failed notification.
     let driver = Arc::new(PanicOnceDriver {
         calls: AtomicUsize::new(0),
     });
@@ -1301,6 +1953,20 @@ fn panic_in_model_driver_releases_single_flight_guard() {
         &events_after_panic[0].event,
         TurnEvent::Started { .. }
     ));
+    let log_after_panic = kernel
+        .read_events(&EventQuery::default())
+        .expect("events after panic");
+    assert!(
+        log_after_panic
+            .iter()
+            .any(|event| event.kind == EventKind::ModelRequested)
+    );
+    assert!(
+        log_after_panic
+            .iter()
+            .all(|event| event.kind != EventKind::ModelFailed),
+        "panicking driver must not write model.failed"
+    );
     let pending = kernel
         .storage()
         .inbox_pending(thread.id())
@@ -1322,6 +1988,13 @@ fn panic_in_model_driver_releases_single_flight_guard() {
         panic!("expected completed retry, got {retry:?}");
     };
     assert_eq!(driver.calls.load(Ordering::SeqCst), 2);
+    assert!(
+        kernel
+            .read_events(&EventQuery::default())
+            .expect("events after retry")
+            .iter()
+            .all(|event| event.kind != EventKind::ModelFailed)
+    );
     let history = kernel.thread_history(thread.id()).expect("history");
     assert_eq!(history, vec![input, reply]);
     assert!(
