@@ -13,5 +13,8 @@ path = "src/main.rs"
 [dependencies]
 agos-client = { path = "../agos-client" }
 
+[dev-dependencies]
+agos-testkit = { path = "../agos-testkit" }
+
 [lints]
 workspace = true

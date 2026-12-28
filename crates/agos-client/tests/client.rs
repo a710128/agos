@@ -3,242 +3,67 @@
 //! Spec: docs/architecture/protocol.md, docs/architecture/kernel.md
 
 use agos_client::{
-    APP_NOT_FOUND, APP_UNAVAILABLE, BotCreateParams, BotCreateResult, BotDto, BotGetParams,
-    BotGetResult, Client, ClientConfig, ClientError, CodecError, ContentBlockDto,
-    DEFAULT_REQUEST_TIMEOUT, INVALID_PARAMS, JsonRpcMessage, JsonRpcNotification, JsonRpcRequest,
-    JsonRpcResponse, MAX_LINE_BYTES, METHOD_BOT_CREATE, METHOD_BOT_GET, METHOD_THREAD_CREATE,
-    METHOD_THREAD_GET, METHOD_THREAD_SEND, METHOD_THREAD_SUBSCRIBE, METHOD_THREAD_UNSUBSCRIBE,
-    MessageDto, MessageSourceDto, PathEnv, PathError, ProvenanceDto, RequestId, RpcError,
-    ThreadCreateParams, ThreadCreateResult, ThreadDto, ThreadEventDto, ThreadEventParams,
-    ThreadGetParams, ThreadGetResult, ThreadReplayCompleteParams, ThreadSendParams,
-    ThreadSendResult, ThreadSubscribeParams, ThreadSubscribeResult, ThreadUnsubscribeParams,
-    ThreadUnsubscribeResult, decode_message, default_home_dir, encode_line, resolve_home,
+    APP_NOT_FOUND, APP_UNAVAILABLE, BotCreateParams, BotGetParams, BotGetResult, Client,
+    ClientConfig, ClientError, CodecError, DEFAULT_REQUEST_TIMEOUT, INVALID_PARAMS,
+    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, MAX_LINE_BYTES, METHOD_BOT_CREATE,
+    METHOD_BOT_GET, METHOD_THREAD_CREATE, METHOD_THREAD_GET, METHOD_THREAD_SEND,
+    METHOD_THREAD_SUBSCRIBE, METHOD_THREAD_UNSUBSCRIBE, PathEnv, PathError, RequestId, RpcError,
+    ThreadCreateParams, ThreadGetParams, ThreadSendParams, ThreadSubscribeParams,
+    ThreadUnsubscribeParams, ThreadUnsubscribeResult, default_home_dir, encode_line, resolve_home,
     resolve_socket_path, socket_path_for_home,
 };
-use std::collections::VecDeque;
-use std::io::{Read, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
+use agos_testkit::{
+    BOT_ID, FakePeer, FakeUdsServer, MESSAGE_ID, SUBSCRIPTION_ID, SUBSCRIPTION_ID_2, THREAD_ID,
+    THREAD_ID_2, TempDir, UNKNOWN_SUBSCRIPTION_ID, bot_create_params, bot_create_result, bot_dto,
+    bot_get_params, bot_get_result, content_text, message_dto, replay_complete_params,
+    thread_create_params, thread_create_result, thread_get_params, thread_get_result,
+    thread_send_params, thread_send_result, thread_subscribe_result, turn_started_params,
+};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::Duration;
 
-const BOT_ID: &str = "bot_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
-const THREAD_ID: &str = "thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c";
-const THREAD_ID_2: &str = "thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a61";
-const MESSAGE_ID: &str = "msg_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d";
-const TURN_ID: &str = "turn_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e";
-const REPLY_MESSAGE_ID: &str = "msg_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5f";
-const SUBSCRIPTION_ID: &str = "subscription_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a60";
-const SUBSCRIPTION_ID_2: &str = "subscription_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a61";
-const UNKNOWN_SUBSCRIPTION_ID: &str = "subscription_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a9f";
 const EVENT_TIMEOUT: Duration = Duration::from_secs(2);
 
-static NEXT_TEMP_DIR: AtomicU64 = AtomicU64::new(0);
-
-struct TempSocket {
-    dir: PathBuf,
-    path: PathBuf,
-}
-
-impl TempSocket {
-    fn new() -> Self {
-        let id = NEXT_TEMP_DIR.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("agc-{}-{id}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("create temp socket dir");
-        let path = dir.join("s.sock");
-        Self { dir, path }
-    }
-}
-
-impl Drop for TempSocket {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
 struct TestServer {
-    _socket: Option<TempSocket>,
-    path: PathBuf,
-    join: Option<JoinHandle<()>>,
+    _dir: TempDir,
+    server: FakeUdsServer,
 }
 
 impl TestServer {
     fn path(&self) -> &Path {
-        &self.path
+        self.server.path()
     }
 
-    fn finish(mut self) {
-        if let Some(handle) = self.join.take() {
-            handle.join().expect("fake server thread panicked");
-        }
+    fn finish(self) {
+        self.server.finish();
     }
 }
 
 fn start_server<F>(script: F) -> TestServer
 where
-    F: FnOnce(ServerPeer) + Send + 'static,
+    F: FnOnce(FakePeer) + Send + 'static,
 {
-    let socket = TempSocket::new();
-    let listener = UnixListener::bind(&socket.path).expect("bind fake server socket");
-    let path = socket.path.clone();
-    let handle = thread::spawn(move || {
-        let (stream, _) = listener.accept().expect("accept client");
-        script(ServerPeer::new(stream));
+    let dir = TempDir::new();
+    let socket = dir.join("s.sock");
+    let script = std::sync::Mutex::new(Some(script));
+    let server = FakeUdsServer::start_at(&socket, 1, move |peer, _| {
+        let script = script
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+            .expect("fake server script invoked once");
+        script(peer);
     });
-    TestServer {
-        _socket: Some(socket),
-        path,
-        join: Some(handle),
-    }
-}
-
-struct ServerPeer {
-    stream: UnixStream,
-    framer: agos_client::protocol::LineFramer,
-    lines: VecDeque<Vec<u8>>,
-}
-
-impl ServerPeer {
-    fn new(stream: UnixStream) -> Self {
-        Self {
-            stream,
-            framer: agos_client::protocol::LineFramer::new(),
-            lines: VecDeque::new(),
-        }
-    }
-
-    fn read_request(&mut self) -> JsonRpcRequest {
-        loop {
-            if let Some(line) = self.lines.pop_front() {
-                return match decode_message(&line).expect("decode request line") {
-                    JsonRpcMessage::Request(request) => request,
-                    other => panic!("expected request, got {other:?}"),
-                };
-            }
-            let mut buffer = [0_u8; 8192];
-            let read = self.stream.read(&mut buffer).expect("server read");
-            assert!(read > 0, "client closed before sending an expected request");
-            let batch = self.framer.push(&buffer[..read]);
-            assert!(
-                batch.error.is_none(),
-                "fake server framing error: {:?}",
-                batch.error
-            );
-            self.lines.extend(batch.lines);
-        }
-    }
-
-    fn write_response(&mut self, response: &JsonRpcResponse) {
-        let bytes = encode_line(response).expect("encode response");
-        self.write_raw(&bytes).expect("write response");
-    }
-
-    fn write_raw(&mut self, bytes: &[u8]) -> std::io::Result<()> {
-        self.stream.write_all(bytes)?;
-        self.stream.flush()
-    }
-
-    fn try_write_raw(&mut self, bytes: &[u8]) {
-        let _ = self.stream.write_all(bytes);
-        let _ = self.stream.flush();
-    }
-
-    fn wait_for_eof(&mut self) {
-        let mut buffer = [0_u8; 64];
-        loop {
-            match self.stream.read(&mut buffer) {
-                Ok(0) => return,
-                Ok(_) => continue,
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => return,
-            }
-        }
-    }
-}
-
-fn bot_dto() -> BotDto {
-    BotDto {
-        id: BOT_ID.to_owned(),
-        name: Some("assistant".to_owned()),
-        created_at: 1_700_000_000_000,
-    }
-}
-
-fn thread_dto() -> ThreadDto {
-    ThreadDto {
-        id: THREAD_ID.to_owned(),
-        bot_id: BOT_ID.to_owned(),
-        title: Some("main".to_owned()),
-        created_at: 1_700_000_000_001,
-    }
-}
-
-fn message_dto() -> MessageDto {
-    MessageDto {
-        id: MESSAGE_ID.to_owned(),
-        thread_id: THREAD_ID.to_owned(),
-        source: MessageSourceDto::Model,
-        content: vec![ContentBlockDto::Text {
-            text: "hello from mock".to_owned(),
-            provenance: Some(ProvenanceDto::Model {
-                driver: "mock".to_owned(),
-                model: "script-1".to_owned(),
-            }),
-        }],
-        wake: true,
-        dedup_key: "dedup-1".to_owned(),
-        created_at: 1_700_000_000_123,
-    }
-}
-
-fn bot_get_result() -> BotGetResult {
-    BotGetResult { bot: bot_dto() }
-}
-
-fn thread_get_result() -> ThreadGetResult {
-    ThreadGetResult {
-        thread: thread_dto(),
-        messages: vec![message_dto()],
-    }
-}
-
-fn turn_started_params(subscription_id: &str, thread_id: &str, seq: u64) -> ThreadEventParams {
-    ThreadEventParams {
-        subscription_id: subscription_id.to_owned(),
-        thread_id: thread_id.to_owned(),
-        seq,
-        event: ThreadEventDto::TurnStarted {
-            turn_id: TURN_ID.to_owned(),
-            trigger_message_id: MESSAGE_ID.to_owned(),
-            reply_message_id: REPLY_MESSAGE_ID.to_owned(),
-        },
-    }
-}
-
-fn replay_complete_params(
-    subscription_id: &str,
-    thread_id: &str,
-    cursor: u64,
-) -> ThreadReplayCompleteParams {
-    ThreadReplayCompleteParams {
-        subscription_id: subscription_id.to_owned(),
-        thread_id: thread_id.to_owned(),
-        cursor,
-    }
+    TestServer { _dir: dir, server }
 }
 
 fn bot_get_request(id: RequestId) -> JsonRpcRequest {
-    JsonRpcRequest::with_params(
-        id,
-        METHOD_BOT_GET,
-        &BotGetParams {
-            bot_id: BOT_ID.to_owned(),
-        },
-    )
-    .expect("build bot.get request")
+    JsonRpcRequest::with_params(id, METHOD_BOT_GET, &bot_get_params())
+        .expect("build bot.get request")
 }
 
 #[test]
@@ -308,7 +133,7 @@ fn typed_rpc_wrappers_round_trip_wire_dtos() {
         assert_eq!(create.method, METHOD_BOT_CREATE);
         let params: BotCreateParams = create.params_as().expect("bot.create params");
         assert_eq!(params.name.as_deref(), Some("assistant"));
-        let result = BotCreateResult { bot: bot_dto() };
+        let result = bot_create_result();
         peer.write_response(
             &JsonRpcResponse::success_typed(create.id.clone(), &result).expect("response"),
         );
@@ -327,9 +152,7 @@ fn typed_rpc_wrappers_round_trip_wire_dtos() {
         let params: ThreadCreateParams = create_thread.params_as().expect("thread.create params");
         assert_eq!(params.bot_id, BOT_ID);
         assert_eq!(params.title.as_deref(), Some("main"));
-        let thread_result = ThreadCreateResult {
-            thread: thread_dto(),
-        };
+        let thread_result = thread_create_result();
         peer.write_response(
             &JsonRpcResponse::success_typed(create_thread.id.clone(), &thread_result)
                 .expect("response"),
@@ -350,17 +173,8 @@ fn typed_rpc_wrappers_round_trip_wire_dtos() {
         assert_eq!(params.thread_id, THREAD_ID);
         assert_eq!(params.wake, Some(false));
         assert_eq!(params.dedup_key.as_deref(), Some("k1"));
-        assert_eq!(
-            params.content,
-            vec![ContentBlockDto::Text {
-                text: "hello".to_owned(),
-                provenance: None,
-            }]
-        );
-        let send_result = ThreadSendResult {
-            message: message_dto(),
-            deduplicated: false,
-        };
+        assert_eq!(params.content, vec![content_text("hello")]);
+        let send_result = thread_send_result();
         peer.write_response(
             &JsonRpcResponse::success_typed(send.id.clone(), &send_result).expect("response"),
         );
@@ -371,45 +185,27 @@ fn typed_rpc_wrappers_round_trip_wire_dtos() {
     let client = Client::connect(server.path()).expect("connect");
     assert_eq!(client.socket_path(), server.path());
 
-    let created = client
-        .bot_create(&BotCreateParams {
-            name: Some("assistant".to_owned()),
-        })
-        .expect("bot.create");
+    let created = client.bot_create(&bot_create_params()).expect("bot.create");
     assert_eq!(created.bot.id, BOT_ID);
 
-    let fetched = client
-        .bot_get(&BotGetParams {
-            bot_id: BOT_ID.to_owned(),
-        })
-        .expect("bot.get");
+    let fetched = client.bot_get(&bot_get_params()).expect("bot.get");
     assert_eq!(fetched.bot, bot_dto());
 
     let thread = client
-        .thread_create(&ThreadCreateParams {
-            bot_id: BOT_ID.to_owned(),
-            title: Some("main".to_owned()),
-        })
+        .thread_create(&thread_create_params())
         .expect("thread.create");
     assert_eq!(thread.thread.id, THREAD_ID);
 
-    let history = client
-        .thread_get(&ThreadGetParams {
-            thread_id: THREAD_ID.to_owned(),
-        })
-        .expect("thread.get");
+    let history = client.thread_get(&thread_get_params()).expect("thread.get");
     assert_eq!(history.messages, vec![message_dto()]);
 
     let sent = client
-        .thread_send(&ThreadSendParams {
-            thread_id: THREAD_ID.to_owned(),
-            content: vec![ContentBlockDto::Text {
-                text: "hello".to_owned(),
-                provenance: None,
-            }],
-            wake: Some(false),
-            dedup_key: Some("k1".to_owned()),
-        })
+        .thread_send(&thread_send_params(
+            THREAD_ID,
+            "hello",
+            Some(false),
+            Some("k1"),
+        ))
         .expect("thread.send");
     assert!(!sent.deduplicated);
     assert_eq!(sent.message.id, MESSAGE_ID);
@@ -459,17 +255,9 @@ fn single_connection_multiplexes_concurrent_requests_with_interleaved_responses(
 
     let client = Arc::new(Client::connect(server.path()).expect("connect"));
     let bot_client = Arc::clone(&client);
-    let bot_thread = thread::spawn(move || {
-        bot_client.bot_get(&BotGetParams {
-            bot_id: BOT_ID.to_owned(),
-        })
-    });
+    let bot_thread = thread::spawn(move || bot_client.bot_get(&bot_get_params()));
     let thread_client = Arc::clone(&client);
-    let thread_handle = thread::spawn(move || {
-        thread_client.thread_get(&ThreadGetParams {
-            thread_id: THREAD_ID.to_owned(),
-        })
-    });
+    let thread_handle = thread::spawn(move || thread_client.thread_get(&thread_get_params()));
 
     assert_eq!(
         bot_thread.join().expect("bot thread").expect("bot.get"),
@@ -548,9 +336,7 @@ fn standard_and_application_errors_preserve_cli_fields() {
     let client = Client::connect(server.path()).expect("connect");
 
     let standard = client
-        .bot_get(&BotGetParams {
-            bot_id: BOT_ID.to_owned(),
-        })
+        .bot_get(&bot_get_params())
         .expect_err("standard error");
     assert_eq!(standard.code(), Some(INVALID_PARAMS));
     assert_eq!(standard.agos_code(), None);
@@ -563,9 +349,7 @@ fn standard_and_application_errors_preserve_cli_fields() {
     );
 
     let not_found = client
-        .thread_get(&ThreadGetParams {
-            thread_id: THREAD_ID.to_owned(),
-        })
+        .thread_get(&thread_get_params())
         .expect_err("not found error");
     assert_eq!(not_found.code(), Some(APP_NOT_FOUND));
     assert_eq!(not_found.agos_code(), Some("thread_not_found"));
@@ -579,9 +363,7 @@ fn standard_and_application_errors_preserve_cli_fields() {
     assert!(!not_found.rpc().expect("rpc").is_retryable());
 
     let unavailable = client
-        .thread_get(&ThreadGetParams {
-            thread_id: THREAD_ID.to_owned(),
-        })
+        .thread_get(&thread_get_params())
         .expect_err("unavailable error");
     assert_eq!(unavailable.code(), Some(APP_UNAVAILABLE));
     assert_eq!(unavailable.agos_code(), Some("model_unavailable"));
@@ -656,9 +438,7 @@ fn unexpected_response_id_is_rejected_and_closes_connection() {
         }
     );
     let follow_up = client
-        .bot_get(&BotGetParams {
-            bot_id: BOT_ID.to_owned(),
-        })
+        .bot_get(&bot_get_params())
         .expect_err("connection is closed");
     assert_eq!(
         follow_up,
@@ -679,7 +459,9 @@ fn duplicate_in_flight_request_id_is_rejected() {
         let request = peer.read_request();
         assert_eq!(request.id, RequestId::from(7_i64));
         seen_tx.send(()).expect("signal seen");
-        release_rx.recv().expect("wait release");
+        release_rx
+            .recv_timeout(EVENT_TIMEOUT)
+            .expect("wait release");
         let response = JsonRpcResponse::success_typed(request.id.clone(), &bot_get_result())
             .expect("response");
         peer.write_response(&response);
@@ -689,7 +471,9 @@ fn duplicate_in_flight_request_id_is_rejected() {
     let client = Client::connect(server.path()).expect("connect");
     let sender = client.clone();
     let first = thread::spawn(move || sender.send_request(bot_get_request(RequestId::from(7_i64))));
-    seen_rx.recv().expect("server saw first request");
+    seen_rx
+        .recv_timeout(EVENT_TIMEOUT)
+        .expect("server saw first request");
     let duplicate = client
         .send_request(bot_get_request(RequestId::from(7_i64)))
         .expect_err("duplicate id");
@@ -718,7 +502,9 @@ fn timed_out_request_returns_timeout_and_late_response_is_ignored() {
     let server = start_server(move |mut peer| {
         let slow = peer.read_request();
         assert_eq!(slow.id, RequestId::from("slow"));
-        release_rx.recv().expect("wait release");
+        release_rx
+            .recv_timeout(EVENT_TIMEOUT)
+            .expect("wait release");
         let late = JsonRpcResponse::success_typed(slow.id.clone(), &bot_get_result())
             .expect("late response");
         peer.write_response(&late);
@@ -747,7 +533,9 @@ fn timed_out_request_returns_timeout_and_late_response_is_ignored() {
         other => panic!("expected timeout, got {other:?}"),
     }
     release_tx.send(()).expect("release late response");
-    late_rx.recv().expect("late response written");
+    late_rx
+        .recv_timeout(EVENT_TIMEOUT)
+        .expect("late response written");
 
     let response = client
         .send_request(bot_get_request(RequestId::from("fast")))
@@ -862,9 +650,7 @@ fn unknown_notifications_are_ignored_additively() {
 
     let client = Client::connect(server.path()).expect("connect");
     let result = client
-        .bot_get(&BotGetParams {
-            bot_id: BOT_ID.to_owned(),
-        })
+        .bot_get(&bot_get_params())
         .expect("unknown notification ignored");
     assert_eq!(result, bot_get_result());
     drop(client);
@@ -881,11 +667,7 @@ fn subscribe_delivers_replay_then_replay_complete_then_live_in_order() {
         let params: ThreadSubscribeParams = request.params_as().expect("subscribe params");
         assert_eq!(params.thread_id, THREAD_ID);
         assert_eq!(params.after_seq, Some(4));
-        let result = ThreadSubscribeResult {
-            subscription_id: SUBSCRIPTION_ID.to_owned(),
-            thread_id: THREAD_ID.to_owned(),
-            cursor: 10,
-        };
+        let result = thread_subscribe_result(SUBSCRIPTION_ID, THREAD_ID, 10);
         let response =
             JsonRpcResponse::success_typed(request.id.clone(), &result).expect("response");
         let replay_1 = turn_started_params(SUBSCRIPTION_ID, THREAD_ID, 5)
@@ -967,11 +749,7 @@ fn subscribe_without_after_seq_still_receives_replay_complete() {
         let params: ThreadSubscribeParams = request.params_as().expect("subscribe params");
         assert_eq!(params.thread_id, THREAD_ID);
         assert_eq!(params.after_seq, None);
-        let result = ThreadSubscribeResult {
-            subscription_id: SUBSCRIPTION_ID.to_owned(),
-            thread_id: THREAD_ID.to_owned(),
-            cursor: 0,
-        };
+        let result = thread_subscribe_result(SUBSCRIPTION_ID, THREAD_ID, 0);
         let response =
             JsonRpcResponse::success_typed(request.id.clone(), &result).expect("response");
         let complete = replay_complete_params(SUBSCRIPTION_ID, THREAD_ID, 0)
@@ -1008,11 +786,7 @@ fn subscription_notifications_interleave_with_other_requests() {
     let server = start_server(|mut peer| {
         let subscribe = peer.read_request();
         assert_eq!(subscribe.method, METHOD_THREAD_SUBSCRIBE);
-        let result = ThreadSubscribeResult {
-            subscription_id: SUBSCRIPTION_ID.to_owned(),
-            thread_id: THREAD_ID.to_owned(),
-            cursor: 3,
-        };
+        let result = thread_subscribe_result(SUBSCRIPTION_ID, THREAD_ID, 3);
         let response =
             JsonRpcResponse::success_typed(subscribe.id.clone(), &result).expect("response");
         let complete = replay_complete_params(SUBSCRIPTION_ID, THREAD_ID, 3)
@@ -1043,9 +817,7 @@ fn subscription_notifications_interleave_with_other_requests() {
     assert!(marker.is_replay_complete());
 
     let bot = client
-        .bot_get(&BotGetParams {
-            bot_id: BOT_ID.to_owned(),
-        })
+        .bot_get(&bot_get_params())
         .expect("bot.get while subscribed");
     assert_eq!(bot, bot_get_result());
 
@@ -1070,11 +842,7 @@ fn multiple_subscriptions_route_by_subscription_id() {
                 .thread_id,
             THREAD_ID
         );
-        let first_result = ThreadSubscribeResult {
-            subscription_id: SUBSCRIPTION_ID.to_owned(),
-            thread_id: THREAD_ID.to_owned(),
-            cursor: 1,
-        };
+        let first_result = thread_subscribe_result(SUBSCRIPTION_ID, THREAD_ID, 1);
         peer.write_response(
             &JsonRpcResponse::success_typed(first.id.clone(), &first_result).expect("response"),
         );
@@ -1087,11 +855,7 @@ fn multiple_subscriptions_route_by_subscription_id() {
                 .thread_id,
             THREAD_ID_2
         );
-        let second_result = ThreadSubscribeResult {
-            subscription_id: SUBSCRIPTION_ID_2.to_owned(),
-            thread_id: THREAD_ID_2.to_owned(),
-            cursor: 1,
-        };
+        let second_result = thread_subscribe_result(SUBSCRIPTION_ID_2, THREAD_ID_2, 1);
         let response =
             JsonRpcResponse::success_typed(second.id.clone(), &second_result).expect("response");
         let a1 = turn_started_params(SUBSCRIPTION_ID, THREAD_ID, 2)
@@ -1140,11 +904,7 @@ fn multiple_subscriptions_route_by_subscription_id() {
 fn unsubscribe_closes_subscription_and_unknown_returns_application_error() {
     let server = start_server(|mut peer| {
         let subscribe = peer.read_request();
-        let result = ThreadSubscribeResult {
-            subscription_id: SUBSCRIPTION_ID.to_owned(),
-            thread_id: THREAD_ID.to_owned(),
-            cursor: 0,
-        };
+        let result = thread_subscribe_result(SUBSCRIPTION_ID, THREAD_ID, 0);
         let response =
             JsonRpcResponse::success_typed(subscribe.id.clone(), &result).expect("response");
         let complete = replay_complete_params(SUBSCRIPTION_ID, THREAD_ID, 0)
@@ -1243,9 +1003,7 @@ fn clean_eof_fails_pending_request_with_unexpected_eof() {
         }
     );
     let follow_up = client
-        .bot_get(&BotGetParams {
-            bot_id: BOT_ID.to_owned(),
-        })
+        .bot_get(&bot_get_params())
         .expect_err("connection remains closed");
     assert_eq!(
         follow_up,
@@ -1287,11 +1045,7 @@ fn connection_close_fails_active_subscriptions_and_late_unsubscribe() {
     let (close_tx, close_rx): (Sender<()>, Receiver<()>) = mpsc::channel();
     let server = start_server(move |mut peer| {
         let subscribe = peer.read_request();
-        let result = ThreadSubscribeResult {
-            subscription_id: SUBSCRIPTION_ID.to_owned(),
-            thread_id: THREAD_ID.to_owned(),
-            cursor: 0,
-        };
+        let result = thread_subscribe_result(SUBSCRIPTION_ID, THREAD_ID, 0);
         let response =
             JsonRpcResponse::success_typed(subscribe.id.clone(), &result).expect("response");
         let complete = replay_complete_params(SUBSCRIPTION_ID, THREAD_ID, 0)
@@ -1300,7 +1054,9 @@ fn connection_close_fails_active_subscriptions_and_late_unsubscribe() {
         let mut bytes = encode_line(&response).expect("response line");
         bytes.extend(encode_line(&complete).expect("complete line"));
         peer.write_raw(&bytes).expect("write subscribe reply");
-        close_rx.recv().expect("wait close signal");
+        close_rx
+            .recv_timeout(EVENT_TIMEOUT)
+            .expect("wait close signal");
         // Returning closes the stream.
     });
 
@@ -1341,7 +1097,7 @@ fn dropping_client_closes_connection_and_unblocks_server_eof() {
     let (eof_tx, eof_rx): (Sender<()>, Receiver<()>) = mpsc::channel();
     let server = start_server(move |mut peer| {
         let mut buffer = [0_u8; 16];
-        let read = peer.stream.read(&mut buffer).expect("read until EOF");
+        let read = peer.stream_mut().read(&mut buffer).expect("read until EOF");
         assert_eq!(read, 0);
         eof_tx.send(()).expect("signal EOF");
     });
@@ -1361,11 +1117,7 @@ fn subscription_drop_cleans_local_state_without_closing_connection() {
         assert_eq!(first.method, METHOD_THREAD_SUBSCRIBE);
         let first_params: ThreadSubscribeParams = first.params_as().expect("params");
         assert_eq!(first_params.thread_id, THREAD_ID);
-        let first_result = ThreadSubscribeResult {
-            subscription_id: SUBSCRIPTION_ID.to_owned(),
-            thread_id: THREAD_ID.to_owned(),
-            cursor: 0,
-        };
+        let first_result = thread_subscribe_result(SUBSCRIPTION_ID, THREAD_ID, 0);
         let first_response =
             JsonRpcResponse::success_typed(first.id.clone(), &first_result).expect("response");
         let first_complete = replay_complete_params(SUBSCRIPTION_ID, THREAD_ID, 0)
@@ -1379,11 +1131,7 @@ fn subscription_drop_cleans_local_state_without_closing_connection() {
         assert_eq!(second.method, METHOD_THREAD_SUBSCRIBE);
         let second_params: ThreadSubscribeParams = second.params_as().expect("params");
         assert_eq!(second_params.thread_id, THREAD_ID_2);
-        let second_result = ThreadSubscribeResult {
-            subscription_id: SUBSCRIPTION_ID_2.to_owned(),
-            thread_id: THREAD_ID_2.to_owned(),
-            cursor: 0,
-        };
+        let second_result = thread_subscribe_result(SUBSCRIPTION_ID_2, THREAD_ID_2, 0);
         let second_response =
             JsonRpcResponse::success_typed(second.id.clone(), &second_result).expect("response");
         let second_complete = replay_complete_params(SUBSCRIPTION_ID_2, THREAD_ID_2, 0)
@@ -1418,9 +1166,7 @@ fn subscription_drop_cleans_local_state_without_closing_connection() {
             .is_replay_complete()
     );
     let result = client
-        .bot_get(&BotGetParams {
-            bot_id: BOT_ID.to_owned(),
-        })
+        .bot_get(&bot_get_params())
         .expect("connection stays usable");
     assert_eq!(result, bot_get_result());
 
@@ -1527,8 +1273,9 @@ fn socket_path_resolution_follows_cli_env_and_platform_precedence() {
 
 #[test]
 fn connect_to_missing_socket_reports_io_error() {
-    let socket = TempSocket::new();
-    let error = Client::connect(&socket.path).expect_err("missing socket");
+    let dir = TempDir::new();
+    let socket = dir.join("missing.sock");
+    let error = Client::connect(&socket).expect_err("missing socket");
     assert!(
         matches!(
             error,

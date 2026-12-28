@@ -9,5 +9,8 @@ publish.workspace = true
 [dependencies]
 agos-protocol = { path = "../agos-protocol" }
 
+[dev-dependencies]
+agos-testkit = { path = "../agos-testkit" }
+
 [lints]
 workspace = true
