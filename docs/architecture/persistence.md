@@ -51,6 +51,34 @@ M1 定义以下事件类型：
 | `thread.terminated` | Thread 终止 tombstone（含级联后代） |
 | `thread.deleted` | Thread 删除 tombstone；历史仍保留在事件日志中只读可查 |
 
+## 事件 payload schema（M1）
+
+事件信封已含 `seq`、`kind`、`bot_id`、`thread_id`、`created_at`，payload 不重复这些字段；领域 ID、`source`、`provenance` 与 `ContentBlock` 形状见 [`protocol.md`](protocol.md)：
+
+| 事件 `kind` | payload schema |
+|---|---|
+| `bot.created` | `{"name": string \| null}`；`name` 可选，缺省或 null 表示未命名 |
+| `thread.created` | `{"title": string \| null}`；`title` 可选，缺省或 null 表示无标题 |
+| `message.enqueued` | Message 对象：`{id, thread_id, source, content, wake, dedup_key, created_at}` |
+| `model.requested` | `{"turn_id": string, "trigger_message_id": string, "reply_message_id": string, "message_ids": [string]}` |
+| `model.responded` | `{"turn_id": string, "reply_message_id": string, "content": [ContentBlock], "finish_reason": string, "usage"?: JSON}` |
+| `message.appended` | 与 `message.enqueued` 相同的 Message 对象 |
+| `inbox.consumed` | `{"message_ids": [string]}`；非空且无重复 |
+| `step.checkpointed` | `{"turn_id": string, "reply_message_id": string, "consumed_message_ids": [string]}` |
+| `model.failed` | 见「模型失败事件」 |
+
+`model.requested` 的 `trigger_message_id` 是实际触发本次唤醒的消息 ID（多消息批次中为触发批次的那条消息，而非批次首条）；`reply_message_id` 是该轮对应回复消息 ID。两者与 `turn_id` 一起使 `turn.started` 能由 `model.requested` 完整重放合成；内核必须先成功持久化 `model.requested` 再发出 `turn.started`。
+
+### 重放合成
+
+`after_seq` 重放（见 [`protocol.md`](protocol.md) 的「方法」与「流式事件」）由持久事件合成：
+
+- `turn.started`：由 `model.requested` 的 `turn_id`、`trigger_message_id`、`reply_message_id` 合成，`seq` 取该 `model.requested` 的全局 `seq`。
+- `turn.failed`：由 `model.failed` 的 `turn_id`、`error` 合成，`seq` 取该 `model.failed` 的全局 `seq`。
+- `turn.completed`：将 `model.responded` 与同一事务中紧随其后（全局 `seq` 相邻）的 `message.appended` 按 `reply_message_id` 配对：该 `message.appended` payload 的 `id` 必须等于 `model.responded.reply_message_id` 且属于同一 Thread。配对得到权威 `message`，连同 `turn_id`、`reply_message_id`、`finish_reason`、`usage` 合成事件，`seq` 取 `model.responded` 的全局 `seq`。配对缺失、不相邻或 ID/Thread 不匹配视为事件日志损坏，重放必须拒绝。
+
+`turn.block.started` 与 `turn.text.delta` 为瞬时事件，不持久化、不占新全局 `seq`，不参与重放。
+
 ## 模型失败事件
 
 模型调用失败（没有有效完成响应，判定见 [`protocol.md`](protocol.md) 的「流式事件」）时，内核必须先将 `model.failed` 成功提交到事件日志，再向订阅方发出 `turn.failed`。事件信封已含 `bot_id`、`thread_id`、`created_at` 与 `seq`，payload 不重复这些字段：

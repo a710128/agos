@@ -4,7 +4,7 @@
 
 ## 范围
 
-负责：内核与用户态的边界、内核职责清单、客户端-服务端总体结构、运行目录与配置约定、M1 运行时边界、MCP 在内核中的位置。
+负责：内核与用户态的边界、内核职责清单、客户端-服务端总体结构、Server 运行模型与启动生命周期、运行目录与配置约定、CLI 表面、M1 运行时边界、MCP 在内核中的位置。
 
 不负责：协议编码细节（见 `protocol.md`）、调度算法（见 `scheduler.md`）、记忆机制（见 `memory-store.md` / `memory-retrieval.md`）、存储引擎细节（见 `persistence.md`）。
 
@@ -37,19 +37,40 @@
 - 所有外部交互通过 **Client** 连接 Server 完成，包括发送用户消息、订阅流式事件、注入定时器/webhook 消息。
 - v0 只提供一个 CLI client，用于验证“发送消息并收到回复”的完整闭环。
 - 客户端协议细节见 [`protocol.md`](protocol.md)。
+- M1 Server 采用纯 `std` 线程模型（不引入 tokio）：每连接一个读线程与一个写线程/通道，同一连接上的请求按接收顺序处理，多连接可并发；所有唤醒由单个 wake worker 串行调用内核 `run_wake_turn`。Server 前台运行，不 daemonize；日志写 stderr。
 
 ## 运行目录与配置
 
 - 数据主目录按优先级选择：`--home` 参数 > `AGOS_HOME` 环境变量 > 平台默认目录（macOS 为 `~/Library/Application Support/agos`；Linux 为 `${XDG_STATE_HOME:-~/.local/state}/agos`）。
 - 主目录内容：
-  - `config.toml`：配置文件；
+  - `config.toml`：配置文件，默认路径为 `<home>/config.toml`，`--config` 可覆盖；
   - `data/agos.db`（以及 WAL/SHM 伴随文件）：SQLite 数据库，见 [`persistence.md`](persistence.md)；
   - `run/agos.sock`：Unix domain socket；
   - `run/server.lock`：Server 单实例锁。
 - 目录权限为 `0700`；socket 与数据库文件权限为 `0600`。
-- `--socket` 与 `--config` 参数可以覆盖默认路径。通用配置优先级为：命令行参数 > 环境变量 > 配置文件 > 默认值。
-- M1 配置项仅包含：socket 路径、Mock 脚本路径、日志级别。
+- 配置项为扁平键 `socket`、`mock_script`、`log_level`；环境变量为 `AGOS_SOCKET`、`AGOS_MOCK_SCRIPT`、`AGOS_LOG_LEVEL`（以及 `AGOS_HOME`）。优先级为：命令行参数 > 环境变量 > `config.toml` > 默认值。Server 支持 `--home`、`--socket`、`--config`、`--mock-script`。
+- `mock_script` 为相对路径时相对于 config 文件所在目录解析，绝对路径直接使用；指向的脚本缺失或不可读时 Server 启动失败（非零退出并向 stderr 输出清晰错误）。仓库根 `examples/` 提供符合 [`models.md`](models.md) Mock 契约的示例脚本，例如 `examples/mock-echo.json`。
+- `log_level` 取值限定为 `error`、`warn`、`info`、`debug`；日志写 stderr，stdout 保留给 CLI JSON 输出。
+- 依赖边界：CLI 使用纯 `std` 参数解析，不新增外部 CLI 解析库；Server 仅为解析 `config.toml` 可引入 `toml` 依赖。
 - 测试必须使用临时 home 目录并注入时钟/ID，不得读写仓库目录或用户真实 profile 目录。
+
+## CLI 表面
+
+- 二进制 `agos` 只做 Client，只依赖 `agos-client`（见 [`repository.md`](repository.md) 的 `INV-REPO-3`）；全局选项 `--socket` 或 `--home` 选择连接目标。
+- 子命令：
+  - `bot create [--name N]`；`bot get BOT_ID`；
+  - `thread create BOT_ID [--title T]`；`thread get THREAD_ID`；
+  - `thread send THREAD_ID --text TEXT [--text TEXT ...] [--no-wake] [--dedup-key K]`：每个 `--text` 为一个文本块；默认 `wake = true`，`--no-wake` 置为 `false`；
+  - `thread subscribe THREAD_ID [--after-seq N] [--follow]`：先输出 subscribe 结果 JSON 行，再逐行输出事件通知 JSON；不带 `--follow` 时输出重放/当前结果后退出，带 `--follow` 时持续跟随实时事件直到连接关闭或被中断。
+- CLI 不单独暴露 `thread unsubscribe`（订阅为连接级，进程退出即清理）；Server 实现可选 `v0.thread.unsubscribe` RPC 供长连接客户端使用。
+- 输出约定：成功时 stdout 每行一个确定性 JSON；诊断/错误写 stderr；退出码 `0` 成功、`1` RPC/应用/传输错误、`2` 用法/参数错误。
+
+## Server 启动与生命周期
+
+- 单实例锁：`run/server.lock` 权限 `0600`，使用标准库排他文件锁（`File::try_lock`）；拿不到锁则启动失败。进程崩溃时锁由 OS 释放，不做 PID 猜测。
+- 旧 socket 处理：仅当目标确为 socket 文件时才 unlink 后 bind，拒绝删除普通文件；bind 后立即将 socket 权限设为 `0600`。
+- 启动顺序：解析配置 → 创建目录并设置权限（目录 `0700`、数据库与 socket `0600`）→ 获取单实例锁 → 打开/迁移存储 → 自动执行 `rebuild_projections` 重建派生视图 → bind socket → accept。任一步失败：向 stderr 报错、清理已创建的 socket、非零退出。
+- M1 不引入信号处理依赖：进程终止采用默认行为，下次启动按上述规则清理旧 socket；正常退出与测试 drop 时 unlink socket。
 
 ## M1 运行时边界
 
