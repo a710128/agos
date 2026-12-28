@@ -63,8 +63,8 @@
 ## 错误持久化与上下文注入
 
 - **可重试错误与重试等待完全不持久化**：不写事件日志、不落库、不追加投影、不产生 `turn.failed`；**不写 `model.requested`、不写 `turn.started`、不写 `model.attempt_failed`/重试计划或任何数据库行**。同一未终止 turn 只在首次用户请求/模型请求节点写一次 `model.requested`，重试只是同一开放 turn 内重新尝试模型请求；成功时与既有 `model.requested` 按同一 `turn_id`/`reply_message_id` 配对写 `model.responded`（`turn.started` 与 `turn.completed` 各至多一次），耗尽时以同一 `turn_id`/`reply_message_id` 写终态 `model.failed`（`agos_code="retry_exhausted"`、`turn.failed` 至多一次）；同一 turn 至多一个终态响应/失败，重复提交被拒绝或幂等去重。内存重试状态崩溃/重启后丢失，恢复时从既有开放 `model.requested` 重新发起请求且不新增 `model.requested`，退避/计数重置。
-- **不可重试错误持久化**：写入终态 `model.failed`（error 含 `agos_code`/`message`/`retryable=false`）。投影到 ModelDriver 时只注入**最近一条**已持久化终态错误到其之后交付的下一条**由 `type="user"` 的 inbox 项交付产生的 canonical 消息**投影中（判定依据为 inbox 项 `type=user`/交付事件记录的 `type` 字段，`source.kind` 可为 `user` 或 `client`；确定性 `<agos_error_context>...</agos_error_context>` 格式、provenance 与稳定性规则见 [`threads.md`](threads.md) 的「错误上下文投影」）；不改写持久化原文或更早轮次。可重试错误忽略且不注入。
-- **强制终止/中断/重启清理**：生命周期操作与 `thread.interrupt` 对在途模型请求产生不可重试终态 `agos_code="cancelled"`、`retryable=false`，取消在途请求并写 `model.failed`（中断同时写 `execution.interrupted`；顺序见 [`persistence.md`](persistence.md)）；不重试。重启恢复清理被截断的模型尝试也写 `model.failed(cancelled)`，随后按恢复规则（顶层自动续跑、子线程不续跑、上限耗尽）处理。终态失败后的下一条由 `type="user"` 的 inbox 项交付的新消息开启新 turn，上下文包含旧用户消息（按 inbox 项 `type=user` 判定）及其最近前置错误注记与新消息。
+- **不可重试错误持久化**：写入终态 `model.failed`（error 含 `agos_code`/`message`/`retryable=false`）。投影到 ModelDriver 时只注入**最近一条**已持久化终态错误到其之后交付的下一条**由 `item_type="user"` 的 inbox 项交付产生的 canonical 消息**投影中（判定依据为 `inbox.delivered` payload 或投影 Message 的 `item_type` 字段：`"user"` 才注入、`"synthetic"` 不注入，不依赖已删除的待交付 inbox 行；`source.kind` 可为 `user` 或 `client`；确定性 `<agos_error_context>...</agos_error_context>` 格式、provenance 与稳定性规则见 [`threads.md`](threads.md) 的「错误上下文投影」）；不改写持久化原文或更早轮次。可重试错误忽略且不注入。
+- **强制终止/中断/重启清理**：生命周期操作与 `thread.interrupt` 对在途模型请求产生不可重试终态 `agos_code="cancelled"`、`retryable=false`，取消在途请求并写 `model.failed`（中断同时写 `execution.interrupted`；顺序见 [`persistence.md`](persistence.md)）；不重试。重启恢复清理被截断的模型尝试也写 `model.failed(cancelled)`，随后按恢复规则（顶层自动续跑、子线程不续跑、上限耗尽）处理。终态失败后的下一条由 `item_type="user"` 的 inbox 项交付的新消息开启新 turn，上下文包含旧用户消息（按 `inbox.delivered`/Message 的 `item_type="user"` 判定）及其最近前置错误注记与新消息。
 
 ## 重启恢复与自动续跑
 
@@ -128,7 +128,7 @@ v0 至少实现三种驱动，共用同一接口：
 ```
 
 其中 `source` 与 `provenance` 复用 [`protocol.md`](protocol.md) 的 `kind` tagged 形状（`provenance` 另含 `system`，`model` provenance 携带 `driver` 与 `model`）；`description` 缺失时省略，`parameters` 与 `options` 为原样 JSON；消息 ID、Thread ID、时间戳、`wake`、`dedup_key` 与取消状态均不进入该投影。内存中的 `attempt_count`/`last_error`/`next_attempt_at` 也不得进入该投影。
-- **前缀保持 fork 投影契约**（`INV-THREAD-8` / `INV-MODEL-3`）：在同一 Bot、模型、工具定义、系统提示词（system prompt）与记忆块渲染规则下，fork Thread 模型请求投影中已复制历史前缀的消息序列/token 归一化表示必须与源线程在 fork 时点完全一致；复制消息 ID/thread ID 不得改变前缀渲染（`normalized_json()`/`fingerprint()` 不包含消息/线程 ID；若未来缓存键或归一化包含 ID，必须以保证共享内容前缀缓存键为约束并增加测试）。fork 的运行中工具取消结果与 `<agos_forked>` 提示 synthetic 消息只追加在复制前缀之后，`thread.forked` 不渲染为模型消息；源线程后续新消息或待交付 inbox 不影响已复制前缀。M4 真实驱动如支持 供应商提示/前缀缓存必须允许复用共享到复制历史尾部的前缀缓存。
+- **前缀保持 fork 投影契约**（`INV-THREAD-8` / `INV-MODEL-3`）：在同一 Bot、模型、工具定义、系统提示词（system prompt）与记忆块渲染规则下，fork Thread 模型请求投影中已复制历史前缀的消息序列/token 归一化表示必须与源线程在 fork 时点完全一致；复制消息 ID/thread ID 不得改变前缀渲染（`normalized_json()`/`fingerprint()` 不包含消息/线程 ID；若未来缓存键或归一化包含 ID，必须以保证共享内容前缀缓存键为约束并增加测试）。fork 的运行中工具取消结果与 `<agos_forked>` 提示 synthetic 消息只追加在复制前缀之后，`thread.forked` 不渲染为模型消息；源线程后续新消息或待交付 inbox 不影响已复制前缀。M4 真实驱动如支持供应商前缀缓存必须允许复用共享到复制历史尾部的前缀缓存。
 
 规则：
 
@@ -142,7 +142,7 @@ v0 至少实现三种驱动，共用同一接口：
 
 ## 调研记录（2026-12，非规范性）
 
-- **Rig**（`rig` / `rig-core`，v0.47.2）：统一 20+ 模型供应商，带 agent loop、typed tools、MCP 集成；功能全但编排抽象较重。可考虑只使用其 供应商 层。
+- **Rig**（`rig` / `rig-core`，v0.47.2）：统一 20+ 模型供应商，带 agent loop、typed tools、MCP 集成；功能全但编排抽象较重。可考虑只使用其模型供应商层。
 - **genai**（v0.7.7）：以多协议多模型供应商接入为定位，支持原生协议与自定义 OpenAI 兼容端点，更贴近“只做模型接入”的需求。
 - **外部 LLM 网关**（LiteLLM、Bifrost 等）：通过 OpenAI 兼容协议汇聚多供应商；可作为运维层选项，但不应成为内核硬依赖。
 
@@ -151,10 +151,10 @@ v0 至少实现三种驱动，共用同一接口：
 ## 转换语义
 
 - 内部自定义内容块（`memory_context`、`MemoryChangeBlock`、错误上下文注记、synthetic 输入、系统注记等）由转换层按供应商能力投影；不得为了适配丢失来源标识或篡改角色语义，规则见 [`threads.md`](threads.md)。
-- 动态记忆块由内核追加在 Thread 尾部，转换层不得搬到 系统提示词（system prompt）顶部。目标协议要求上下文位于当前用户角色消息或请求中（OpenCode 风格）时，ModelDriver **可以**把 `memory_context` 与 `MemoryChangeBlock` 投影到当前用户角色消息或出站请求中，但必须：使用显式稳定标记 `<agos_memory_context>` 风格并保留 provenance；不修改持久化用户原文或更早轮次；使用确定性稳定渲染；保证已提交前缀投影字节/token 稳定，只有显式上下文压缩可改变旧前缀（`INV-THREAD-8`）。
+- 动态记忆块由内核追加在 Thread 尾部，转换层不得搬到系统提示词（system prompt）顶部。目标协议要求上下文位于当前用户角色消息或请求中（OpenCode 风格）时，ModelDriver **可以**把 `memory_context` 与 `MemoryChangeBlock` 投影到当前用户角色消息或出站请求中，但必须：使用显式稳定标记 `<agos_memory_context>` 风格并保留 provenance；不修改持久化用户原文或更早轮次；使用确定性稳定渲染；保证已提交前缀投影字节/token 稳定，只有显式上下文压缩可改变旧前缀（`INV-THREAD-8`）。
 - 错误上下文注记按 [`threads.md`](threads.md) 的 `<agos_error_context>` 规则确定性投影到对应用户消息，保留 `system` provenance，不修改持久化原文。synthetic 输入参考 opencode 最新实现投影为用户角色（user role）消息，但保留内部非用户 `source`/`provenance` 与确定性 `<shell>`/`<subagent>`/重启续接说明标记，不伪装用户原文。
-- 稳定的记忆索引/系统说明可放在 系统提示词（system prompt）；内容改变时接受 前缀缓存 前缀失效。
-- 模型返回的工具调用以内部 ToolCall 内容块追加到 thread store，再由工具子系统执行（见 [`tools.md`](tools.md)）；M2 冻结 `ContentBlock::ToolCall`/`ToolResult` 领域类型，协议转换层的工具块/工具调用增量映射在 M4 完善。`wait` 工具（`{job_id, timeout_ms?}`）作为普通模型工具定义进入 `ModelRequest.tools`（Agos 扩展，opencode 最新实现没有模型 wait 工具），其结果/错误按普通工具结果块处理，不新增模型协议特殊格式。
+- 稳定的记忆索引/系统说明可放在系统提示词（system prompt）；内容改变时接受模型前缀缓存失效。
+- 模型返回的工具调用以内部 ToolCall 内容块追加到 thread store，再由工具子系统执行（见 [`tools.md`](tools.md)）；M2 冻结 `ContentBlock::ToolCall`/`ToolResult` 领域类型，协议转换层的工具块/工具调用增量映射在 M4 完善。`wait` 工具（`{job_id, timeout_ms?}`）作为普通模型工具定义进入 `ModelRequest.tools`（Agos 扩展，opencode 最新实现没有模型 wait 工具），其结果/错误按普通工具结果块处理（目标 error/cancelled 为 `is_error=true` 工具错误结果；wait 调用自身中断/终止为工具调用失败），不新增模型协议特殊格式。
 - ModelDriver 必须把供应商特定结束原因归一化为共享强类型封闭枚举 `FinishReason`（wire snake_case 值 `stop`、`length`、`tool_calls`、`content_filter`、`error`、`unknown`）；未识别值映射为 `unknown`，原始值只可保留在内部 provenance/诊断，不得作为任意 wire 字符串输出。
 - 模型返回有效响应时（即使归一化 `finish_reason` 为 `content_filter`/`error`/`unknown`）产生完成结果并携带归一化结束原因；仅当调用失败、超时、取消或传输/协议错误且没有有效完成响应时产生错误结果。重试与错误分类按本节与 [`persistence.md`](persistence.md) 处理。
 

@@ -33,7 +33,7 @@ max_concurrent_requests = 0   # 该池上限；0 = 不限制
 ```
 
 - `max_concurrent_requests` 默认 `0`；`max_queued_turns` 默认 `1024`；`model_pools` 可省略。校验：`max_concurrent_requests >= 0`、`max_queued_turns` 为非负整数、池名称唯一非空、`driver`/`model` 非空、未知键报错。配置优先级与环境变量/CLI 覆盖见 [`kernel.md`](kernel.md) 的「运行目录与配置」。重试退避与恢复次数配置见 [`models.md`](models.md) 与 [`kernel.md`](kernel.md) 的 `[retry]` / `[recovery]`。
-- 每个 Thread 同时最多有一个待调度、等待重试或正在执行的 turn；同一 Thread 的后续消息留在 持久 inbox，不新增排队条目；`delivery` 的 `steer`/`queue` 只决定输入何时在安全 Step 边界提升为可见消息，不改变调度排队上限语义（见 [`threads.md`](threads.md)）。
+- 每个 Thread 同时最多有一个待调度、等待重试或正在执行的 turn；同一 Thread 的后续消息留在持久 inbox，不新增排队条目；`delivery` 的 `steer`/`queue` 只决定输入何时在安全 Step 边界提升为可见消息，不改变调度排队上限语义（见 [`threads.md`](threads.md)）。
 - `max_queued_turns` **只限制调度就绪排队**：按 `Ready` + `QueuedForSlot` 的 turn 数计（每 Thread 至多一条；不含 `RetryWait`/全局重试等待队列、也不含 `RunningModel`/`RunningTools`/`WaitingChild`）。**重试等待队列无大小限制**，不因 `max_queued_turns` 被拒绝或淘汰。当 `v0.thread.send` 会为当前没有调度 turn 的 Active Thread 新建就绪排队条目且全局就绪排队 turn 数已达 `max_queued_turns` 时，`thread.send` 必须返回可重试错误 `-32004`、`agos_code="quota_exceeded"`、`retryable=true`，且不写消息/事件。`wake=false` 的发送与只追加到已有 turn 的 inbox 消息不新建排队条目，不受该上限拒绝；已入队消息不受后续上限影响。
 
 ## Thread 运行阶段
@@ -45,7 +45,7 @@ Thread 生命周期状态为 `Active` / `Terminated` / `Deleted`（见 [`threads
 - `QueuedForSlot`：已申请槽位，等待许可或重新排序；
 - `RunningModel`：持有槽位，正在执行一次模型调用；
 - `RunningTools`：执行不等待子线程的工具调用阶段（含普通工具并发执行、前台 `fake_shell` 阻塞等待与等待非子线程后台任务的 `wait` 工具），不持有槽位；
-- `WaitingChild`：父 Thread 前台调用 `fake_subagent` 阻塞等待，或调用 `wait` 等待关联子线程的后台任务（`wait` 目标 `fake_subagent` 的 `child_thread_id`），建立/增加 `waiting_on`/`waiters` 等待关系并触发优先级继承，不持有槽位；等待超时/结束/取消/终止只移除对应等待边并还原优先级；
+- `WaitingChild`：父 Thread 前台调用 `fake_subagent` 阻塞等待，或调用 `wait` 等待关联子线程的后台任务（该 `wait` 目标必须是当前 Thread 自己拥有的后台 Job，且其对子线程 `child_thread_id` 满足 `child.parent_thread_id == 当前 thread_id`；只有创建者父线程可以等待自己的子线程），建立/增加按 `(parent_thread_id, child_thread_id)` 唯一键共享的等待边并在边内记录活跃 `wait_call_ids` 引用集合，触发优先级继承，不持有槽位；任一等待结束只移除自己的 call ID 引用，只有该边最后一个等待结束（完成/失败/取消/超时/中断/终止）才移除等待边并还原优先级；多个并发 `wait` 等待同一子线程共享该边与引用计数。
 - `RetryWait`：模型可重试失败后的内部派生等待阶段，等待 `next_attempt_at` 到期，不持有槽位。
 
 **同 Step 多工具阶段规则（确定且互斥）**：派生阶段按优先级取单一值用于调度/指标：存在前台子线程等待边（`waiting_on` 非空）时阶段为 `WaitingChild`（即使同一 Step 内其他工具仍在执行，等待边与优先级继承生效）；否则若存在任何工具执行或前台可后台工具阻塞，阶段为 `RunningTools`；两者都不存在时回到 `Ready`/`QueuedForSlot`/`Blocked`。`WaitingChild` 与 `RunningTools` 都不持有模型槽。`Terminated` / `Deleted` Thread 不进入可运行集。`interrupt` 只停止当前执行与清除排队/重试/在途工作，Thread 保持 `Active` 并回到 `Blocked`（除非 `resume=true` 且存在可提升的 `steer` 输入）。唤醒后、申请槽位前的记忆变更同步与事前检索步骤见 [`threads.md`](threads.md)（M2 为阶段占位）。
@@ -54,19 +54,19 @@ Thread 生命周期状态为 `Active` / `Terminated` / `Deleted`（见 [`threads
 
 - 优先级是 **0–255 整数，0 最高、255 最低**；默认 Bot 优先级为 `128`。Bot 创建时可指定优先级，M2 不提供修改 Bot 优先级 API（见 [`protocol.md`](protocol.md) 与 [`kernel.md`](kernel.md)）。
 - Bot 创建的根 Thread 继承 Bot 优先级；内部创建 Subthread 时可指定一个**更低**优先级（即更大的数值，范围 `0–255`），不传则继承父 Thread 的 base priority；非法值返回 invalid input / invalid params。每个 Thread 有自己的 `base_priority`。
-- **等待关系运行时状态**：每个 Thread 在调度状态中维护双向等待关系：`waiting_on`（它正在等待的子线程集合）与 `waiters`（正在等待它的父/祖先线程集合）。等待边只在父 Thread 处于 `WaitingChild` 阻塞等待前台子线程结果期间有效，且必须与 `parent_thread_id` 层级一致（只能沿父子树向下等待）且无环；等待边属于运行时/调度状态，不持久化。
-- 优先级继承：当线程 `w` 正在 `WaitingChild` 等待线程 `t` 时，`t` 继承 `w` 的有效优先级；可递归定义为：
+- **等待关系运行时状态**：等待关系是父子所有权树的子集，每个 Thread 最多只有一个等待它的 Thread——其唯一创建者父线程（`waiters(t)` 至多包含 `parent_thread_id(t)`），不存在多父、祖父、兄弟或 fork 线程直接等待同一子线程；父线程可同时等待多个不同子线程（`waiting_on` 是父线程当前正在等待的子线程集合）。底层等待边按 `(parent_thread_id, child_thread_id)` 唯一建边，且必须满足 `parent_thread_id == child.parent_thread_id`、与父子层级一致且无环；每条边保存非空 `wait_call_ids` 引用集合（活跃阻塞调用 ID：前台 `fake_subagent` 的 call_id 或 `wait` 工具 call_id）。同一父 Thread 对同一子线程有多个并发阻塞调用时共享同一条边并各自加入 call_id，不重复建边；`wait_call_ids` 仅在边存在且非空时有效，边属于运行时/调度状态，不持久化。尝试等待非自己创建的子线程后台任务（兄弟、祖父、fork 派生线程、其他线程）一律返回通用工具错误且不建立等待边、不泄露跨线程状态。
+- 优先级继承：只有子线程的唯一创建者父线程可以等待它；当父线程 `p` 正在等待其直接子线程 `t`（等待边 `(parent_thread_id(t), t)` 的 `wait_call_ids` 非空）时，`t` 继承 `p` 的有效优先级（`p` 自身若被祖父母等待则已递归提升）；父线程同时等待多个子线程时各子线程分别继承其有效优先级。可递归定义为：
 
 ```text
 effective_priority(t) = min(
   base_priority(t),
-  min(effective_priority(w) for w in waiters(t) 且 w 当前正在等待 t)
+  effective_priority(parent_thread_id(t))  # 仅当父线程正在等待 t 且等待边有活跃 wait_call_ids
 )
 ```
 
-数值越小优先级越高，支持多级祖先等待传播。当等待边建立/解除、转后台（`thread.background`）、中断、强制终止，或任一祖先优先级变化时，在受影响子树上**递归重算**有效优先级；所有有效优先级发生变化的排队/重试等待项必须从当前队列移除并按新优先级重新插入（保留原 wake 序号，保证同级更早 wake 仍在前）。正在 `RunningModel` 的请求不因优先级变化被抢占（不抢占原则），但更新其记录的优先级供后续等待/下一次调度使用。`INV-SCHED-4` 与 [`threads.md`](threads.md) 的 `INV-THREAD-5` 按此规则实现。
-- **子线程转后台/等待结束**：父 Thread 通过 `thread.background` 将正在阻塞它的前台 `fake_subagent` 转后台，或**子线程正常完成/失败/被中断/被强制终止**，或通过 `wait` 工具等待子线程任务结束/超时/被取消时，结束对应等待：移除对应等待边并递归重算子树优先级，子线程在无其他等待者时恢复原有效优先级；子线程本身在转后台后继续运行，完成/失败/取消通过合成（synthetic）持久 inbox 消息或 `wait` 工具结果反馈（见 [`threads.md`](threads.md) 与 [`tools.md`](tools.md)）。同一父 Thread 多个并发 `wait` 各自维护等待边，只移除各自对应边；存在未结束的子线程等待时阶段 `WaitingChild` 优先于 `RunningTools`，都不占模型槽。
-- v0 模型可调工具**没有 等待超时**：前台等待只能等完成、被中断/强制终止，或被用户 `thread.background` 转后台；不存在“等待超时即转后台继续”的语义。后台 Job 的执行超时（如 `fake_shell` 的 `timeout`）由工具工作自身取消/终止并返回结果，不改变父等待边（见 [`tools.md`](tools.md)）。
+数值越小优先级越高，支持多级祖先等待传播。当等待边建立/解除（含同一父线程对同一子线程的 `wait_call_ids` 最后一个引用变化）、转后台（`thread.background`）、中断、强制终止，或任一祖先优先级变化时，在受影响子树上**递归重算**有效优先级；所有有效优先级发生变化的排队/重试等待项必须从当前队列移除并按新优先级重新插入（保留原 wake 序号，保证同级更早 wake 仍在前）。正在 `RunningModel` 的请求不因优先级变化被抢占（不抢占原则），但更新其记录的优先级供后续等待/下一次调度使用。`INV-SCHED-4` 与 [`threads.md`](threads.md) 的 `INV-THREAD-5` 按此规则实现。
+- **子线程转后台/等待结束**：父 Thread 通过 `thread.background` 将正在阻塞它的前台 `fake_subagent` 转后台，或**子线程正常完成/失败/被中断/被强制终止**，或通过 `wait` 工具等待子线程任务结束/超时/被取消/被中断/强制终止时，结束对应等待调用并只从等待边 `(parent_thread_id, child_thread_id)` 的 `wait_call_ids` 中移除该调用的引用；只要该边仍有其他活跃引用，保留等待边、父 Thread 仍为 `WaitingChild` 且子线程保持优先级提升；只有该边最后一个引用移除时才删除等待边并递归重算子树优先级，子线程恢复原有效优先级。父线程若仍等待其他子线程，则继续处于 `WaitingChild` 并分别保持那些边的优先级提升。子线程本身在转后台后继续运行，完成/失败/取消通过合成（synthetic）持久 inbox 消息或 `wait` 工具结果反馈（见 [`threads.md`](threads.md) 与 [`tools.md`](tools.md)）。
+- **等待超时语义**：前台工具调用（含前台 `fake_subagent`/`fake_shell` 阻塞）**没有隐式等待超时**，只能等完成、被中断/强制终止，或被用户 `thread.background` 转后台；显式 `wait` 工具支持可选 `timeout_ms`：到期只结束本次等待调用（移除其边引用，必要时删边/递归还原优先级），不取消后台 Job、不把任务转后台、不消费结果，返回成功工具结果（`tool.call.completed(status="ok")`，带 `timed_out: true`、`metadata.job_id/status="running"` 与确定性超时提示文本）；任务继续运行，之后无活跃 wait 时终态按正常 synthetic 通知投递。不存在“等待超时即转后台继续”的语义。后台 Job 的执行超时（如 `fake_shell` 的 `timeout`）由工具工作自身取消/终止并返回结果，不改变父等待边（见 [`tools.md`](tools.md)）。
 
 ## 调度顺序与不抢占
 
@@ -86,7 +86,7 @@ effective_priority(t) = min(
 - `agos-scheduler` 是纯策略库，只依赖 `agos-domain` 与 `std`，不接触 storage、IO、协议、线程/时间系统调用或供应商 SDK；时钟与 ID 由内核注入，确定性可测。依赖边界与实现入口见 [`repository.md`](repository.md)。
 - 策略核心为**单线程确定性状态机**：输入是内核从 storage 查询得到的可运行工作集与状态变更事件（wake、模型完成/失败/取消、等待子线程、转后台、中断、强制终止、Job 计数回报、时钟 tick）；输出是已获得槽位的模型请求与状态快照。队列全部**仅内存、不持久化**；重启时由内核按持久事件序重建可运行集合并喂给调度核心，wake 序号按该确定性顺序分配。
 - 内部结构：按 `(effective_priority, wake_seq)` 排序的 `Ready` 优先队列；按 `next_attempt_at` 排序的全局重试等待队列；全局与模型池槽位计数；Thread 派生阶段表与等待关系表。槽位许可是原子 acquire（全局 + 匹配池；`0` = 无限），释放幂等/RAII 防泄漏。工作线程只在取得许可后执行模型调用，完成/失败/取消/中断回报策略核心；后台 Job 不申请模型槽，仅回报运行/后台计数。
-- `WaitingChild` 支持：内核通知父 Thread 开始/结束等待某子线程（含前台 `fake_subagent` 阻塞、等待关联子线程后台任务的 `wait` 工具、`thread.background`、完成/失败/超时/中断/终止），调度核心按继承规则重算有效优先级并重排；等待非子线程后台任务的 `wait`（如 `fake_shell`）不建立子线程等待边，只处于工具等待阶段且不占槽。
+- `WaitingChild` 支持：内核通知父 Thread 开始/结束等待某子线程（含前台 `fake_subagent` 阻塞、等待关联子线程后台任务的 `wait` 工具、`thread.background`、完成/失败/超时/中断/终止）；等待边只能连接直接父子（`parent_thread_id == child.parent_thread_id`，一个子线程至多一个等待者即其父线程），按 `(parent_thread_id, child_thread_id)` 唯一建边并维护 `wait_call_ids` 引用集合；调度核心按继承规则重算有效优先级并重排，只有某条边的最后一个等待引用消失才删边/还原该子线程优先级（父线程等待其他子线程的边不受影响）。等待非子线程后台任务的 `wait`（如 `fake_shell`）不建立子线程等待边，只处于工具等待阶段且不占槽。
 
 ## 强制终止、转后台与中断
 
@@ -139,14 +139,14 @@ effective_priority(t) = min(
 
 ## 测试计划（后续 WP 实现时引用）
 
-- `INV-SCHED-4` / `INV-THREAD-5` 必须由确定性调度器/内核测试覆盖：多级继承传播；`waiters`/`waiting_on` 双向维护与无环校验；祖先优先级变化导致后代有效优先级变化后，排队/重试等待项按新优先级重新入队且保持原 wake 序号；`thread.background` 解除等待边后子线程继续且优先级还原（无其他等待者时）；前台 `fake_subagent` 阻塞与 `wait` 等待子线程后台任务阶段为 `WaitingChild`、`wait` 超时/完成/取消只移除对应边并还原优先级；`wait` 等待 `fake_shell` 不建立子线程等待边且阶段为 `RunningTools`；同 Step 并发多个 `wait`/工具时阶段优先级确定且不重复计入指标；强制终止沿 `parent_thread_id` 递归子树、清理子树内外等待边、释放槽位并忽略迟到结果；`interrupt` 递归活跃后代、保留 inbox、立即返回不等待结算、异步结算 cancelled 终态且不自动续跑（`resume=true` 仅唤醒 `steer`）；`RunningModel` 不被优先级变化抢占但更新记录优先级；后台 Job 与 `wait` 不占模型槽并计入指标。`INV-SCHED-1/2/3/5` 的槽位原子许可、不占槽、排序/不抢占、`max_queued_turns` 仅计就绪排队且不计重试等待、重试等待队列无大小限制与准入拒绝不写事件/消息测试同批补齐。
+- `INV-SCHED-4` / `INV-THREAD-5` 必须由确定性调度器/内核测试覆盖：多级继承传播；父子等待边唯一/层级校验（一个子线程至多一个等待者即其创建者父线程，父线程可同时等待多个不同子线程）、`waiting_on` 集合与无环校验；兄弟/祖父/fork/跨线程线程尝试 wait 子线程任务均返回通用工具错误且不建边/不泄露；祖先优先级变化导致后代有效优先级变化后，排队/重试等待项按新优先级重新入队且保持原 wake 序号；`thread.background` 解除该前台调用的等待边引用、无其他并发引用时移除边并还原子线程优先级（子线程继续运行）；前台 `fake_subagent` 阻塞与 `wait` 等待子线程后台任务阶段为 `WaitingChild`；同一父 Thread 对同一子线程多个并发 `wait`（及与前台阻塞混合）共享同一等待边与 `wait_call_ids` 引用，任一调用完成/失败/取消/超时只移除自身引用且保留其他调用及优先级提升，只有最后一个引用结束才删边/还原该子线程优先级，父线程等待其他子线程的边不受影响；`wait` 显式超时返回成功 `timed_out` 结果且不取消任务、不转后台；前台工具调用无隐式等待超时；`wait` 等待 `fake_shell` 不建立子线程等待边且阶段为 `RunningTools`；同 Step 并发多个 `wait`/工具时阶段优先级确定且不重复计入指标；强制终止沿 `parent_thread_id` 递归子树、清理子树内外等待边、释放槽位并忽略迟到结果；`interrupt` 递归活跃后代、保留 inbox、立即返回不等待结算、异步结算 cancelled 终态且不自动续跑（`resume=true` 仅唤醒 `steer`）；`RunningModel` 不被优先级变化抢占但更新记录优先级；后台 Job 与 `wait` 不占模型槽并计入指标。`INV-SCHED-1/2/3/5` 的槽位原子许可、不占槽、排序/不抢占、`max_queued_turns` 仅计就绪排队且不计重试等待、重试等待队列无大小限制与准入拒绝不写事件/消息测试同批补齐。
 
 ## 约束
 
 - **INV-SCHED-1**：任何模型请求开始前必须原子获得全局许可与（若匹配）所属模型池许可；任何时刻在途模型请求数不得超过对应上限（`0` 不限），槽位不得超卖；不存在 Bot 并发配额约束。
 - **INV-SCHED-2**：工具执行、WaitingChild、等待用户消息、RetryWait 与后台 Job 阶段不得占用模型并发槽。
 - **INV-SCHED-3**：待调度请求必须按 `effective_priority` 升序（`0` 最高）选择，同有效优先级按更早 wake 序号先到先服务；不得抢占已开始的在途模型请求，槽位只在 Step 边界或请求完成/失败/中断/取消后释放并重新分配；取消只用于生命周期强制终止、用户中断或驱动自身错误/超时。
-- **INV-SCHED-4**：等待关系 `waiting_on`/`waiters` 仅在 `WaitingChild` 期间双向维护且与 `parent_thread_id` 层级一致无环（含前台 `fake_subagent` 阻塞与 `wait` 工具等待子线程后台任务）；父 Thread 处于 `WaitingChild` 时，被等待后代 `effective_priority` 必须按 `min(base_priority, 等待祖先的 effective_priority)` 递归计算并在等待关系/祖先优先级变化、转后台、中断/强制终止时递归重算，变化项按新优先级重新入队且保留 wake 序号；祖先不再等待且无其他等待者时恢复原有效优先级。`RunningModel` 不因优先级变化被抢占。
+- **INV-SCHED-4**：等待关系 `waiting_on`/`waiters` 仅在 `WaitingChild` 期间双向维护，等待边必须连接直接父子（`parent_thread_id == child.parent_thread_id`）且无环；每个子线程最多只有一个等待它的 Thread（其唯一创建者父线程），父线程可同时等待多个不同子线程；同一父线程对同一子线程可有多个并发阻塞调用，共享同一条按 `(parent_thread_id, child_thread_id)` 唯一的等待边并以 `wait_call_ids` 引用计数；只有该边最后一个等待引用移除时才删除等待边并还原优先级，任一调用结束只移除自身引用。父 Thread 处于 `WaitingChild` 时，被等待后代 `effective_priority` 必须按 `min(base_priority, 等待祖先的 effective_priority)` 递归计算，并在等待关系/祖先优先级变化、转后台、中断/强制终止时递归重算，变化项按新优先级重新入队且保留 wake 序号；父线程不再等待该子线程且等待边移除时恢复原有效优先级。`RunningModel` 不因优先级变化被抢占。
 - **INV-SCHED-5**：同有效优先级按 wake 序号 FIFO 公平调度、不得插队；不提供 aging、最小份额或跨优先级防饿死保证。
 
 ## 待定问题
