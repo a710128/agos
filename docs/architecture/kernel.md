@@ -47,7 +47,7 @@
 - **重试与恢复**：可重试模型失败只在内存记录 `attempt_count`/`last_error`/`next_attempt_at`，按 `[retry]` 配置（默认无限重试，退避 2s/2x/10s 上限/±20% 确定性 jitter/Retry-After 15min 上限）进入全局重试等待队列，不写事件/不落库；重启后从最后持久化检查点重置重试状态。启动恢复清理 stale tools（统一 `cancelled`）、取消/通知未终态后台 Job（不重跑、subagent 不 resume child）、关闭 child 未完成 work、对 top-level 未终止且未被用户中断的 turn 注入 restart continuation synthetic 并按 `[recovery].max_restart_resume_attempts`（默认 10）自动续跑，超限写 `resume_exhausted` 终态错误。事件与顺序见 [`persistence.md`](persistence.md)，错误/恢复规则见 [`models.md`](models.md)。
 - **事件枢纽**：每 Thread 订阅的 `v0.thread.event` 按全局 `seq` 推送，支持 `after_seq` 重放（turn、tool、inbox.delivered、tombstone 事件）与原子订阅切换，规则见 [`protocol.md`](protocol.md)。listener 回调不得在持有内核锁时同步重入内核既有约束继续适用。
 - **测试用 fake 工具**：M2 仅提供 `fake_echo`/`lookup`、`fake_gate`、`fake_shell`、`fake_subagent` 测试 harness（位于 kernel/test 辅助，不创建 `agos-tools`，见 [`tools.md`](tools.md) 与 [`repository.md`](repository.md)）；真实工具/权限/workspace/MCP/完整模型工具循环在 M4。
-- **阶段边界**：M2 不实现记忆子系统（唤醒顺序中记忆同步/事前检索为 no-op 扩展点，M3 落地）、不实现真实工具执行/MCP（M4 落地）。M1 的单飞守卫与单 wake worker 串行执行已被上述调度架构取代，不再作为当前行为。
+- **阶段边界**：M2 不实现记忆子系统（唤醒顺序中记忆同步/事前检索为 no-op 扩展点，M3 落地）、不实现真实工具执行/MCP（M4 落地）、不实现 compaction/context overflow（TODO(M-compaction) 契约见 [`threads.md`](threads.md)/[`persistence.md`](persistence.md)/[`tools.md`](tools.md)）、不提供公开 fork RPC/CLI（仅内部/测试 API 与 `fake_subagent` fork 模式）。M1 的单飞守卫与单 wake worker 串行执行已被上述调度架构取代，不再作为当前行为。
 
 ## 运行目录与配置
 

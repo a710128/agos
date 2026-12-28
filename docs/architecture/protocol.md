@@ -64,6 +64,7 @@
 - 幂等重复行为：重复调用返回成功与空列表且不追加事件（已 `terminated` 再 terminate、已 `deleted` 再 delete 或 terminate、已删除 Bot 再 delete）；已 `terminated` 的 Thread 再 delete 允许并升级为 `deleted`，返回根及本次升级的受影响列表；`deleted` 上 terminate 成功返回空列表且不降级。状态与级联规则见 [`threads.md`](threads.md)。
 - 目标不存在返回 `-32001`（`bot_not_found`/`thread_not_found`, `retryable=false`）。`v0.bot.delete` 不向 thread 订阅推送 `bot.deleted`，客户端通过 `v0.bot.get` 的 `status="deleted"` 查询；`thread.delete` / `bot.delete` 级联时每个旗下 Thread 在自己的订阅流中收到 `thread.deleted`。
 - tombstone payload 与事件顺序见 [`persistence.md`](persistence.md)；M2 RPC 不提供 `reason` 参数（payload `reason` 为 `null`，字段保留加性扩展）。
+- M2 **不提供公开 fork RPC/CLI**：Thread fork 仅内部/测试 API（`fake_subagent` 可选 fork/新上下文），`thread.forked` 为持久内部事件，不单独推送 wire 事件；fork 产生或提示的 synthetic 消息通过 `inbox.delivered` 可重放事件与 `thread.get` 历史/`thread.inbox` 可见（pending 为空，提示 wake=false 已交付），源线程订阅不受 fork 影响。
 
 ### 中断、后台与 inbox 控制语义
 

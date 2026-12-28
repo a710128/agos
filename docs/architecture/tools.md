@@ -31,7 +31,7 @@ fake 工具是测试 harness（不进入生产内置工具集，不创建 `agos-
    - **执行超时**：到点取消/终止命令工作（M2 fake 用取消令牌终止可控工作；M4 shell 杀子进程），返回**成功工具结果**（`tool.call.completed(status="ok")`）带 `timeout: true` 与确定性提示文本（参考 V2：输出含 `Timed out before completion` 与 `Command exceeded timeout of <N> ms. Retry with a larger timeout...`）；后台 Job 显式 timeout 同样到点终止（`job.completed(status="completed", timeout=true)`，合成通知 state=completed 含 timeout 文本）；这不是“等待超时转后台”，任务不会继续。
    - `background=true` 立即返回 `{status:"running", ...}` 并输出后台提示文本（参考 V2 `Command moved to the background (shell ID: ...)`），注册 synthetic 完成通知；foreground 默认可被 `thread.background` 转后台，此后工具调用返回 running 结果、Job 继续、清除前台 timeout（参考 V2 `shell.timeout(info.id, 0)`）、注册通知。
 4. **`fake_subagent`**（backgroundable Job，模型可见测试工具）：参考 V2 subagent 契约并简化：
-   - 输入 `{agent?: string, description: string, prompt: string, thread_id?: string, background?: boolean}`；输出/结果字段冻结 `{thread_id: string, status: "completed" | "running", output: string}`；`thread_id` 用于继续已有 child（必须 `parent_thread_id == caller thread`，否则 ToolFailure）。
+   - 输入 `{agent?: string, description: string, prompt: string, thread_id?: string, background?: boolean, fork?: boolean}`；输出/结果字段冻结 `{thread_id: string, status: "completed" | "running", output: string}`；`thread_id` 用于继续已有 child（必须 `parent_thread_id == caller thread`，否则 ToolFailure；fork 历史中复制的 source child 引用不可继续，校验拒绝）；`fork=true` 为测试 harness 的新上下文模式，通过内核内部 fork 语义创建 fork 子线程（完整历史拷贝、prefix-preserving、tail-only 取消/fork 提示、不复制后台任务，见 [`threads.md`](threads.md)），非 fork 为全新上下文。
    - 通过内核内部 API 创建/复用子线程（`parent_thread_id` 指向父 Thread；同 Bot；可选更低优先级）；foreground 默认阻塞等待（**无 wait timeout**），父 Thread 进入 `WaitingChild`，父子双向等待边/优先级继承/调度生效；子线程 completion/failure/cancel 结果通过 synthetic 通知父线程（`<subagent threadID="..." state="..." description="...">...`，默认 steer/wake）。`background=true` 立即返回 running，子线程继续运行。
    - `thread.background` 把 foreground 等待转后台：解除等待边/还原子线程优先级，工具调用以 running 结果完成，注册通知；父强制终止/`interrupt` 递归取消子线程（Agos 扩展）；子线程正常完成/失败/取消结束等待。**重启不 resume 子线程/后台 subagent Job**：按普通 stale tool call 失败/取消通知处理（见下文）。
    - M2 不强制 V2 的 `subagent_depth`/权限/agent 解析；M4 真实 subagent 工具/权限/深度配置在 M4 定义。
@@ -51,8 +51,8 @@ fake 工具是测试 harness（不进入生产内置工具集，不创建 `agos-
 
 - 事件 `tool.call.started`、`tool.call.completed`、`tool.call.failed` 与 `job.started`、`job.backgrounded`、`job.completed` 的 payload schema、字段约束、事务节点见 [`persistence.md`](persistence.md)。每个 `call_id`/`job_id` 至多一个终态事件，重复终态拒绝，不得覆盖。
 - 状态语义：`tool.call.completed(status="ok")` 成功结果、`status="error"` 为工具返回错误结果（模型可见 `is_error=true`）；`tool.call.failed` 表示执行异常、取消、中断或重启清理（重启/中断/强制终止统一 `agos_code="cancelled"`；执行异常默认 `tool_execution_failed`）。两者都生成对应 `is_error` 的工具结果消息给模型（见 [`threads.md`](threads.md)）。
-- 派生投影 `tool_calls` 与 `background_jobs`（字段、约束与 SQL 见 [`persistence.md`](persistence.md)）可从事件日志重建；V2 仅用独立 KV marker 记录后台恢复，Agos 不以该 marker 作为唯一真相。`agos-storage` 查询/写入接口：工具按 `call_id`、`(bot_id,idempotency_key)`、`turn_id`/`thread_id`、未终态查询与 CAS；Job 按 `job_id`/`call_id`/`thread_id`、running/background、`notification_id` 查询与 CAS；pending inbox 查询/取消/改 delivery 与交付 CAS。
-- 后台 Job 通知幂等：`notification_id` 生成时作为 synthetic inbox item 的 `id`/`dedup_key`；`job.completed` 与 `inbox.enqueued` 同事务提交；重启恢复检查已有 `notification_id` 记录，按 admission reconcile 不重复入队/通知。
+- 派生投影 `tool_calls` 与 `background_jobs`（字段、约束与 SQL 见 [`persistence.md`](persistence.md)）可从事件日志重建；V2 仅用独立 KV marker 记录后台恢复，Agos 不以该 marker 作为唯一真相。`agos-storage` 查询/写入接口：工具按 `call_id`、`(bot_id,idempotency_key)`、`turn_id`/`thread_id`、未终态查询与 CAS；Job 按 `job_id`/`call_id`/`thread_id`（支持多轮历史，按来源 `turn_id`/`reply_message_id`/`job_started_seq` 与 `notification_state` 过滤）、running/background、`notification_id` 查询与 CAS；pending inbox 查询/取消/改 delivery 与交付 CAS。
+- 后台 Job 通知幂等：`notification_id` 生成时作为 synthetic inbox item 的 `id`/`dedup_key`；`job.completed` 与 `inbox.enqueued` 同事务提交；重启恢复检查已有 `notification_id` 记录，按 admission reconcile 不重复入队/通知。通知只按 Job 的 owning `thread_id + notification_id` 投递；fork 线程不继承/接收 source 后台任务通知。fork 提示与未来 compaction snapshot 均复用按 thread 的多轮 `background_jobs` 查询（见 [`persistence.md`](persistence.md)）。
 
 ## 崩溃、中断与重启恢复（V2 对齐 + Agos at-most-once）
 
@@ -73,7 +73,10 @@ fake 工具是测试 harness（不进入生产内置工具集，不创建 `agos-
 | h. 通知已 delivered（清理前崩溃） | 按 `notification_id`/消息 ID 幂等检查已交付则跳过，清理可重入 | 不重复 synthetic 消息 |
 | i. 后台复活 | 无任何后台状态复活执行；继续工作只能由新 tool call/send/resume 显式触发 | 不重跑；不承诺外部副作用 exactly-once |
 
-- 强制终止/中断时工具或 Job 在途：尽力取消、不等待、不回滚已发生副作用、不自动重试（v0 无补偿/清理）。**测试覆盖清单**：普通 foreground crash 清理、fake_shell foreground/background crash、fake_subagent foreground/background crash 且 child 不 resume、终态复用、通知幂等/重复恢复、pending/delivered 通知恢复、top-level 10 次恢复上限；测试引用 `INV-PERSIST-1/2/3/4`、`INV-TOOL-1`、`INV-SCHED-2`。
+- 强制终止/中断时工具或 Job 在途：尽力取消、不等待、不回滚已发生副作用、不自动重试（v0 无补偿/清理）。
+- **Fork 与后台任务**：source background Job 不复制为 fork 的活跃任务，fork 的 active `background_jobs` ledger/列表从空开始；fork 提示列出复制历史中引用到的 source 后台任务在 fork 时的状态快照（`job_id`/`call_id`/`tool_name`/`job_type`/`status`/`child_thread_id?`/`description?`，不含 output），说明任务归 source、不随 fork 复制/运行、通知不进入 fork，需要结果去 source 查看或重新启动（见 [`threads.md`](threads.md) 与 [`persistence.md`](persistence.md)）。源 Job 继续归 source，通知只投 source；fork 之后新启动 Job 归 fork。
+- **TODO(M-compaction) / 后台任务与压缩契约**：M2 不实现 compaction/context overflow/context switch；未来实现时必须 (a) 不取消、复制或迁移 background Job，通知仍按 owning thread + notification_id；(b) 从 `background_jobs` ledger 确定性生成 active-background snapshot（稳定标记 `<agos_background_tasks>`、`provenance=system`）固化到 compaction 事件/摘要或按契约注入，确保压缩后/任务终态通知/重启清理后状态正确、不引用已 `cancelled` 死任务；(c) 不把“Command moved to background”误当完成；(d) 补齐 `INV-PERSIST-*`/`INV-THREAD-4/8`/`INV-TOOL-1` 真实测试并在 Q-THREAD-1/roadmap 勾选。
+- **测试覆盖清单**：普通 foreground crash 清理、fake_shell foreground/background crash、fake_subagent foreground/background crash 且 child 不 resume、终态复用、通知幂等/重复恢复、pending/delivered 通知恢复、top-level 10 次恢复上限；多轮历史 background jobs 查询（thread + turn/reply/call/job_started_seq/notification_state）、fork 完整历史拷贝（含 completed compaction 摘要/工具结果）、pending inbox 不复制、fork 尾部取消运行中工具、fork 提示快照无 output、fork active ledger 为空且 source 通知不投递 fork、fork 后新 Job 归 fork、fork 中 source child 引用不可继续、fork replay 幂等、prefix-preserving 公共前缀测试、TODO(compaction) 契约检查与现有 ledger 测试作为未来 snapshot 基础；测试引用 `INV-PERSIST-1/2/3/4`、`INV-THREAD-4/8`、`INV-TOOL-1`、`INV-SCHED-2`。
 
 ## 端口
 

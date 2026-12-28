@@ -86,6 +86,21 @@ InboxItem 至少包含：唯一 ID（`msg_...`）、目标 Thread、`type`、`de
 - v0 不设置独立活跃子线程配额；递归创建风险的调度准入仅按 [`scheduler.md`](scheduler.md) 的全局排队上限管理。
 - 临时检索/提取 Subthread 的权限、trace 隔离与自动终止规则见 [`memory-retrieval.md`](memory-retrieval.md)。
 
+## Thread Fork 语义（M2 内部能力）
+
+- **完整历史拷贝**：fork 是**完整拷贝 source Thread 的已确定历史 event log**（不再只复制 settled prefix 或按 settled 过滤截断）：复制所有已经发生、确定的历史事件，包括历史中的工具调用/结果、完成消息、已交付输入、记忆注入消息与 completed compaction 摘要等。**未消费的 pending inbox item / 未交付通知不拷贝**，pending inbox 事件不计入复制范围；fork 的 pending inbox 为空。source 线程正在运行的执行不受 fork 影响，继续在原线程运行。
+- **线程关系与入口**：新 fork Thread 仍是 source 的 Subthread，保留 `thread.created(parent_thread_id=source_thread_id, title?, priority, ...)`（同 Bot，优先级继承 source/可选更低）。M2 仅内部/测试 API（`fake_subagent` 可选 fork/新上下文模式，见 [`tools.md`](tools.md)），不新增公开 fork RPC/CLI。fork 线程创建后为 `active` 但**无默认活跃执行、不自动运行**；fork 仅复制本 Thread 历史，**不复制 source children**；复制历史中对 source child 的引用（如 `fake_subagent` 的 `child_thread_id`/metadata）仅为历史记录，不可在 fork 中继续操作（`fake_subagent` 继续会话时按 `parent_thread_id == caller` 校验拒绝，权限模型 M4 再定），fork 提示中说明该限制。
+- **Prefix-preserving fork（KV/prefix cache 为一等目标）**：复制历史的顺序、内容、role、`source`/`provenance` 必须与 source 未改动一致；在同一 Bot、模型、工具定义、系统提示与记忆块渲染规则下，fork 在 fork 时点的模型请求投影中**已复制前缀的 token 序列必须与 source 一致**。禁止重写、折叠、重排、删改历史消息，也禁止在历史前缀中插入 fork 元数据、提示、取消标记、消息 ID/thread ID 等会改变 token 序列的内容。复制消息 ID 可在事件/存储层确定性派生，但不得影响模型请求渲染前缀（`ModelRequest::normalized_json()`/`fingerprint()` 不包含消息 ID/thread ID；若未来归一化/缓存键含 ID，必须以内容前缀而非新 ID 为键，见 [`models.md`](models.md) 与 `INV-THREAD-8`）。**所有 fork 新增内容只允许追加在已复制前缀之后（tail-only）**：运行中工具取消结果、fork 提示 synthetic 消息均追加尾部；`thread.forked` 事件本身不渲染为模型消息；多个并行未终态工具按确定顺序在尾部追加取消结果，不改变之前前缀；不得为 fork 改写 early history（例如把 running assistant 改成 failed）。可共享的 prefix cache 范围为复制历史尾部；M4 真实驱动如支持 provider prompt/prefix caching 必须允许复用该共享前缀。
+- **确定日志顺序**：fork 操作在同一原子顺序/事务中为 fork Thread 写入：
+  1. `thread.created`（fork 线程，`parent_thread_id = source_thread_id`）；
+  2. 复制 source 已确定的完整历史事件（截至 fork boundary，包括已交付输入/记忆注入消息、模型请求/响应/turn、工具调用/结果、`job.*` 历史引用与 completed compaction 摘要等；排除 pending inbox/未交付通知、source children 事件与 source 的线程包装事件；复制事件带 `copied_from: {source_thread_id, source_seq}`，复制 Message/领域 ID 由注入的确定性 ID 映射派生，投影唯一约束 `(thread_id, source_thread_id, source_seq)` 与 `(thread_id, message_id)` 防重复；复制事件只作为只读 canonical history，不进入 fork 的活跃 `tool_calls`/`background_jobs`/幂等 ledger，也不归属 fork 的可执行调用或后台 Job，见 [`persistence.md`](persistence.md)）；
+  3. 对复制历史中仍未终态工作追加取消/收尾事件（tail-only，不重跑、不执行工具，源线程不受影响）：先按复制来源的 `tool.call.started` 顺序/`call_id` 升序，为每个无终态工具调用追加 `tool.call.failed(cancelled)` 及对应 `is_error=true` 工具结果消息（`source=tool`、确定性 `cancelled` 文本）；再若存在未响应 `model.requested` 的 open turn，追加终态 `model.failed(cancelled)`；若存在未 `step.checkpointed` 的已响应工具阶段，追加 `step.checkpointed` 收尾；确保 fork 无悬挂运行中的工具/模型/step/turn，也不可续跑；
+  4. `thread.forked` 事件（payload 见 [`persistence.md`](persistence.md)）：含 `source_thread_id`、`boundary/source_seq`（最后复制的 source seq）、复制历史中引用到的 source background 任务在 fork 时的状态快照（`job_id`/`call_id`/`tool_name`/`job_type`/`status`/`child_thread_id?`/`description?`，**不含 output/结果正文**；状态可为 `running`/`completed`/`error`/`cancelled`，只列复制历史中引用到的任务，未在复制历史中出现的 source 任务不列，已完成且通知已在复制历史中的任务仍可列状态但不复制 output），可选 copied 审计信息；`thread.forked` 不渲染为模型消息；投影/replay 幂等；
+  5. fork 提示 synthetic 消息（H1）：durable synthetic 消息，`source=system`/`provenance=system`、`wake=false`、`delivery=steer`，由 `thread.forked`/fork 投影确定性生成；在 `thread.forked` 后同一原子顺序内以 `inbox.enqueued`（synthetic, wake=false）+ `inbox.delivered` 直接交付到 canonical history 尾部（pending inbox 保持为空），带稳定标记 `<agos_forked source_thread_id="..." source_seq="...">` 与确定性 JSON 快照列表及说明：这些任务属于 source Thread、不随 fork 复制/不在 fork 运行、完成通知不会进入本线程、需要结果去 source 查看或重新启动；快照截至 fork 时，source 后续状态变化/完成/失败/取消不通知 fork。
+- **后台任务归属**：source 正在运行/历史引用的 background Job 不复制为 fork 的活跃任务，fork 的 `background_jobs` active ledger/列表从空开始，只有 fork 之后新启动的 Job 归 fork。源 Job 继续归 source，完成/失败/取消通知只按 `source_thread_id + notification_id` 投递 source，不投递 fork（Q7/Q8 语义）。fork 提示/后续 compaction snapshot 复用 `background_jobs` 按 thread 的查询（见 [`persistence.md`](persistence.md)）。
+- **记忆**：Bot 是隔离与记忆边界；Thread 级 fork 是线程操作，**不影响、不复制、不修改 Bot 的任何记忆**。同一 Bot 下所有 Thread 共享 Bot 记忆，fork 不产生独立记忆命名空间或记忆快照；历史中已有的记忆注入消息作为普通已确定历史随 fork 复制；Thread 级 `last_memory_revision` 等同步游标规则仍由 M3/[`memory-store.md`](memory-store.md) 定义，M2 不定义。
+- **Fork 测试计划（后续 WP 真实测试引用）**：完整历史拷贝（含 completed compaction 摘要、工具调用/结果、记忆注入消息）；pending inbox 不复制且 fork pending 为空；复制历史中运行中工具在尾部补 `tool.call.failed(cancelled)`/错误结果、open turn/step 收尾不悬空不重跑；fork 提示快照列出引用 source 后台任务状态且不含 output、未引用任务不列；fork active background ledger 为空、source 后续通知不投递 fork、Q7/Q8 生命周期；fork 后新 Job 归 fork；source child 历史引用不可继续校验；fork replay 幂等与确定性 copied IDs/唯一约束；`thread.forked` 不渲染为模型消息；prefix-preserving 测试：source（长历史、completed compaction 摘要、记忆注入、已完成后台工具调用、当前 running tool）与 fork 模型请求投影公共前缀消息序列/token 归一化表示完全一致，只有尾部取消结果/提示不同，source 后续新消息与 pending inbox 不影响已复制前缀，共享 prefix cache 范围到复制历史尾部，`ModelRequest` 归一化/缓存键不因新 ID 改变；TODO(M-compaction) 契约检查。
+
 ## 内部 thread 金标准格式
 
 Agos 在内部维护 **canonical thread store** 作为消息与上下文的唯一存储格式：
@@ -110,6 +125,7 @@ Agos 在内部维护 **canonical thread store** 作为消息与上下文的唯�
 - **压缩是有损视图操作，不是删除**：被压缩掉的原始记录仍完整保留在 thread store/事件日志中；压缩结果（摘要及版本信息）作为新记录保存，可据此重建或重新压缩。显式压缩是唯一允许改变旧前缀投影的操作。
 - 压缩前必须确保即将移出上下文的片段已完成记忆提取提交（见 [`memory-store.md`](memory-store.md)）。
 - 恢复 Thread 时必须使用持久化压缩结果，不得重复触发压缩。具体保留结构、摘要策略与阈值属于待定问题。
+- **TODO(M-compaction) / 未来压缩强制契约**：M2 不实现 compaction/context overflow 或上下文切换；未来实现时必须遵守：(a) 压缩/上下文切换不得取消、复制或迁移 background Job，通知仍按 owning thread + notification_id 投递；(b) 从 `background_jobs` ledger 确定性生成 active-background snapshot 固化到 compaction 事件/摘要（C-2，稳定标记 `<agos_background_tasks>`、`provenance=system`）或按契约注入，并保证压缩后/任务终态通知/重启清理后状态正确（不引用已 `cancelled` 死任务）；(c) 不得把“Command moved to background”误当完成；(d) 未来压缩功能完成必须补真实测试（`INV-PERSIST-*`、`INV-THREAD-4/8`、`INV-TOOL-1`）并在 Q-THREAD-1/roadmap 完成条件中勾选，确保不遗漏。压缩后的模型上下文 Snapshot 应只追加在尾部/压缩视图边界，不破坏已复制前缀与 prefix cache 契约。
 
 ## 约束
 
@@ -120,12 +136,12 @@ Agos 在内部维护 **canonical thread store** 作为消息与上下文的唯�
 - **INV-THREAD-5**：父 Thread 等待子线程结果时，子线程有效优先级必须按 [`scheduler.md`](scheduler.md) 的优先级继承规则提升，并在等待关系解除（完成/失败/中断/终止/后台化）后恢复重排；等待关系双向维护且无环。
 - **INV-THREAD-6**：拥有者终止或删除时必须递归终止/删除其拥有的全部 Thread（含根、maintainer、子线程与临时检索/提取线程），不得留下孤儿；级联持久记录于事件日志并在同一事务提交。
 - **INV-THREAD-7**：每个内容块必须携带 `provenance`，每条 Message 必须携带 `source`；M2 协议 client 通过 `v0.thread.send` 提交的 `content` 仅允许文本块且不得携带 provenance；内部领域 `ContentBlock` 冻结 `ToolCall`/`ToolResult` 类型，协议工具事件独立，服务端权威 Message 可按加性规则包含工具块。
-- **INV-THREAD-8**：canonical thread history 必须 append-only；先前已提交前缀的模型投影必须保持字节/token 稳定，只有显式上下文压缩可以改变旧前缀。
+- **INV-THREAD-8**：canonical thread history 必须 append-only；先前已提交前缀的模型投影必须保持字节/token 稳定，只有显式上下文压缩可以改变旧前缀；fork 必须 prefix-preserving：已复制历史前缀的模型投影与 source 在 fork 时点一致，fork 新增内容（取消结果、fork 提示）只允许追加在复制前缀之后，复制消息 ID 等存储 ID 不得影响模型渲染前缀。
 - **INV-THREAD-9**：Thread 终止或删除必须持久化 tombstone 并级联拥有的后代；向 `terminated`/`deleted` Thread 发送或在已删除 Bot 下创建/发送必须返回不可重试的 conflict；历史保持只读可读，`thread.get` 返回实体、`status` 与已提交历史（不含 pending inbox）。
 
 ## 待定问题
 
-- **Q-THREAD-1**：默认压缩结构与触发阈值如何确定？是否需要固定保留最近 N 轮与置顶块？
+- **Q-THREAD-1**：默认压缩结构与触发阈值如何确定？是否需要固定保留最近 N 轮与置顶块？（完成条件必须包含上文 TODO(M-compaction) 强制契约的真实测试：background Job 不取消/不复制/不迁移、`<agos_background_tasks>` 快照由 ledger 确定性生成并覆盖终态/重启清理、不把 moved-to-background 当完成、`INV-PERSIST-*`/`INV-THREAD-4/8`/`INV-TOOL-1` 覆盖并在 roadmap 勾选。）
 - **Q-THREAD-2**：除客户端 `wake=false`、定时器、webhook、子线程结果外，内核还有哪些内置非唤醒 inbox 消息来源？
-- **Q-THREAD-3**：Subthread 的 fork 上下文是否包含父线程的压缩摘要？M2 foreground 等待无 wait timeout、支持 background 转后台；M4 真实 subagent 工具的默认/超时/嵌套深度配置留 M4 定义。
+- **Q-THREAD-3**：M2 foreground 等待无 wait timeout、支持 background 转后台；M4 真实 subagent 工具的默认/超时/嵌套深度配置留 M4 定义（fork 上下文按完整已确定历史复制，包含 completed compaction 摘要；M2 无压缩实现）。
 - **Q-THREAD-4**：v0 之后是否需要 Thread pause/resume/archive 状态、物理清理与空闲判定条件是什么？

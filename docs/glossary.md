@@ -41,6 +41,9 @@
 | Interrupt | `v0.thread.interrupt` 停止当前执行意图（递归活跃后代）、保留 inbox/历史、不写 tombstone；fire-and-forget 返回，不自动续跑除非 resume 且存在 steer 输入。 |
 | Background / Job | 只有显式 backgroundable 工具（M2 fake 为 `fake_shell`/`fake_subagent`）创建的后台任务；foreground 默认阻塞无 wait timeout，`background:true` 或 `thread.background` 转后台，完成后经 synthetic inbox 通知。 |
 | Job ledger | 由 `job.*` 事件重建的 `background_jobs` 派生投影，记录 Job 状态、notification ID 与子线程，见 [`architecture/persistence.md`](architecture/persistence.md)。 |
+| Fork | 以 source Thread 已确定的完整历史创建 Subthread（不含 pending inbox/未交付通知）；running 工具尾部补 cancelled，不复制 source 后台 Job/children，Bot 记忆不受影响。 |
+| Prefix-preserving fork | fork 已复制历史前缀的模型投影必须与 source 在 fork 时点一致，所有取消结果/提示仅追加尾部，以复用 KV/prefix cache；见 `INV-THREAD-8`。 |
+| TODO(M-compaction) | M2 不实现压缩/上下文溢出；未来压缩的强制契约（不取消/迁移后台 Job、由 `background_jobs` ledger 生成 `<agos_background_tasks>` 快照、补齐真实测试）。 |
 | Tombstone | 追加写事件日志中表达 Bot/Thread 删除或终止的持久记录；历史只读保留。 |
 | Tool call idempotency key | 工具调用幂等键，默认等于 `call_<uuidv7>`，按 `(bot_id, idempotency_key)` 唯一并用于缓存复用与冲突检测。 |
 | Tool call ledger | 由工具调用事件重建的 `tool_calls` 派生投影，记录调用状态、输入、结果与时间，见 [`architecture/persistence.md`](architecture/persistence.md)。 |

@@ -128,6 +128,7 @@ v0 至少实现三种驱动，共用同一接口：
 ```
 
 其中 `source` 与 `provenance` 复用 [`protocol.md`](protocol.md) 的 `kind` tagged 形状（`provenance` 另含 `system`，`model` provenance 携带 `driver` 与 `model`）；`description` 缺失时省略，`parameters` 与 `options` 为原样 JSON；消息 ID、Thread ID、时间戳、`wake`、`dedup_key` 与取消状态均不进入该投影。内存中的 `attempt_count`/`last_error`/`next_attempt_at` 也不得进入该投影。
+- **Prefix-preserving fork 投影契约**（`INV-THREAD-8` / `INV-MODEL-3`）：在同一 Bot、模型、工具定义、system prompt 与记忆块渲染规则下，fork Thread 模型请求投影中已复制历史前缀的消息序列/token 归一化表示必须与 source 在 fork 时点完全一致；复制消息 ID/thread ID 不得改变前缀渲染（`normalized_json()`/`fingerprint()` 不包含消息/线程 ID；若未来缓存键或归一化包含 ID，必须以保证共享内容前缀缓存键为约束并增加测试）。fork 的运行中工具取消结果与 `<agos_forked>` 提示 synthetic 消息只追加在复制前缀之后，`thread.forked` 不渲染为模型消息；source 后续新消息或 pending inbox 不影响已复制前缀。M4 真实驱动如支持 provider prompt/prefix caching 必须允许复用共享到复制历史尾部的 prefix cache。
 
 规则：
 
@@ -161,7 +162,7 @@ v0 至少实现三种驱动，共用同一接口：
 
 - **INV-MODEL-1**：内核其他模块不得依赖具体供应商协议或 SDK 类型；只通过内部请求/事件类型交互。
 - **INV-MODEL-2**：内部 thread 内容块到模型协议的转换只发生在 ModelDriver 层，见 [`threads.md`](threads.md)。
-- **INV-MODEL-3**：ModelDriver 对记忆块、错误上下文注记与 synthetic 输入的投影必须保留 provenance、使用显式稳定标记，且不得修改持久化原文或更早轮次；已提交前缀的投影必须字节/token 稳定，渲染确定。
+- **INV-MODEL-3**：ModelDriver 对记忆块、错误上下文注记与 synthetic 输入的投影必须保留 provenance、使用显式稳定标记，且不得修改持久化原文或更早轮次；已提交前缀的投影必须字节/token 稳定，渲染确定；fork 已复制前缀的模型投影必须与 source 在 fork 时点一致（prefix-preserving），fork 新增内容只允许追加尾部。
 - **INV-MODEL-4**：ModelDriver 必须把供应商结束原因归一化为共享封闭枚举 `FinishReason` 的 6 个 wire 值之一；未识别值映射为 `unknown`，原始值仅可保留在内部诊断/provenance，不得作为任意 wire 字符串泄漏。
 
 ## 待定问题

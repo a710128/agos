@@ -12,7 +12,6 @@
 - 同一时刻只有一个串行写者，写事务串行提交；连接设置 `synchronous=FULL`，保证已提交事件不因进程或主机掉电丢失。事件追加与对应投影必须在同一事务原子提交。选型理由见 [ADR-0007](../decisions/ADR-0007-sqlite-wal-single-writer-storage.md)。
 - `agos-storage` 负责存储引擎、事务、派生视图投影与迁移文件（只放在 `agos-storage/migrations/`）。
 - **v0 不做向前兼容**：M2 schema 是终态设计，不提供兼容字段或从 M1 v3 数据目录的迁移路径。启动打开数据库时校验 schema 版本；检测到 M1 v3 或更早的旧 schema 必须拒绝启动并向 stderr 输出清晰错误，提示新建数据目录；既有 pre-P5 旧库拒绝检查与错误路径保留。迁移只从空库建立当前 schema。
-
 ## 事件日志为真相来源
 - 内核维护追加写（append-only）的**事件日志**，记录所有影响持久状态的事件；事件一旦写入不可修改、不可删除，纠正通过追加新事件表达。
 - 事件日志是**单一全局日志**，每条事件带全局 `seq`、`kind`、`bot_id`、`thread_id`（可为空）、`payload`、`created_at` 信封字段。`seq` 单调递增，供协议订阅排序与重放使用。
@@ -23,7 +22,8 @@
 | 事件 `kind` | 含义 |
 |---|---|
 | `bot.created` | Bot 创建 |
-| `thread.created` | Thread 创建（含根与内部创建的子线程） |
+| `thread.created` | Thread 创建（含根、内部创建的子线程与 fork 子线程） |
+| `thread.forked` | Thread fork 记录（source/boundary/引用到的 source background jobs 快照与审计，不渲染为模型消息） |
 | `inbox.enqueued` | 一条 durable inbox item 入队（`user`/`synthetic`，含 `delivery`/`wake`） |
 | `inbox.delivered` | 交付 pending inbox item：同事务删除 pending 行并插入可见 canonical Message |
 | `inbox.cancelled` | 取消尚未交付的 pending inbox item（删除 pending 行） |
@@ -54,6 +54,7 @@ M2 不保留 M1 的 `message.enqueued` / `inbox.consumed` 事件、旧 `model.fa
 |---|---|
 | `bot.created` | `{"name": string \| null, "priority": integer}`；`priority` 为 0–255，默认 128 |
 | `thread.created` | `{"title": string \| null, "parent_thread_id": string \| null, "priority": integer}` |
+| `thread.forked` | `{"source_thread_id": string, "boundary": {"source_seq": u64}, "referenced_background_jobs": [{"job_id": string, "call_id": string, "tool_name": string, "job_type": "shell" \| "subagent", "status": "running" \| "completed" \| "error" \| "cancelled", "child_thread_id"?: string \| null, "description"?: string \| null}], "copied"?: {"event_count": u32, "first_source_seq": u64 \| null, "last_source_seq": u64 \| null}}`；快照不含 output/结果正文；fork 提示消息不在此 payload 内重复正文 |
 | `inbox.enqueued` | `{"item": InboxItem}`；`InboxItem = {"id": string, "type": "user" \| "synthetic", "delivery": "steer" \| "queue", "wake": boolean, "source": Source, "content": [ContentBlock], "dedup_key": string, "metadata"?: JSON, "created_at": u64}` |
 | `inbox.delivered` | `{"inbox_id": string}`；投影删除对应 pending inbox 行并插入一条可见 canonical Message（同 id/source/content/metadata/created_at，`type` 决定 user/synthetic 语义） |
 | `inbox.cancelled` | `{"inbox_id": string}`；仅允许 pending 项，投影删除 pending 行，不写历史 |
@@ -68,7 +69,7 @@ M2 不保留 M1 的 `message.enqueued` / `inbox.consumed` 事件、旧 `model.fa
 | `tool.call.started` | `{"call_id": string, "turn_id": string, "reply_message_id": string, "provider_call_id": string \| null, "tool_name": string, "input": JSON, "idempotency_key": string, "attempt": u32}`；M2 `attempt` 恒为 1 |
 | `tool.call.completed` | `{"call_id": string, "status": "ok" \| "error", "result": JSON \| null, "error": {"agos_code": string, "message": string, "retryable": false} \| null, "duration_ms": u64}` |
 | `tool.call.failed` | `{"call_id": string, "error": {"agos_code": string, "message": string, "retryable": false}}` |
-| `job.started` | `{"job_id": string, "call_id": string, "tool_name": string, "input": JSON, "background": boolean, "notification_id": string \| null, "child_thread_id": string \| null}`；M2 `job_id = call_id` |
+| `job.started` | `{"job_id": string, "call_id": string, "turn_id": string, "reply_message_id": string, "tool_name": string, "job_type": "shell" \| "subagent", "description"?: string \| null, "input": JSON, "background": boolean, "notification_id": string \| null, "child_thread_id": string \| null}`；M2 `job_id = call_id` |
 | `job.backgrounded` | `{"job_id": string, "notification_id": string}` |
 | `job.completed` | `{"job_id": string, "status": "completed" \| "error" \| "cancelled", "output"?: string, "error"?: {"agos_code": string, "message": string, "retryable": false}, "timeout"?: boolean}` |
 | `bot.deleted` | `{"reason": string \| null}` |
@@ -119,13 +120,19 @@ CREATE TABLE tool_calls (
 ```sql
 CREATE TABLE background_jobs (
   job_id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, thread_id TEXT NOT NULL, call_id TEXT NOT NULL,
-  tool_name TEXT NOT NULL, input_json TEXT NOT NULL, child_thread_id TEXT,
+  turn_id TEXT NOT NULL, reply_message_id TEXT NOT NULL, job_started_seq INTEGER NOT NULL,
+  tool_name TEXT NOT NULL, job_type TEXT NOT NULL CHECK(job_type IN ('shell','subagent')), description TEXT,
+  input_json TEXT NOT NULL, child_thread_id TEXT,
   status TEXT NOT NULL CHECK(status IN ('running','completed','error','cancelled')),
-  background INTEGER NOT NULL CHECK(background IN (0,1)), notification_id TEXT UNIQUE,
+  background INTEGER NOT NULL CHECK(background IN (0,1)),
+  notification_id TEXT UNIQUE,
+  notification_state TEXT NOT NULL CHECK(notification_state IN ('none','pending','admitted','delivered')),
   output_json TEXT, error_json TEXT, timeout INTEGER, started_at INTEGER NOT NULL, completed_at INTEGER
 );
 ```
-- `agos-storage` 查询/写入接口必须包含：工具按 `call_id`、`(bot_id, idempotency_key)`、`turn_id`/`thread_id`、未终态 `started` 查询与 CAS 更新；Job 按 `job_id`/`call_id`/`thread_id`、未终态与后台 Job、`notification_id` 查询与终态 CAS 更新；pending inbox 按 thread 入队序列查询、按 id 查询/取消/改 delivery；`inbox.delivery` CAS 删除并插入可见消息；投影重建覆盖全部新表。
+- Fork 日志与投影：fork 按 [`threads.md`](threads.md) 的确定顺序追加 `thread.created` → 复制 source 已确定历史事件（排除 pending inbox/未交付通知、source children 与 source 线程包装事件）→ tail-only 对复制未终态工具/open turn/step 的取消收尾事件 → `thread.forked` → fork 提示 synthetic 消息（同原子顺序 `inbox.enqueued` wake=false + `inbox.delivered` 直接交付、pending 为空）。复制事件带可选信封字段 `copied_from: {source_thread_id, source_seq}`，复制消息/领域 ID 由注入确定性映射派生；投影唯一约束 `(thread_id, source_thread_id, source_seq)` 与 `(thread_id, message_id)` 防重复，`thread.forked` 投影/replay 幂等。**prefix-preserving 契约**：复制历史的事件/消息内容、顺序、role、source/provenance 与 source 未改动一致，模型投影的已复制前缀与 source 在 fork 时点一致；取消结果/fork 提示只追加已复制前缀尾部，`thread.forked` 不渲染为模型消息；复制事件只作为只读 canonical history，不进入 fork 的活跃 `tool_calls`/`background_jobs`/幂等 ledger（无唯一键冲突，不归属可执行工具/后台 Job），fork 新产生的工具/Job 才进入 fork ledger。fork 提示由 `thread.forked`/fork 投影确定性生成（`source=system`/`provenance=system`/`wake=false`，稳定标记 `<agos_forked ...>` 与上述 `referenced_background_jobs` 快照，不含 output）。`background_jobs` 查询接口必须支持按 `thread_id` + `turn_id`/`reply_message_id`/`call_id`/`job_started_seq` + `notification_state` 查询（不依赖最后一轮），供 fork 提示与未来 compaction snapshot 复用；source Job 通知只按 source `thread_id + notification_id` 投递，不投递 fork（Q7/Q8）。
+- `agos-storage` 查询/写入接口必须包含：工具按 `call_id`、`(bot_id, idempotency_key)`、`turn_id`/`thread_id`、未终态 `started` 查询与 CAS 更新；Job 按 `job_id`/`call_id`/`thread_id`（含多轮历史，按 `turn_id`/`reply_message_id`/`job_started_seq`/`notification_state` 过滤）、未终态与后台 Job、`notification_id` 查询与终态/通知状态 CAS 更新（`notification_state` 由 job 事件与 `inbox.enqueued`/`inbox.delivered` 投影：无 notification_id 为 `none`，已分配未 admitted 为 `pending`，已入队为 `admitted`，已交付为 `delivered`）；pending inbox 按 thread 入队序列查询、按 id 查询/取消/改 delivery；`inbox.delivery` CAS 删除并插入可见消息；fork 复制/`thread.forked` 写入需幂等且覆盖投影约束；投影重建覆盖全部新表。
+- **TODO(M-compaction) 未来扩展点**：M2 不实现 compaction/context overflow/context switch；未来实现时必须按 [`threads.md`](threads.md) 的强制契约从 `background_jobs` ledger 确定性生成 active-background snapshot（`<agos_background_tasks>`，`provenance=system`）固化进 compaction 事件/摘要或按契约注入，不得取消/复制/迁移后台 Job，确保压缩后/终态通知/重启清理后不引用已取消死任务，并补齐 `INV-PERSIST-*`/`INV-THREAD-4/8`/`INV-TOOL-1` 真实测试；M2 现有 ledger/查询/测试是未来 snapshot 的基础。
 - 崩溃窗口策略（opencode v2 at-most-once + Agos Job 扩展）：
   - `tool.call.started` 已持久化但无终态（无论执行前或执行中崩溃）：重启恢复统一追加 `tool.call.failed`（`agos_code="cancelled"`、`retryable=false`）与 `is_error=true` 工具结果消息，**绝不自动重新执行该工具**；错误结果提供给模型继续下一次模型请求；M2 不自动重试未终态工具调用。
   - 已持久化终态（`tool.call.completed` 或终态 `tool.call.failed`）：恢复直接复用，不重复执行、不重复追加终态（`INV-PERSIST-4`）。
@@ -174,6 +181,7 @@ CREATE TABLE background_jobs (
 - 工具/Job 异常重启矩阵测试（必须引用 `INV-PERSIST-1/2/3/4`、`INV-TOOL-1`）：a 普通 foreground 工具 crash 清理不重跑且无 synthetic；b `fake_shell`/`fake_subagent` foreground crash 清理、`fake_subagent` 子线程不 resume 且未完成 turn 标 cancelled；c backgrounded `fake_shell` 重启标 cancelled（不重跑）+ `wake=false` synthetic 取消通知按 `notification_id` 恰好一次；d backgrounded `fake_subagent` 重启不 resume 子线程 + 父线程一次取消通知；e 终态复用不重复执行/不重复终态；f 构造终态已持久化但通知未 admit 时重启补 admit 且重复恢复幂等；g pending 通知保留不重复；h delivered 后重复恢复不重复 synthetic 消息；i 无后台复活执行；`background_jobs`/`tool_calls` 从事件重建；同 key 同规范参数返回缓存、不同参数 `idempotency_conflict`；top-level 恢复最多 10 次后 `resume_exhausted`、child 不 resume。
 - Inbox 测试：`inbox.enqueued`/`delivered`/`cancelled`/`delivery.changed` 重放重建；同 id/thread/type admission 幂等不重复事件；steer 边界合并 promote、queue FIFO 逐条、promote 原子删除 pending 行并插入可见消息（无 `promoted_seq`）；中断保留 pending；工具失败不丢输入。
 - 生命周期/中断测试：多级子树 terminate/delete/bot.delete 单事务全部 tombstone + `cancelled` 事件、顺序确定、`affected_thread_ids` 一致、重复调用空列表/不追加事件、terminated 升级 deleted、迟到写入拒绝；interrupt fire-and-forget 返回、异步结算 `model.failed/tool.call.failed(cancelled)` + `execution.interrupted`、保留 inbox、不自动续跑、`resume=true` 仅 steer；重启恢复最多 10 次后 `resume_exhausted`、child 不 resume。
+- Fork / background ledger / prefix 测试（真实可测，引用 `INV-PERSIST-1/2/3/4`、`INV-THREAD-4/8`、`INV-TOOL-1`）：多轮历史 `background_jobs` 按 thread + turn/reply/call/started_seq/notification_state 查询；fork 完整历史拷贝（含 completed compaction 摘要、工具调用/结果、记忆注入消息）且 pending inbox 不复制（fork pending 为空）；复制历史中运行中工具在 fork 尾部补 `tool.call.failed(cancelled)`/错误工具结果，open turn/step 收尾不悬空且不重跑；fork 提示包含引用 source 后台任务状态快照且不含 output，未引用任务不列；fork active `background_jobs` ledger 为空且 source Job 后续完成/失败/取消通知只投递 source 不投递 fork；fork 之后新 Job 归 fork；Q7/Q8 生命周期；fork replay/重复恢复幂等（确定性 copied IDs、唯一约束、`thread.forked` 幂等）；prefix-preserving 测试：source（长历史、completed compaction 摘要、记忆注入、已完成后台工具调用、当前 running tool）与 fork 模型请求投影公共前缀消息序列/token 归一化表示完全一致，只有尾部取消结果/提示不同，source 后续新消息不影响已复制前缀，pending inbox 不影响 canonical 前缀，`thread.forked` 不渲染为模型消息，共享 prefix cache 范围到复制历史尾部；fork 中 source child 引用不可继续校验；TODO(M-compaction) 契约检查（现有 ledger/查询测试为未来 snapshot 提供基础）。
 - 旧数据目录测试：M1 v3 与 pre-P5 旧 schema 启动均拒绝并给出新建数据目录提示；空库按 M2 终态 schema 初始化。`INV-PERSIST-1..5`（M2 范围）测试必须引用对应编号；`INV-PERSIST-6` 留待 M3。
 
 ## 阶段边界（M1 / M2）
