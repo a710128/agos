@@ -40,8 +40,8 @@ v0 目标布局如下；创建阶段指该 crate 首次落地里程碑，未到�
 
 ## 依赖边界
 
-- `agos-domain`：不依赖 I/O、`tokio`、存储、协议或任何供应商 SDK，只含纯领域类型。
-- `agos-protocol`：只依赖 `serde`、`serde_json` 与纯类型/领域转换；不依赖 `tokio`、UDS、Server、存储或供应商 SDK。wire DTO 与 domain 类型分离并显式转换。
+- `agos-domain`：只依赖 `serde`（纯序列化 derive，不引入 I/O）与纯领域类型；不得依赖 I/O、`tokio`、直接存储引擎 crate、协议 wire 类型或任何供应商 SDK。
+- `agos-protocol`：只依赖 `serde`、`serde_json` 与纯类型/领域转换；不依赖 `tokio`、UDS、Server、直接存储引擎 crate（如 `rusqlite`、`sqlx`、`sled`、`redb`）或供应商 SDK。wire DTO 与 domain 类型分离并显式转换。
 - `agos-storage`：不依赖协议、Server 或供应商 SDK。
 - `agos-scheduler`：使用注入的时钟与 ID 保证确定性；不依赖供应商 SDK 或传输层。
 - `agos-memory`：依赖 `agos-domain` 与存储接口；公开 API 只暴露逻辑命名空间，不暴露真实磁盘路径（见 `memory-store.md` 的 INV-MEM-2）。
@@ -66,11 +66,11 @@ v0 目标布局如下；创建阶段指该 crate 首次落地里程碑，未到�
 ## 约束
 
 - **INV-REPO-1**：仓库只有一个虚拟 Cargo workspace 与一份 `Cargo.lock`，成员只能是 `crates/*` 与 `xtask`，不得建立嵌套独立 workspace 或第二份锁文件。
-- **INV-REPO-2**：`agos-domain` 不得依赖 I/O、`tokio`、存储、协议或供应商 SDK。
+- **INV-REPO-2**：`agos-domain` 仅允许 `serde` 纯序列化 derive，不得依赖 I/O、`tokio`、直接存储引擎 crate（如 `rusqlite`、`sqlx`、`sled`、`redb`）、协议 wire 类型或供应商 SDK。
 - **INV-REPO-3**：`agos-cli` 只依赖 `agos-client`；`agos-client` 只依赖 `agos-protocol`，不得依赖 `agos-kernel` 或内核内部 crate。
 - **INV-REPO-4**：只有 `agos-model-openai` 可以依赖供应商 SDK 或接触 HTTP/wire 形状；`agos-model` 及其他内核 crate 不得包含这些依赖。
 - **INV-REPO-5**：所有 workspace crate 必须设置 `publish = false`，不得发布到公共 registry。
-- **INV-REPO-6**：`agos-protocol` 只依赖 `serde`、`serde_json` 与纯类型/领域转换，wire DTO 与 domain 类型分离并显式转换，不得依赖 `tokio`、UDS、Server、存储或供应商 SDK。
+- **INV-REPO-6**：`agos-protocol` 只依赖 `serde`、`serde_json` 与纯类型/领域转换，wire DTO 与 domain 类型分离并显式转换，不得依赖 `tokio`、UDS、Server、直接存储引擎 crate（如 `rusqlite`、`sqlx`、`sled`、`redb`）或供应商 SDK。
 - **INV-REPO-7**：`agos-kernel` 不得依赖 UDS、CLI 或供应商 SDK；`agos-server` 只是薄组合根。
 
 ## 实现入口

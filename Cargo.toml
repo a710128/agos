@@ -9,6 +9,10 @@ rust-version = "1.93"
 license = "Apache-2.0"
 publish = false
 
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"

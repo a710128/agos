@@ -141,9 +141,39 @@ mod tests {
         fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
     }
 
-    /// Returns keys of `[dependencies]` and `[dev-dependencies]` tables.
+    fn table_parts(header: &str) -> Vec<String> {
+        let mut parts = Vec::new();
+        let mut current = String::new();
+        let mut quote: Option<char> = None;
+        for ch in header.chars() {
+            if let Some(open) = quote {
+                if ch == open {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            } else {
+                match ch {
+                    '\'' | '"' => quote = Some(ch),
+                    '.' => {
+                        parts.push(current.trim().to_owned());
+                        current.clear();
+                    }
+                    _ => current.push(ch),
+                }
+            }
+        }
+        if !current.trim().is_empty() {
+            parts.push(current.trim().to_owned());
+        }
+        parts
+    }
+
+    /// Returns dependency keys from inline tables (`[dependencies]`) and
+    /// table-style declarations (`[dependencies.foo]`), including dev/build,
+    /// target-specific, and workspace-prefixed dependency tables.
     fn dependency_names(manifest_text: &str) -> BTreeSet<String> {
-        let mut section = String::new();
+        let mut dependency_key_table = false;
         let mut names = BTreeSet::new();
         for line in manifest_text.lines() {
             let line = line.trim();
@@ -151,16 +181,65 @@ mod tests {
                 continue;
             }
             if let Some(rest) = line.strip_prefix('[') {
-                section = rest.trim_end_matches(']').trim().to_owned();
+                let header = rest.split(']').next().unwrap_or("").trim();
+                let parts = table_parts(header);
+                let dependency_pos = parts.iter().position(|part| {
+                    matches!(
+                        part.as_str(),
+                        "dependencies" | "dev-dependencies" | "build-dependencies"
+                    )
+                });
+                dependency_key_table = false;
+                if let Some(pos) = dependency_pos {
+                    if pos + 2 == parts.len() {
+                        names.insert(parts[pos + 1].clone());
+                    } else if pos + 1 == parts.len() {
+                        dependency_key_table = true;
+                    }
+                }
                 continue;
             }
-            if matches!(section.as_str(), "dependencies" | "dev-dependencies")
-                && let Some((key, _)) = line.split_once('=')
-            {
+            if dependency_key_table && let Some((key, _)) = line.split_once('=') {
                 names.insert(key.trim().to_owned());
             }
         }
         names
+    }
+
+    #[test]
+    fn dependency_names_parses_inline_table_and_workspace_dependencies() {
+        let manifest_text = r#"
+[package]
+name = "demo"
+
+[dependencies]
+serde = { workspace = true }
+
+[dependencies.serde_json]
+workspace = true
+
+[dependencies.agos-storage]
+workspace = true
+
+[dev-dependencies.tokio]
+version = "1"
+
+[target.'cfg(unix)'.dependencies.reqwest]
+version = "1"
+
+[workspace.dependencies.tokio]
+version = "1"
+"#;
+        assert_eq!(
+            dependency_names(manifest_text),
+            BTreeSet::from([
+                "agos-storage".to_owned(),
+                "reqwest".to_owned(),
+                "serde".to_owned(),
+                "serde_json".to_owned(),
+                "tokio".to_owned(),
+            ])
+        );
     }
 
     fn has_section(manifest_text: &str, wanted: &str) -> bool {
@@ -302,7 +381,7 @@ mod tests {
             "rig-core",
             "genai",
         ];
-        for name in ["agos-model", "agos-kernel"] {
+        for name in ["agos-model", "agos-kernel", "agos-storage"] {
             for dep in dependency_names(&manifest(&root, name)) {
                 assert!(
                     !forbidden.contains(&dep.as_str()),
@@ -343,7 +422,11 @@ mod tests {
     fn inv_repo_6_protocol_dependencies_stay_pure() {
         // INV-REPO-6
         let root = repo_root();
-        let allowed = BTreeSet::from(["serde".to_owned(), "agos-domain".to_owned()]);
+        let allowed = BTreeSet::from([
+            "serde".to_owned(),
+            "serde_json".to_owned(),
+            "agos-domain".to_owned(),
+        ]);
         let deps = dependency_names(&manifest(&root, "agos-protocol"));
         for dep in &deps {
             assert!(
