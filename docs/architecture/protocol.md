@@ -127,7 +127,7 @@ M1 事件集合：
 - **INV-PROTO-1**：所有外部交互必须通过该协议进入 Server；Client 不得直接读写内核存储或绕过调度/隔离。
 - **INV-PROTO-2**：协议消息使用 Agos 内部语义（消息、内容块、来源），不得让供应商协议格式泄漏到协议层。
 - **INV-PROTO-3**：v0 协议不提供绕过内核记忆隔离的接口（不暴露真实记忆路径、不暴露跨 Bot 读取）。
-- **INV-PROTO-4**：每个 Thread 订阅的通知必须按全局 `seq` 非递减且同一连接按推送顺序有序；注册、`cursor` 快照与重放选取必须原子，subscribe 响应必须先于该订阅通知；`after_seq` 历史重放（仅可重放事件，按全局 `seq` 升序，且只重放 `seq > after_seq` 且 `seq <= cursor` 的事件）后必须先发送该订阅的 `v0.thread.replay_complete`（即使重放为空），之后才可推送实时事件（只推送 `seq > cursor`）；重放、重放完成通知与实时推送之间不得丢失或重复事件；瞬时块事件不参与历史重放。
+- **INV-PROTO-4**：每个 Thread 订阅的 `v0.thread.event` 事件通知必须按全局 `seq` 非递减且同一连接按推送顺序有序；`v0.thread.replay_complete` 是控制通知、不含 `seq`，不受该排序约束；可重放事件与瞬时事件的 `seq` 定义见「流式事件」正文；注册、`cursor` 快照与重放选取必须原子，subscribe 响应必须先于该订阅通知；`after_seq` 历史重放（仅可重放事件，按全局 `seq` 升序，且只重放 `seq > after_seq` 且 `seq <= cursor` 的事件）后必须先发送该订阅的 `v0.thread.replay_complete`（即使重放为空），之后才可推送实时事件（只推送 `seq > cursor`）；重放、重放完成通知与实时推送之间不得丢失或重复事件；瞬时块事件不参与历史重放。
 - **INV-PROTO-5**：同一 Thread 中重复 `(thread_id, dedup_key)` 的发送不得追加事件或产生新消息。
 - **INV-PROTO-6**：M1 turn 流式块必须由 `turn.block.started` 显式声明；`block_index` 为 0-based u32 且严格递增、无跳号、无复用；块关闭由下一个块开始、`turn.completed` 或 `turn.failed` 隐含；`turn.text.delta` 只可引用已启动且未关闭的块，Server 不得发出非法 delta；`turn.completed` 或 `turn.failed` 之后不得再发出块或 delta 事件；Client 必须能忽略/标记非法 delta 并以 `turn.completed` 的 Message 对账。
 - **INV-PROTO-7**：`turn.completed.finish_reason` 的 wire 值必须属于封闭枚举 `stop`/`length`/`tool_calls`/`content_filter`/`error`/`unknown`，其他字符串必须被反序列化拒绝；`usage` 为可选任意 JSON 值，M1 内核与协议不解释。

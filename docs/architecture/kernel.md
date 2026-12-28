@@ -63,7 +63,7 @@
   - `bot create [--name N]`；`bot get BOT_ID`；
   - `thread create BOT_ID [--title T]`；`thread get THREAD_ID`；
   - `thread send THREAD_ID --text TEXT [--text TEXT ...] [--no-wake] [--dedup-key K]`：每个 `--text` 为一个文本块；默认 `wake = true`，`--no-wake` 置为 `false`；
-  - `thread subscribe THREAD_ID [--after-seq N] [--follow]`：先输出 subscribe 结果 JSON 行，再逐行输出重放事件 JSON；不带 `--follow` 时收到该订阅的 `v0.thread.replay_complete` 后退出并关闭连接（连接关闭自动清理订阅）；带 `--follow` 时收到 `v0.thread.replay_complete` 后继续逐行输出实时事件 JSON，直到连接关闭或被中断。`--after-seq` 未指定时重放为空，但同样会收到 `v0.thread.replay_complete`。
+  - `thread subscribe THREAD_ID [--after-seq N] [--follow]`：先输出 subscribe 结果 JSON 行，再逐行输出重放事件 JSON；`v0.thread.replay_complete` 是控制通知，不打印到 stdout，stdout 只输出 subscribe 结果与 `v0.thread.event` 事件通知 JSON。不带 `--follow` 时收到该订阅的 `v0.thread.replay_complete` 后退出并关闭连接（连接关闭自动清理订阅）；带 `--follow` 时收到 `v0.thread.replay_complete` 后继续逐行输出实时事件通知 JSON，直到连接关闭或被中断。`--after-seq` 未指定时重放为空，但同样会收到 `v0.thread.replay_complete`。
 - CLI 不单独暴露 `thread unsubscribe`（订阅为连接级，进程退出即清理）；Server 实现可选 `v0.thread.unsubscribe` RPC 供长连接客户端使用。
 - 输出约定：成功时 stdout 每行一个确定性 JSON；诊断/错误写 stderr；退出码 `0` 成功、`1` RPC/应用/传输错误、`2` 用法/参数错误。
 
