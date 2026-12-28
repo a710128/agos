@@ -17,7 +17,7 @@ use crate::view::{
 use agos_domain::{
     Bot, BotId, ContentBlock, FinishReason, Message, MessageId, Thread, ThreadId, Timestamp, TurnId,
 };
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::path::Path;
@@ -45,10 +45,10 @@ impl Storage {
 
     fn from_connection(mut conn: Connection) -> Result<Self, StorageError> {
         conn.busy_timeout(Duration::from_millis(5_000))?;
-        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA recursive_triggers = ON;")?;
+        migrations::migrate(&mut conn)?;
         let _mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
         conn.execute_batch("PRAGMA synchronous = FULL;")?;
-        migrations::migrate(&mut conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -69,9 +69,12 @@ impl Storage {
         let guard = self.lock()?;
         let journal_mode: String = guard.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
         let synchronous: i64 = guard.query_row("PRAGMA synchronous", [], |row| row.get(0))?;
+        let recursive_triggers: i64 =
+            guard.query_row("PRAGMA recursive_triggers", [], |row| row.get(0))?;
         Ok(StoragePragmas {
             journal_mode,
             synchronous,
+            recursive_triggers,
         })
     }
 
@@ -88,7 +91,7 @@ impl Storage {
     /// Append one validated event and atomically apply its projection.
     pub fn append_event(&self, event: NewEvent) -> Result<EventEnvelope, StorageError> {
         let mut guard = self.lock()?;
-        let tx = guard.transaction()?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let envelope = append_event_tx(&tx, event)?;
         tx.commit()?;
         Ok(envelope)
@@ -118,7 +121,7 @@ impl Storage {
     /// Append `bot.created` for a caller-constructed Bot.
     pub fn create_bot(&self, bot: &Bot) -> Result<EventEnvelope, StorageError> {
         // TODO(M3): atomically create the Bot's unique maintainer Thread with bot
-        // creation per docs/architecture/threads.md INV-MEM-3 and roadmap M3;
+        // creation per docs/architecture/threads.md maintainer rules and roadmap M3;
         // M1 only records bot.created.
         let payload = payload_value(&BotCreatedPayload {
             name: bot.name().map(str::to_owned),
@@ -231,7 +234,7 @@ impl Storage {
     /// Enqueue a Message into its Thread's durable inbox with `(thread_id, dedup_key)` dedup.
     pub fn enqueue_message(&self, message: &Message) -> Result<EnqueueOutcome, StorageError> {
         let mut guard = self.lock()?;
-        let tx = guard.transaction()?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let thread_id = message.thread_id().clone();
         let bot_id = thread_owner(&tx, &thread_id)?;
         let dedup_key = effective_dedup_key(message);
@@ -278,7 +281,7 @@ impl Storage {
     /// Append `message.appended` to a Thread's canonical history.
     pub fn append_message(&self, message: &Message) -> Result<EventEnvelope, StorageError> {
         let mut guard = self.lock()?;
-        let tx = guard.transaction()?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let bot_id = thread_owner(&tx, message.thread_id())?;
         let payload = payload_value(&MessagePayload::from_domain(message)?)?;
         let event = append_event_tx(
@@ -301,7 +304,7 @@ impl Storage {
         record: ModelRequestRecord,
     ) -> Result<EventEnvelope, StorageError> {
         let mut guard = self.lock()?;
-        let tx = guard.transaction()?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let bot_id = thread_owner(&tx, &record.thread_id)?;
         let payload = payload_value(&ModelRequestPayload {
             turn_id: record.turn_id.to_string(),
@@ -324,7 +327,7 @@ impl Storage {
     /// Atomically commit one completed Step in a single transaction.
     pub fn commit_step(&self, commit: StepCommit) -> Result<CommitStepOutcome, StorageError> {
         let mut guard = self.lock()?;
-        let tx = guard.transaction()?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if commit.reply.thread_id() != &commit.thread_id {
             return Err(StorageError::InvalidEvent(format!(
                 "reply message belongs to thread {}, expected {}",
@@ -627,7 +630,7 @@ impl Storage {
     /// Clear all derived views and replay the event log to rebuild them.
     pub fn rebuild_projections(&self) -> Result<RebuildReport, StorageError> {
         let mut guard = self.lock()?;
-        let tx = guard.transaction()?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(
             "DELETE FROM checkpoints;
              DELETE FROM model_responses;
@@ -796,6 +799,11 @@ fn apply_projection(
     let created_i64 = ts_to_i64(created_at)?;
     match parsed {
         ParsedPayload::BotCreated(payload) => {
+            if thread_id.is_some() {
+                return Err(StorageError::InvalidEvent(
+                    "bot.created must not carry a thread_id".to_owned(),
+                ));
+            }
             let exists: Option<i64> = conn
                 .query_row(
                     "SELECT 1 FROM bots WHERE id = ?1",
@@ -1064,6 +1072,14 @@ fn apply_projection(
             let thread_id = require_thread_id(thread_id, EventKind::StepCheckpointed)?;
             ensure_thread_owner(conn, thread_id, bot_id)?;
             let (turn_id, reply_message_id, consumed_message_ids) = payload.parse()?;
+            let mut seen = HashSet::new();
+            for message_id in &consumed_message_ids {
+                if !seen.insert(message_id.clone()) {
+                    return Err(StorageError::InvalidEvent(format!(
+                        "duplicate message id {message_id} in step.checkpointed"
+                    )));
+                }
+            }
             let reply_in_history: Option<i64> = conn
                 .query_row(
                     "SELECT 1 FROM thread_history
@@ -1449,10 +1465,11 @@ mod tests {
         let pragmas = storage.pragmas().expect("pragmas");
         assert_eq!(pragmas.journal_mode.to_ascii_lowercase(), "memory");
         assert_eq!(pragmas.synchronous, 2);
+        assert_eq!(pragmas.recursive_triggers, 1);
     }
 
     #[test]
-    fn event_log_rejects_sql_update_and_delete() {
+    fn event_log_rejects_sql_update_delete_and_replace() {
         let storage = Storage::open_in_memory().expect("open storage");
         let bot = Bot::new(bot_id(1), Some("assistant".to_owned()), ts(1));
         storage.create_bot(&bot).expect("create bot");
@@ -1465,12 +1482,51 @@ mod tests {
             .execute_for_test("DELETE FROM event_log WHERE seq = 1")
             .expect_err("delete must be rejected");
         assert!(matches!(delete_error, StorageError::Sqlite(_)));
+        let replace_error = storage
+            .execute_for_test(
+                "INSERT OR REPLACE INTO event_log (seq, kind, bot_id, thread_id, payload, created_at)
+                 VALUES (1, 'tampered', 'bot_x', NULL, '{}', 0)",
+            )
+            .expect_err("replace must be rejected");
+        assert!(matches!(replace_error, StorageError::Sqlite(_)));
+        let duplicate_insert = storage
+            .execute_for_test(
+                "INSERT INTO event_log (seq, kind, bot_id, thread_id, payload, created_at)
+                 VALUES (1, 'tampered', 'bot_x', NULL, '{}', 0)",
+            )
+            .expect_err("duplicate insert must be rejected");
+        assert!(matches!(duplicate_insert, StorageError::Sqlite(_)));
 
         let events = storage
             .read_events(&EventQuery::default())
             .expect("read events");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].kind, EventKind::BotCreated);
+    }
+
+    #[test]
+    fn rebuild_rolls_back_when_event_log_is_corrupt() {
+        let storage = Storage::open_in_memory().expect("open storage");
+        let bot = Bot::new(bot_id(1), Some("assistant".to_owned()), ts(1));
+        let thread = Thread::new(thread_id(1), bot_id(1), Some("main".to_owned()), ts(2));
+        storage.create_bot(&bot).expect("create bot");
+        storage.create_thread(&thread).expect("create thread");
+        storage
+            .execute_for_test(
+                "INSERT INTO event_log (seq, kind, bot_id, thread_id, payload, created_at)
+                 VALUES (3, 'bogus.kind', 'bot_0190a1b2-c3d4-7e5f-8a9b-000000000001', NULL, '{}', 3)",
+            )
+            .expect("insert corrupt event row");
+
+        let error = storage
+            .rebuild_projections()
+            .expect_err("rebuild must fail on corrupt event");
+        assert!(matches!(error, StorageError::InvalidEvent(_)));
+        assert_eq!(storage.list_bots().expect("bots"), vec![bot]);
+        assert_eq!(
+            storage.list_threads(&bot_id(1)).expect("threads"),
+            vec![thread]
+        );
     }
 
     #[test]

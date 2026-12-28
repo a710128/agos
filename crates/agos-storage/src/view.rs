@@ -127,10 +127,10 @@ pub struct StepCheckpoint {
 
 /// Input for atomically committing one completed Step.
 ///
-/// Committing appends the consumed inbox messages to Thread history when not
-/// already appended, then records `model.responded`, appends the reply
-/// `message.appended`, records `inbox.consumed` for the consumed batch, and
-/// records `step.checkpointed` in one transaction.
+/// Committing appends the consumed inbox messages to Thread history in the
+/// supplied order when not already appended, then records `model.responded`,
+/// appends the reply `message.appended`, records `inbox.consumed` for the
+/// consumed batch, and records `step.checkpointed` in one transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepCommit {
     /// Thread the Step belongs to.
@@ -178,4 +178,6 @@ pub struct StoragePragmas {
     pub journal_mode: String,
     /// Current `synchronous` numeric value (`2` means `FULL`).
     pub synchronous: i64,
+    /// Current `recursive_triggers` numeric value (`1` means enabled).
+    pub recursive_triggers: i64,
 }

@@ -33,6 +33,8 @@ pub enum StorageError {
     },
     /// The database schema version is malformed.
     InvalidSchemaVersion(i64),
+    /// The database schema version is inconsistent with its migration metadata.
+    InconsistentSchema(String),
     /// Timestamp in milliseconds does not fit in a signed 64-bit SQLite integer.
     TimestampOutOfRange(u64),
     /// The connection mutex was poisoned by a previous panic.
@@ -54,6 +56,9 @@ impl fmt::Display for StorageError {
             ),
             Self::InvalidSchemaVersion(found) => {
                 write!(f, "database schema version {found} is invalid")
+            }
+            Self::InconsistentSchema(detail) => {
+                write!(f, "inconsistent database schema: {detail}")
             }
             Self::TimestampOutOfRange(millis) => {
                 write!(f, "timestamp {millis} does not fit in a SQLite integer")

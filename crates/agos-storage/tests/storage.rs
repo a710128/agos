@@ -11,9 +11,12 @@ use agos_storage::{
     ModelRequestRecord, ModelTraceEntry, NewEvent, RebuildReport, StepCheckpoint, StepCommit,
     Storage, StorageError,
 };
+use rusqlite::params;
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Barrier;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_TEMP_DIR: AtomicU64 = AtomicU64::new(0);
@@ -172,6 +175,7 @@ fn init_migration_wal_full_and_schema_version_reject_newer_database() {
     let pragmas = storage.pragmas().expect("pragmas");
     assert_eq!(pragmas.journal_mode.to_ascii_lowercase(), "wal");
     assert_eq!(pragmas.synchronous, 2, "synchronous must be FULL");
+    assert_eq!(pragmas.recursive_triggers, 1);
     assert!(
         storage
             .read_events(&EventQuery::default())
@@ -199,6 +203,113 @@ fn init_migration_wal_full_and_schema_version_reject_newer_database() {
         }
         other => panic!("expected unsupported schema version, got {other:?}"),
     }
+    let raw = rusqlite::Connection::open(&newer.path).expect("raw open");
+    let version: i64 = raw
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("user version");
+    assert_eq!(version, 99);
+    assert_eq!(table_count(&raw, "schema_migrations"), 0);
+    assert_ne!(journal_mode(&raw).to_ascii_lowercase(), "wal");
+}
+
+fn table_count(conn: &rusqlite::Connection, name: &str) -> i64 {
+    conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        params![name],
+        |row| row.get(0),
+    )
+    .expect("table count")
+}
+
+fn journal_mode(conn: &rusqlite::Connection) -> String {
+    conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .expect("journal mode")
+}
+
+#[test]
+fn migration_rejects_negative_and_corrupt_versions_without_mutating_database() {
+    // Negative user_version.
+    let negative = TempDb::new("negative");
+    {
+        let conn = rusqlite::Connection::open(&negative.path).expect("raw open");
+        conn.pragma_update(None, "user_version", -1_i64)
+            .expect("set negative version");
+    }
+    match Storage::open(&negative.path) {
+        Err(StorageError::InvalidSchemaVersion(found)) => assert_eq!(found, -1),
+        other => panic!("expected invalid schema version, got {other:?}"),
+    }
+    let raw = rusqlite::Connection::open(&negative.path).expect("raw open");
+    let version: i64 = raw
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("user version");
+    assert_eq!(version, -1);
+    assert_eq!(table_count(&raw, "schema_migrations"), 0);
+    assert_ne!(journal_mode(&raw).to_ascii_lowercase(), "wal");
+    drop(raw);
+
+    // Non-zero version with missing schema_migrations table.
+    let missing_metadata = TempDb::new("missing-metadata");
+    {
+        let conn = rusqlite::Connection::open(&missing_metadata.path).expect("raw open");
+        conn.execute_batch("PRAGMA user_version = 1;")
+            .expect("set version");
+    }
+    match Storage::open(&missing_metadata.path) {
+        Err(StorageError::InconsistentSchema(_)) => {}
+        other => panic!("expected inconsistent schema, got {other:?}"),
+    }
+    let raw = rusqlite::Connection::open(&missing_metadata.path).expect("raw open");
+    assert_eq!(table_count(&raw, "schema_migrations"), 0);
+    assert_eq!(table_count(&raw, "event_log"), 0);
+    let version: i64 = raw
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .expect("user version");
+    assert_eq!(version, 1);
+    assert_ne!(journal_mode(&raw).to_ascii_lowercase(), "wal");
+    drop(raw);
+
+    // Non-zero version with mismatched schema_migrations metadata.
+    let mismatched_metadata = TempDb::new("mismatched-metadata");
+    {
+        let conn = rusqlite::Connection::open(&mismatched_metadata.path).expect("raw open");
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL);
+             INSERT INTO schema_migrations (version, name) VALUES (1, 'wrong_name');
+             PRAGMA user_version = 1;",
+        )
+        .expect("seed corrupt metadata");
+    }
+    match Storage::open(&mismatched_metadata.path) {
+        Err(StorageError::InconsistentSchema(_)) => {}
+        other => panic!("expected inconsistent schema, got {other:?}"),
+    }
+    let raw = rusqlite::Connection::open(&mismatched_metadata.path).expect("raw open");
+    assert_eq!(table_count(&raw, "event_log"), 0);
+    let name: String = raw
+        .query_row(
+            "SELECT name FROM schema_migrations WHERE version = 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("metadata row");
+    assert_eq!(name, "wrong_name");
+    drop(raw);
+
+    // Version zero with stray schema tables but no migration metadata.
+    let stray_tables = TempDb::new("stray-tables");
+    {
+        let conn = rusqlite::Connection::open(&stray_tables.path).expect("raw open");
+        conn.execute_batch("CREATE TABLE stray (id INTEGER PRIMARY KEY);")
+            .expect("create stray table");
+    }
+    match Storage::open(&stray_tables.path) {
+        Err(StorageError::InconsistentSchema(_)) => {}
+        other => panic!("expected inconsistent schema, got {other:?}"),
+    }
+    let raw = rusqlite::Connection::open(&stray_tables.path).expect("raw open");
+    assert_eq!(table_count(&raw, "schema_migrations"), 0);
+    assert_eq!(table_count(&raw, "event_log"), 0);
 }
 
 #[test]
@@ -507,6 +618,17 @@ fn dedup_by_thread_and_dedup_key_returns_original_without_appending_event() {
         .expect("empty key two");
     assert!(!empty_one.deduplicated);
     assert!(!empty_two.deduplicated);
+    let seq_before_empty_retry = storage.last_seq().expect("last seq");
+    let empty_retry = storage
+        .enqueue_message(&user_message(4, thread_one.id(), "a", true, "", 108))
+        .expect("empty key retry");
+    assert!(empty_retry.deduplicated);
+    assert_eq!(empty_retry.message, empty_one.message);
+    assert!(empty_retry.event.is_none());
+    assert_eq!(
+        storage.last_seq().expect("last seq"),
+        seq_before_empty_retry
+    );
     assert_eq!(
         storage
             .inbox_pending(thread_one.id())
@@ -551,6 +673,18 @@ fn invalid_and_duplicate_events_are_rejected_atomically() {
         ts(103),
     ));
     assert!(matches!(bad_payload, Err(StorageError::InvalidEvent(_))));
+    let bot_with_thread = storage.append_event(NewEvent::new(
+        EventKind::BotCreated,
+        bot_id(2),
+        Some(thread_one.id().clone()),
+        json!({"name": "unexpected"}),
+        ts(103),
+    ));
+    assert!(matches!(
+        bot_with_thread,
+        Err(StorageError::InvalidEvent(_))
+    ));
+    assert!(storage.get_bot(&bot_id(2)).expect("bot lookup").is_none());
     let missing_thread = storage.append_event(NewEvent::new(
         EventKind::MessageEnqueued,
         bot_id(1),
@@ -606,6 +740,20 @@ fn invalid_and_duplicate_events_are_rejected_atomically() {
         created_at: ts(109),
     });
     assert!(matches!(failed_commit, Err(StorageError::InvalidEvent(_))));
+    assert_eq!(storage.last_seq().expect("last seq"), seq_before_commit);
+    let duplicate_consumed = storage.commit_step(StepCommit {
+        thread_id: thread_one.id().clone(),
+        turn_id: turn_id(1),
+        reply: reply.clone(),
+        finish_reason: FinishReason::Stop,
+        usage: None,
+        consumed_message_ids: vec![input.id().clone(), input.id().clone()],
+        created_at: ts(109),
+    });
+    assert!(matches!(
+        duplicate_consumed,
+        Err(StorageError::InvalidEvent(_))
+    ));
     assert_eq!(storage.last_seq().expect("last seq"), seq_before_commit);
     assert!(
         storage
@@ -830,4 +978,463 @@ fn append_message_is_append_only_and_visible_in_history() {
         Err(StorageError::Conflict(_)) => {}
         other => panic!("expected duplicate append conflict, got {other:?}"),
     }
+}
+
+#[test]
+fn commit_step_preserves_consumption_order_and_prior_request_order() {
+    let storage = Storage::open_in_memory().expect("open storage");
+    setup_thread(&storage, 1, 1);
+    let thread = thread(1, 1, Some("main"), 201);
+    let first = user_message(1, thread.id(), "one", true, "d1", 300);
+    let second = user_message(2, thread.id(), "two", true, "d2", 301);
+    storage.enqueue_message(&first).expect("enqueue first");
+    storage.enqueue_message(&second).expect("enqueue second");
+    let request = storage
+        .record_model_request(ModelRequestRecord {
+            thread_id: thread.id().clone(),
+            turn_id: turn_id(1),
+            message_ids: vec![first.id().clone(), second.id().clone()],
+            created_at: ts(302),
+        })
+        .expect("record request");
+    assert_eq!(request.seq, 5);
+    let reply = model_reply(3, thread.id(), "reply", 303);
+    let commit = storage
+        .commit_step(StepCommit {
+            thread_id: thread.id().clone(),
+            turn_id: turn_id(1),
+            reply: reply.clone(),
+            finish_reason: FinishReason::Stop,
+            usage: None,
+            consumed_message_ids: vec![second.id().clone(), first.id().clone()],
+            created_at: ts(304),
+        })
+        .expect("commit step");
+    assert_eq!(
+        commit
+            .appended_messages
+            .iter()
+            .map(|event| event.seq)
+            .collect::<Vec<_>>(),
+        vec![6, 7]
+    );
+    assert_eq!(commit.model_responded.seq, 8);
+    assert_eq!(commit.reply_appended.seq, 9);
+    assert_eq!(commit.inbox_consumed.as_ref().expect("consumed").seq, 10);
+    assert_eq!(commit.step_checkpointed.seq, 11);
+    assert!(request.seq < commit.appended_messages[0].seq);
+    assert!(commit.model_responded.seq < commit.reply_appended.seq);
+    assert!(commit.reply_appended.seq < commit.inbox_consumed.as_ref().expect("consumed").seq);
+    assert!(commit.inbox_consumed.as_ref().expect("consumed").seq < commit.step_checkpointed.seq);
+
+    let history = storage.thread_history(thread.id()).expect("history");
+    assert_eq!(
+        history
+            .iter()
+            .map(|message| message.id().clone())
+            .collect::<Vec<_>>(),
+        vec![second.id().clone(), first.id().clone(), reply.id().clone()]
+    );
+    let checkpoint = storage
+        .latest_checkpoint(thread.id())
+        .expect("latest")
+        .expect("checkpoint");
+    assert_eq!(
+        checkpoint.consumed_message_ids,
+        vec![second.id().clone(), first.id().clone()]
+    );
+    let trace = storage.model_trace(thread.id()).expect("trace");
+    assert_eq!(trace.len(), 2);
+    assert!(trace[0].seq() < trace[1].seq());
+    match (&trace[0], &trace[1]) {
+        (ModelTraceEntry::Request(request_entry), ModelTraceEntry::Response(response_entry)) => {
+            assert_eq!(request_entry.seq, request.seq);
+            assert_eq!(response_entry.seq, commit.model_responded.seq);
+        }
+        other => panic!("unexpected trace: {other:?}"),
+    }
+}
+
+#[test]
+fn mid_transaction_commit_rollback_leaves_no_partial_events_or_projections() {
+    let storage = Storage::open_in_memory().expect("open storage");
+    setup_thread(&storage, 1, 1);
+    let thread = thread(1, 1, Some("main"), 201);
+    let input = user_message(1, thread.id(), "input", true, "d1", 300);
+    storage.enqueue_message(&input).expect("enqueue");
+    let reply = model_reply(2, thread.id(), "already appended", 301);
+    storage.append_message(&reply).expect("append reply");
+    let seq_before = storage.last_seq().expect("last seq");
+
+    let error = storage
+        .commit_step(StepCommit {
+            thread_id: thread.id().clone(),
+            turn_id: turn_id(1),
+            reply: reply.clone(),
+            finish_reason: FinishReason::Stop,
+            usage: None,
+            consumed_message_ids: vec![input.id().clone()],
+            created_at: ts(302),
+        })
+        .expect_err("duplicate reply must fail commit after earlier events were appended");
+    assert!(matches!(error, StorageError::Conflict(_)));
+    assert_eq!(storage.last_seq().expect("last seq"), seq_before);
+    assert_eq!(
+        storage.thread_history(thread.id()).expect("history"),
+        vec![reply]
+    );
+    assert_eq!(
+        storage.inbox_pending(thread.id()).expect("pending"),
+        vec![InboxEntry {
+            enqueue_seq: 3,
+            bot_id: bot_id(1),
+            message: input.clone(),
+            consumed: false,
+            consumed_seq: None,
+        }]
+    );
+    assert!(storage.model_trace(thread.id()).expect("trace").is_empty());
+    assert!(
+        storage
+            .checkpoints(thread.id())
+            .expect("checkpoints")
+            .is_empty()
+    );
+}
+
+#[test]
+fn commit_step_rejects_already_consumed_message_and_rolls_back() {
+    let storage = Storage::open_in_memory().expect("open storage");
+    setup_thread(&storage, 1, 1);
+    let thread = thread(1, 1, Some("main"), 201);
+    let first = user_message(1, thread.id(), "one", true, "d1", 300);
+    let second = user_message(2, thread.id(), "two", true, "d2", 301);
+    storage.enqueue_message(&first).expect("enqueue first");
+    storage.enqueue_message(&second).expect("enqueue second");
+    storage
+        .commit_step(StepCommit {
+            thread_id: thread.id().clone(),
+            turn_id: turn_id(1),
+            reply: model_reply(3, thread.id(), "reply one", 302),
+            finish_reason: FinishReason::Stop,
+            usage: None,
+            consumed_message_ids: vec![first.id().clone()],
+            created_at: ts(303),
+        })
+        .expect("first commit");
+    let history_before = storage.thread_history(thread.id()).expect("history");
+    let checkpoints_before = storage.checkpoints(thread.id()).expect("checkpoints");
+    let trace_before = storage.model_trace(thread.id()).expect("trace");
+    let seq_before = storage.last_seq().expect("last seq");
+
+    let error = storage
+        .commit_step(StepCommit {
+            thread_id: thread.id().clone(),
+            turn_id: turn_id(2),
+            reply: model_reply(4, thread.id(), "reply two", 304),
+            finish_reason: FinishReason::Stop,
+            usage: None,
+            consumed_message_ids: vec![first.id().clone()],
+            created_at: ts(305),
+        })
+        .expect_err("already consumed message must be rejected");
+    assert!(matches!(error, StorageError::Conflict(_)));
+    assert_eq!(storage.last_seq().expect("last seq"), seq_before);
+    assert_eq!(
+        storage.thread_history(thread.id()).expect("history"),
+        history_before
+    );
+    assert_eq!(
+        storage.checkpoints(thread.id()).expect("checkpoints"),
+        checkpoints_before
+    );
+    assert_eq!(
+        storage.model_trace(thread.id()).expect("trace"),
+        trace_before
+    );
+    let pending = storage.inbox_pending(thread.id()).expect("pending");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].message, second);
+}
+
+#[test]
+fn direct_invalid_checkpoint_source_and_block_are_rejected() {
+    let storage = Storage::open_in_memory().expect("open storage");
+    setup_thread(&storage, 1, 1);
+    let thread = thread(1, 1, Some("main"), 201);
+    let seq_before = storage.last_seq().expect("last seq");
+
+    let base_message = |source: serde_json::Value, content: serde_json::Value| {
+        json!({
+            "id": message_id(1).to_string(),
+            "thread_id": thread.id().to_string(),
+            "source": source,
+            "content": content,
+            "wake": true,
+            "dedup_key": "d1",
+            "created_at": 300,
+        })
+    };
+    let bad_source = storage.append_event(NewEvent::new(
+        EventKind::MessageEnqueued,
+        bot_id(1),
+        Some(thread.id().clone()),
+        base_message(
+            json!({"kind": "bogus"}),
+            json!([{"type": "text", "text": "hi", "provenance": {"kind": "user"}}]),
+        ),
+        ts(300),
+    ));
+    assert!(matches!(bad_source, Err(StorageError::InvalidEvent(_))));
+    let bad_block = storage.append_event(NewEvent::new(
+        EventKind::MessageEnqueued,
+        bot_id(1),
+        Some(thread.id().clone()),
+        base_message(
+            json!({"kind": "user"}),
+            json!([{"type": "image", "url": "https://example.invalid"}]),
+        ),
+        ts(300),
+    ));
+    assert!(matches!(bad_block, Err(StorageError::InvalidEvent(_))));
+    let missing_provenance = storage.append_event(NewEvent::new(
+        EventKind::MessageEnqueued,
+        bot_id(1),
+        Some(thread.id().clone()),
+        base_message(
+            json!({"kind": "user"}),
+            json!([{"type": "text", "text": "hi"}]),
+        ),
+        ts(300),
+    ));
+    assert!(matches!(
+        missing_provenance,
+        Err(StorageError::InvalidEvent(_))
+    ));
+    assert_eq!(storage.last_seq().expect("last seq"), seq_before);
+
+    let missing_reply_checkpoint = storage.append_event(NewEvent::new(
+        EventKind::StepCheckpointed,
+        bot_id(1),
+        Some(thread.id().clone()),
+        json!({
+            "turn_id": turn_id(1).to_string(),
+            "reply_message_id": message_id(99).to_string(),
+            "consumed_message_ids": [],
+        }),
+        ts(301),
+    ));
+    assert!(matches!(
+        missing_reply_checkpoint,
+        Err(StorageError::InvalidEvent(_))
+    ));
+    let duplicate_consumed_checkpoint = storage.append_event(NewEvent::new(
+        EventKind::StepCheckpointed,
+        bot_id(1),
+        Some(thread.id().clone()),
+        json!({
+            "turn_id": turn_id(1).to_string(),
+            "reply_message_id": message_id(1).to_string(),
+            "consumed_message_ids": [
+                message_id(1).to_string(),
+                message_id(1).to_string()
+            ],
+        }),
+        ts(302),
+    ));
+    match duplicate_consumed_checkpoint {
+        Err(StorageError::InvalidEvent(detail)) => {
+            assert!(detail.contains("duplicate"), "unexpected detail: {detail}");
+        }
+        other => panic!("expected duplicate checkpoint error, got {other:?}"),
+    }
+    assert_eq!(storage.last_seq().expect("last seq"), seq_before);
+    assert!(
+        storage
+            .inbox_pending(thread.id())
+            .expect("pending")
+            .is_empty()
+    );
+
+    let input = user_message(1, thread.id(), "input", true, "d1", 303);
+    storage.enqueue_message(&input).expect("enqueue");
+    let reply = model_reply(2, thread.id(), "reply", 304);
+    storage.append_message(&reply).expect("append reply");
+    let seq_before_checkpoint = storage.last_seq().expect("last seq");
+    let pending_consumed_checkpoint = storage.append_event(NewEvent::new(
+        EventKind::StepCheckpointed,
+        bot_id(1),
+        Some(thread.id().clone()),
+        json!({
+            "turn_id": turn_id(1).to_string(),
+            "reply_message_id": reply.id().to_string(),
+            "consumed_message_ids": [input.id().to_string()],
+        }),
+        ts(305),
+    ));
+    assert!(matches!(
+        pending_consumed_checkpoint,
+        Err(StorageError::InvalidEvent(_))
+    ));
+    assert_eq!(storage.last_seq().expect("last seq"), seq_before_checkpoint);
+    assert_eq!(
+        storage.inbox_pending(thread.id()).expect("pending").len(),
+        1
+    );
+}
+
+#[test]
+fn event_log_is_append_only_across_connections() {
+    let temp = TempDb::new("append-only");
+    let storage = Storage::open(&temp.path).expect("open storage");
+    storage
+        .create_bot(&bot(1, Some("assistant"), 100))
+        .expect("create bot");
+
+    let raw = rusqlite::Connection::open(&temp.path).expect("raw open");
+    raw.busy_timeout(std::time::Duration::from_secs(5))
+        .expect("busy timeout");
+    assert!(
+        raw.execute(
+            "INSERT OR REPLACE INTO event_log
+             (seq, kind, bot_id, thread_id, payload, created_at)
+             VALUES (?1, 'tampered', ?2, NULL, '{}', 0)",
+            params![1_i64, bot_id(1).to_string()],
+        )
+        .is_err()
+    );
+    assert!(
+        raw.execute("UPDATE event_log SET kind = 'tampered' WHERE seq = 1", [])
+            .is_err()
+    );
+    assert!(
+        raw.execute("DELETE FROM event_log WHERE seq = 1", [])
+            .is_err()
+    );
+    assert!(
+        raw.execute(
+            "INSERT INTO event_log
+             (seq, kind, bot_id, thread_id, payload, created_at)
+             VALUES (?1, 'tampered', ?2, NULL, '{}', 0)",
+            params![1_i64, bot_id(1).to_string()],
+        )
+        .is_err()
+    );
+    drop(raw);
+
+    let events = storage.read_events(&EventQuery::default()).expect("events");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, EventKind::BotCreated);
+    assert_eq!(
+        storage.list_bots().expect("bots"),
+        vec![bot(1, Some("assistant"), 100)]
+    );
+}
+
+fn enqueue_concurrently(
+    storage: &Storage,
+    barrier: &Barrier,
+    thread: &ThreadId,
+    side: u16,
+    rounds: u16,
+) -> Vec<(u16, EnqueueOutcome)> {
+    let mut outcomes = Vec::with_capacity(usize::from(rounds));
+    for key in 0..rounds {
+        barrier.wait();
+        let message_id_num = 1_000 + key * 2 + side;
+        let message = user_message(
+            message_id_num,
+            thread,
+            &format!("side-{side}-key-{key}"),
+            true,
+            &format!("key-{key}"),
+            500 + u64::from(key),
+        );
+        let outcome = storage
+            .enqueue_message(&message)
+            .expect("concurrent enqueue");
+        outcomes.push((key, outcome));
+    }
+    outcomes
+}
+
+#[test]
+fn concurrent_multi_instance_enqueue_serializes_seq_and_dedup() {
+    let temp = TempDb::new("concurrent");
+    let storage_a = Storage::open(&temp.path).expect("open storage a");
+    setup_thread(&storage_a, 1, 1);
+    let target_thread = thread(1, 1, Some("main"), 201);
+    let storage_b = Storage::open(&temp.path).expect("open storage b");
+    let rounds = 16_u16;
+
+    let barrier = Barrier::new(2);
+    let barrier_ref = &barrier;
+    let thread_ref = target_thread.id();
+    let storage_a_ref = &storage_a;
+    let storage_b_ref = &storage_b;
+    let results = std::thread::scope(|scope| {
+        let first = scope
+            .spawn(move || enqueue_concurrently(storage_a_ref, barrier_ref, thread_ref, 0, rounds));
+        let second = scope
+            .spawn(move || enqueue_concurrently(storage_b_ref, barrier_ref, thread_ref, 1, rounds));
+        vec![
+            first.join().expect("first thread"),
+            second.join().expect("second thread"),
+        ]
+    });
+
+    let mut per_key: BTreeMap<u16, Vec<EnqueueOutcome>> = BTreeMap::new();
+    for (key, outcome) in results.into_iter().flatten() {
+        per_key.entry(key).or_default().push(outcome);
+    }
+    assert_eq!(per_key.len(), usize::from(rounds));
+    let mut accepted_seqs = Vec::new();
+    for (key, outcomes) in per_key {
+        assert_eq!(outcomes.len(), 2, "missing concurrent result for key {key}");
+        let accepted: Vec<&EnqueueOutcome> = outcomes
+            .iter()
+            .filter(|outcome| !outcome.deduplicated)
+            .collect();
+        let deduplicated: Vec<&EnqueueOutcome> = outcomes
+            .iter()
+            .filter(|outcome| outcome.deduplicated)
+            .collect();
+        assert_eq!(accepted.len(), 1, "key {key} must be accepted once");
+        assert_eq!(deduplicated.len(), 1, "key {key} must dedup once");
+        assert!(accepted[0].event.is_some());
+        assert!(deduplicated[0].event.is_none());
+        assert_eq!(deduplicated[0].message, accepted[0].message);
+        accepted_seqs.push(accepted[0].event.as_ref().expect("event").seq);
+    }
+    accepted_seqs.sort_unstable();
+    let last_seq = storage_a.last_seq().expect("last seq");
+    assert_eq!(last_seq, 2 + u64::from(rounds));
+    assert_eq!(
+        accepted_seqs,
+        (3..=last_seq).collect::<Vec<_>>(),
+        "accepted concurrent writes must receive contiguous global seq values"
+    );
+    assert_eq!(storage_b.last_seq().expect("last seq b"), last_seq);
+    let events = storage_a
+        .read_events(&EventQuery::default())
+        .expect("events");
+    assert_eq!(
+        events.iter().map(|event| event.seq).collect::<Vec<_>>(),
+        (1..=last_seq).collect::<Vec<_>>()
+    );
+    let pending = storage_a
+        .inbox_pending(target_thread.id())
+        .expect("pending inbox");
+    assert_eq!(pending.len(), usize::from(rounds));
+    let mut keys: Vec<&str> = pending
+        .iter()
+        .map(|entry| entry.message.dedup_key())
+        .collect();
+    keys.sort_unstable();
+    let mut expected_keys: Vec<String> = (0..rounds).map(|key| format!("key-{key}")).collect();
+    expected_keys.sort_unstable();
+    assert_eq!(
+        keys,
+        expected_keys.iter().map(String::as_str).collect::<Vec<_>>()
+    );
 }
