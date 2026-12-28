@@ -178,11 +178,21 @@ impl Kernel {
     }
 
     /// Register a turn event listener invoked synchronously in emission order.
+    ///
+    /// Listeners run while the wake turn holds the single-flight guard. They
+    /// MUST NOT synchronously re-enter [`Kernel::run_wake_turn`] or
+    /// [`Kernel::rebuild_projections`] on the same `Kernel` (that would
+    /// deadlock on the non-reentrant guard); defer the call or run it on
+    /// another thread instead.
     pub fn add_turn_listener(&self, listener: Arc<dyn TurnEventListener>) {
         lock_or_recover(&self.listeners).push(listener);
     }
 
     /// Clear all derived projections and replay the event log to rebuild them.
+    ///
+    /// Waits for any in-flight wake turn to finish. MUST NOT be called
+    /// synchronously from a [`PreRetrievalHook`] or [`TurnEventListener`] on
+    /// the same `Kernel` while a wake turn is running.
     pub fn rebuild_projections(&self) -> Result<RebuildReport, KernelError> {
         let _flight = lock_or_recover(&self.model_flight);
         Ok(self.storage.rebuild_projections()?)
@@ -285,6 +295,12 @@ impl Kernel {
     /// Concurrent callers serialize on the M1 single-flight guard: at most one
     /// model request is in flight at any moment, and later callers wait for the
     /// previous turn to finish before checking the inbox.
+    ///
+    /// The single-flight guard is held across the pre-retrieval hook, the model
+    /// request and stream consumption, persistence, and synchronous turn event
+    /// listener callbacks. Hooks and listeners MUST NOT synchronously re-enter
+    /// [`Kernel::run_wake_turn`] or [`Kernel::rebuild_projections`] on the same
+    /// `Kernel`; defer the operation or run it on another thread.
     pub fn run_wake_turn(&self, thread_id: &ThreadId) -> Result<WakeOutcome, KernelError> {
         let _flight = lock_or_recover(&self.model_flight);
         self.require_thread(thread_id)?;

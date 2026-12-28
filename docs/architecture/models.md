@@ -16,6 +16,7 @@
 - 输出：归一化的流式事件——文本增量、推理/思考内容（如有）、工具调用参数增量、用量统计（可选任意 JSON，M1 内核不解释其字段）、共享强类型枚举的结束原因、错误。
 - 支持取消正在进行的请求；取消后立即释放并发槽。
 - 供应商 SDK 类型、HTTP 形状、鉴权细节只能存在于 ModelDriver 实现内部。
+- 接口暴露驱动标识 `driver_name()` 与模型/脚本标识 `model_name()`；`model_name()` 默认返回 `driver_name()`，具体驱动可覆盖（Mock 返回脚本可选 `name`，缺失时返回驱动名）。内核用这两个标识为模型产出内容块写入 `Provenance::Model{driver, model}`。
 
 ## 需要支持的驱动
 
@@ -27,7 +28,7 @@ v0 至少实现三种驱动，共用同一接口：
 
 ## Mock 驱动脚本回放契约
 
-脚本是 JSON 对象，包含严格有序的 `steps` 数组；每个步骤二选一：成功响应（`text_chunks` + 封闭枚举 `finish_reason`，可选任意 JSON `usage`）或 `error` 结果（`{agos_code, message, retryable}`）：
+脚本是 JSON 对象，包含可选 `name` 字符串与严格有序的 `steps` 数组；每个步骤二选一：成功响应（`text_chunks` + 封闭枚举 `finish_reason`，可选任意 JSON `usage`）或 `error` 结果（`{agos_code, message, retryable}`）：
 
 ```json
 {
@@ -47,6 +48,7 @@ v0 至少实现三种驱动，共用同一接口：
 
 规则：
 
+- 可选 `name` 字段标识脚本；Mock 的 `model_name()` 优先返回它，缺失时返回驱动名 `mock`。该标识与 `driver_name()` 一起由内核写入回复块的 `Provenance::Model{driver, model}`。
 - `expect` 可省略，用于断言归一化后的模型请求；支持请求子集匹配（`subset`）或请求指纹（`fingerprint`）。步骤按顺序消费。
 - `text_chunks` 必须按数组顺序确定性产出文本增量；`finish_reason` 必须是共享封闭枚举 `FinishReason` 的 6 个 wire 值之一（见 [`protocol.md`](protocol.md)）；`usage` 为可选任意 JSON，M1 内核不解释其字段。
 - 请求与当前步骤断言不匹配，或脚本步骤耗尽时，Mock 驱动必须返回硬错误，不得静默降级或自动补全。

@@ -26,6 +26,12 @@ pub struct PreRetrievalSnapshot<'a> {
 ///
 /// M1 uses [`NoopPreRetrieval`] and never appends a `memory_context` block.
 /// Later milestones replace this port with the full pre-retrieval flow.
+///
+/// The hook runs while the wake turn holds the kernel single-flight guard, so
+/// implementations MUST NOT synchronously re-enter
+/// [`Kernel::run_wake_turn`](crate::Kernel::run_wake_turn) or
+/// [`Kernel::rebuild_projections`](crate::Kernel::rebuild_projections) on the
+/// same kernel; defer the call or run it on another thread.
 pub trait PreRetrievalHook: Send + Sync {
     /// Observe the read-only snapshot for one wake turn.
     fn pre_retrieve(&self, snapshot: PreRetrievalSnapshot<'_>);

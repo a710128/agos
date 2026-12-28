@@ -9,18 +9,20 @@ use agos_domain::{
     Provenance, Thread, ThreadId, Timestamp, TurnId,
 };
 use agos_kernel::{
-    Clock, Kernel, KernelConfig, PreRetrievalHook, PreRetrievalSnapshot, SendMessageRequest,
-    ThreadTurnEvent, TurnBlockType, TurnEvent, TurnEventListener, WakeOutcome,
+    Clock, Kernel, KernelConfig, KernelError, PreRetrievalHook, PreRetrievalSnapshot,
+    SendMessageRequest, ThreadTurnEvent, TurnBlockType, TurnEvent, TurnEventListener, WakeOutcome,
 };
 use agos_model::{
-    MockDriver, MockOutcome, MockScript, MockStep, ModelDriver, ModelError, ModelRequest,
-    ModelStream,
+    MockDriver, MockOutcome, MockScript, MockStep, ModelDriver, ModelError, ModelEvent,
+    ModelRequest, ModelStream,
 };
 use agos_storage::{EventKind, EventQuery, Storage};
 use serde_json::json;
+use std::collections::VecDeque;
 use std::fs;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread;
@@ -231,6 +233,43 @@ fn lock_ignore_poison<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+struct VecStream {
+    events: VecDeque<ModelEvent>,
+}
+
+impl ModelStream for VecStream {
+    fn next_event(&mut self) -> Option<ModelEvent> {
+        self.events.pop_front()
+    }
+}
+
+struct EventsDriver {
+    streams: Mutex<VecDeque<Vec<ModelEvent>>>,
+}
+
+impl EventsDriver {
+    fn new(streams: Vec<Vec<ModelEvent>>) -> Self {
+        Self {
+            streams: Mutex::new(streams.into()),
+        }
+    }
+}
+
+impl ModelDriver for EventsDriver {
+    fn driver_name(&self) -> &str {
+        "events"
+    }
+
+    fn stream(&self, _request: ModelRequest) -> Result<Box<dyn ModelStream>, ModelError> {
+        let events = lock_ignore_poison(&self.streams)
+            .pop_front()
+            .unwrap_or_default();
+        Ok(Box::new(VecStream {
+            events: events.into(),
+        }))
+    }
 }
 
 /// Validate M1 streaming block semantics (INV-PROTO-6) over a collected event
@@ -1000,6 +1039,300 @@ fn hard_driver_error_becomes_turn_failed_with_driver_code_and_unclassified_retry
     ));
 }
 
+#[test]
+fn cancelled_model_error_maps_to_turn_failed_cancelled() {
+    // INV-PERSIST-1: a cancelled model request has no valid completion, commits
+    // no Step events, and leaves inbox consumption unacknowledged.
+    let driver = Arc::new(EventsDriver::new(vec![vec![ModelEvent::Error(
+        ModelError::cancelled(),
+    )]]));
+    let kernel = make_kernel(Storage::open_in_memory().expect("storage"), driver);
+    let (_bot, thread) = setup_thread(&kernel);
+    let collector = EventCollector::attach(&kernel);
+    let input = send_text(&kernel, thread.id(), "hello", true);
+
+    let outcome = kernel.run_wake_turn(thread.id()).expect("turn");
+    let WakeOutcome::Failed {
+        turn_id,
+        trigger_message_id,
+        error,
+    } = outcome
+    else {
+        panic!("expected failure, got {outcome:?}");
+    };
+    assert_eq!(trigger_message_id, *input.id());
+    assert_eq!(error.agos_code, "cancelled");
+    assert_eq!(error.message, "model request cancelled");
+    assert!(!error.retryable);
+
+    let events = collector.events();
+    assert_proto_6_stream(&events);
+    assert_eq!(events.len(), 2);
+    assert!(matches!(
+        &events[1].event,
+        TurnEvent::Failed {
+            turn_id: event_turn,
+            error: event_error
+        } if event_turn == &turn_id && event_error == &error
+    ));
+    let pending = kernel
+        .storage()
+        .inbox_pending(thread.id())
+        .expect("pending inbox");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].message, input);
+    assert!(
+        kernel
+            .thread_history(thread.id())
+            .expect("history")
+            .is_empty()
+    );
+    assert!(
+        kernel
+            .storage()
+            .latest_checkpoint(thread.id())
+            .expect("checkpoint")
+            .is_none()
+    );
+}
+
+#[test]
+fn unclassified_failed_model_error_defaults_retryable_to_false() {
+    // INV-PERSIST-1: an error outcome with no valid completion does not commit
+    // a Step or consume the pending trigger.
+    let script =
+        MockScript::new(vec![MockStep::new(MockOutcome::error("boom"))]).with_name("script-1");
+    let driver = Arc::new(MockDriver::new(script));
+    let kernel = make_kernel(Storage::open_in_memory().expect("storage"), driver.clone());
+    let (_bot, thread) = setup_thread(&kernel);
+    let collector = EventCollector::attach(&kernel);
+    let input = send_text(&kernel, thread.id(), "hello", true);
+
+    let outcome = kernel.run_wake_turn(thread.id()).expect("turn");
+    let WakeOutcome::Failed { error, .. } = outcome else {
+        panic!("expected failure, got {outcome:?}");
+    };
+    assert_eq!(driver.consumed_steps(), 1);
+    assert_eq!(error.agos_code, "failed");
+    assert_eq!(error.message, "boom");
+    assert!(!error.retryable);
+    let events = collector.events();
+    assert_proto_6_stream(&events);
+    assert!(matches!(
+        events.last().map(|event| &event.event),
+        Some(TurnEvent::Failed { .. })
+    ));
+    let pending = kernel
+        .storage()
+        .inbox_pending(thread.id())
+        .expect("pending inbox");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].message, input);
+}
+
+#[test]
+fn stream_without_terminal_event_becomes_turn_failed() {
+    // INV-PERSIST-1: an incomplete stream without a terminal event is a failed
+    // model call and commits no Step or inbox consumption.
+    let driver = Arc::new(EventsDriver::new(vec![Vec::new()]));
+    let kernel = make_kernel(Storage::open_in_memory().expect("storage"), driver);
+    let (_bot, thread) = setup_thread(&kernel);
+    let collector = EventCollector::attach(&kernel);
+    let input = send_text(&kernel, thread.id(), "hello", true);
+
+    let outcome = kernel.run_wake_turn(thread.id()).expect("turn");
+    let WakeOutcome::Failed { error, .. } = outcome else {
+        panic!("expected failure, got {outcome:?}");
+    };
+    assert_eq!(error.agos_code, "failed");
+    assert!(error.message.contains("terminal"), "{}", error.message);
+    assert!(!error.retryable);
+    let events = collector.events();
+    assert_proto_6_stream(&events);
+    assert_eq!(events.len(), 2);
+    assert!(matches!(
+        events.last().map(|event| &event.event),
+        Some(TurnEvent::Failed { .. })
+    ));
+    let pending = kernel
+        .storage()
+        .inbox_pending(thread.id())
+        .expect("pending inbox");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].message, input);
+    assert!(
+        kernel
+            .thread_history(thread.id())
+            .expect("history")
+            .is_empty()
+    );
+    assert!(
+        kernel
+            .storage()
+            .latest_checkpoint(thread.id())
+            .expect("checkpoint")
+            .is_none()
+    );
+}
+
+#[test]
+fn text_delta_then_midstream_error_becomes_turn_failed_without_committing_reply() {
+    // INV-PROTO-6: partial text deltas only reference the explicitly started open
+    // block and the turn still ends with turn.failed when no valid completion
+    // arrives.
+    // INV-PERSIST-1: a partial stream failure commits no reply, checkpoint, or
+    // inbox consumption.
+    let driver = Arc::new(EventsDriver::new(vec![vec![
+        ModelEvent::TextDelta {
+            delta: "par".to_owned(),
+        },
+        ModelEvent::Error(ModelError::failed("stream broke")),
+    ]]));
+    let kernel = make_kernel(Storage::open_in_memory().expect("storage"), driver);
+    let (_bot, thread) = setup_thread(&kernel);
+    let collector = EventCollector::attach(&kernel);
+    let input = send_text(&kernel, thread.id(), "hello", true);
+
+    let outcome = kernel.run_wake_turn(thread.id()).expect("turn");
+    let WakeOutcome::Failed { error, .. } = outcome else {
+        panic!("expected failure, got {outcome:?}");
+    };
+    assert_eq!(error.agos_code, "failed");
+    assert_eq!(error.message, "stream broke");
+    assert!(!error.retryable);
+
+    let events = collector.events();
+    assert_proto_6_stream(&events);
+    assert_eq!(events.len(), 4);
+    assert!(matches!(
+        &events[1].event,
+        TurnEvent::BlockStarted {
+            block_index: 0,
+            block_type: TurnBlockType::Text,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &events[2].event,
+        TurnEvent::TextDelta { block_index: 0, delta, .. } if delta == "par"
+    ));
+    assert!(matches!(&events[3].event, TurnEvent::Failed { .. }));
+
+    let pending = kernel
+        .storage()
+        .inbox_pending(thread.id())
+        .expect("pending inbox");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].message, input);
+    assert!(
+        kernel
+            .thread_history(thread.id())
+            .expect("history")
+            .is_empty()
+    );
+    assert!(
+        kernel
+            .storage()
+            .latest_checkpoint(thread.id())
+            .expect("checkpoint")
+            .is_none()
+    );
+    let event_log = kernel.read_events(&EventQuery::default()).expect("events");
+    let kinds = event_log.iter().map(|event| event.kind).collect::<Vec<_>>();
+    assert!(kinds.contains(&EventKind::ModelRequested));
+    assert!(!kinds.contains(&EventKind::ModelResponded));
+    assert!(!kinds.contains(&EventKind::MessageAppended));
+    assert!(!kinds.contains(&EventKind::InboxConsumed));
+    assert!(!kinds.contains(&EventKind::StepCheckpointed));
+}
+
+struct PanicOnceDriver {
+    calls: AtomicUsize,
+}
+
+impl ModelDriver for PanicOnceDriver {
+    fn driver_name(&self) -> &str {
+        "panic-once"
+    }
+
+    fn stream(&self, _request: ModelRequest) -> Result<Box<dyn ModelStream>, ModelError> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            panic!("intentional model driver panic");
+        }
+        Ok(Box::new(VecStream {
+            events: VecDeque::from([
+                ModelEvent::TextDelta {
+                    delta: "ok".to_owned(),
+                },
+                ModelEvent::Completed {
+                    finish_reason: FinishReason::Stop,
+                    usage: None,
+                },
+            ]),
+        }))
+    }
+}
+
+#[test]
+fn panic_in_model_driver_releases_single_flight_guard() {
+    // INV-KERNEL-5: a panic while holding the single-flight guard unwinds and
+    // releases it, so later model requests proceed without oversubscription.
+    let driver = Arc::new(PanicOnceDriver {
+        calls: AtomicUsize::new(0),
+    });
+    let kernel = make_kernel(Storage::open_in_memory().expect("storage"), driver.clone());
+    let (_bot, thread) = setup_thread(&kernel);
+    let collector = EventCollector::attach(&kernel);
+    let input = send_text(&kernel, thread.id(), "hello", true);
+
+    let panicked = catch_unwind(AssertUnwindSafe(|| kernel.run_wake_turn(thread.id())));
+    assert!(panicked.is_err());
+    assert_eq!(driver.calls.load(Ordering::SeqCst), 1);
+    let events_after_panic = collector.events();
+    assert_eq!(events_after_panic.len(), 1);
+    assert!(matches!(
+        &events_after_panic[0].event,
+        TurnEvent::Started { .. }
+    ));
+    let pending = kernel
+        .storage()
+        .inbox_pending(thread.id())
+        .expect("pending inbox");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].message, input);
+    assert!(
+        kernel
+            .storage()
+            .latest_checkpoint(thread.id())
+            .expect("checkpoint")
+            .is_none()
+    );
+
+    let retry = kernel
+        .run_wake_turn(thread.id())
+        .expect("single-flight guard released after panic");
+    let WakeOutcome::Completed { message: reply, .. } = retry else {
+        panic!("expected completed retry, got {retry:?}");
+    };
+    assert_eq!(driver.calls.load(Ordering::SeqCst), 2);
+    let history = kernel.thread_history(thread.id()).expect("history");
+    assert_eq!(history, vec![input, reply]);
+    assert!(
+        kernel
+            .storage()
+            .inbox_pending(thread.id())
+            .expect("pending inbox")
+            .is_empty()
+    );
+    assert!(
+        kernel
+            .storage()
+            .latest_checkpoint(thread.id())
+            .expect("checkpoint")
+            .is_some()
+    );
+}
+
 struct Gate {
     state: Mutex<GateState>,
     cv: Condvar,
@@ -1188,6 +1521,8 @@ struct ProbeState {
     max_active: usize,
     first_entered: bool,
     release_first: bool,
+    first_event_entered: bool,
+    release_first_event: bool,
 }
 
 struct ProbeDriver {
@@ -1206,6 +1541,8 @@ impl ProbeDriver {
                     max_active: 0,
                     first_entered: false,
                     release_first: false,
+                    first_event_entered: false,
+                    release_first_event: false,
                 }),
                 Condvar::new(),
             )),
@@ -1227,12 +1564,88 @@ impl ProbeDriver {
         cv.notify_all();
     }
 
+    fn wait_first_event_entered(&self) {
+        let (lock, cv) = &*self.state;
+        let mut state = lock_ignore_poison(lock);
+        while !state.first_event_entered {
+            state = cv.wait(state).expect("wait first event entered");
+        }
+    }
+
+    fn release_first_event(&self) {
+        let (lock, cv) = &*self.state;
+        let mut state = lock_ignore_poison(lock);
+        state.release_first_event = true;
+        cv.notify_all();
+    }
+
+    fn finish_call(&self) {
+        let (lock, cv) = &*self.state;
+        let mut state = lock_ignore_poison(lock);
+        state.active -= 1;
+        cv.notify_all();
+    }
+
     fn max_active(&self) -> usize {
         lock_ignore_poison(&self.state.0).max_active
     }
 
     fn calls(&self) -> usize {
         lock_ignore_poison(&self.state.0).calls
+    }
+}
+
+struct ProbeStream {
+    inner: Box<dyn ModelStream>,
+    state: Arc<(Mutex<ProbeState>, Condvar)>,
+    call_index: usize,
+    event_gate_waited: bool,
+    finished: bool,
+}
+
+impl ProbeStream {
+    fn finish(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        let (lock, cv) = &*self.state;
+        let mut state = lock_ignore_poison(lock);
+        state.active -= 1;
+        cv.notify_all();
+    }
+}
+
+impl ModelStream for ProbeStream {
+    fn next_event(&mut self) -> Option<ModelEvent> {
+        if self.finished {
+            return None;
+        }
+        if self.call_index == 0 && !self.event_gate_waited {
+            self.event_gate_waited = true;
+            let (lock, cv) = &*self.state;
+            let mut state = lock_ignore_poison(lock);
+            state.first_event_entered = true;
+            cv.notify_all();
+            while !state.release_first_event {
+                state = cv.wait(state).expect("wait release first event");
+            }
+        }
+        let event = self.inner.next_event();
+        let terminal = match &event {
+            None => true,
+            Some(event) => event.is_terminal(),
+        };
+        if terminal {
+            self.finish();
+        }
+        event
+    }
+}
+
+impl Drop for ProbeStream {
+    fn drop(&mut self) {
+        self.finish();
     }
 }
 
@@ -1267,19 +1680,38 @@ impl ModelDriver for ProbeDriver {
                 state = cv.wait(state).expect("wait release first");
             }
         }
-        {
-            let mut state = lock_ignore_poison(lock);
-            state.active -= 1;
-            cv.notify_all();
+        match self.inner.stream(request) {
+            Ok(stream) => Ok(Box::new(ProbeStream {
+                inner: stream,
+                state: Arc::clone(&self.state),
+                call_index,
+                event_gate_waited: false,
+                finished: false,
+            })),
+            Err(error) => {
+                self.finish_call();
+                Err(error)
+            }
         }
-        self.inner.stream(request)
+    }
+}
+
+fn assert_no_second_result_yet(result_rx: &mpsc::Receiver<Result<WakeOutcome, KernelError>>) {
+    match result_rx.recv_timeout(Duration::from_millis(100)) {
+        Ok(result) => panic!("second model request bypassed single-flight: {result:?}"),
+        Err(RecvTimeoutError::Timeout) => {}
+        Err(RecvTimeoutError::Disconnected) => panic!("second worker disconnected"),
     }
 }
 
 #[test]
-fn inv_kernel_5_single_flight_guard_serializes_concurrent_model_requests() {
+fn inv_kernel_5_and_inv_sched_1_partial_single_flight_guard_serializes_concurrent_model_requests() {
     // INV-KERNEL-5: a concurrent wake call blocks behind the in-flight model
-    // request; at most one model request is ever in progress.
+    // request; at most one model request is ever in progress, including while
+    // the first stream is being consumed via next_event().
+    // INV-SCHED-1 (M1 partial): the single-flight guard conservatively covers
+    // only the conservative no-oversubscription subset; full slot pool and
+    // scheduling semantics belong to M2 and are not claimed here.
     let probe = Arc::new(ProbeDriver::new(MockDriver::new(
         MockScript::new(vec![
             response_step(&["first"], FinishReason::Stop),
@@ -1305,16 +1737,28 @@ fn inv_kernel_5_single_flight_guard_serializes_concurrent_model_requests() {
                 .expect("send second result");
         });
         started_rx.recv().expect("second worker started");
-        match result_rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(result) => panic!("second model request bypassed single-flight: {result:?}"),
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => panic!("second worker disconnected"),
-        }
+        assert_no_second_result_yet(&result_rx);
         assert!(
             !first.is_finished(),
-            "first request must remain in flight while blocked"
+            "first request must remain in flight while driver.stream is blocked"
         );
+
+        // Release stream() so the kernel starts calling next_event(); the
+        // request remains active and the second caller must stay blocked.
         probe.release_first();
+        probe.wait_first_event_entered();
+        assert_eq!(
+            probe.max_active(),
+            1,
+            "active request count must include stream consumption"
+        );
+        assert_no_second_result_yet(&result_rx);
+        assert!(
+            !first.is_finished(),
+            "first request must remain in flight while stream.next_event is blocked"
+        );
+
+        probe.release_first_event();
         let first_result = first.join().expect("join first").expect("first turn");
         second.join().expect("join second");
         let second_result = result_rx
