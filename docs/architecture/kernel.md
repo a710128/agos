@@ -43,25 +43,27 @@
 
 - 数据主目录按优先级选择：`--home` 参数 > `AGOS_HOME` 环境变量 > 平台默认目录（macOS 为 `~/Library/Application Support/agos`；Linux 为 `${XDG_STATE_HOME:-~/.local/state}/agos`）。
 - 主目录内容：
-  - `config.toml`：配置文件，默认路径为 `<home>/config.toml`，`--config` 可覆盖；
+  - `config.toml`：仅 Server 读取的配置文件，默认路径为 `<home>/config.toml`，`--config` 可覆盖；默认路径不存在时使用默认值继续，显式 `--config` 指定的文件不存在或不可读时 Server 启动失败（非零退出并向 stderr 输出清晰错误）；
   - `data/agos.db`（以及 WAL/SHM 伴随文件）：SQLite 数据库，见 [`persistence.md`](persistence.md)；
   - `run/agos.sock`：Unix domain socket；
   - `run/server.lock`：Server 单实例锁。
 - 目录权限为 `0700`；socket 与数据库文件权限为 `0600`。
-- 配置项为扁平键 `socket`、`mock_script`、`log_level`；环境变量为 `AGOS_SOCKET`、`AGOS_MOCK_SCRIPT`、`AGOS_LOG_LEVEL`（以及 `AGOS_HOME`）。优先级为：命令行参数 > 环境变量 > `config.toml` > 默认值。Server 支持 `--home`、`--socket`、`--config`、`--mock-script`。
-- `mock_script` 为相对路径时相对于 config 文件所在目录解析，绝对路径直接使用；指向的脚本缺失或不可读时 Server 启动失败（非零退出并向 stderr 输出清晰错误）。仓库根 `examples/` 提供符合 [`models.md`](models.md) Mock 契约的示例脚本，例如 `examples/mock-echo.json`。
+- Server 配置项为扁平键 `socket`、`mock_script`、`log_level`；环境变量为 `AGOS_SOCKET`、`AGOS_MOCK_SCRIPT`、`AGOS_LOG_LEVEL`（以及 `AGOS_HOME`）。Server 配置优先级为：命令行参数 > 环境变量 > `config.toml` > 默认值。Server 支持 `--home`、`--socket`、`--config`、`--mock-script`。
+- 路径解析：`config.toml` 中的相对 `socket` 路径相对 home 目录解析；命令行 `--socket` 与环境变量 `AGOS_SOCKET` 中的相对路径按进程当前工作目录解析。`mock_script` 为相对路径时相对于 config 文件所在目录解析，绝对路径直接使用。
+- `mock_script` 指向的脚本缺失或不可读，或文件存在但 JSON 非法、不符合 [`models.md`](models.md) Mock 契约时，Server 启动失败（非零退出并向 stderr 输出清晰错误）。仓库根 `examples/` 提供符合契约的示例脚本，例如 `examples/mock-echo.json`。
 - `log_level` 取值限定为 `error`、`warn`、`info`、`debug`；日志写 stderr，stdout 保留给 CLI JSON 输出。
-- 依赖边界：CLI 使用纯 `std` 参数解析，不新增外部 CLI 解析库；Server 仅为解析 `config.toml` 可引入 `toml` 依赖。
+- 依赖边界：只有 Server 读取 `config.toml`，Server 可为解析 `config.toml` 引入 `toml` 依赖；CLI 不读 `config.toml`，使用纯 `std` 参数解析，不新增外部 CLI 解析库。
 - 测试必须使用临时 home 目录并注入时钟/ID，不得读写仓库目录或用户真实 profile 目录。
 
 ## CLI 表面
 
-- 二进制 `agos` 只做 Client，只依赖 `agos-client`（见 [`repository.md`](repository.md) 的 `INV-REPO-3`）；全局选项 `--socket` 或 `--home` 选择连接目标。
+- 二进制 `agos` 只做 Client，只依赖 `agos-client`，且 `agos-client` 只依赖 `agos-protocol`（见 [`repository.md`](repository.md) 的 `INV-REPO-3`）；全局选项 `--socket` 或 `--home` 选择连接目标。
+- CLI 不读取 `config.toml`；连接 socket 按 `--socket` > `AGOS_SOCKET` > 由 home 推导的 `<home>/run/agos.sock` 解析，其中 home 按 `--home` > `AGOS_HOME` > 平台默认目录选择；同时给出 `--home` 与 `AGOS_SOCKET` 时仍按该优先级使用 `AGOS_SOCKET`。
 - 子命令：
   - `bot create [--name N]`；`bot get BOT_ID`；
   - `thread create BOT_ID [--title T]`；`thread get THREAD_ID`；
   - `thread send THREAD_ID --text TEXT [--text TEXT ...] [--no-wake] [--dedup-key K]`：每个 `--text` 为一个文本块；默认 `wake = true`，`--no-wake` 置为 `false`；
-  - `thread subscribe THREAD_ID [--after-seq N] [--follow]`：先输出 subscribe 结果 JSON 行，再逐行输出事件通知 JSON；不带 `--follow` 时输出重放/当前结果后退出，带 `--follow` 时持续跟随实时事件直到连接关闭或被中断。
+  - `thread subscribe THREAD_ID [--after-seq N] [--follow]`：先输出 subscribe 结果 JSON 行，再逐行输出重放事件 JSON；不带 `--follow` 时收到该订阅的 `v0.thread.replay_complete` 后退出并关闭连接（连接关闭自动清理订阅）；带 `--follow` 时收到 `v0.thread.replay_complete` 后继续逐行输出实时事件 JSON，直到连接关闭或被中断。`--after-seq` 未指定时重放为空，但同样会收到 `v0.thread.replay_complete`。
 - CLI 不单独暴露 `thread unsubscribe`（订阅为连接级，进程退出即清理）；Server 实现可选 `v0.thread.unsubscribe` RPC 供长连接客户端使用。
 - 输出约定：成功时 stdout 每行一个确定性 JSON；诊断/错误写 stderr；退出码 `0` 成功、`1` RPC/应用/传输错误、`2` 用法/参数错误。
 

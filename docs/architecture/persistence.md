@@ -59,25 +59,25 @@ M1 定义以下事件类型：
 |---|---|
 | `bot.created` | `{"name": string \| null}`；`name` 可选，缺省或 null 表示未命名 |
 | `thread.created` | `{"title": string \| null}`；`title` 可选，缺省或 null 表示无标题 |
-| `message.enqueued` | Message 对象：`{id, thread_id, source, content, wake, dedup_key, created_at}` |
+| `message.enqueued` | Message 对象（字段见 [`protocol.md`](protocol.md) 的「线格式」） |
 | `model.requested` | `{"turn_id": string, "trigger_message_id": string, "reply_message_id": string, "message_ids": [string]}` |
 | `model.responded` | `{"turn_id": string, "reply_message_id": string, "content": [ContentBlock], "finish_reason": string, "usage"?: JSON}` |
-| `message.appended` | 与 `message.enqueued` 相同的 Message 对象 |
+| `message.appended` | 同一 Message 对象（字段见 [`protocol.md`](protocol.md) 的「线格式」） |
 | `inbox.consumed` | `{"message_ids": [string]}`；非空且无重复 |
 | `step.checkpointed` | `{"turn_id": string, "reply_message_id": string, "consumed_message_ids": [string]}` |
 | `model.failed` | 见「模型失败事件」 |
 
-`model.requested` 的 `trigger_message_id` 是实际触发本次唤醒的消息 ID（多消息批次中为触发批次的那条消息，而非批次首条）；`reply_message_id` 是该轮对应回复消息 ID。两者与 `turn_id` 一起使 `turn.started` 能由 `model.requested` 完整重放合成；内核必须先成功持久化 `model.requested` 再发出 `turn.started`。
+`model.requested` 的 `trigger_message_id` 是实际触发本次唤醒的消息 ID（多消息批次中为触发批次的那条消息，而非批次首条）；`reply_message_id` 是该轮对应回复消息 ID。两者与 `turn_id` 一起使 `turn.started` 能由 `model.requested` 完整重放合成。
 
 ### 重放合成
 
-`after_seq` 重放（见 [`protocol.md`](protocol.md) 的「方法」与「流式事件」）由持久事件合成：
+`after_seq` 重放（见 [`protocol.md`](protocol.md) 的「方法」与「流式事件」）由持久事件合成；各重放事件的 `seq` 取值由 [`protocol.md`](protocol.md) 的「流式事件」定义：
 
-- `turn.started`：由 `model.requested` 的 `turn_id`、`trigger_message_id`、`reply_message_id` 合成，`seq` 取该 `model.requested` 的全局 `seq`。
-- `turn.failed`：由 `model.failed` 的 `turn_id`、`error` 合成，`seq` 取该 `model.failed` 的全局 `seq`。
-- `turn.completed`：将 `model.responded` 与同一事务中紧随其后（全局 `seq` 相邻）的 `message.appended` 按 `reply_message_id` 配对：该 `message.appended` payload 的 `id` 必须等于 `model.responded.reply_message_id` 且属于同一 Thread。配对得到权威 `message`，连同 `turn_id`、`reply_message_id`、`finish_reason`、`usage` 合成事件，`seq` 取 `model.responded` 的全局 `seq`。配对缺失、不相邻或 ID/Thread 不匹配视为事件日志损坏，重放必须拒绝。
+- `turn.started`：由 `model.requested` 的 `turn_id`、`trigger_message_id`、`reply_message_id` 合成。
+- `turn.failed`：由 `model.failed` 的 `turn_id`、`error` 合成。
+- `turn.completed`：将 `model.responded` 与同一事务内的 reply `message.appended` 按 `reply_message_id` 配对：该 `message.appended` payload 的 `id` 必须等于 `model.responded.reply_message_id`、属于同一 Thread，且其全局 `seq` 在 `model.responded` 的 `seq` 之后（不要求严格相邻）。配对得到权威 `message`，连同 `turn_id`、`reply_message_id`、`finish_reason`、`usage` 合成事件。配对缺失、不匹配或 `message.appended` 不在 `model.responded` 之后视为事件日志损坏，重放必须拒绝。
 
-`turn.block.started` 与 `turn.text.delta` 为瞬时事件，不持久化、不占新全局 `seq`，不参与重放。
+`turn.block.started` 与 `turn.text.delta` 为瞬时事件，不持久化，不参与重放（见 [`protocol.md`](protocol.md) 的「流式事件」）。
 
 ## 模型失败事件
 
