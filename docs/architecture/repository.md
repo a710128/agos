@@ -75,9 +75,11 @@ v0 目标布局如下；创建阶段指该 crate 首次落地里程碑，未到�
 
 ## 实现入口
 
-（代码建立后填写）
-
-- 根 `Cargo.toml`、各 crate 的 `Cargo.toml` 与 `src/` 顶部注释 `Spec: docs/architecture/<文件>.md`。
+- 根 `Cargo.toml` 是虚拟 workspace（resolver 3，`members = ["crates/*", "xtask"]`），统一版本、edition、license、`publish = false` 与 lints；单份 `Cargo.lock` 位于仓库根。
+- 根工具文件：`rust-toolchain.toml`、`rustfmt.toml`、`clippy.toml`、`deny.toml`、`.cargo/config.toml`（`cargo xtask` alias）、`.gitignore`、`README.md`、`SECURITY.md`、`.github/workflows/ci.yml`、`.github/dependabot.yml`。
+- M1 crate 骨架位于 `crates/`（`agos-domain`、`agos-protocol`、`agos-storage`、`agos-model`、`agos-kernel`、`agos-server`、`agos-client`、`agos-cli`、`agos-testkit`）与 `xtask/`；各 `src/` 顶部注释以 `Spec: docs/architecture/<文件>.md` 指向归属规范，并启用 `#![forbid(unsafe_code)]`。
+- `xtask` 提供 `cargo xtask check-docs`（调用 `python3 scripts/check_docs.py`）与 `cargo xtask check`（依次运行 check-docs、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`）。
+- 已验证命令：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`python3 scripts/check_docs.py`、`python3 scripts/check_docs_impact.py --base HEAD`。
 
 ## 待定问题
 

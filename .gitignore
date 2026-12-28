@@ -1,0 +1,6 @@
+/target/
+.DS_Store
+
+# Defensive ignores for local runtime state; canonical runtime paths are tracked
+# by Q-KERNEL-1 and are expected to live outside the repository.
+/.agos/
