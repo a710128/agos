@@ -80,6 +80,10 @@ dependencies = [
 [[package]]
 name = "agos-testkit"
 version = "0.0.0"
+dependencies = [
+ "agos-protocol",
+ "serde_json",
+]
 
 [[package]]
 name = "bitflags"
