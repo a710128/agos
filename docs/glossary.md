@@ -41,18 +41,19 @@
 | 顶层（top-level） | `parent_thread_id == null` 的根 Thread（与子线程相对）；重启自动恢复只针对顶层未终止 turn。 |
 | Slot（并发槽） | 一次正在进行中的模型请求的许可；所有模型请求必须原子获得全局与匹配模型池许可，见 [`architecture/scheduler.md`](architecture/scheduler.md)。 |
 | Priority | 0–255 整数优先级，0 最高、255 最低；Bot 默认 128，根 Thread 继承 Bot 优先级。 |
+| 调度核心（Scheduler core） | `agos-scheduler` 的纯内存、单线程串行命令循环状态机；只依赖 `agos-domain` 与 `std`，命令处理内禁止任何 I/O/阻塞调用，不启动线程/不 sleep/不等待真实时间，只接收内核内存命令并返回确定性派发指令；存储、模型、工具、真实时钟与工作线程由内核协调层/工作线程负责。 |
 | Effective priority（有效优先级） | 自身 base priority 与处于 WaitingChild 的等待者祖先有效优先级递归取最小值后的调度优先级。 |
 | WaitingChild | Thread 阻塞等待前台子线程或 `wait` 工具等待子线程后台任务的派生运行阶段；等待边只能由创建者父线程建立并按 `(parent_thread_id, child_thread_id)` 唯一，每个子线程至多一个等待者（其父线程），边内以 `wait_call_ids` 引用计数，只有最后一个等待引用结束才移除边并还原优先级；显式 `wait` 有 `timeout_ms`，前台工具调用无隐式等待超时。 |
 | Retry wait queue（重试等待队列） | 调度器内存中的全局队列，无大小限制且不计入 `max_queued_turns`，按 `next_attempt_at` 排序保存可重试模型失败后的等待项，不持久化。 |
 | Retry policy | `[retry]` 可配置的重试次数与退避参数（默认无限重试，2s 初始、2x、10s 上限、±20% 确定性抖动、Retry-After 15min 上限）。 |
-| Interrupt（中断） | `v0.thread.interrupt` 停止当前执行意图（递归活跃后代）、保留 inbox/历史、不写 tombstone；立即返回不等待结算，不自动续跑除非 `resume` 且存在 `steer` 输入。 |
+| Interrupt（中断） | `v0.thread.interrupt` 在 RPC 返回前同一 SQLite 事务同步关闭未终态工具/Job/开放 turn 并写入 `execution.interrupted(reason="user")`（提交成功后才返回；递归活跃后代）、保留 inbox/历史、不写 tombstone；提交后仅异步通知在途工作取消并等待实际返回后释放槽位；空闲/重复/tombstone 返回 false 且无事件；不自动续跑除非新 send/steer/resume 或 `resume` 且存在 `steer` 输入。 |
 | 后台任务 / Job（Background / Job） | 只有显式可后台工具（M2 fake 为 `fake_shell`/`fake_subagent`）创建的后台任务；前台默认阻塞且无隐式等待超时，`background:true` 或 `thread.background` 转后台，完成后经合成 inbox 通知（被活跃 `wait` 取得结果时抑制/取消）。 |
 | 可后台工具（backgroundable tool） | 允许以 `background:true` 运行或通过 `thread.background` 转为后台 Job 的工具；其他工具在 Step 内并发启动执行，不经过 Job。 |
 | Wait 工具（`wait`） | Agos 扩展的模型可调用内核/测试工具（opencode 最新实现没有模型 wait 工具）：输入 `{job_id, timeout_ms?}`，只等待当前 Thread 自己的后台任务，且只有创建者父线程能等待自己的子线程（兄弟/祖父/fork/其他线程拒绝且不建边）；超时只结束本次等待、不取消任务也不转后台；等待子线程任务时父 Thread 进入 WaitingChild，按 `(parent_thread_id, child_thread_id)` 共享等待边并以 `wait_call_ids` 引用计数，只有最后一个等待结束才移除边并还原子线程优先级；取得结果时抑制/取消重复合成通知（并发等待同一 job 结果不丢失、通知只处理一次）；目标 error/cancelled 返回工具错误结果而非执行失败事件；仍不提供 cancel/status 工具。 |
 | 续接执行（continuation） | 当前执行结束后继续下一段模型请求/turn 的过程（工具续接、`steer` 合并续接、重启续接说明均属此类）；`parked` 指输入保持等待、不唤醒。 |
-| 过期未完成（stale） | 崩溃或中断后仍处于无终态状态的工具调用/Job/step；重启时统一清理为 `cancelled`，不重跑。 |
+| 过期未完成（stale） | 崩溃（含中断同步事务提交前崩溃）后仍处于无终态状态的工具调用/Job/step；重启时统一清理为 `cancelled`，不重跑。 |
 | 幂等核对 / 去重对账（reconcile） | inbox/通知恢复时按 id + thread/type 查找既有待交付项或已交付消息并返回既有记录，避免重复事件/消息。 |
-| 立即返回异步结算（原 fire-and-forget） | 中断 RPC 接受后立即返回，清理与持久化取消事件在后台异步完成；内部可保留等待结算完成的能力。 |
+| 中断同步持久化与异步取消 | 中断 RPC 在返回前同步提交取消终态与 `execution.interrupted` 事务，提交成功后才返回；之后仅异步通知在途模型/工具/Job 取消并等待工作线程/驱动实际返回后幂等释放槽位，不阻塞 RPC；迟到结果/通知丢弃。 |
 | 仅末尾追加 | fork 新增的取消结果/提示只能追加在已复制历史前缀之后，不得插回历史中间或改写早期历史。 |
 | Job ledger | 由 `job.*` 事件重建的 `background_jobs` 派生账本（ledger），记录 Job 状态、结构化结果（`result_json`/`output_json`/`error_json`）、来源 turn/reply/call、notification ID 与状态、子线程，见 [`architecture/persistence.md`](architecture/persistence.md)。 |
 | Ledger（派生账本） | 由事件日志重放重建的查询投影表（如 `tool_calls`、`background_jobs`）；不是独立真相来源。 |
