@@ -22,7 +22,7 @@
 所有 wire 时间戳使用 `created_at`，类型为 **u64 Unix 毫秒（UTC）**。
 
 - **Bot**：`{id, name?, status, created_at}`；`name` 可选字符串；**`status` 为必填**，值域 `active` / `deleted`。`priority` 为内部字段，M2 线格式不暴露。
-- **Thread**：`{id, bot_id, title?, status, created_at}`；`title` 可选字符串；**`status` 为必填**，值域 `active` / `terminated` / `deleted`。`parent_thread_id` 与 `base_priority` 为内部字段，M2 不通过公开 RPC 暴露。
+- **Thread**：`{id, bot_id, title?, status, created_at}`；`title` 可选字符串；**`status` 为必填**，值域 `active` / `terminated` / `deleted`（生命周期状态与 tombstone 语义见 [ADR-0015](../decisions/ADR-0015-thread-lifecycle-status-and-deleted-tombstone.md) 与 [`threads.md`](threads.md)）。`parent_thread_id` 与 `base_priority` 为内部字段，M2 不通过公开 RPC 暴露。
 - **Message**：`{id, thread_id, source, content, wake, dedup_key, created_at, metadata?}`；`metadata` 为可选任意 JSON（synthetic/tool 通知等使用）。
 - **InboxItem**：`{id, thread_id, type, delivery, wake, source, content, dedup_key, created_at, metadata?}`；`type` 在本版为 `user` / `synthetic`（未来可加性扩展 `compaction`/`move`，客户端必须容忍未知项类型并按未知字段处理，不误当 user），`delivery` 为 `steer` / `queue`。
 - **ContentBlock**：带类型标签的 JSON 对象。`type = "text"`：`{"type":"text","text":"...","provenance":{...}}`；服务端权威 Message 可按加性规则输出 `type = "tool_call"`（`{type, call_id, name, input, provenance}`）与 `type = "tool_result"`（`{type, call_id, content, is_error, provenance}`）；Client 通过 `v0.thread.send` 提交的 content 仅允许不带 `provenance` 的 `text` 块，禁止提交工具块或其他类型（`-32602`）。Client 必须容忍未知未来块类型并以权威 Message 对账。
@@ -42,13 +42,13 @@
 | `v0.bot.get` | `{bot_id}` → `{bot}`；tombstone 仍返回实体与 `status` |
 | `v0.bot.delete` | `{bot_id}` → `{affected_thread_ids: [string]}` |
 | `v0.thread.create` | `{bot_id, title?}` → `{thread}`；已删除 Bot 返回 `-32002 conflict` |
-| `v0.thread.get` | `{thread_id}` → `{thread, messages}`；`messages` 为已提交历史，tombstone Thread 不含 pending inbox 消息，不因 tombstone 返回 not_found |
+| `v0.thread.get` | `{thread_id}` → `{thread, messages}`；`messages` 为已提交历史，tombstone Thread 不含待交付 inbox 消息，不因 tombstone 返回 not_found |
 | `v0.thread.send` | `{thread_id, content, delivery?, wake?, dedup_key?}` → `{message, deduplicated}` |
 | `v0.thread.terminate` | `{thread_id}` → `{affected_thread_ids: [string]}` |
 | `v0.thread.delete` | `{thread_id}` → `{affected_thread_ids: [string]}` |
 | `v0.thread.interrupt` | `{thread_id, resume?}` → `{interrupted: boolean}` |
 | `v0.thread.background` | `{thread_id}` → `{backgrounded_job_ids: [string]}` |
-| `v0.thread.inbox` | `{thread_id}` → `{items: [InboxItem]}`（按入队序的 pending 项） |
+| `v0.thread.inbox` | `{thread_id}` → `{items: [InboxItem]}`（按入队序的待交付项） |
 | `v0.thread.inbox.cancel` | `{thread_id, inbox_id}` → `{}` |
 | `v0.thread.inbox.steer` | `{thread_id, inbox_id}` → `{}` |
 | `v0.thread.inbox.queue` | `{thread_id, inbox_id}` → `{}` |
@@ -64,19 +64,20 @@
 - 幂等重复行为：重复调用返回成功与空列表且不追加事件（已 `terminated` 再 terminate、已 `deleted` 再 delete 或 terminate、已删除 Bot 再 delete）；已 `terminated` 的 Thread 再 delete 允许并升级为 `deleted`，返回根及本次升级的受影响列表；`deleted` 上 terminate 成功返回空列表且不降级。状态与级联规则见 [`threads.md`](threads.md)。
 - 目标不存在返回 `-32001`（`bot_not_found`/`thread_not_found`, `retryable=false`）。`v0.bot.delete` 不向 thread 订阅推送 `bot.deleted`，客户端通过 `v0.bot.get` 的 `status="deleted"` 查询；`thread.delete` / `bot.delete` 级联时每个旗下 Thread 在自己的订阅流中收到 `thread.deleted`。
 - tombstone payload 与事件顺序见 [`persistence.md`](persistence.md)；M2 RPC 不提供 `reason` 参数（payload `reason` 为 `null`，字段保留加性扩展）。
-- M2 **不提供公开 fork RPC/CLI**：Thread fork 仅内部/测试 API（`fake_subagent` 可选 fork/新上下文），`thread.forked` 为持久内部事件，不单独推送 wire 事件；fork 产生或提示的 synthetic 消息通过 `inbox.delivered` 可重放事件与 `thread.get` 历史/`thread.inbox` 可见（pending 为空，提示 wake=false 已交付），源线程订阅不受 fork 影响。
+- M2 **不新增 `wait` 相关 RPC/CLI**：`wait` 是模型可调用的内核/测试工具（Agos 扩展，见 [`tools.md`](tools.md)），通过 Mock/ModelDriver 工具定义暴露给模型；其工具调用走现有 `tool.call.started`/`tool.call.completed`/`tool.call.failed` 可重放事件，取得结果时抑制/取消合成完成通知（`inbox.cancelled(reason="wait_consumed")`、`job.wait_consumed`），不新增独立 wire 事件或 RPC。
+- M2 **不提供公开 fork RPC/CLI**：Thread fork 仅内部/测试 API（`fake_subagent` 可选 fork/新上下文），`thread.forked` 为持久内部事件，不单独推送 wire 事件；fork 产生或提示的 synthetic 消息通过 `inbox.delivered` 可重放事件与 `thread.get` 历史/`thread.inbox` 可见（待交付 inbox 为空，提示 wake=false 已交付），源线程订阅不受 fork 影响。
 
 ### 中断、后台与 inbox 控制语义
 
-- `v0.thread.interrupt`：默认 `resume=false`；**fire-and-forget**，Server 接受中断后立即返回 `{interrupted}`，不等待模型/工具清理结算完成（持久化 `cancelled` 事件与 `execution.interrupted` 由内核在异步结算中写入）。`interrupted=true` 表示目标或其后代存在活跃执行/待执行意图并被接受中断；idle 或无活跃执行返回 `interrupted=false`（no-op，无事件）。中断停止当前执行、取消在途模型/工具/Job，保留全部 pending 与已交付 inbox 和只读历史，Thread 保持 `active`，不写 tombstone，不自动续跑；`resume=true` 仅在存在可 promote 的 steer/控制项时唤醒执行（queued 输入保持 parked）。中断递归覆盖活跃后代（Agos 扩展，见 [`threads.md`](threads.md)）。对 tombstone Thread 返回 `{interrupted:false}`。
-- `v0.thread.background`：把当前正阻塞该 Thread 的 foreground backgroundable 工具（`fake_shell`/`fake_subagent`）转为后台观察，返回被转后台的 Job ID 列表（`job_id` 即起源 `call_id`，按 job 开始/阻塞顺序确定；无阻塞项返回空列表且无事件）。不取消工作、解除父等待边并还原子线程优先级、注册 synthetic 完成通知并向该 Thread 入队系统 synthetic 提醒（默认 steer/wake）；阻塞中的 foreground 工具调用以成功 running/backgrounded 结果完成。对 tombstone Thread 返回空列表；目标不存在返回 `-32001`。
-- `v0.thread.inbox`：按 `(thread_id, enqueue seq)` 返回 pending inbox 项（含 tombstone Thread 只读保留的 pending 项）；待交付项顺序即入队顺序（`steer`/`queue` 的 promote 规则见 [`threads.md`](threads.md)）。不包含已交付历史消息。
-- `v0.thread.inbox.cancel`：取消尚未交付的 pending 项（删除 pending 行、不写历史、不唤醒）；重复/已交付/不存在项返回 `-32002`、`agos_code="inbox_conflict"`、`retryable=false`。tombstone Thread 返回 conflict。
-- `v0.thread.inbox.steer`：把 pending 项 `delivery` 从 `queue` 改为 `steer`（追加 `inbox.delivery.changed`）并触发 wake（等价输入到达安全边界可 promote）；`v0.thread.inbox.queue` 把 pending 项从 `steer` 改为 `queue`（追加 `inbox.delivery.changed`，不额外 wake）；对已交付/不存在/tombstone 项或目标 delivery 与当前相同的项返回 `inbox_conflict`（不做无事件假成功）。
+- `v0.thread.interrupt`：默认 `resume=false`；**立即返回不等待结算**，Server 接受中断后立即返回 `{interrupted}`，不等待模型/工具清理结算完成（持久化 `cancelled` 事件与 `execution.interrupted` 由内核在异步结算中写入）。`interrupted=true` 表示目标或其后代存在活跃执行/待执行意图并被接受中断；空闲或无活跃执行返回 `interrupted=false`（无操作，无事件）。中断停止当前执行、取消在途模型/工具/Job，保留全部待交付与已交付 inbox 和只读历史，Thread 保持 `active`，不写 tombstone，不自动续跑；`resume=true` 仅在存在可提升交付的 `steer`/控制项时唤醒执行（queued 输入保持等待）。中断递归覆盖活跃后代（Agos 扩展，见 [`threads.md`](threads.md)）。对 tombstone Thread 返回 `{interrupted:false}`。
+- `v0.thread.background`：把当前正阻塞该 Thread 的 前台可后台工具（`fake_shell`/`fake_subagent`）转为后台观察，返回被转后台的 Job ID 列表（`job_id` 即起源 `call_id`，按 job 开始/阻塞顺序确定；无阻塞项返回空列表且无事件）。不取消工作、解除父等待边并还原子线程优先级、注册 synthetic 完成通知并向该 Thread 入队系统 synthetic 提醒（默认 steer/wake）；阻塞中的 前台工具调用以成功 status="running"（已转后台）结果完成。对 tombstone Thread 返回空列表；目标不存在返回 `-32001`。
+- `v0.thread.inbox`：按 `(thread_id, enqueue seq)` 返回待交付 inbox 项（含 tombstone Thread 只读保留的待交付项）；待交付项顺序即入队顺序（`steer`/`queue` 的提升交付规则见 [`threads.md`](threads.md)）。不包含已交付历史消息。
+- `v0.thread.inbox.cancel`：取消尚未交付的待交付项（删除待交付行、不写历史、不唤醒）；重复/已交付/不存在项返回 `-32002`、`agos_code="inbox_conflict"`、`retryable=false`。tombstone Thread 返回 conflict。
+- `v0.thread.inbox.steer`：把待交付项 `delivery` 从 `queue` 改为 `steer`（追加 `inbox.delivery.changed`）并触发 wake（等价输入到达安全边界可 提升交付）；`v0.thread.inbox.queue` 把待交付项从 `steer` 改为 `queue`（追加 `inbox.delivery.changed`，不额外 wake）；对已交付/不存在/tombstone 项或目标 delivery 与当前相同的项返回 `inbox_conflict`（不做无事件假成功）。
 
 ### `v0.thread.send` 语义
 
-- `content` 仅允许文本块数组，块不得携带 `provenance`；Server 分配 Message ID、时间戳、来源与 provenance。`delivery` 可选 `steer`（默认）/`queue`；`wake` 可选布尔默认 `true`，对应 V2 `resume` 语义—仅控制是否唤醒执行，不影响 durability（`wake=false` 只 admit 到 durable inbox 不唤醒）。`send` 只 admit `user` 类型项；synthetic 由内核内部/Job/恢复机制投递。
+- `content` 仅允许文本块数组，块不得携带 `provenance`；Server 分配 Message ID、时间戳、来源与 provenance。`delivery` 可选 `steer`（默认）/`queue`；`wake` 可选布尔默认 `true`，对应 opencode 最新实现 `resume` 语义—仅控制是否唤醒执行，不影响持久性（`wake=false` 只 入队到 持久 inbox 不唤醒）。`send` 只 入队 `user` 类型项；synthetic 由内核内部/Job/恢复机制投递。
 - 目标 Thread 为 `terminated`/`deleted`，或其 Bot 为 `deleted` 时，统一返回 `-32002`、`agos_code="conflict"`、`retryable=false`，不写消息/事件（先于去重与准入检查）。
 - 调度准入：若本次发送会为当前没有调度 turn 的 Active Thread 新建排队条目，且全局排队 turn 数已达 `max_queued_turns`，返回 `-32004`、`agos_code="quota_exceeded"`、`retryable=true`，不写消息/事件（规则见 [`scheduler.md`](scheduler.md)）；`wake=false` 或只追加到已有 turn 的 inbox 消息不受该上限拒绝。
 - 去重键按 `(thread_id, dedup_key)` 生效；未提供 `dedup_key` 时默认使用消息 ID。重复发送返回原始 Message，`deduplicated = true`，且不追加任何事件（`INV-PROTO-5`）。同 id/thread/type 但幂等字段冲突返回 conflict。
@@ -110,9 +111,9 @@
 - `turn.completed`：`{turn_id, reply_message_id, message, finish_reason, usage?}`；携带已持久化权威 Message，必须先提交再通知。`finish_reason` 是封闭 enum，wire snake_case 仅允许 `stop`、`length`、`tool_calls`、`content_filter`、`error`、`unknown`，其他字符串非法；`content_filter`/`error`/`unknown` 在模型仍返回有效响应时合法。`usage` 可选任意 JSON，内核与协议不解释。
 - `turn.failed`：`{turn_id, error}`，仅用于终态不可重试失败（含强制终止/中断/重启清理 `cancelled`、恢复耗尽 `resume_exhausted`、重试耗尽 `retry_exhausted`）且没有有效完成响应的情况；`error` 为 `{agos_code, message, retryable}`，持久态终态错误 `retryable` 恒为 `false`；可重试模型失败不持久化、不产生 `turn.failed`。模型返回有效响应时即使 `finish_reason` 为 `content_filter`/`error`/`unknown` 也必须走 `turn.completed`。`turn.failed` 同时隐含关闭当前已打开块，此后不得再发 delta。模型调用等异步失败通过事件表达，不作为对应 RPC 请求同步错误返回。
 - `tool.call.started`：`{type:"tool.call.started", call_id, turn_id, reply_message_id, provider_call_id, tool_name, input, idempotency_key, attempt}`，字段与持久 payload 一致（`provider_call_id` 可为 `null`；M2 `attempt` 恒为 1）。
-- `tool.call.completed`：`{type:"tool.call.completed", call_id, status, result, error, duration_ms}`，`status` 为 `ok`/`error`，字段约束同 [`persistence.md`](persistence.md)；工具级失败是模型可见结果，不导致 Thread 崩溃；backgroundable 前台阻塞调用在 `background=true` 或 `thread.background` 时以 `status="ok"` 返回 running/backgrounded 结果。
+- `tool.call.completed`：`{type:"tool.call.completed", call_id, status, result, error, duration_ms}`，`status` 为 `ok`/`error`，字段约束同 [`persistence.md`](persistence.md)；工具级失败是模型可见结果，不导致 Thread 崩溃；可后台前台阻塞调用在 `background=true` 或 `thread.background` 时以 `status="ok"` 返回 `status="running"`（已转后台）结果。
 - `tool.call.failed`：`{type:"tool.call.failed", call_id, error}`，执行异常/取消/重启清理（重启/中断/终止清理统一 `agos_code="cancelled"`，执行异常用对应非重试码，`retryable=false`），区别于工具返回错误结果。
-- `inbox.delivered`：`{type:"inbox.delivered", message}`，表示一条 user 或 synthetic inbox 项已交付为可见 canonical Message（包括后台 Job 完成/取消通知、子线程结果、重启 continuation 与系统提醒）；`message.source`/`provenance`/`metadata` 保留非用户来源与确定性标记，客户端可按未知来源展示。后台通知不单独发明 Job 事件线类型，而是以该可重放消息形式呈现（Job 持久事件仅内部 ledger）。
+- `inbox.delivered`：`{type:"inbox.delivered", message}`，表示一条 user 或 synthetic inbox 项已交付为可见 canonical Message（包括后台 Job 完成/取消通知、子线程结果、重启续接与系统提醒）；`message.source`/`provenance`/`metadata` 保留非用户来源与确定性标记，客户端可按未知来源展示。后台通知不单独发明 Job 事件线类型，而是以该可重放消息形式呈现（Job 持久事件仅内部 ledger）。
 - `thread.terminated`：`{type:"thread.terminated", operation:"terminate", caused_by, reason, cancelled_open_turns}`，字段同 [`persistence.md`](persistence.md) 的 tombstone payload。
 - `thread.deleted`：`{type:"thread.deleted", operation:"delete", caused_by, reason, cancelled_open_turns}`。
 - Client 必须容忍未知事件类型（加性演进），不得因未知事件断开或报错。

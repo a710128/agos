@@ -1,23 +1,27 @@
 # 术语表
 
-本表只定义术语。机制细节见各术语指向的规范文档。
+本表只定义术语。机制细节见各术语指向的规范文档。正文中保留的英文/缩写术语均在下方给出中文定义；首次出现处以中文说明为准。
 
 | 术语 | 定义 |
 |---|---|
-| Agos | 本项目的 Agent OS 内核及其服务端实现，替代传统 Agent harness。 |
+| Agos | 本项目的 Agent OS 内核及其服务端实现，替代传统 Agent 框架。 |
 | Kernel（内核） | 必须在内核中实现的最小系统能力集合，见 [`architecture/kernel.md`](architecture/kernel.md)。 |
 | Userland（用户态） | 内核之外的功能，以客户端或独立进程形式运行。 |
 | Server（服务端） | 长期运行、持有全部持久状态的 Agos 内核进程；所有外部交互经客户端连接它完成。 |
 | Client（客户端） | 连接 Server 的外部程序，例如 CLI、渠道适配器、MCP 适配器。 |
 | Bot | Agent 进程：拥有独立身份、Bot 级记忆边界、Thread 树与数字优先级的执行主体；v0 无 Bot 并发配额。 |
-| Thread（线程） | Bot 内的长期并发执行单元，拥有私有工作上下文、持久 inbox 与 base priority；生命周期状态为 active/terminated/deleted。 |
-| Subthread（子线程） | 由某个 Thread 通过 `parent_thread_id` 创建并归其管理的 Thread。 |
-| Inbox | Thread 的持久 pending 输入队列，保存尚未交付的 `user`/`synthetic` inbox item。 |
-| Inbox item | durable inbox 输入项：`type`（M2 支持 `user`/`synthetic`，预留控制项扩展）、`delivery`（`steer`/`queue`）、`wake`（仅控制是否唤醒）与消息内容。 |
-| Synthetic input（合成输入） | 由内核/后台 Job/子线程/恢复机制生成的 durable inbox item；保留非用户 source/provenance 与确定性标记，模型投影为 user role 但不伪装用户原文。 |
-| Steer / Queue | Inbox delivery 模式：`steer` 在安全 Step 边界合并 promote；`queue` 在内部 continuation 结束后 FIFO 逐条 promote。默认 `steer`。 |
+| Thread（线程） | Bot 内的长期并发执行单元，拥有私有工作上下文、持久 inbox 与 base priority；生命周期状态为 active/terminated/deleted（见 ADR-0015）。 |
+| Subthread子线程 | 由某个 Thread 通过 `parent_thread_id` 创建并归其管理的 Thread。 |
+| Fork（派生线程） | 以源 Thread 已确定的完整历史创建 Subthread（不含待交付 inbox/未交付通知）；运行中工具在末尾补取消结果，不复制源后台 Job 与子线程，Bot 记忆不受影响。 |
+| 前缀保持 fork（Prefix-preserving fork） | fork 已复制历史前缀的模型投影必须与源线程在 fork 时点一致，所有取消结果/提示仅追加末尾，以复用前缀缓存（KV/prefix cache）；见 `INV-THREAD-8`。 |
+| Inbox（持久收件箱） | Thread 的持久待交付输入队列，保存尚未交付的 `user`/`synthetic` inbox item。 |
+| Inbox item（收件箱项） | 持久 inbox 输入项：`type`（M2 支持 `user`/`synthetic`，预留控制项扩展）、`delivery`（`steer`/`queue`）、`wake`（仅控制是否唤醒）与消息内容。 |
+| Synthetic input（合成输入） | 由内核/后台 Job/子线程/恢复机制生成的持久 inbox 项；保留非用户 source/provenance 与确定性标记，模型投影为用户角色（user role）但不伪装用户原文。 |
+| 投递模式 Steer / Queue（delivery） | `steer`（转向）在安全 Step 边界将已入队输入合并提升交付；`queue`（排队）在内部续接执行结束后按 FIFO 逐条提升交付。默认 `steer`。 |
+| 提升交付（promote） | 将待交付 inbox 项从待交付 inbox 表删除并插入可见 canonical 消息（`inbox.delivered`）的动作；`cutoff`（边界）指一次安全 Step 边界前已入队的输入集合。 |
+| 入队 / 准入（admit / admission） | 将输入写入持久 inbox 并执行幂等核对/容量准入控制；同 id/thread/type 重复入队返回既有项；`max_queued_turns` 仅限制调度就绪队列，不计重试等待。 |
 | Message（消息） | 内核统一投递给 Thread 的内容信封；交付后的 canonical 消息保留 source、provenance、可选 metadata。 |
-| Wake（唤醒） | 控制 inbox 输入是否立即唤醒执行的标志（对应 V2 `resume` 语义），不影响 durability；唤醒序号是调度器确定性分配的先到先服务序号。 |
+| Wake（唤醒） | 控制 inbox 输入是否立即唤醒执行的标志（对应 opencode `resume` 语义），不影响持久性；唤醒序号是调度器确定性分配的先到先服务序号。 |
 | Memory（记忆） | Bot 级长期共享的文本存储，由内核记忆子系统管理与隔离。 |
 | Memory namespace | 每个 Bot 独占的逻辑记忆命名空间；真实磁盘位置不是公开接口。 |
 | Memory maintainer | 每个 Bot 有且只有一个的记忆维护线程，是记忆的唯一写者。 |
@@ -27,29 +31,50 @@
 | Pre-retrieval（事前检索） | 用户消息批次唤醒后、主 Thread 推理前，由 fork 出的临时检索子线程以只读方式查找并注入相关记忆索引的流程。 |
 | Memory context block（`memory_context`） | 注入到 Thread 尾部、标明来源为记忆子系统的记忆空间索引内容块，不是用户消息。 |
 | Error context（错误上下文注记） | 投影到 ModelDriver 时以确定性 `<agos_error_context>` 标记附加到对应用户消息的系统注记；只取最近一条持久终态错误、持久化原文不改写，见 [`architecture/threads.md`](architecture/threads.md)。 |
-| Canonical thread store（内部 thread 金标准格式） | Agos 自己定义的消息与内容块存储格式，与任何模型供应商协议无关。 |
+| Canonical thread store（内部 thread 金标准格式） | Agos 自己定义的消息与内容块存储格式，与任何模型供应商协议无关；`canonical` 指该金标准格式。 |
+| Source / Provenance（来源 / 来源标记） | Message 的 `source` 与内容块的 `provenance` 字段，标明写入者与来源类型（user/client/model/tool/subthread/system 等）。 |
+| Payload（载荷） | 事件 `payload` 字段内的结构化数据；不重复信封字段。 |
 | Trace | 一次执行过程中产生的原始记录集合，是事件日志的一部分。 |
 | Model driver | 把内部请求转为具体模型协议、并把响应归一化的适配层。 |
 | Step（步） | 一次模型调用及其后的工具调用阶段组成的可检查点执行单元。 |
 | Turn | 一次模型请求/响应周期及其工具阶段的标识单元（`turn_id`）；工具/恢复续接以新的 turn 沿用触发周期且不重复消费输入。 |
+|顶层（top-level） | `parent_thread_id == null` 的根 Thread（与子线程相对）；重启自动恢复只针对顶层未终止 turn。 |
 | Slot（并发槽） | 一次正在进行中的模型请求的许可；所有模型请求必须原子获得全局与匹配模型池许可，见 [`architecture/scheduler.md`](architecture/scheduler.md)。 |
 | Priority | 0–255 整数优先级，0 最高、255 最低；Bot 默认 128，根 Thread 继承 Bot 优先级。 |
 | Effective priority（有效优先级） | 自身 base priority 与处于 WaitingChild 的等待者祖先有效优先级递归取最小值后的调度优先级。 |
-| WaitingChild | Thread 阻塞等待前台子线程结果的派生运行阶段；维护 `waiting_on`/`waiters` 等待关系，无 wait timeout。 |
-| Retry wait queue（重试等待队列） | 调度器内存中的全局队列，按 `next_attempt_at` 排序保存可重试模型失败后的等待项，不持久化。 |
-| Retry policy | `[retry]` 可配置的重试次数与退避参数（默认无限重试，2s 初始、2x、10s 上限、±20% 确定性 jitter、Retry-After 15min 上限）。 |
-| Interrupt | `v0.thread.interrupt` 停止当前执行意图（递归活跃后代）、保留 inbox/历史、不写 tombstone；fire-and-forget 返回，不自动续跑除非 resume 且存在 steer 输入。 |
-| Background / Job | 只有显式 backgroundable 工具（M2 fake 为 `fake_shell`/`fake_subagent`）创建的后台任务；foreground 默认阻塞无 wait timeout，`background:true` 或 `thread.background` 转后台，完成后经 synthetic inbox 通知。 |
-| Job ledger | 由 `job.*` 事件重建的 `background_jobs` 派生投影，记录 Job 状态、notification ID 与子线程，见 [`architecture/persistence.md`](architecture/persistence.md)。 |
-| Fork | 以 source Thread 已确定的完整历史创建 Subthread（不含 pending inbox/未交付通知）；running 工具尾部补 cancelled，不复制 source 后台 Job/children，Bot 记忆不受影响。 |
-| Prefix-preserving fork | fork 已复制历史前缀的模型投影必须与 source 在 fork 时点一致，所有取消结果/提示仅追加尾部，以复用 KV/prefix cache；见 `INV-THREAD-8`。 |
-| TODO(M-compaction) | M2 不实现压缩/上下文溢出；未来压缩的强制契约（不取消/迁移后台 Job、由 `background_jobs` ledger 生成 `<agos_background_tasks>` 快照、补齐真实测试）。 |
-| Tombstone | 追加写事件日志中表达 Bot/Thread 删除或终止的持久记录；历史只读保留。 |
+| WaitingChild | Thread 阻塞等待前台子线程结果的派生运行阶段；维护 `waiting_on`/`waiters` 等待关系，无等待超时。 |
+| Retry wait queue（重试等待队列） | 调度器内存中的全局队列，无大小限制且不计入 `max_queued_turns`，按 `next_attempt_at` 排序保存可重试模型失败后的等待项，不持久化。 |
+| Retry policy | `[retry]` 可配置的重试次数与退避参数（默认无限重试，2s 初始、2x、10s 上限、±20% 确定性抖动、Retry-After 15min 上限）。 |
+| Interrupt（中断） | `v0.thread.interrupt` 停止当前执行意图（递归活跃后代）、保留 inbox/历史、不写 tombstone；立即返回不等待结算，不自动续跑除非 `resume` 且存在 `steer` 输入。 |
+|后台任务 / Job（Background / Job） | 只有显式可后台工具（M2 fake 为 `fake_shell`/`fake_subagent`）创建的后台任务；前台默认阻塞无等待超时，`background:true` 或 `thread.background` 转后台，完成后经合成 inbox 通知。 |
+| 可后台工具（backgroundable tool） | 允许以 `background:true` 运行或通过 `thread.background` 转为后台 Job 的工具；其他工具在 Step 内并发启动执行，不经过 Job。 |
+| Wait 工具（`wait`） | Agos 扩展的模型可调用内核/测试工具（opencode 最新实现没有模型 wait 工具）：输入 `{job_id, timeout_ms?}`，只等待当前 Thread 自己的后台任务；超时只结束等待不取消任务；等待子线程任务时父 Thread 进入 WaitingChild 并提升子线程优先级；取得结果时抑制/取消重复合成通知。仍不提供 cancel/status 工具。 |
+| 续接执行（continuation） | 当前执行结束后继续下一段模型请求/turn 的过程（工具续接、`steer` 合并续接、重启续接说明均属此类）；`parked` 指输入保持等待、不唤醒。 |
+| 过期未完成（stale） | 崩溃或中断后仍处于无终态状态的工具调用/Job/step；重启时统一清理为 `cancelled`，不重跑。 |
+| 幂等核对 / 去重对账（reconcile） | inbox/通知恢复时按 id + thread/type 查找既有待交付项或已交付消息并返回既有记录，避免重复事件/消息。 |
+| 立即返回异步结算（原 fire-and-forget） | 中断 RPC 接受后立即返回，清理与持久化取消事件在后台异步完成；内部可保留等待结算完成的能力。 |
+| 仅末尾追加 | fork 新增的取消结果/提示只能追加在已复制历史前缀之后，不得插回历史中间或改写早期历史。 |
+| Job ledger | 由 `job.*` 事件重建的 `background_jobs` 派生账本（ledger），记录 Job 状态、来源 turn/reply/call、notification ID 与状态、子线程，见 [`architecture/persistence.md`](architecture/persistence.md)。 |
+| Ledger（派生账本） | 由事件日志重放重建的查询投影表（如 `tool_calls`、`background_jobs`）；不是独立真相来源。 |
+| 上下文压缩（compaction） | 将旧上下文折叠为摘要的视图操作；M2 不实现，未来实现须遵守 TODO(M-compaction) 强制契约。TODO(M-compaction) 是“待补上下文压缩契约”的待办标签。 |
+| 前缀缓存（KV cache / prefix cache） | 模型供应商对不同请求共享的相同内容前缀复用机制；fork 前缀保持与已提交前缀稳定用于复用它。 |
+| 至多一次（at-most-once） | 工具/Job 执行在崩溃恢复时最多完成一次，不自动重跑；不承诺外部副作用恰好一次（exactly-once）。 |
+| Tombstone（墓碑记录） | 追加写事件日志中表达 Bot/Thread 删除或终止的持久记录；历史只读保留。 |
 | Tool call idempotency key | 工具调用幂等键，默认等于 `call_<uuidv7>`，按 `(bot_id, idempotency_key)` 唯一并用于缓存复用与冲突检测。 |
-| Tool call ledger | 由工具调用事件重建的 `tool_calls` 派生投影，记录调用状态、输入、结果与时间，见 [`architecture/persistence.md`](architecture/persistence.md)。 |
-| Event log（事件日志） | 追加写的持久事件序列，是全部持久状态的真相来源。 |
+| Tool call ledger | 由工具调用事件重建的 `tool_calls` 派生账本，记录调用状态、输入、结果与时间，见 [`architecture/persistence.md`](architecture/persistence.md)。 |
+| Event log（事件日志） | 追加写的持久事件序列，是全部持久状态的真相来源；append-only 即仅追加。 |
 | Memory file | Memory namespace 中的 Markdown 文本文件，只允许文本内容。 |
 | MCP | Model Context Protocol；Agos 作为 client 调用外部工具，另提供薄适配器供 MCP 客户端接入。 |
-| ADR | Architecture Decision Record，记录关键决策及理由，位于 `docs/decisions/`。 |
+| 子代理（subagent） | 运行在子线程上的代理执行单元；M2 的 `fake_subagent` 为测试用可后台工具，真实子代理工具/权限在 M4 定义。 |
+| opencode 最新实现 | 作为 Agos 设计参考的 opencode 仓库 `origin/v2` 分支实现（旧 dev 分支仅作旧版对照，不作为规范依据）。 |
+| 待交付（pending） | 尚未交付的 inbox 项/通知状态；交付后从待交付 inbox 表删除并插入可见消息。 |
+| 通知状态（notification_state） | `background_jobs` 上由事件重建的状态：`none`/`pending`/`admitted`/`delivered`/`cancelled`/`consumed_by_wait`。 |
+| 超时（timeout） | `wait` 的 `timeout_ms` 到期只结束本次等待、不取消后台任务；工具执行超时则由工具工作自身终止并返回成功结果带 `timeout:true`。 |
+| 词元（token） | 模型上下文/前缀缓存计量的词元序列；前缀保持 fork 要求已复制前缀的词元序列与源线程一致。 |
+| CAS（比较并交换） | 存储层条件更新操作，用于事件/ledger 状态迁移的幂等与并发保护。 |
+| Schema（结构） | 事件/数据库/线格式字段结构。 |
+| Wire（线格式） | 客户端-服务端协议 JSON 形状。 |
+| 工作线程（worker） | 内核/Server 中执行已获槽模型调用或后台处理的操作系统线程。 |
+| ADR | Architecture Decision Record（架构决策记录），记录关键决策及理由，位于 `docs/decisions/`。 |
 | Invariant（约束） | 规范中的硬性可验证规则，编号 `INV-<领域>-<序号>`。 |
 | Open Question | 归属某份规范文档的未决问题，编号 `Q-<领域>-<序号>`。 |

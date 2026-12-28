@@ -63,7 +63,7 @@
 - 取消“每次记忆变更向该 Bot 内每个 Thread 的 inbox 投递一条通知”的设计；不得按变更次数向 Thread 堆积通知消息或块。
 - 每个 Thread 只持久化一个游标字段 **`last_memory_revision`**（名称固定）。记忆 commit 推进 Bot 记忆修订号并保留足以计算 diff 的变更历史；不维护每 Thread 的待消费变更消息队列。
 - 每次唤醒时，在内核执行事前检索 fork 与主模型工作**之前**（完整唤醒顺序见 [`threads.md`](threads.md)）：内核比较 `thread.last_memory_revision` 与当前 Bot 记忆修订号。若落后，就在当下计算两者之间的 diff，在 Thread 尾部追加**恰好一个** `MemoryChangeBlock`，并原子地把 `thread.last_memory_revision` 推进到当前修订号。若没有落后，则不产生块。该检查发生在触发消息与事前检索之前，因此 fork 出的检索快照包含这个 `MemoryChangeBlock`，检索模型可以知道记忆文件已变化。
-- `MemoryChangeBlock` 是持久且不可变的（保证 KV cache 前缀稳定）；不得包含完整记忆正文或物理磁盘路径，只使用逻辑引用（logical refs）。
+- `MemoryChangeBlock` 是持久且不可变的（保证前缀缓存前缀稳定）；不得包含完整记忆正文或物理磁盘路径，只使用逻辑引用（logical refs）。
 - 块内容按变更规模做三档降级，阈值可配置：
   1. **小规模**：详细 diff 条目（`added` / `updated` / `superseded` / `merged` / `removed` + 逻辑引用 + 摘要）；
   2. **较大规模**：变更文件列表（逻辑路径 + 摘要）；

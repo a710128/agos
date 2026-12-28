@@ -48,8 +48,9 @@ ADR 记录关键架构决策的背景、理由与被考虑过的替代方案。�
 | [ADR-0007](ADR-0007-sqlite-wal-single-writer-storage.md) | SQLite WAL 单写者事件日志与派生视图存储 | accepted |
 | [ADR-0008](ADR-0008-protocol-v0-jsonrpc-ndjson.md) | v0 协议采用单连接多路复用的 JSON-RPC 2.0 over UDS NDJSON | accepted |
 | [ADR-0009](ADR-0009-append-only-prefix-and-level-triggered-memory-sync.md) | Append-only 前缀稳定性与 level-triggered 记忆变更同步 | accepted |
-| [ADR-0010](ADR-0010-bot-thread-ownership-and-cascade-lifecycle.md) | Bot / Thread 所有权与级联生命周期 | accepted |
+| [ADR-0010](ADR-0010-bot-thread-ownership-and-cascade-lifecycle.md) | Bot / Thread 所有权与级联生命周期 | superseded by ADR-0015 |
 | [ADR-0011](ADR-0011-explicit-block-streaming-and-closed-finish-reason.md) | 显式块级流式事件与封闭 finish_reason 枚举 | accepted |
 | [ADR-0012](ADR-0012-test-only-testkit-dependency-boundary.md) | 测试专用 agos-testkit 的仅开发依赖边界 | accepted |
 | [ADR-0013](ADR-0013-m2-scheduler-priority-config-retry-and-termination.md) | M2 调度优先级、并发配置、重试与强制终止 | accepted |
 | [ADR-0014](ADR-0014-m2-tool-invocation-persistence-and-idempotency-boundary.md) | M2 工具调用持久化、幂等边界与 at-most-once 恢复 | accepted |
+| [ADR-0015](ADR-0015-thread-lifecycle-status-and-deleted-tombstone.md) | Thread 生命周期状态与 deleted tombstone 澄清 | accepted |

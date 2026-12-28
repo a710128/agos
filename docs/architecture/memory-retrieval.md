@@ -36,7 +36,7 @@
 - 检索失败、超时或索引不可用时必须降级为“不注入记忆继续”，不能阻塞或卡死主 Thread。
 - 事前检索在用户消息的关键路径上，其检索子线程必须获得足够高的调度优先级，见 [`scheduler.md`](scheduler.md)。
 - 预算按**行数**计算且可配置；早期宽松默认值为 **200 行**，暂不设严格字节上限。超出预算时采用确定性截断，并在块中给出截断/省略信息。
-- `memory_context` 与 `MemoryChangeBlock` 始终追加在 Thread 尾部，禁止注入 system prompt 顶部；稳定记忆索引/说明可以放在 system prompt（类似 `AGENTS.md`），其变更导致 cache 前缀失效是被接受的。模型协议投影规则见 [`models.md`](models.md)。
+- `memory_context` 与 `MemoryChangeBlock` 始终追加在 Thread 尾部，禁止注入系统提示词（system prompt）顶部；稳定记忆索引/说明可以放在系统提示词（system prompt）（类似 `AGENTS.md`），其变更导致 cache 前缀失效是被接受的。模型协议投影规则见 [`models.md`](models.md)。
 - 除事前检索外，Thread 在自身推理过程中也可以主动调用只读记忆检索工具（Agent 自发查找）。
 
 ## 约束

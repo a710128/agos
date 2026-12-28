@@ -13,9 +13,9 @@
 内核只包含以下必须由系统统一保证的能力：
 
 1. **Bot / Thread / Subthread 生命周期**：创建、管理、消息投递、inbox 与 tombstone 级联，见 [`threads.md`](threads.md)。
-2. **调度与并发**：模型请求槽位、数字优先级与继承、队列准入、全局重试等待、中断/后台化调度收敛、调度指标，见 [`scheduler.md`](scheduler.md)。
+2. **调度与并发**：模型请求槽位、数字优先级与继承、队列准入、全局重试等待、中断/转后台调度收敛、调度指标，见 [`scheduler.md`](scheduler.md)。
 3. **记忆子系统**：命名空间隔离、记忆文件、维护线程、检索接入，见 [`memory-store.md`](memory-store.md) 与 [`memory-retrieval.md`](memory-retrieval.md)（M3）。
-4. **持久化与恢复**：事件日志、检查点、pending inbox、工具/Job ledger 与恢复，见 [`persistence.md`](persistence.md)。
+4. **持久化与恢复**：事件日志、检查点、待交付 inbox、工具/Job ledger 与恢复，见 [`persistence.md`](persistence.md)。
 5. **模型调用驱动**：按统一内部格式调用模型、归一化响应、错误分类与可配置重试退避，见 [`models.md`](models.md)。
 6. **工具代理与 MCP client**：执行工具调用、Job 后台观察与结果记录，见 [`tools.md`](tools.md)（M2 为持久化底座、fake 测试工具与端口，真实执行 M4）。
 7. **定时器原语**：在指定时间或空闲条件满足时向 Thread 投递消息；定时策略本身可以由用户态配置（后续里程碑）。
@@ -42,12 +42,12 @@
 
 - **调度策略核心**：`agos-scheduler` 单线程确定性状态机，只依赖 `agos-domain` + `std`，持有内存 `Ready` 队列、全局重试等待队列、等待关系与槽位计数；队列/等待边不持久化，重启由内核从 storage 重建可运行集合并按持久事件序喂入。依赖边界见 [`repository.md`](repository.md)，算法见 [`scheduler.md`](scheduler.md)。
 - **内核编排与 worker**：内核从 storage 查询可运行工作集与状态变化，通知调度核心；调度核心原子授予全局与匹配模型池槽位（`0` 不限）后，工作线程只执行已获槽的模型调用，并把完成/失败/取消/中断回报策略核心；槽位释放 RAII/幂等。多 Bot 可并行调度，不限制单 Bot、不人为串行，不存在 Bot 并发配额。
-- **Inbox 与 Step**：输入经 durable inbox admission（`user`/`synthetic`、`delivery=steer|queue`、`wake`），在安全 Step 边界 promote 为可见 canonical 消息（无 `promoted_seq`，交付同事务删 pending 行 + 插消息）；模型响应提交后按需释放槽位；`RunningTools` 执行 Step 内 eager tool fibers 或 foreground backgroundable Job/子线程，均不占模型槽；工具结果持久化后回到 `Ready` 重新申请槽位或续接下一模型请求 turn；后台 Job 独立运行并以 synthetic inbox 通知返回。
-- **中断与后台化**：`v0.thread.interrupt` fire-and-forget，内核接受后立即返回，调度核心同步移除受影响 Thread/活跃后代队列并取消在途 token，内核异步结算写 `cancelled` 事件 + `execution.interrupted`，保留 inbox/历史、不自动续跑（`resume=true` 仅唤醒可 promote 的 steer）；`v0.thread.background` 把阻塞 foreground Job 转后台、解除等待边、注册 synthetic 通知并向 Thread 入队系统提醒。生命周期强制终止在单事务提交 tombstone；迟到结果由 storage 非 Active/终态检查拒绝。
-- **重试与恢复**：可重试模型失败只在内存记录 `attempt_count`/`last_error`/`next_attempt_at`，按 `[retry]` 配置（默认无限重试，退避 2s/2x/10s 上限/±20% 确定性 jitter/Retry-After 15min 上限）进入全局重试等待队列，不写事件/不落库；重启后从最后持久化检查点重置重试状态。启动恢复清理 stale tools（统一 `cancelled`）、取消/通知未终态后台 Job（不重跑、subagent 不 resume child）、关闭 child 未完成 work、对 top-level 未终止且未被用户中断的 turn 注入 restart continuation synthetic 并按 `[recovery].max_restart_resume_attempts`（默认 10）自动续跑，超限写 `resume_exhausted` 终态错误。事件与顺序见 [`persistence.md`](persistence.md)，错误/恢复规则见 [`models.md`](models.md)。
+- **Inbox 与 Step**：输入经持久 inbox 入队（`user`/`synthetic`、`delivery=steer|queue`、`wake`），在安全 Step 边界提升交付为可见 canonical 消息（无 `promoted_seq`，交付同事务删待交付行 + 插消息）；模型响应提交后按需释放槽位；前台 `fake_subagent` 阻塞等待子线程或 `wait` 工具等待关联子线程的后台任务时 Thread 阶段为 `WaitingChild`（等待边/优先级继承）；其余工具执行（普通工具并发执行、前台 `fake_shell` 阻塞、`wait` 等待非子线程后台任务）阶段为 `RunningTools`；同一 Step 同时存在前台子线程等待与其他工具时按 [`scheduler.md`](scheduler.md) 规则 `WaitingChild` 优先；`WaitingChild` 与 `RunningTools` 均不占模型槽。工具结果持久化后回到 `Ready` 重新申请槽位或续接下一模型请求 turn；后台 Job 独立运行并以合成（synthetic）inbox 通知或活跃 `wait` 工具结果返回（有活跃 `wait` 取得结果时抑制重复合成通知，见 [`threads.md`](threads.md) 与 [`persistence.md`](persistence.md)）。
+- **中断与转后台**：`v0.thread.interrupt` 立即返回不等待结算，内核接受后立即返回，调度核心同步移除受影响 Thread/活跃后代队列并取消在途 token，内核异步结算写 `cancelled` 事件 + `execution.interrupted`，保留 inbox/历史、不自动续跑（`resume=true` 仅唤醒可提升交付的 `steer`）；`v0.thread.background` 把阻塞前台 Job 转后台、解除等待边、注册合成通知并向 Thread 入队系统提醒。生命周期强制终止在单事务提交 tombstone；迟到结果由存储层非 Active/终态检查拒绝。
+- **重试与恢复**：可重试模型失败只在内存记录 `attempt_count`/`last_error`/`next_attempt_at`，按 `[retry]` 配置（默认无限重试，退避 2s/2x/10s 上限/±20% 确定性抖动/Retry-After 15min 上限）进入全局重试等待队列（无大小限制、不计入 `max_queued_turns`），不写事件、不写 `model.requested`、不落库；重启后从最后持久化检查点重置重试状态。启动恢复清理过期未完成工具（统一 `cancelled`）、取消/通知未终态后台 Job（不重跑、子线程不自动恢复）、关闭子线程未完成工作、对顶层未终止且未被用户中断的 turn 注入重启续接说明合成消息并按 `[recovery].max_restart_resume_attempts`（默认 10）自动续跑，超限写 `resume_exhausted` 终态错误。事件与顺序见 [`persistence.md`](persistence.md)，错误/恢复规则见 [`models.md`](models.md)。
 - **事件枢纽**：每 Thread 订阅的 `v0.thread.event` 按全局 `seq` 推送，支持 `after_seq` 重放（turn、tool、inbox.delivered、tombstone 事件）与原子订阅切换，规则见 [`protocol.md`](protocol.md)。listener 回调不得在持有内核锁时同步重入内核既有约束继续适用。
-- **测试用 fake 工具**：M2 仅提供 `fake_echo`/`lookup`、`fake_gate`、`fake_shell`、`fake_subagent` 测试 harness（位于 kernel/test 辅助，不创建 `agos-tools`，见 [`tools.md`](tools.md) 与 [`repository.md`](repository.md)）；真实工具/权限/workspace/MCP/完整模型工具循环在 M4。
-- **阶段边界**：M2 不实现记忆子系统（唤醒顺序中记忆同步/事前检索为 no-op 扩展点，M3 落地）、不实现真实工具执行/MCP（M4 落地）、不实现 compaction/context overflow（TODO(M-compaction) 契约见 [`threads.md`](threads.md)/[`persistence.md`](persistence.md)/[`tools.md`](tools.md)）、不提供公开 fork RPC/CLI（仅内部/测试 API 与 `fake_subagent` fork 模式）。M1 的单飞守卫与单 wake worker 串行执行已被上述调度架构取代，不再作为当前行为。
+- **测试用 fake 工具与 `wait`**：M2 仅提供 `fake_echo`/`lookup`、`fake_gate`、`fake_shell`、`fake_subagent` 与 `wait`（内核/测试工具，非可后台，Agos 扩展）测试支持代码（位于 kernel/test 辅助，不创建 `agos-tools`，见 [`tools.md`](tools.md) 与 [`repository.md`](repository.md)）；真实工具/权限/workspace/MCP/完整模型工具循环在 M4。`wait` 是模型工具，不经 RPC/CLI 暴露，使用普通工具调用事件，不占模型槽。
+- **阶段边界**：M2 不实现记忆子系统（唤醒顺序中记忆同步/事前检索为无操作扩展点，M3 落地）、不实现真实工具执行/MCP（M4 落地）、不实现上下文压缩/上下文溢出（TODO(M-compaction) 契约见 [`threads.md`](threads.md)、[`persistence.md`](persistence.md)、[`tools.md`](tools.md)）、不提供公开 fork RPC/CLI（仅内部/测试 API 与 `fake_subagent` fork 模式）。M1 的单飞守卫与单唤醒工作线程串行执行已被上述调度架构取代，不再作为当前行为。
 
 ## 运行目录与配置
 
@@ -66,15 +66,15 @@
 | `mock_script` | 路径字符串 | 无 | `AGOS_MOCK_SCRIPT` | M2 Mock 脚本路径 |
 | `log_level` | `error`/`warn`/`info`/`debug` | `info` | `AGOS_LOG_LEVEL` | 日志级别 |
 | `scheduler.max_concurrent_requests` | 整数 `>= 0` | `0` | `AGOS_SCHEDULER_MAX_CONCURRENT_REQUESTS` | 全局模型请求并发上限；`0` = 不限制 |
-| `scheduler.max_queued_turns` | 整数 `>= 0` | `1024` | `AGOS_SCHEDULER_MAX_QUEUED_TURNS` | 全局排队 turn 上限 |
+| `scheduler.max_queued_turns` | 整数 `>= 0` | `1024` | `AGOS_SCHEDULER_MAX_QUEUED_TURNS` | 全局调度就绪排队 turn 上限（仅计 `Ready`/`QueuedForSlot`，不含重试等待队列） |
 | `retry.max_retry_attempts` | 整数；`<0` 不限 | `-1` | `AGOS_RETRY_MAX_RETRY_ATTEMPTS` | 首次之后最大重试次数；`0` = 不重试，`N` = 最多 N 次重试，负数无限制 |
-| `retry.max_timeout_retries` | 整数；`<0` 不限 | `-1` | `AGOS_RETRY_MAX_TIMEOUT_RETRIES` | 仅超时类错误的重试上限（对应 V2 固定 3，Agos 可配且默认不限） |
+| `retry.max_timeout_retries` | 整数；`<0` 不限 | `-1` | `AGOS_RETRY_MAX_TIMEOUT_RETRIES` | 仅超时类错误的重试上限（opencode 最新实现固定 3 次，Agos 可配置且默认不限） |
 | `retry.initial_delay_ms` | 整数 `>= 0` | `2000` | `AGOS_RETRY_INITIAL_DELAY_MS` | 首次重试基础延迟（毫秒） |
 | `retry.backoff_multiplier` | 整数 `>= 1` | `2` | `AGOS_RETRY_BACKOFF_MULTIPLIER` | 指数退避倍率 |
-| `retry.max_delay_ms` | 整数 `>= 1` | `10000` | `AGOS_RETRY_MAX_DELAY_MS` | 基础退避上限（毫秒，对齐 V2 10s cap） |
-| `retry.jitter_fraction` | 浮点 `0.0..=1.0` | `0.20` | `AGOS_RETRY_JITTER_FRACTION` | 确定性抖动比例（±；对齐 V2 jitter ±20%） |
+| `retry.max_delay_ms` | 整数 `>= 1` | `10000` | `AGOS_RETRY_MAX_DELAY_MS` | 基础退避上限（毫秒，对齐 opencode 最新实现 10 秒上限） |
+| `retry.jitter_fraction` | 浮点 `0.0..=1.0` | `0.20` | `AGOS_RETRY_JITTER_FRACTION` | 确定性抖动比例（±，对齐 opencode 最新实现约 ±20%） |
 | `retry.retry_after_max_ms` | 整数 `>= 0` | `900000` | `AGOS_RETRY_RETRY_AFTER_MAX_MS` | `Retry-After` 钳制上限（15min） |
-| `recovery.max_restart_resume_attempts` | 整数 `>= 0` | `10` | `AGOS_RECOVERY_MAX_RESTART_RESUME_ATTEMPTS` | top-level 未终止 turn 每秒重启自动恢复次数上限；超限写 `resume_exhausted` |
+| `recovery.max_restart_resume_attempts` | 整数 `>= 0` | `10` | `AGOS_RECOVERY_MAX_RESTART_RESUME_ATTEMPTS` |顶层未终止 turn 每次重启/每个触发周期的自动恢复尝试次数上限（`turn.resumed` 次数）；超限写 `resume_exhausted` |
 
 - `[[scheduler.model_pools]]` 为可选配置数组，每项字段 `name`、`driver`、`model`、`max_concurrent_requests`（必填，`>= 0`，`0` = 不限制）；`name` 唯一非空，`driver`/`model` 为非空字面量或含 `*` 简单通配模式；模型池仅允许通过 `config.toml` 配置，M2 不提供环境变量或 CLI 覆盖。`[scheduler]`/`[retry]`/`[recovery]` 与池项的未知键、越界值、重复名称、非法模式均为启动配置错误。
 - 配置优先级：命令行参数 > 环境变量 > `config.toml` > 默认值。M2 Server 支持 `--home`、`--socket`、`--config`、`--mock-script`；调度/重试/恢复配置无专用 CLI 参数，仅通过环境变量与 `config.toml` 覆盖。
@@ -105,7 +105,7 @@
 
 - 单实例锁：`run/server.lock` 权限 `0600`，使用标准库排他文件锁（`File::try_lock`）；拿不到锁则启动失败。进程崩溃时锁由 OS 释放，不做 PID 猜测。
 - 旧 socket 处理：仅当目标确为 socket 文件时才 unlink 后 bind，拒绝删除普通文件；bind 后立即将 socket 权限设为 `0600`。
-- 启动顺序：解析配置 → 创建目录并设置权限（目录 `0700`、数据库与 socket `0600`）→ 获取单实例锁 → 打开/校验存储（检测到旧 schema 如 M1 v3/pre-P5 时拒绝启动并提示新建数据目录）→ 自动执行投影重建与 M2 恢复（stale tools、Job 取消通知、child 清理、top-level 未终止 turn continuation/上限、pending inbox、可运行集合）→ 重建调度器 → bind socket → accept。任一步失败：向 stderr 报错、清理已创建的 socket、非零退出。
+- 启动顺序：解析配置 → 创建目录并设置权限（目录 `0700`、数据库与 socket `0600`）→ 获取单实例锁 → 打开/校验存储（检测到旧 schema 如 M1 v3 或更早旧格式 pre-P5 时拒绝启动并提示新建数据目录）→ 自动执行投影重建与 M2 恢复（过期未完成工具、Job 取消通知、子线程清理、顶层未终止 turn 续接/上限、待交付 inbox、可运行集合）→ 重建调度器 → 绑定 socket → 接受连接。任一步失败：向 stderr 报错、清理已创建的 socket、非零退出。
 - 不引入信号处理依赖：进程终止采用默认行为，下次启动按上述规则清理旧 socket；正常退出与测试 drop 时 unlink socket。
 
 ## MCP 的位置
