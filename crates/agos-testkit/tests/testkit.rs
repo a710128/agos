@@ -545,6 +545,52 @@ fn fake_uds_server_handles_concurrent_connections() {
 }
 
 #[test]
+fn fake_uds_server_releases_connection_when_handler_returns_while_alive() {
+    let dir = TempDir::new();
+    let socket_path = dir.join("eof.sock");
+    let server = agos_testkit::FakeUdsServer::start_at(&socket_path, 1, |mut peer, _| {
+        let request = peer.read_request();
+        let response = JsonRpcResponse::success_typed(request.id.clone(), &bot_get_result())
+            .expect("response");
+        peer.write_response(&response);
+        // Return without waiting for client EOF.
+    });
+    let stream = UnixStream::connect(server.path()).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("read timeout");
+    let request =
+        JsonRpcRequest::with_params(RequestId::from(1_u64), METHOD_BOT_GET, &bot_get_params())
+            .expect("request");
+    let mut writer = stream.try_clone().expect("clone stream");
+    writer
+        .write_all(&encode_line(&request).expect("encode"))
+        .expect("write request");
+    writer.flush().expect("flush request");
+    let mut reader = BufReader::new(stream);
+    let mut response_line = String::new();
+    reader.read_line(&mut response_line).expect("read response");
+    let decoded =
+        decode_message(response_line.trim_end_matches('\n').as_bytes()).expect("decode response");
+    assert!(matches!(decoded, JsonRpcMessage::Response(_)));
+
+    let started = Instant::now();
+    let mut extra = String::new();
+    let read = reader
+        .read_line(&mut extra)
+        .expect("read EOF after handler");
+    assert_eq!(read, 0, "expected EOF after handler returns, got {extra:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "EOF delayed while server still alive: {:?}",
+        started.elapsed()
+    );
+    drop(writer);
+    drop(reader);
+    server.finish();
+}
+
+#[test]
 fn fake_peer_reads_raw_client_bytes_and_detects_eof() {
     let dir = TempDir::new();
     let socket_path = dir.join("raw.sock");
@@ -631,7 +677,7 @@ fn fake_uds_server_drop_without_finish_cleans_socket_and_unblocks_handler() {
     let finished = Arc::new(AtomicBool::new(false));
     let started_handler = Arc::clone(&started);
     let finished_handler = Arc::clone(&finished);
-    let client;
+    let mut client;
     {
         let server = agos_testkit::FakeUdsServer::start_at(&socket_path, 1, move |mut peer, _| {
             started_handler.store(true, Ordering::SeqCst);
@@ -640,6 +686,9 @@ fn fake_uds_server_drop_without_finish_cleans_socket_and_unblocks_handler() {
             finished_handler.store(true, Ordering::SeqCst);
         });
         client = UnixStream::connect(server.path()).expect("connect");
+        client
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("client read timeout");
         wait_until(Duration::from_secs(1), "handler started", || {
             started.load(Ordering::SeqCst)
         });
@@ -653,6 +702,8 @@ fn fake_uds_server_drop_without_finish_cleans_socket_and_unblocks_handler() {
         "handler unblocked after drop",
         || finished.load(Ordering::SeqCst),
     );
+    let mut eof = [0_u8; 1];
+    assert_eq!(client.read(&mut eof).expect("client sees EOF"), 0);
     drop(client);
 
     let idle_socket = dir.join("idle.sock");

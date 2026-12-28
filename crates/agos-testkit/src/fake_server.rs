@@ -7,7 +7,7 @@ use agos_protocol::{
     decode_message, encode_line,
 };
 use std::any::Any;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -26,7 +26,7 @@ type PanicPayload = Box<dyn Any + Send + 'static>;
 #[derive(Default)]
 struct FakeServerShared {
     stop: AtomicBool,
-    streams: Mutex<Vec<UnixStream>>,
+    streams: Mutex<BTreeMap<usize, UnixStream>>,
     handlers: Mutex<Vec<JoinHandle<()>>>,
     panic: Mutex<Option<PanicPayload>>,
 }
@@ -105,7 +105,7 @@ impl FakeUdsServer {
                     }
                 };
                 if let Ok(shutdown_stream) = stream.try_clone() {
-                    FakeServerShared::lock(&shared_acceptor.streams).push(shutdown_stream);
+                    FakeServerShared::lock(&shared_acceptor.streams).insert(index, shutdown_stream);
                 }
                 let script = Arc::clone(&script);
                 let shared_handler = Arc::clone(&shared_acceptor);
@@ -118,6 +118,13 @@ impl FakeUdsServer {
                         if slot.is_none() {
                             *slot = Some(payload);
                         }
+                    }
+                    // Release this connection as soon as its handler finishes
+                    // (normally or via panic) so clients observe EOF while the
+                    // server remains alive.
+                    let mut streams = FakeServerShared::lock(&shared_handler.streams);
+                    if let Some(shutdown_stream) = streams.remove(&index) {
+                        let _ = shutdown_stream.shutdown(Shutdown::Both);
                     }
                 });
                 FakeServerShared::lock(&shared_acceptor.handlers).push(handle);
@@ -161,17 +168,18 @@ impl FakeUdsServer {
 impl Drop for FakeUdsServer {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.join.take() {
+            // Stop and join the acceptor before shutting down streams so any
+            // connection accepted during shutdown has already been registered
+            // and is included in the shutdown sweep below.
+            let _ = handle.join();
+        }
         {
-            let streams = FakeServerShared::lock(&self.shared.streams);
-            for stream in streams.iter() {
+            let mut streams = FakeServerShared::lock(&self.shared.streams);
+            let remaining = std::mem::take(&mut *streams);
+            for (_, stream) in remaining {
                 let _ = stream.shutdown(Shutdown::Both);
             }
-        }
-        if let Some(handle) = self.join.take() {
-            // The acceptor only polls a nonblocking listener and never joins
-            // handlers itself, so observing stop and dropping the listener is
-            // bounded even if a scripted handler is still running.
-            let _ = handle.join();
         }
         // Detach remaining handlers; stream shutdown unblocks their I/O and
         // the wrapper suppresses panics on drop. Explicit finish still joins
