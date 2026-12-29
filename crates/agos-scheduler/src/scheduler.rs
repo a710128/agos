@@ -255,7 +255,8 @@ impl Scheduler {
     /// Register a Subthread owned by `parent_thread_id`.
     ///
     /// Omitting `priority` inherits the parent base priority. Supplying a
-    /// priority requires a strictly lower priority (numerically greater value).
+    /// priority allows the same or a lower priority (numerically greater or
+    /// equal value); a numerically smaller (higher-priority) value is rejected.
     pub fn register_subthread(
         &mut self,
         thread_id: ThreadId,
@@ -279,8 +280,8 @@ impl Scheduler {
         let bot_id = parent.bot_id.clone();
         let base_priority = match priority {
             Some(requested) => {
-                if requested <= parent_base {
-                    return Err(SchedulerError::PriorityNotLower {
+                if requested < parent_base {
+                    return Err(SchedulerError::PriorityHigherThanParent {
                         parent_base,
                         requested,
                     });
