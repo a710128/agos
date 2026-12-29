@@ -534,7 +534,7 @@ impl Scheduler {
                     record.state = RunState::Blocked;
                     record.turn_finished = true;
                 }
-                let (ended_wait_calls, _) = self.finish_child_waits(&thread_id, now_ms);
+                let ended_wait_calls = self.finish_child_waits(&thread_id);
                 ModelCompletionOutcome {
                     released_slot: true,
                     applied: true,
@@ -569,7 +569,6 @@ impl Scheduler {
     pub fn complete_model_fatal_failure(
         &mut self,
         request_id: RequestId,
-        now_ms: u64,
     ) -> ModelCompletionOutcome {
         let Some(entry) = self.take_in_flight(request_id) else {
             return ModelCompletionOutcome::default();
@@ -600,7 +599,7 @@ impl Scheduler {
             record.state = RunState::Blocked;
             record.turn_finished = true;
         }
-        let (ended_wait_calls, _) = self.finish_child_waits(&thread_id, now_ms);
+        let ended_wait_calls = self.finish_child_waits(&thread_id);
         ModelCompletionOutcome {
             released_slot: true,
             applied: true,
@@ -670,7 +669,7 @@ impl Scheduler {
                 record.state = RunState::Blocked;
                 record.turn_finished = true;
             }
-            let (ended_wait_calls, _) = self.finish_child_waits(&thread_id, now_ms);
+            let ended_wait_calls = self.finish_child_waits(&thread_id);
             return RetryFailureOutcome::Exhausted {
                 released_slot: true,
                 attempt_count,
@@ -711,7 +710,7 @@ impl Scheduler {
     ///
     /// A duplicate release is a no-op returning `released=false`. If the lease
     /// still owns an active RunningModel turn, that turn is closed as Blocked.
-    pub fn release_model_slot(&mut self, request_id: RequestId, now_ms: u64) -> SlotReleaseOutcome {
+    pub fn release_model_slot(&mut self, request_id: RequestId) -> SlotReleaseOutcome {
         let Some(entry) = self.take_in_flight(request_id) else {
             return SlotReleaseOutcome::default();
         };
@@ -730,8 +729,7 @@ impl Scheduler {
                     record.state = RunState::Blocked;
                     record.turn_finished = true;
                 }
-                let (ended, _) = self.finish_child_waits(&thread_id, now_ms);
-                ended_wait_calls = ended;
+                ended_wait_calls = self.finish_child_waits(&thread_id);
             }
         }
         SlotReleaseOutcome {
@@ -906,12 +904,15 @@ impl Scheduler {
     }
 
     /// Remove exactly one wait call reference from an edge.
+    ///
+    /// This only updates wait edges and effective priorities. The wait tool
+    /// call stays active in the parent's tool phase; report its terminal result
+    /// through [`Self::finish_tool_call`] to obtain the continuation decision.
     pub fn end_child_wait(
         &mut self,
         parent_id: &ThreadId,
         child_id: &ThreadId,
         call_id: &str,
-        now_ms: u64,
     ) -> Result<WaitChangeOutcome, SchedulerError> {
         self.ensure_known_thread(parent_id)?;
         self.ensure_known_thread(child_id)?;
@@ -937,11 +938,6 @@ impl Scheduler {
             self.remove_wait_indexes(parent_id, child_id);
             self.recompute_effective_priorities();
         }
-        let continuation_ready = if edge_removed {
-            self.maybe_finish_tool_phase(parent_id, now_ms)
-        } else {
-            false
-        };
         let remaining_wait_call_ids = self
             .wait_edges
             .get(&key)
@@ -955,7 +951,6 @@ impl Scheduler {
             },
             edge_removed,
             remaining_wait_call_ids,
-            continuation_ready,
         })
     }
 
@@ -967,20 +962,21 @@ impl Scheduler {
         parent_id: &ThreadId,
         child_id: &ThreadId,
         call_id: &str,
-        now_ms: u64,
     ) -> Result<WaitChangeOutcome, SchedulerError> {
-        self.end_child_wait(parent_id, child_id, call_id, now_ms)
+        self.end_child_wait(parent_id, child_id, call_id)
     }
 
     /// `thread.background`: remove only the backgrounded foreground call's wait reference.
     ///
     /// The child Thread continues running. If other concurrent wait calls remain
     /// on the edge, the edge, WaitingChild phase, and inherited priority stay.
+    /// The converted tool call is completed with a running result by reporting
+    /// it through [`Self::finish_tool_call`], which returns whether the Thread
+    /// is now Ready for its continuation turn.
     pub fn background_foreground_tool(
         &mut self,
         parent_id: &ThreadId,
         call_id: &str,
-        now_ms: u64,
     ) -> Result<BackgroundOutcome, SchedulerError> {
         let parent = self
             .threads
@@ -1011,11 +1007,6 @@ impl Scheduler {
             self.remove_wait_indexes(&key.0, &key.1);
             self.recompute_effective_priorities();
         }
-        let continuation_ready = if edge_removed {
-            self.maybe_finish_tool_phase(parent_id, now_ms)
-        } else {
-            false
-        };
         let remaining_wait_call_ids = self
             .wait_edges
             .get(&key)
@@ -1025,18 +1016,18 @@ impl Scheduler {
             removed_call_ids: vec![call_id.to_owned()],
             edge_removed,
             remaining_wait_call_ids,
-            continuation_ready,
         })
     }
 
     /// Notify that a child Thread's turn reached a terminal state.
     ///
     /// Ends all active wait calls on the child's unique edge atomically and
-    /// recursively restores the child priority.
+    /// recursively restores the child priority. The parent's wait tool calls
+    /// still need terminal [`Self::finish_tool_call`] reports to advance to the
+    /// continuation model turn.
     pub fn notify_child_turn_finished(
         &mut self,
         child_id: &ThreadId,
-        now_ms: u64,
     ) -> Result<WaitChangeOutcome, SchedulerError> {
         let child = self
             .threads
@@ -1046,19 +1037,15 @@ impl Scheduler {
             return Ok(WaitChangeOutcome::default());
         }
         child.turn_finished = true;
-        let (ended, continuation_ready) = self.finish_child_waits(child_id, now_ms);
+        let ended = self.finish_child_waits(child_id);
         if ended.is_empty() {
-            return Ok(WaitChangeOutcome {
-                continuation_ready,
-                ..WaitChangeOutcome::default()
-            });
+            return Ok(WaitChangeOutcome::default());
         }
         let removed_call_ids = ended.into_iter().map(|call| call.call_id).collect();
         Ok(WaitChangeOutcome {
             removed_call_ids,
             edge_removed: true,
             remaining_wait_call_ids: Vec::new(),
-            continuation_ready,
         })
     }
 
@@ -1122,11 +1109,7 @@ impl Scheduler {
     /// Clears queued, retrying, tool, wait, and model state; marks in-flight
     /// model leases cancelled without releasing their slots early; keeps Threads
     /// Active and Blocked; and restores external wait edges/priorities.
-    pub fn interrupt(
-        &mut self,
-        thread_id: &ThreadId,
-        now_ms: u64,
-    ) -> Result<InterruptOutcome, SchedulerError> {
+    pub fn interrupt(&mut self, thread_id: &ThreadId) -> Result<InterruptOutcome, SchedulerError> {
         let root = self
             .threads
             .get(thread_id)
@@ -1144,14 +1127,12 @@ impl Scheduler {
                 cancelled_turns += 1;
             }
         }
-        let (ended_wait_calls, parent_continuations_ready) =
-            self.detach_wait_edges(&affected_set, now_ms);
+        let ended_wait_calls = self.detach_wait_edges(&affected_set);
         self.interrupt_count = self.interrupt_count.saturating_add(cancelled_turns as u64);
         Ok(InterruptOutcome {
             affected_thread_ids: affected_ids,
             cancelled_turns,
             ended_wait_calls,
-            parent_continuations_ready,
         })
     }
 
@@ -1165,7 +1146,6 @@ impl Scheduler {
         &mut self,
         thread_id: &ThreadId,
         operation: LifecycleOperation,
-        now_ms: u64,
     ) -> Result<LifecycleOutcome, SchedulerError> {
         let root = self
             .threads
@@ -1204,34 +1184,42 @@ impl Scheduler {
                 };
             }
         }
-        let (ended_wait_calls, parent_continuations_ready) =
-            self.detach_wait_edges(&affected_set, now_ms);
+        let ended_wait_calls = self.detach_wait_edges(&affected_set);
         self.cancel_count = self.cancel_count.saturating_add(cancelled_turns as u64);
         Ok(LifecycleOutcome {
             affected_thread_ids: affected_ids,
             cancelled_turns,
             ended_wait_calls,
-            parent_continuations_ready,
         })
     }
 
     /// Delete a Bot and cascade deletion to all its not-yet-deleted Threads.
-    pub fn delete_bot(
-        &mut self,
-        bot_id: &BotId,
-        now_ms: u64,
-    ) -> Result<LifecycleOutcome, SchedulerError> {
+    ///
+    /// Affected ids follow the persistent lifecycle cascade order: Bot forest
+    /// pre-order with roots sorted by ThreadId, each node before its children,
+    /// and children sorted by ThreadId.
+    pub fn delete_bot(&mut self, bot_id: &BotId) -> Result<LifecycleOutcome, SchedulerError> {
         if !self.bots.contains_key(bot_id) {
             return Err(SchedulerError::UnknownBot(bot_id.clone()));
         }
-        let affected_ids: Vec<ThreadId> = self
+        let roots: Vec<ThreadId> = self
             .threads
             .iter()
             .filter(|(_, record)| {
-                &record.bot_id == bot_id && record.lifecycle != ThreadLifecycle::Deleted
+                &record.bot_id == bot_id
+                    && record.parent_thread_id.is_none()
+                    && record.lifecycle != ThreadLifecycle::Deleted
             })
             .map(|(thread_id, _)| thread_id.clone())
             .collect();
+        let mut affected_ids = Vec::new();
+        for root in roots {
+            self.collect_subtree_rec(
+                &root,
+                &|record| &record.bot_id == bot_id && record.lifecycle != ThreadLifecycle::Deleted,
+                &mut affected_ids,
+            );
+        }
         if affected_ids.is_empty() {
             return Ok(LifecycleOutcome::default());
         }
@@ -1247,14 +1235,12 @@ impl Scheduler {
                 record.lifecycle = ThreadLifecycle::Deleted;
             }
         }
-        let (ended_wait_calls, parent_continuations_ready) =
-            self.detach_wait_edges(&affected_set, now_ms);
+        let ended_wait_calls = self.detach_wait_edges(&affected_set);
         self.cancel_count = self.cancel_count.saturating_add(cancelled_turns as u64);
         Ok(LifecycleOutcome {
             affected_thread_ids: affected_ids,
             cancelled_turns,
             ended_wait_calls,
-            parent_continuations_ready,
         })
     }
 
@@ -1617,18 +1603,14 @@ impl Scheduler {
         }
     }
 
-    fn finish_child_waits(
-        &mut self,
-        child_id: &ThreadId,
-        now_ms: u64,
-    ) -> (Vec<EndedWaitCall>, bool) {
+    fn finish_child_waits(&mut self, child_id: &ThreadId) -> Vec<EndedWaitCall> {
         let Some(parent_id) = self.waiters.get(child_id).cloned() else {
-            return (Vec::new(), false);
+            return Vec::new();
         };
         let key = (parent_id.clone(), child_id.clone());
         let Some(edge) = self.wait_edges.remove(&key) else {
             self.waiters.remove(child_id);
-            return (Vec::new(), false);
+            return Vec::new();
         };
         self.remove_wait_indexes(&parent_id, child_id);
         let ended: Vec<EndedWaitCall> = edge
@@ -1641,8 +1623,7 @@ impl Scheduler {
             })
             .collect();
         self.recompute_effective_priorities();
-        let continuation_ready = self.maybe_finish_tool_phase(&parent_id, now_ms);
-        (ended, continuation_ready)
+        ended
     }
 
     fn maybe_finish_tool_phase(&mut self, thread_id: &ThreadId, now_ms: u64) -> bool {
@@ -1731,11 +1712,7 @@ impl Scheduler {
         had_turn
     }
 
-    fn detach_wait_edges(
-        &mut self,
-        affected: &BTreeSet<ThreadId>,
-        now_ms: u64,
-    ) -> (Vec<EndedWaitCall>, Vec<ThreadId>) {
+    fn detach_wait_edges(&mut self, affected: &BTreeSet<ThreadId>) -> Vec<EndedWaitCall> {
         let keys: Vec<(ThreadId, ThreadId)> = self
             .wait_edges
             .keys()
@@ -1743,12 +1720,10 @@ impl Scheduler {
             .cloned()
             .collect();
         let mut ended = Vec::new();
-        let mut parents = BTreeSet::new();
         for key in keys {
             let Some(edge) = self.wait_edges.remove(&key) else {
                 continue;
             };
-            parents.insert(key.0.clone());
             for call_id in edge.call_ids {
                 ended.push(EndedWaitCall {
                     parent: key.0.clone(),
@@ -1759,17 +1734,7 @@ impl Scheduler {
             self.remove_wait_indexes(&key.0, &key.1);
         }
         self.recompute_effective_priorities();
-        let mut parent_continuations_ready = Vec::new();
-        for parent in parents {
-            let is_active = self
-                .threads
-                .get(&parent)
-                .is_some_and(|record| record.lifecycle == ThreadLifecycle::Active);
-            if is_active && self.maybe_finish_tool_phase(&parent, now_ms) {
-                parent_continuations_ready.push(parent);
-            }
-        }
-        (ended, parent_continuations_ready)
+        ended
     }
 
     fn collect_subtree(

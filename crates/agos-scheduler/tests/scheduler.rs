@@ -147,7 +147,7 @@ fn inv_sched_4_priority_model_defaults_inheritance_and_validation() {
 
     // Registering a child under a terminated parent is rejected.
     scheduler
-        .apply_lifecycle(&root_zero, LifecycleOperation::Terminate, 0)
+        .apply_lifecycle(&root_zero, LifecycleOperation::Terminate)
         .unwrap();
     assert_eq!(
         scheduler.register_subthread(thread_id(20), &root_zero, None),
@@ -216,7 +216,7 @@ fn inv_sched_4_inv_thread_5_recursive_inheritance_requeue_and_restore() {
     assert_eq!(scheduler.ready_order(), vec![g.clone(), x.clone()]);
 
     // Removing C->G edge restores G to base 200 but keeps P->C edge inherited.
-    let ended = scheduler.end_child_wait(&c, &g, "call_c", 200).unwrap();
+    let ended = scheduler.end_child_wait(&c, &g, "call_c").unwrap();
     assert_eq!(ended.removed_call_ids, vec!["call_c".to_owned()]);
     assert!(ended.edge_removed);
     assert_eq!(scheduler.effective_priority(&c), Some(50));
@@ -227,13 +227,13 @@ fn inv_sched_4_inv_thread_5_recursive_inheritance_requeue_and_restore() {
     // now inherits min(200, 150) = 150.
     scheduler.begin_child_wait(&c, &g, "call_c").unwrap();
     assert_eq!(scheduler.effective_priority(&g), Some(50));
-    let ended_pc = scheduler.end_child_wait(&p, &c, "call_p", 210).unwrap();
+    let ended_pc = scheduler.end_child_wait(&p, &c, "call_p").unwrap();
     assert!(ended_pc.edge_removed);
     assert_eq!(scheduler.effective_priority(&c), Some(150));
     assert_eq!(scheduler.effective_priority(&g), Some(150));
 
     // Child completion removes the last edge and restores G to its base.
-    let finished = scheduler.notify_child_turn_finished(&g, 220).unwrap();
+    let finished = scheduler.notify_child_turn_finished(&g).unwrap();
     assert_eq!(finished.removed_call_ids, vec!["call_c".to_owned()]);
     assert!(finished.edge_removed);
     assert_eq!(scheduler.effective_priority(&c), Some(150));
@@ -352,7 +352,7 @@ fn inv_sched_4_inv_thread_5_wait_validation_rejects_non_direct_and_leaks() {
     // Terminated child rejects wait registration and creates no edge; the
     // lifecycle cleanup also removed the existing edge.
     scheduler
-        .apply_lifecycle(&blocked_child, LifecycleOperation::Terminate, 0)
+        .apply_lifecycle(&blocked_child, LifecycleOperation::Terminate)
         .unwrap();
     assert_eq!(scheduler.wait_edge_count(), 0);
     assert_eq!(
@@ -425,7 +425,7 @@ fn inv_sched_4_inv_thread_5_shared_edges_timeout_background_and_multiple_childre
 
     // Wait timeout removes only its own reference; child continues running.
     let timeout = scheduler
-        .timeout_child_wait(&parent, &child1, "wait_1", 100)
+        .timeout_child_wait(&parent, &child1, "wait_1")
         .unwrap();
     assert_eq!(timeout.removed_call_ids, vec!["wait_1".to_owned()]);
     assert!(!timeout.edge_removed);
@@ -445,7 +445,7 @@ fn inv_sched_4_inv_thread_5_shared_edges_timeout_background_and_multiple_childre
         Some(vec!["wait_2".to_owned(), "wait_extra".to_owned()])
     );
     let background = scheduler
-        .background_foreground_tool(&parent, "wait_2", 110)
+        .background_foreground_tool(&parent, "wait_2")
         .unwrap();
     assert_eq!(background.removed_call_ids, vec!["wait_2".to_owned()]);
     assert!(!background.edge_removed);
@@ -459,7 +459,7 @@ fn inv_sched_4_inv_thread_5_shared_edges_timeout_background_and_multiple_childre
     // Backgrounding the last call on child1 removes that edge and restores C1,
     // while child2's edge and inherited priority remain untouched.
     let background_last = scheduler
-        .background_foreground_tool(&parent, "bg_call", 120)
+        .background_foreground_tool(&parent, "bg_call")
         .unwrap();
     assert_eq!(background_last.removed_call_ids, vec!["bg_call".to_owned()]);
     assert!(background_last.edge_removed);
@@ -473,7 +473,7 @@ fn inv_sched_4_inv_thread_5_shared_edges_timeout_background_and_multiple_childre
     // Removing the last reference on child2 deletes the edge; parent falls back
     // to RunningTools because its other tool call is still active.
     let last = scheduler
-        .end_child_wait(&parent, &child2, "wait_extra", 130)
+        .end_child_wait(&parent, &child2, "wait_extra")
         .unwrap();
     assert!(last.edge_removed);
     assert_eq!(scheduler.effective_priority(&child2), Some(160));
@@ -484,7 +484,7 @@ fn inv_sched_4_inv_thread_5_shared_edges_timeout_background_and_multiple_childre
     // Backgrounding a foreground fake_shell-style call with no wait edge is a no-op.
     assert_eq!(
         scheduler
-            .background_foreground_tool(&parent, "other_tool", 131)
+            .background_foreground_tool(&parent, "other_tool")
             .unwrap(),
         BackgroundOutcome::default()
     );
@@ -528,7 +528,7 @@ fn inv_sched_4_inv_thread_5_child_completion_and_already_finished_waits() {
     assert_eq!(scheduler.effective_priority(&child2), Some(80));
 
     // Completing child1 removes all concurrent call refs on its edge in one command.
-    let finish1 = scheduler.notify_child_turn_finished(&child1, 100).unwrap();
+    let finish1 = scheduler.notify_child_turn_finished(&child1).unwrap();
     assert_eq!(
         finish1.removed_call_ids,
         vec!["wait_a".to_owned(), "wait_b".to_owned()]
@@ -550,7 +550,7 @@ fn inv_sched_4_inv_thread_5_child_completion_and_already_finished_waits() {
     assert_eq!(scheduler.wait_edge_count(), 1);
     assert_eq!(scheduler.effective_priority(&child1), Some(180));
 
-    let finish2 = scheduler.notify_child_turn_finished(&child2, 110).unwrap();
+    let finish2 = scheduler.notify_child_turn_finished(&child2).unwrap();
     assert_eq!(finish2.removed_call_ids, vec!["wait_a2".to_owned()]);
     assert!(finish2.edge_removed);
     assert_eq!(scheduler.effective_priority(&child2), Some(190));
@@ -583,6 +583,13 @@ fn inv_sched_4_inv_thread_5_child_completion_and_already_finished_waits() {
     assert_eq!(scheduler.effective_priority(&child3), Some(200));
     assert_eq!(scheduler.lifecycle(&child3), Some(ThreadLifecycle::Active));
     assert_eq!(scheduler.phase(&child3), Some(ThreadPhase::Blocked));
+    // The parent's wait tool still needs its terminal finish report before the
+    // continuation turn returns to Ready.
+    assert_eq!(scheduler.phase(&parent2), Some(ThreadPhase::RunningTools));
+    let finish_wait = scheduler.finish_tool_call(&parent2, "wait_c", 140).unwrap();
+    assert!(finish_wait.tool_removed);
+    assert!(finish_wait.continuation_ready);
+    assert_eq!(scheduler.phase(&parent2), Some(ThreadPhase::Ready));
 }
 
 // INV-SCHED-3 and INV-SCHED-5: effective-priority ordering, FIFO by preserved
@@ -706,18 +713,18 @@ fn inv_sched_3_inv_sched_5_queue_order_fifo_and_no_preemption() {
 
     // Release idempotence: duplicate release and late completion are no-ops and
     // do not decrement another request's held permit.
-    assert!(!limited.release_model_slot(first[0].request_id, 50).released);
+    assert!(!limited.release_model_slot(first[0].request_id).released);
     let late = limited.complete_model_success(first[0].request_id, ModelCompletion::Finished, 50);
     assert!(!late.released_slot);
     assert_eq!(limited.metrics_snapshot(50).slots.global.used, 1);
-    let fatal = limited.complete_model_fatal_failure(second[0].request_id, 50);
+    let fatal = limited.complete_model_fatal_failure(second[0].request_id);
     assert!(fatal.released_slot);
     assert!(fatal.applied);
     assert_eq!(limited.metrics_snapshot(50).slots.global.used, 0);
     assert_eq!(limited.phase(&waiting_high), Some(ThreadPhase::Blocked));
     assert!(
         !limited
-            .complete_model_fatal_failure(second[0].request_id, 50)
+            .complete_model_fatal_failure(second[0].request_id)
             .released_slot
     );
 }
@@ -827,23 +834,11 @@ fn inv_sched_1_slot_atomic_pool_limits_first_match_and_zero_unlimited() {
     assert_eq!(scheduler.metrics_snapshot(5).slots.pools[2].used, 1);
 
     // Release is idempotent and never underflows on repeated calls.
-    assert!(
-        scheduler
-            .release_model_slot(fifth[0].request_id, 6)
-            .released
-    );
-    assert!(
-        !scheduler
-            .release_model_slot(fifth[0].request_id, 6)
-            .released
-    );
+    assert!(scheduler.release_model_slot(fifth[0].request_id).released);
+    assert!(!scheduler.release_model_slot(fifth[0].request_id).released);
     assert_eq!(scheduler.metrics_snapshot(6).slots.global.used, 0);
     assert_eq!(scheduler.metrics_snapshot(6).slots.pools[2].used, 0);
-    assert!(
-        !scheduler
-            .release_model_slot(fourth[0].request_id, 6)
-            .released
-    );
+    assert!(!scheduler.release_model_slot(fourth[0].request_id).released);
 
     // First-match ordering: a later exact pool is not consulted when an earlier
     // wildcard pool matches; the request uses only the first pool's limit.
@@ -1530,7 +1525,7 @@ fn phases_mutually_exclusive_and_multi_tool_precedence() {
 
     // Removing the wait edge with the wait tool still active falls back to RunningTools.
     scheduler
-        .timeout_child_wait(&parent, &child, "wait_tool", 20)
+        .timeout_child_wait(&parent, &child, "wait_tool")
         .unwrap();
     assert_eq!(scheduler.phase(&parent), Some(ThreadPhase::RunningTools));
     let metrics = scheduler.metrics_snapshot(20);
@@ -1610,7 +1605,7 @@ fn inv_sched_4_priority_change_updates_running_record_without_preemption() {
 
     // Edge removal restores child priority; running request record updates again.
     scheduler
-        .timeout_child_wait(&parent, &child, "wait_child", 10)
+        .timeout_child_wait(&parent, &child, "wait_child")
         .unwrap();
     assert_eq!(scheduler.effective_priority(&child), Some(180));
     assert_eq!(
@@ -1821,28 +1816,15 @@ fn lifecycle_terminate_delete_recursive_cleanup_slots_and_cancel_count() {
     assert_eq!(scheduler.metrics_snapshot(0).slots.global.used, 1);
 
     let outcome = scheduler
-        .apply_lifecycle(&t, LifecycleOperation::Terminate, 10)
+        .apply_lifecycle(&t, LifecycleOperation::Terminate)
         .unwrap();
     // Active turns cancelled: T (Tools), A (Tools), G (Ready), H (RunningModel).
     // B is Blocked and not a cancelled turn.
     assert_eq!(outcome.cancelled_turns, 4);
-    let affected: BTreeSet<_> = outcome.affected_thread_ids.iter().cloned().collect();
-    let expected: BTreeSet<_> = [t.clone(), a.clone(), b.clone(), g.clone(), h.clone()]
-        .into_iter()
-        .collect();
-    assert_eq!(affected, expected);
-    // Deterministic pre-order: T before A/B/H, A before G.
-    let pos = |id: &agos_domain::ThreadId| {
-        outcome
-            .affected_thread_ids
-            .iter()
-            .position(|x| x == id)
-            .unwrap()
-    };
-    assert!(pos(&t) < pos(&a));
-    assert!(pos(&a) < pos(&g));
-    assert!(pos(&t) < pos(&b));
-    assert!(pos(&t) < pos(&h));
+    // Deterministic pre-order: root T, then children A/B/H by ThreadId with
+    // A's child G visited immediately after A before T's later children.
+    let expected = vec![t.clone(), a.clone(), g.clone(), b.clone(), h.clone()];
+    assert_eq!(outcome.affected_thread_ids, expected);
     assert_eq!(scheduler.metrics_snapshot(10).cancel_count, 4);
 
     for thread in [&t, &a, &b, &g, &h] {
@@ -1906,18 +1888,14 @@ fn lifecycle_terminate_delete_recursive_cleanup_slots_and_cancel_count() {
         scheduler.complete_model_success(dispatch_h.request_id, ModelCompletion::Finished, 20);
     assert!(!duplicate_late.released_slot);
     assert!(!duplicate_late.applied);
-    assert!(
-        !scheduler
-            .release_model_slot(dispatch_h.request_id, 20)
-            .released
-    );
+    assert!(!scheduler.release_model_slot(dispatch_h.request_id).released);
     assert_eq!(scheduler.lifecycle(&h), Some(ThreadLifecycle::Terminated));
     assert_eq!(scheduler.metrics_snapshot(20).cancel_count, 4);
     let _ = enqueued_g;
 
     // Repeated terminate is an idempotent empty outcome and does not double count.
     let repeat = scheduler
-        .apply_lifecycle(&t, LifecycleOperation::Terminate, 30)
+        .apply_lifecycle(&t, LifecycleOperation::Terminate)
         .unwrap();
     assert!(repeat.affected_thread_ids.is_empty());
     assert_eq!(repeat.cancelled_turns, 0);
@@ -1925,21 +1903,20 @@ fn lifecycle_terminate_delete_recursive_cleanup_slots_and_cancel_count() {
 
     // Delete upgrades Terminated -> Deleted for root and descendants; repeated delete is empty.
     let delete = scheduler
-        .apply_lifecycle(&t, LifecycleOperation::Delete, 40)
+        .apply_lifecycle(&t, LifecycleOperation::Delete)
         .unwrap();
-    let deleted: BTreeSet<_> = delete.affected_thread_ids.iter().cloned().collect();
-    assert_eq!(deleted, expected);
+    assert_eq!(delete.affected_thread_ids, expected);
     assert_eq!(delete.cancelled_turns, 0);
     for thread in [&t, &a, &b, &g, &h] {
         assert_eq!(scheduler.lifecycle(thread), Some(ThreadLifecycle::Deleted));
     }
     let repeat_delete = scheduler
-        .apply_lifecycle(&t, LifecycleOperation::Delete, 50)
+        .apply_lifecycle(&t, LifecycleOperation::Delete)
         .unwrap();
     assert!(repeat_delete.affected_thread_ids.is_empty());
     // Terminate never downgrades Deleted.
     let terminate_deleted = scheduler
-        .apply_lifecycle(&t, LifecycleOperation::Terminate, 60)
+        .apply_lifecycle(&t, LifecycleOperation::Terminate)
         .unwrap();
     assert!(terminate_deleted.affected_thread_ids.is_empty());
     assert_eq!(scheduler.lifecycle(&t), Some(ThreadLifecycle::Deleted));
@@ -1981,7 +1958,7 @@ fn interrupt_recursive_cleanup_priorities_and_late_release() {
     let dispatch_c = start_running(&mut scheduler, &c, 8, 0);
     assert_eq!(scheduler.metrics_snapshot(0).slots.global.used, 1);
 
-    let outcome = scheduler.interrupt(&t, 10).unwrap();
+    let outcome = scheduler.interrupt(&t).unwrap();
     // T (Tools), A (Tools), B (RetryWait), C (RunningModel) each had an active turn.
     assert_eq!(outcome.cancelled_turns, 4);
     let affected: BTreeSet<_> = outcome.affected_thread_ids.iter().cloned().collect();
@@ -2032,7 +2009,7 @@ fn interrupt_recursive_cleanup_priorities_and_late_release() {
     assert_eq!(scheduler.phase(&p), Some(ThreadPhase::Ready));
 
     // Repeated interrupt has no active turns and does not increment the counter.
-    let repeat = scheduler.interrupt(&t, 40).unwrap();
+    let repeat = scheduler.interrupt(&t).unwrap();
     assert_eq!(repeat.cancelled_turns, 0);
     assert_eq!(scheduler.metrics_snapshot(40).interrupt_count, 4);
 
@@ -2062,23 +2039,299 @@ fn delete_bot_cascades_and_cleans_threads() {
     put_in_tools(&mut scheduler, &a, 1, 2, &["call_a"], 0);
     scheduler.enqueue_turn(&b, turn_req(3), 0).unwrap();
 
-    let outcome = scheduler.delete_bot(&bot_id(1), 10).unwrap();
+    let outcome = scheduler.delete_bot(&bot_id(1)).unwrap();
     assert_eq!(outcome.cancelled_turns, 2);
+    assert_eq!(outcome.affected_thread_ids, vec![a.clone(), b.clone()]);
     assert_eq!(scheduler.lifecycle(&a), Some(ThreadLifecycle::Deleted));
     assert_eq!(scheduler.lifecycle(&b), Some(ThreadLifecycle::Deleted));
     assert_eq!(scheduler.lifecycle(&other), Some(ThreadLifecycle::Active));
     assert_eq!(scheduler.metrics_snapshot(10).cancel_count, 2);
     assert!(
         scheduler
-            .delete_bot(&bot_id(1), 20)
+            .delete_bot(&bot_id(1))
             .unwrap()
             .affected_thread_ids
             .is_empty()
     );
     assert_eq!(
-        scheduler.delete_bot(&bot_id(99), 20),
+        scheduler.delete_bot(&bot_id(99)),
         Err(SchedulerError::UnknownBot(bot_id(99)))
     );
+}
+
+// Lifecycle and bot deletion affected-id order: forest pre-order with roots
+// sorted by ThreadId, node before children, children sorted by ThreadId,
+// covering multiple roots, multiple children, deep trees, and childless roots.
+#[test]
+fn lifecycle_and_delete_bot_affected_ids_follow_forest_pre_order() {
+    let mut scheduler = default_scheduler();
+    scheduler.register_bot(bot_id(1), 128).unwrap();
+    // Roots: 2000, 2005 (childless), 2010, 2020 (childless after sorting).
+    let r1 = thread_id(2000);
+    let r2 = thread_id(2010);
+    let r3 = thread_id(2005);
+    let r4 = thread_id(2020);
+    for root in [&r1, &r3, &r2, &r4] {
+        scheduler
+            .register_root_thread(root.clone(), &bot_id(1))
+            .unwrap();
+    }
+    let r1_c1 = add_child(&mut scheduler, &r1, 2003, None);
+    let r1_c0 = add_child(&mut scheduler, &r1, 2001, None);
+    let r1_c2 = add_child(&mut scheduler, &r1, 2004, None);
+    let deep = add_child(&mut scheduler, &r1_c0, 2002, None);
+    let r2_c = add_child(&mut scheduler, &r2, 2011, None);
+
+    // Terminate subtree rooted at r1: exact pre-order [r1, r1_c0, deep, r1_c1, r1_c2].
+    let terminate = scheduler
+        .apply_lifecycle(&r1, LifecycleOperation::Terminate)
+        .unwrap();
+    assert_eq!(
+        terminate.affected_thread_ids,
+        vec![
+            r1.clone(),
+            r1_c0.clone(),
+            deep.clone(),
+            r1_c1.clone(),
+            r1_c2.clone()
+        ]
+    );
+    // Terminate a childless root.
+    let childless = scheduler
+        .apply_lifecycle(&r4, LifecycleOperation::Terminate)
+        .unwrap();
+    assert_eq!(childless.affected_thread_ids, vec![r4.clone()]);
+    // Delete subtree rooted at already-terminated r1 upgrades all in same order.
+    let delete = scheduler
+        .apply_lifecycle(&r1, LifecycleOperation::Delete)
+        .unwrap();
+    assert_eq!(
+        delete.affected_thread_ids,
+        vec![
+            r1.clone(),
+            r1_c0.clone(),
+            deep.clone(),
+            r1_c1.clone(),
+            r1_c2.clone()
+        ]
+    );
+    // Delete root r4 (Terminated -> Deleted) is single-node order.
+    let delete_root = scheduler
+        .apply_lifecycle(&r4, LifecycleOperation::Delete)
+        .unwrap();
+    assert_eq!(delete_root.affected_thread_ids, vec![r4.clone()]);
+
+    // Bot deletion returns the full forest pre-order: remaining roots sorted by
+    // ThreadId (2005 childless, 2010 with child 2011, 2020 deleted skipped).
+    let bot_delete = scheduler.delete_bot(&bot_id(1)).unwrap();
+    assert_eq!(
+        bot_delete.affected_thread_ids,
+        vec![r3.clone(), r2.clone(), r2_c.clone()]
+    );
+    assert_eq!(scheduler.lifecycle(&r3), Some(ThreadLifecycle::Deleted));
+    assert_eq!(scheduler.lifecycle(&r2), Some(ThreadLifecycle::Deleted));
+    assert_eq!(scheduler.lifecycle(&r2_c), Some(ThreadLifecycle::Deleted));
+}
+
+// Tool phase continuation semantics: background/wait timeout/child completion
+// only mutate wait edges and priorities; finish_tool_call reports the ready
+// continuation transition and the next dispatch acquires a model slot for the
+// stored continuation turn. Tool failure/cancel terminal reporting and interrupt
+// cancellation follow the same terminal tool rule without leaking Ready state.
+#[test]
+fn tool_phase_continuation_foreground_background_wait_timeout_and_cancel() {
+    let mut scheduler = default_scheduler();
+
+    // 1. Foreground tool completion returns to Ready and dispatches the
+    //    stored continuation turn with a fresh wake sequence and model slot.
+    let foreground = add_root(&mut scheduler, 1, 2100, 128);
+    put_in_tools(&mut scheduler, &foreground, 200, 202, &["shell"], 0);
+    let finish_shell = scheduler
+        .finish_tool_call(&foreground, "shell", 100)
+        .unwrap();
+    assert!(finish_shell.tool_removed);
+    assert!(!finish_shell.wait_ref_removed);
+    assert!(finish_shell.continuation_ready);
+    assert_eq!(scheduler.phase(&foreground), Some(ThreadPhase::Ready));
+    let dispatch = scheduler.dispatch_ready(150).pop().unwrap();
+    assert_eq!(dispatch.thread_id, foreground);
+    assert_eq!(dispatch.turn_id, turn_id(202));
+    assert_eq!(dispatch.attempt, 1);
+    assert_eq!(dispatch.wake_seq, 2);
+    assert_eq!(
+        scheduler.phase(&foreground),
+        Some(ThreadPhase::RunningModel)
+    );
+    assert_eq!(scheduler.metrics_snapshot(150).slots.global.used, 1);
+    scheduler.complete_model_success(dispatch.request_id, ModelCompletion::Finished, 160);
+    assert_eq!(scheduler.phase(&foreground), Some(ThreadPhase::Blocked));
+    assert_eq!(scheduler.metrics_snapshot(160).slots.global.used, 0);
+
+    // 2. thread.background removes only the foreground call's wait ref; the
+    //    child continues running, the wait tool must still be finished, and
+    //    other active tools keep the parent in RunningTools until the last tool.
+    let parent = add_root(&mut scheduler, 2, 2101, 60);
+    let child = add_child(&mut scheduler, &parent, 2102, Some(150));
+    put_in_tools(
+        &mut scheduler,
+        &parent,
+        300,
+        302,
+        &["bg_call", "other_tool"],
+        0,
+    );
+    put_in_tools(&mut scheduler, &child, 310, 311, &["child_tool"], 0);
+    scheduler
+        .begin_child_wait(&parent, &child, "bg_call")
+        .unwrap();
+    assert_eq!(scheduler.phase(&parent), Some(ThreadPhase::WaitingChild));
+    assert_eq!(scheduler.effective_priority(&child), Some(60));
+    let background = scheduler
+        .background_foreground_tool(&parent, "bg_call")
+        .unwrap();
+    assert_eq!(background.removed_call_ids, vec!["bg_call".to_owned()]);
+    assert!(background.edge_removed);
+    assert_eq!(scheduler.waiting_on(&parent), Some(Vec::new()));
+    assert_eq!(scheduler.phase(&parent), Some(ThreadPhase::RunningTools));
+    assert_eq!(scheduler.phase(&child), Some(ThreadPhase::RunningTools));
+    assert_eq!(scheduler.effective_priority(&child), Some(150));
+    let finish_bg = scheduler.finish_tool_call(&parent, "bg_call", 110).unwrap();
+    assert!(finish_bg.tool_removed);
+    assert!(!finish_bg.wait_ref_removed);
+    assert!(!finish_bg.continuation_ready);
+    assert_eq!(scheduler.phase(&parent), Some(ThreadPhase::RunningTools));
+    let finish_other = scheduler
+        .finish_tool_call(&parent, "other_tool", 120)
+        .unwrap();
+    assert!(finish_other.continuation_ready);
+    assert_eq!(scheduler.phase(&parent), Some(ThreadPhase::Ready));
+    let dispatch_parent = scheduler.dispatch_ready(130).pop().unwrap();
+    assert_eq!(dispatch_parent.thread_id, parent);
+    assert_eq!(dispatch_parent.turn_id, turn_id(302));
+    scheduler.complete_model_success(dispatch_parent.request_id, ModelCompletion::Finished, 140);
+    assert_eq!(scheduler.metrics_snapshot(140).slots.global.used, 0);
+
+    // 3. Child completion feedback ends the shared wait edge atomically; the
+    //    parent finishes its wait tool result and only the last tool returns Ready.
+    let parent = add_root(&mut scheduler, 3, 2103, 70);
+    let child = add_child(&mut scheduler, &parent, 2104, Some(170));
+    put_in_tools(&mut scheduler, &parent, 400, 402, &["wait_a", "extra"], 0);
+    scheduler
+        .begin_child_wait(&parent, &child, "wait_a")
+        .unwrap();
+    let child_finished = scheduler.notify_child_turn_finished(&child).unwrap();
+    assert_eq!(child_finished.removed_call_ids, vec!["wait_a".to_owned()]);
+    assert!(child_finished.edge_removed);
+    assert_eq!(scheduler.effective_priority(&child), Some(170));
+    assert_eq!(scheduler.phase(&parent), Some(ThreadPhase::RunningTools));
+    let finish_wait = scheduler.finish_tool_call(&parent, "wait_a", 150).unwrap();
+    assert!(finish_wait.tool_removed);
+    assert!(!finish_wait.wait_ref_removed);
+    assert!(!finish_wait.continuation_ready);
+    assert_eq!(scheduler.phase(&parent), Some(ThreadPhase::RunningTools));
+    let finish_extra = scheduler.finish_tool_call(&parent, "extra", 160).unwrap();
+    assert!(finish_extra.continuation_ready);
+    assert_eq!(scheduler.phase(&parent), Some(ThreadPhase::Ready));
+    let dispatch_parent = scheduler.dispatch_ready(170).pop().unwrap();
+    assert_eq!(dispatch_parent.turn_id, turn_id(402));
+    scheduler.complete_model_success(dispatch_parent.request_id, ModelCompletion::Finished, 180);
+
+    // 4. wait timeout removes only the wait reference, never cancels the child;
+    //    completing the timed-out wait tool returns the parent to Ready.
+    let parent = add_root(&mut scheduler, 4, 2105, 80);
+    let child = add_child(&mut scheduler, &parent, 2106, Some(180));
+    put_in_tools(&mut scheduler, &parent, 500, 502, &["wait_t"], 0);
+    put_in_tools(&mut scheduler, &child, 510, 511, &["c_tool"], 0);
+    scheduler
+        .begin_child_wait(&parent, &child, "wait_t")
+        .unwrap();
+    assert_eq!(scheduler.phase(&parent), Some(ThreadPhase::WaitingChild));
+    let timeout = scheduler
+        .timeout_child_wait(&parent, &child, "wait_t")
+        .unwrap();
+    assert_eq!(timeout.removed_call_ids, vec!["wait_t".to_owned()]);
+    assert!(timeout.edge_removed);
+    assert_eq!(scheduler.lifecycle(&child), Some(ThreadLifecycle::Active));
+    assert_eq!(scheduler.phase(&child), Some(ThreadPhase::RunningTools));
+    assert_eq!(scheduler.effective_priority(&child), Some(180));
+    assert_eq!(scheduler.phase(&parent), Some(ThreadPhase::RunningTools));
+    let finish_timeout = scheduler.finish_tool_call(&parent, "wait_t", 200).unwrap();
+    assert!(finish_timeout.continuation_ready);
+    assert_eq!(scheduler.phase(&parent), Some(ThreadPhase::Ready));
+    let dispatch_parent = scheduler.dispatch_ready(210).pop().unwrap();
+    assert_eq!(dispatch_parent.turn_id, turn_id(502));
+    scheduler.complete_model_success(dispatch_parent.request_id, ModelCompletion::Finished, 220);
+
+    // 5. Tool-level error/failure terminal completion uses the same finish
+    //    command; only the last terminal tool returns Ready.
+    let failed_tool = add_root(&mut scheduler, 5, 2107, 90);
+    put_in_tools(
+        &mut scheduler,
+        &failed_tool,
+        600,
+        602,
+        &["tool_error", "tool_ok"],
+        0,
+    );
+    let finish_error = scheduler
+        .finish_tool_call(&failed_tool, "tool_error", 300)
+        .unwrap();
+    assert!(!finish_error.continuation_ready);
+    assert_eq!(
+        scheduler.phase(&failed_tool),
+        Some(ThreadPhase::RunningTools)
+    );
+    let finish_ok = scheduler
+        .finish_tool_call(&failed_tool, "tool_ok", 310)
+        .unwrap();
+    assert!(finish_ok.continuation_ready);
+    assert_eq!(scheduler.phase(&failed_tool), Some(ThreadPhase::Ready));
+
+    // 6. Cancel/interrupt while tools are active clears the tool phase without
+    //    creating a continuation Ready entry; a late tool finish is a no-op.
+    let interrupted = add_root(&mut scheduler, 6, 2108, 100);
+    put_in_tools(
+        &mut scheduler,
+        &interrupted,
+        700,
+        702,
+        &["tool_cancelled"],
+        0,
+    );
+    let interrupt = scheduler.interrupt(&interrupted).unwrap();
+    assert_eq!(interrupt.cancelled_turns, 1);
+    assert_eq!(scheduler.phase(&interrupted), Some(ThreadPhase::Blocked));
+    let late_tool = scheduler
+        .finish_tool_call(&interrupted, "tool_cancelled", 400)
+        .unwrap();
+    assert!(!late_tool.tool_removed);
+    assert!(!late_tool.continuation_ready);
+    assert_eq!(scheduler.phase(&interrupted), Some(ThreadPhase::Blocked));
+    assert!(scheduler.ready_order().is_empty());
+
+    // 7. Background with a concurrent shared wait keeps the edge/WaitingChild;
+    //    finishing the backgrounded tool does not start continuation until the
+    //    remaining wait call also times out and its tool finishes.
+    let parent = add_root(&mut scheduler, 7, 2109, 50);
+    let child = add_child(&mut scheduler, &parent, 2110, Some(250));
+    put_in_tools(&mut scheduler, &parent, 800, 802, &["bg", "wait"], 0);
+    scheduler.begin_child_wait(&parent, &child, "bg").unwrap();
+    scheduler.begin_child_wait(&parent, &child, "wait").unwrap();
+    let background = scheduler.background_foreground_tool(&parent, "bg").unwrap();
+    assert!(!background.edge_removed);
+    assert_eq!(background.remaining_wait_call_ids, vec!["wait".to_owned()]);
+    assert_eq!(scheduler.phase(&parent), Some(ThreadPhase::WaitingChild));
+    let finish_bg = scheduler.finish_tool_call(&parent, "bg", 500).unwrap();
+    assert!(!finish_bg.continuation_ready);
+    assert_eq!(scheduler.phase(&parent), Some(ThreadPhase::WaitingChild));
+    let timeout = scheduler
+        .timeout_child_wait(&parent, &child, "wait")
+        .unwrap();
+    assert!(timeout.edge_removed);
+    assert_eq!(scheduler.phase(&parent), Some(ThreadPhase::RunningTools));
+    let finish_wait = scheduler.finish_tool_call(&parent, "wait", 510).unwrap();
+    assert!(finish_wait.continuation_ready);
+    assert_eq!(scheduler.phase(&parent), Some(ThreadPhase::Ready));
 }
 
 // Determinism and storage-replay reconstruction: identical injected inputs give

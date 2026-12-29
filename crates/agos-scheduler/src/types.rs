@@ -256,6 +256,11 @@ pub struct WaitRegistration {
 }
 
 /// Result of removing a wait reference, backgrounding, or child completion.
+///
+/// These commands only mutate wait edges and priorities. The blocked wait tool
+/// call remains active in the parent's tool phase; the caller must report its
+/// terminal tool result through [`crate::Scheduler::finish_tool_call`] to learn
+/// whether the Thread returns to Ready for its continuation model turn.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WaitChangeOutcome {
     /// Wait call identifiers whose references were removed.
@@ -264,11 +269,14 @@ pub struct WaitChangeOutcome {
     pub edge_removed: bool,
     /// Remaining sorted wait call ids on the edge after this change.
     pub remaining_wait_call_ids: Vec<String>,
-    /// Whether the parent transitioned from RunningTools to Ready.
-    pub continuation_ready: bool,
 }
 
 /// Result of backgrounding a foreground blockable tool call.
+///
+/// Backgrounding only removes the converted call's wait reference. Reporting
+/// the converted tool call's running result through
+/// [`crate::Scheduler::finish_tool_call`] advances the tool phase and reports
+/// the continuation decision.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BackgroundOutcome {
     /// Wait call identifiers whose references were removed.
@@ -277,11 +285,15 @@ pub struct BackgroundOutcome {
     pub edge_removed: bool,
     /// Remaining sorted wait call ids on the edge after this change.
     pub remaining_wait_call_ids: Vec<String>,
-    /// Whether the parent transitioned from RunningTools to Ready.
-    pub continuation_ready: bool,
 }
 
 /// Result of finishing one tool call.
+///
+/// Tool calls completed with `ok`, completed with a tool-level `error`, or
+/// failed/cancelled are all terminal for scheduling purposes and use this same
+/// command. When the last active tool call finishes and no child wait edge
+/// remains, the Thread transitions to Ready for its stored continuation turn
+/// and the next dispatch acquires a model slot.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ToolFinishOutcome {
     /// Whether the tool call was an active tool of the Thread.
@@ -328,8 +340,6 @@ pub struct LifecycleOutcome {
     pub cancelled_turns: usize,
     /// Wait call references removed from internal and external edges.
     pub ended_wait_calls: Vec<EndedWaitCall>,
-    /// External parents that transitioned from RunningTools to Ready.
-    pub parent_continuations_ready: Vec<ThreadId>,
 }
 
 /// Result of interrupting a Thread subtree.
@@ -341,8 +351,6 @@ pub struct InterruptOutcome {
     pub cancelled_turns: usize,
     /// Wait call references removed from internal and external edges.
     pub ended_wait_calls: Vec<EndedWaitCall>,
-    /// External parents that transitioned from RunningTools to Ready.
-    pub parent_continuations_ready: Vec<ThreadId>,
 }
 
 /// Current snapshot of an in-flight model request lease.

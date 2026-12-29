@@ -1,3 +1,7 @@
+//! Shared deterministic helpers for scheduler tests.
+//!
+//! Spec: docs/architecture/scheduler.md
+
 #![allow(dead_code)]
 
 use agos_domain::{BotId, ThreadId, TurnId};
