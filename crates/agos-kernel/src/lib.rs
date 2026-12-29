@@ -10,11 +10,13 @@
 pub mod clock;
 pub mod error;
 pub mod event;
+mod executor;
 mod fake;
 pub mod kernel;
 pub mod port;
 mod scheduler_host;
 mod timer;
+mod tools;
 
 pub use agos_scheduler::{
     ModelPoolConfig, RetryPolicy, SchedulerConfig, SchedulerMetrics, ThreadPhase,
@@ -56,6 +58,7 @@ mod manifest_tests {
             "agos-model",
             "agos-scheduler",
             "agos-storage",
+            "agos-thread",
             "serde_json",
         ];
         for line in dependencies.lines() {

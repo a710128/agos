@@ -1254,6 +1254,11 @@ impl Scheduler {
         })
     }
 
+    /// Record one ready-queue admission rejection in deterministic metrics.
+    pub fn record_admission_rejected(&mut self) {
+        self.admission_rejected = self.admission_rejected.saturating_add(1);
+    }
+
     /// Report current background job counts from the kernel Job ledger.
     pub fn report_job_counts(&mut self, running: usize, backgrounded: usize) {
         self.jobs_running = running;

@@ -355,6 +355,7 @@ fn inv_repo_7_kernel_and_server_avoid_provider_tokio_and_uds_dependencies() {
                 "agos-model",
                 "agos-scheduler",
                 "agos-storage",
+                "agos-thread",
                 "serde_json",
             ],
         );
@@ -523,5 +524,83 @@ fn inv_repo_5_all_workspace_crates_are_unpublished() {
         "agos-testkit",
     ] {
         assert!(seen.contains(expected), "missing existing crate {expected}");
+    }
+}
+
+#[test]
+fn inv_repo_9_thread_dependency_whitelist_and_no_concrete_tools() {
+    // INV-REPO-9: agos-thread depends only on domain/model/scheduler/serde/
+    // serde_json, never storage/bot/tools/kernel/server/protocol/rusqlite/rig/tokio.
+    let manifest = read_manifest("agos-thread");
+    let all = parse_manifest_dependencies(&manifest);
+    assert_subset(
+        "agos-thread",
+        "dependencies",
+        &deps(&manifest, "dependencies"),
+        &[
+            "agos-domain",
+            "agos-model",
+            "agos-scheduler",
+            "serde",
+            "serde_json",
+        ],
+    );
+    assert!(deps(&manifest, "build-dependencies").is_empty());
+    for (kind, names) in &all {
+        assert_no_forbidden(
+            "agos-thread",
+            kind,
+            names,
+            &[
+                "agos-storage",
+                "agos-bot",
+                "agos-tools",
+                "agos-kernel",
+                "agos-server",
+                "agos-protocol",
+                "agos-thread-api",
+                "rusqlite",
+                "rig-core",
+                "tokio",
+                "agos-testkit",
+            ],
+        );
+    }
+    let storage = read_manifest("agos-storage");
+    assert_no_forbidden(
+        "agos-storage",
+        "dependencies",
+        &deps(&storage, "dependencies"),
+        &["agos-thread", "agos-thread-api"],
+    );
+    let scheduler = read_manifest("agos-scheduler");
+    assert_no_forbidden(
+        "agos-scheduler",
+        "dependencies",
+        &deps(&scheduler, "dependencies"),
+        &["agos-thread", "agos-thread-api"],
+    );
+    let kernel = read_manifest("agos-kernel");
+    assert_no_forbidden(
+        "agos-kernel",
+        "dependencies",
+        &deps(&kernel, "dependencies"),
+        &["rig-core", "tokio", "agos-model-rig"],
+    );
+    let source = fs::read_to_string(workspace_root().join("crates/agos-thread/src/thread.rs"))
+        .expect("thread source");
+    for forbidden in [
+        "fake_shell",
+        "fake_subagent",
+        "fake_echo",
+        "fake_gate",
+        "fake_subagent",
+        "memory_context",
+        "MemoryChangeBlock",
+    ] {
+        assert!(
+            !source.contains(forbidden),
+            "agos-thread must not contain concrete tool/memory logic: {forbidden}"
+        );
     }
 }

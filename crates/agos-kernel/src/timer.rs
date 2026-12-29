@@ -9,7 +9,6 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::clock::Clock;
-use crate::scheduler_host::CoordinatorEvent;
 
 /// Clock/driving mode for the single timer thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +24,16 @@ pub enum TimerMode {
 pub(crate) enum TimerKey {
     Wait(ToolCallId),
     ShellTimeout(ToolCallId),
+    Custom(String),
+}
+
+/// Events delivered from the global time trigger thread to the kernel coordinator.
+pub(crate) enum CoordinatorEvent {
+    WaitTimeout { call_id: ToolCallId },
+    ShellTimeout { job_id: ToolCallId },
+    CustomTimeout,
+    RetryDue { now_ms: u64 },
+    Shutdown,
 }
 
 /// Commands accepted by the timer thread.
@@ -106,6 +115,9 @@ impl TimerState {
                 }
                 TimerKey::ShellTimeout(job_id) => {
                     let _ = coordinator_tx.send(CoordinatorEvent::ShellTimeout { job_id });
+                }
+                TimerKey::Custom(_) => {
+                    let _ = coordinator_tx.send(CoordinatorEvent::CustomTimeout);
                 }
             }
         }

@@ -33,6 +33,7 @@ dependencies = [
  "agos-model",
  "agos-scheduler",
  "agos-storage",
+ "agos-thread",
  "serde_json",
 ]
 
@@ -93,6 +94,17 @@ name = "agos-testkit"
 version = "0.0.0"
 dependencies = [
  "agos-protocol",
+ "serde_json",
+]
+
+[[package]]
+name = "agos-thread"
+version = "0.0.0"
+dependencies = [
+ "agos-domain",
+ "agos-model",
+ "agos-scheduler",
+ "serde",
  "serde_json",
 ]
 

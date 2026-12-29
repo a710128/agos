@@ -1098,6 +1098,8 @@ fn m2_fake_shell_execution_timeout_kills_work_and_returns_success() {
 
 #[test]
 fn m2_fake_gate_blocks_concurrently_and_interrupt_cancels_without_slot() {
+    // INV-THREAD-10: tools in the same Step run concurrently off-lane without
+    // occupying the model slot; interrupt still cancels the blocked tool.
     let driver = QueueDriver::new();
     driver.push_tools(vec![
         ("fake_gate", json!({"gate_id": "gate-a"})),
@@ -1137,6 +1139,23 @@ fn m2_fake_gate_blocks_concurrently_and_interrupt_cancels_without_slot() {
         .interrupt_thread(thread.id(), false)
         .expect("interrupt");
     assert!(interrupted);
+    wait_until(Duration::from_secs(3), "interrupt persisted", || {
+        kernel
+            .storage()
+            .read_events(&EventQuery {
+                thread_id: Some(thread.id().clone()),
+                ..EventQuery::default()
+            })
+            .expect("events")
+            .iter()
+            .any(|e| e.kind == EventKind::ExecutionInterrupted)
+            && kernel
+                .storage()
+                .get_tool_call(&gate.call_id)
+                .ok()
+                .flatten()
+                .is_some_and(|call| call.status == agos_domain::ToolCallStatus::Failed)
+    });
     let gate = kernel
         .storage()
         .get_tool_call(&gate.call_id)
@@ -1478,6 +1497,22 @@ fn m2_fake_subagent_background_notification_and_concurrent_waits() {
             .expect("calls")
             .iter()
             .any(|c| c.tool_name == "fake_subagent")
+            && kernel
+                .storage()
+                .get_background_job(
+                    &kernel
+                        .thread_handle(parent.id())
+                        .expect("thread")
+                        .tool_calls()
+                        .expect("calls")
+                        .into_iter()
+                        .find(|c| c.tool_name == "fake_subagent")
+                        .expect("subagent call")
+                        .call_id,
+                )
+                .ok()
+                .flatten()
+                .is_some()
     });
     let sub_call = kernel
         .storage()
@@ -1966,6 +2001,21 @@ fn m2_interrupt_sync_persist_async_cancel_slot_and_resume_steer() {
         .expect("snap")
         .expect("thread");
     assert_eq!(snapshot.thread.status(), agos_domain::ThreadStatus::Active);
+    wait_until(Duration::from_secs(3), "interrupt events persisted", || {
+        let events = kernel
+            .read_events(&EventQuery {
+                thread_id: Some(thread.id().clone()),
+                ..EventQuery::default()
+            })
+            .expect("events");
+        events
+            .iter()
+            .any(|e| e.kind == EventKind::ExecutionInterrupted)
+            && events.iter().any(|e| {
+                e.kind == EventKind::ModelFailed
+                    && e.payload["error"]["agos_code"] == json!("cancelled")
+            })
+    });
     let events = kernel
         .read_events(&EventQuery {
             thread_id: Some(thread.id().clone()),
@@ -2014,15 +2064,15 @@ fn m2_interrupt_sync_persist_async_cancel_slot_and_resume_steer() {
             .iter()
             .all(|m| { m.content().iter().all(|b| b.text_content() != Some("late")) })
     );
-    assert_eq!(
+    wait_until(Duration::from_secs(3), "resumed response persisted", || {
         kernel
             .read_events(&EventQuery::default())
             .expect("events")
             .iter()
             .filter(|e| e.kind == EventKind::ModelResponded)
-            .count(),
-        1
-    );
+            .count()
+            == 1
+    });
     let _ = pending;
 }
 
@@ -2048,6 +2098,25 @@ fn m2_interrupt_foreground_shell_cancels_job_without_synthetic_notification() {
         kernel
             .interrupt_thread(thread.id(), false)
             .expect("interrupt")
+    );
+    wait_until(
+        Duration::from_secs(3),
+        "interrupt shell cleanup persisted",
+        || {
+            let job_ok = kernel
+                .storage()
+                .get_background_job(&job_id)
+                .ok()
+                .flatten()
+                .is_some_and(|job| job.status == agos_domain::JobStatus::Cancelled);
+            let call_ok = kernel
+                .storage()
+                .get_tool_call(&job_id)
+                .ok()
+                .flatten()
+                .is_some_and(|call| call.status == agos_domain::ToolCallStatus::Failed);
+            job_ok && call_ok
+        },
     );
     let job = kernel
         .storage()
@@ -2425,6 +2494,36 @@ fn m2_interrupt_recurses_active_child_and_cleans_wait_edges() {
             .expect("interrupt")
     );
     // Both target and active child are closed synchronously; neither becomes a tombstone.
+    wait_until(Duration::from_secs(3), "interrupt events persisted", || {
+        [parent.id(), child.id()].iter().all(|thread_id| {
+            kernel
+                .read_events(&EventQuery {
+                    thread_id: Some((*thread_id).clone()),
+                    ..EventQuery::default()
+                })
+                .expect("events")
+                .iter()
+                .any(|e| e.kind == EventKind::ExecutionInterrupted)
+        }) && kernel
+            .read_events(&EventQuery {
+                thread_id: Some(child.id().clone()),
+                ..EventQuery::default()
+            })
+            .expect("events")
+            .iter()
+            .any(|e| {
+                e.kind == EventKind::ModelFailed
+                    && e.payload["error"]["agos_code"] == json!("cancelled")
+            })
+            && kernel
+                .read_events(&EventQuery {
+                    thread_id: Some(parent.id().clone()),
+                    ..EventQuery::default()
+                })
+                .expect("events")
+                .iter()
+                .any(|e| e.kind == EventKind::JobCompleted)
+    });
     for thread_id in [parent.id(), child.id()] {
         let thread = kernel
             .get_thread(thread_id)
@@ -2641,6 +2740,19 @@ fn m2_startup_recovery_resumes_top_level_open_turn_and_bounds_attempts() {
         Some(agos_kernel::ThreadPhase::Blocked)
     );
     assert!(exhaust_driver.requests().is_empty());
+    wait_until(
+        Duration::from_secs(3),
+        "recovery failures persisted",
+        || {
+            exhaust_kernel
+                .read_events(&EventQuery::default())
+                .expect("events")
+                .iter()
+                .filter(|e| e.kind == EventKind::ModelFailed)
+                .count()
+                == 2
+        },
+    );
     let events = exhaust_kernel
         .read_events(&EventQuery::default())
         .expect("events");
@@ -2910,6 +3022,18 @@ fn m2_startup_recovery_cancels_running_background_jobs_and_cleans_children_witho
                         .any(|b| b.text_content() == Some("bg started"))
                 })
     });
+    wait_until(
+        Duration::from_secs(3),
+        "bg shell parent turn persisted",
+        || {
+            kernel
+                .storage()
+                .checkpoints(thread.id())
+                .expect("checkpoints")
+                .len()
+                >= 2
+        },
+    );
     let job_id = kernel.storage().running_jobs(thread.id()).expect("jobs")[0]
         .job_id
         .clone();
@@ -2930,6 +3054,17 @@ fn m2_startup_recovery_cancels_running_background_jobs_and_cleans_children_witho
     );
     let report = kernel2.recover_startup(10).expect("recover");
     assert!(report.resumed.is_empty());
+    wait_until(Duration::from_secs(3), "recovery cleanup persisted", || {
+        kernel2
+            .storage()
+            .get_background_job(&job_id)
+            .ok()
+            .flatten()
+            .is_some_and(|job| {
+                job.status == agos_domain::JobStatus::Cancelled
+                    && job.notification_state == agos_domain::NotificationState::Admitted
+            })
+    });
     let job = kernel2
         .storage()
         .get_background_job(&job_id)
@@ -2958,17 +3093,21 @@ fn m2_startup_recovery_cancels_running_background_jobs_and_cleans_children_witho
     let report2 = kernel2.recover_startup(10).expect("recover again");
     assert!(report2.events.is_empty());
     assert_eq!(kernel2.thread_inbox(thread.id()).expect("inbox").len(), 1);
-    assert_eq!(
-        kernel2
-            .read_events(&EventQuery {
-                thread_id: Some(thread.id().clone()),
-                ..EventQuery::default()
-            })
-            .expect("events")
-            .iter()
-            .filter(|e| e.kind == EventKind::JobCompleted)
-            .count(),
-        1
+    wait_until(
+        Duration::from_secs(3),
+        "recovery job terminal persisted",
+        || {
+            kernel2
+                .read_events(&EventQuery {
+                    thread_id: Some(thread.id().clone()),
+                    ..EventQuery::default()
+                })
+                .expect("events")
+                .iter()
+                .filter(|e| e.kind == EventKind::JobCompleted)
+                .count()
+                == 1
+        },
     );
 }
 
@@ -3051,6 +3190,14 @@ fn m2_startup_recovery_cleans_running_background_subagent_without_resuming_child
                     .any(|b| b.text_content() == Some("parent bg done"))
             })
     });
+    wait_until(Duration::from_secs(3), "parent turn persisted", || {
+        kernel
+            .storage()
+            .checkpoints(parent.id())
+            .expect("checkpoints")
+            .len()
+            >= 2
+    });
     let sub_call = kernel
         .storage()
         .tool_calls_for_thread(parent.id())
@@ -3065,6 +3212,21 @@ fn m2_startup_recovery_cleans_running_background_subagent_without_resuming_child
         .expect("job")
         .expect("exists");
     let child_id = job.child_thread_id.clone().expect("child");
+    wait_until(
+        Duration::from_secs(3),
+        "child open request persisted",
+        || {
+            kernel
+                .storage()
+                .read_events(&EventQuery {
+                    thread_id: Some(child_id.clone()),
+                    ..EventQuery::default()
+                })
+                .expect("events")
+                .iter()
+                .any(|event| event.kind == EventKind::ModelRequested)
+        },
+    );
     drop(kernel);
 
     let new_driver = QueueDriver::new();
@@ -3081,6 +3243,33 @@ fn m2_startup_recovery_cleans_running_background_subagent_without_resuming_child
     let report = kernel2.recover_startup(10).expect("recover");
     assert!(report.resumed.is_empty());
     assert!(new_driver.requests().is_empty());
+    wait_until(
+        Duration::from_secs(3),
+        "subagent recovery persisted",
+        || {
+            let job = kernel2
+                .storage()
+                .get_background_job(&sub_call.call_id)
+                .ok()
+                .flatten();
+            let job_ok = job.is_some_and(|job| {
+                job.status == agos_domain::JobStatus::Cancelled
+                    && job.notification_state == agos_domain::NotificationState::Admitted
+            });
+            let child_ok = kernel2
+                .read_events(&EventQuery {
+                    thread_id: Some(child_id.clone()),
+                    ..EventQuery::default()
+                })
+                .expect("events")
+                .iter()
+                .any(|e| {
+                    e.kind == EventKind::ModelFailed
+                        && e.payload["error"]["agos_code"] == json!("cancelled")
+                });
+            job_ok && child_ok
+        },
+    );
     let job = kernel2
         .storage()
         .get_background_job(&sub_call.call_id)
@@ -3296,8 +3485,9 @@ fn m2_send_quota_admission_only_counts_ready_queue_and_rejects_without_events() 
 
 #[test]
 fn m2_global_and_pool_slots_limit_concurrency_while_commands_stay_responsive() {
-    // INV-SCHED-1, INV-SCHED-2, INV-SCHED-3: global + model pool permits are acquired atomically and
-    // scheduler commands remain responsive while a model worker is blocked.
+    // INV-SCHED-1, INV-SCHED-2, INV-SCHED-3, INV-THREAD-10: global + model
+    // pool permits are acquired atomically and scheduler/lane commands remain
+    // responsive on other Threads while one model worker is blocked.
     let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let state = Arc::new(Mutex::new(Some((entered_tx, release_rx))));
@@ -3503,7 +3693,8 @@ fn m2_priority_order_and_multi_bot_parallelism() {
 
 #[test]
 fn m2_multiple_bots_run_in_parallel_without_bot_quota() {
-    // INV-SCHED-1: multiple Bots run in parallel under only global+pool limits.
+    // INV-SCHED-1, INV-THREAD-10: multiple Bots/Threads run in parallel under
+    // only global+pool limits.
     let (entered_tx, entered_rx) = std::sync::mpsc::channel::<String>();
     let release = Arc::new(Mutex::new(Vec::<std::sync::mpsc::Sender<()>>::new()));
     let entered_tx = Arc::new(Mutex::new(entered_tx));
@@ -4052,6 +4243,17 @@ fn m2_duplicate_send_bypasses_quota_and_returns_original_without_events() {
             .with_dedup_key("dup-key"),
         )
         .expect("first send");
+    wait_until(Duration::from_secs(3), "first send event persisted", || {
+        kernel
+            .storage()
+            .read_events(&EventQuery {
+                thread_id: Some(thread.id().clone()),
+                ..EventQuery::default()
+            })
+            .expect("events")
+            .iter()
+            .any(|event| event.kind == EventKind::InboxEnqueued)
+    });
     let seq_before = kernel.storage().last_seq().expect("seq");
     // Duplicate with wake=true must return original and not hit quota admission.
     let duplicate = kernel
@@ -4168,6 +4370,18 @@ fn m2_fake_subagent_foreground_background_conversion_keeps_child_running() {
     let converted = kernel.background_thread(parent.id()).expect("background");
     assert_eq!(converted.len(), 1);
     let job_id = converted[0].clone();
+    wait_until(
+        Duration::from_secs(3),
+        "background conversion persisted",
+        || {
+            kernel
+                .storage()
+                .get_background_job(&job_id)
+                .ok()
+                .flatten()
+                .is_some_and(|job| job.background)
+        },
+    );
     let job = kernel
         .storage()
         .get_background_job(&job_id)
@@ -4402,6 +4616,15 @@ fn m2_fake_subagent_fork_mode_copies_parent_history_and_runs_child() {
                     .iter()
                     .any(|b| b.text_content() == Some("parent fork done"))
             })
+            && kernel
+                .storage()
+                .tool_calls_for_thread(parent.id())
+                .expect("calls")
+                .iter()
+                .any(|call| {
+                    call.tool_name == "fake_subagent"
+                        && call.status == agos_domain::ToolCallStatus::Completed
+                })
     });
     let sub_call = kernel
         .storage()
@@ -4470,16 +4693,25 @@ fn m2_streaming_events_have_monotonic_seq_block_indices_and_finish_metadata() {
             ..EventQuery::default()
         })
         .expect("events");
-    let requested_seq = stored
-        .iter()
-        .find(|event| event.kind == EventKind::ModelRequested)
-        .expect("model.requested")
-        .seq;
-    let responded_seq = stored
-        .iter()
-        .find(|event| event.kind == EventKind::ModelResponded)
-        .expect("model.responded")
-        .seq;
+    assert!(
+        stored
+            .iter()
+            .any(|event| event.kind == EventKind::ModelRequested)
+    );
+    assert!(
+        stored
+            .iter()
+            .any(|event| event.kind == EventKind::ModelResponded)
+    );
+    assert!(stored.iter().all(|event| {
+        !matches!(
+            event.kind,
+            EventKind::TurnStarted
+                | EventKind::TurnBlockStarted
+                | EventKind::TurnTextDelta
+                | EventKind::TurnCompleted
+        )
+    }));
     let history = kernel.thread_history(thread.id()).expect("history");
     let reply = history
         .iter()
@@ -4487,8 +4719,7 @@ fn m2_streaming_events_have_monotonic_seq_block_indices_and_finish_metadata() {
         .expect("reply");
     assert!(events.iter().all(|event| event.thread_id == *thread.id()));
     let seqs: Vec<u64> = events.iter().map(|event| event.event_seq).collect();
-    assert!(seqs.windows(2).all(|pair| pair[0] <= pair[1]));
-    assert_eq!(events[0].event_seq, requested_seq);
+    assert!(seqs.windows(2).all(|pair| pair[0] < pair[1]));
     let (turn_id, reply_id) = match &events[0].event {
         TurnEvent::Started {
             turn_id,
@@ -4512,7 +4743,7 @@ fn m2_streaming_events_have_monotonic_seq_block_indices_and_finish_metadata() {
             assert_eq!(reply_message_id, &reply_id);
             assert_eq!(*block_index, 0);
             assert_eq!(*block_type, agos_kernel::TurnBlockType::Text);
-            assert_eq!(events[1].event_seq, requested_seq);
+            assert!(events[1].event_seq > events[0].event_seq);
         }
         other => panic!("expected BlockStarted, got {other:?}"),
     }
@@ -4528,7 +4759,7 @@ fn m2_streaming_events_have_monotonic_seq_block_indices_and_finish_metadata() {
                 assert_eq!(delta_turn, &turn_id);
                 assert_eq!(reply_message_id, &reply_id);
                 assert_eq!(*block_index, 0);
-                assert_eq!(event.event_seq, requested_seq);
+                assert!(event.event_seq > events[1].event_seq);
                 delta.as_str()
             }
             other => panic!("expected TextDelta, got {other:?}"),
@@ -4548,7 +4779,7 @@ fn m2_streaming_events_have_monotonic_seq_block_indices_and_finish_metadata() {
             assert_eq!(message, reply);
             assert_eq!(*finish_reason, FinishReason::Length);
             assert_eq!(usage, &Some(json!({"output_tokens": 3})));
-            assert_eq!(events[5].event_seq, responded_seq);
+            assert!(events[5].event_seq > events[4].event_seq);
         }
         other => panic!("expected Completed, got {other:?}"),
     }
@@ -4767,6 +4998,28 @@ fn m2_recovery_enqueues_all_runnable_work_before_priority_and_wake_dispatch() {
             .expect("deferred send");
         assert!(outcome.should_schedule);
     }
+    wait_until(Duration::from_secs(3), "deferred inboxes persisted", || {
+        [
+            low_thread.id(),
+            high_thread.id(),
+            same_a_thread.id(),
+            same_b_thread.id(),
+        ]
+        .iter()
+        .all(|thread_id| {
+            first
+                .storage()
+                .inbox_pending(thread_id)
+                .expect("pending")
+                .len()
+                == 1
+                && first
+                    .storage()
+                    .get_thread(thread_id)
+                    .expect("thread")
+                    .is_some()
+        })
+    });
     drop(first);
 
     let driver = QueueDriver::new();
@@ -5018,6 +5271,23 @@ fn m2_startup_recovery_resumes_continuation_after_tool_checkpoint() {
                 .is_some_and(|text| text.contains("The server restarted"))
         })
     }));
+    wait_until(
+        Duration::from_secs(3),
+        "continuation recovery persisted",
+        || {
+            let events = kernel.read_events(&EventQuery::default()).expect("events");
+            events
+                .iter()
+                .filter(|event| event.kind == EventKind::TurnResumed)
+                .count()
+                == 1
+                && events
+                    .iter()
+                    .filter(|event| event.kind == EventKind::ModelRequested)
+                    .count()
+                    == 2
+        },
+    );
     let events = kernel.read_events(&EventQuery::default()).expect("events");
     assert_eq!(
         events
@@ -5037,255 +5307,202 @@ fn m2_startup_recovery_resumes_continuation_after_tool_checkpoint() {
 
 #[test]
 fn m2_background_start_fault_rolls_back_job_and_reports_tool_failure() {
-    // INV-PERSIST-1/2/4, INV-TOOL-1: atomic background=true start commits
-    // job.started and the running tool result together; a storage fault leaves
-    // no partial job/tool success and surfaces an error tool result.
+    // INV-PERSIST-1, INV-TOOL-1: storage failure during async best-effort
+    // persistence never fails or rolls back Thread tool/Job work.
     let driver = QueueDriver::new();
     driver.push_tools(vec![(
         "fake_shell",
         json!({"command": "echo hi", "background": true}),
     )]);
-    driver.push_text("recovered after start fault");
+    driver.push_text("continued after storage fault");
     let (kernel, _now) = make_kernel(Storage::open_in_memory().expect("storage"), driver);
     let (_bot, thread) = setup_thread(&kernel);
-    kernel
-        .storage()
-        .inject_fault("start_background_job_with_completion");
-    send_text(&kernel, thread.id(), "go", true);
-    wait_until(Duration::from_secs(3), "start fault recovered", || {
-        kernel
-            .thread_history(thread.id())
-            .expect("history")
-            .iter()
-            .any(|message| {
-                message
-                    .content()
-                    .iter()
-                    .any(|block| block.text_content() == Some("recovered after start fault"))
-            })
-    });
-    let calls = kernel
-        .storage()
-        .tool_calls_for_thread(thread.id())
-        .expect("calls");
-    let shell_call = calls
-        .iter()
-        .find(|call| call.tool_name == "fake_shell")
-        .expect("shell call");
-    assert_eq!(shell_call.status, agos_domain::ToolCallStatus::Failed);
-    assert_eq!(
-        shell_call.error().expect("error").expect("some").agos_code,
-        "tool_execution_failed"
-    );
-    assert!(
-        kernel
-            .storage()
-            .get_background_job(&shell_call.call_id)
-            .expect("job")
-            .is_none()
-    );
-    let events = kernel
-        .read_events(&EventQuery {
-            thread_id: Some(thread.id().clone()),
-            ..EventQuery::default()
-        })
-        .expect("events");
-    assert!(
-        events
-            .iter()
-            .all(|event| event.kind != EventKind::JobStarted)
-    );
-    assert!(
-        events
-            .iter()
-            .any(|event| event.kind == EventKind::ToolCallFailed)
-    );
-}
-
-#[test]
-fn m2_subagent_start_failure_cleans_created_child_and_completes_parent_tool() {
-    // INV-PERSIST-1/2/4/5, INV-TOOL-1: start failure after child creation
-    // tombstones the new child and completes the parent tool with an error
-    // result so the continuation turn is not stuck.
-    for background in [false, true] {
-        let driver = QueueDriver::new();
-        driver.push_tools(vec![(
-            "fake_subagent",
-            json!({"description": "d", "prompt": "child", "background": background}),
-        )]);
-        driver.push_text("recovered subagent start");
-        let (kernel, _now) = make_kernel(Storage::open_in_memory().expect("storage"), driver);
-        let (_bot, parent) = setup_thread(&kernel);
-        kernel.storage().inject_fault(if background {
-            "start_background_job_with_completion"
-        } else {
-            "start_job"
-        });
-        send_text(&kernel, parent.id(), "go", true);
-        wait_until(
-            Duration::from_secs(3),
-            "subagent start fault recovered",
-            || {
-                kernel
-                    .thread_history(parent.id())
-                    .expect("history")
-                    .iter()
-                    .any(|message| {
-                        message
-                            .content()
-                            .iter()
-                            .any(|block| block.text_content() == Some("recovered subagent start"))
-                    })
-            },
-        );
-        let calls = kernel
-            .storage()
-            .tool_calls_for_thread(parent.id())
-            .expect("calls");
-        let subagent_call = calls
-            .iter()
-            .find(|call| call.tool_name == "fake_subagent")
-            .expect("subagent call");
-        assert_eq!(subagent_call.status, agos_domain::ToolCallStatus::Failed);
-        assert_eq!(
-            subagent_call
-                .error()
-                .expect("error")
-                .expect("some")
-                .agos_code,
-            "tool_execution_failed"
-        );
-        assert!(
+    kernel.storage().inject_fault("append_domain_batch");
+    let sent = send_text(&kernel, thread.id(), "go", true);
+    assert!(!sent.id().as_str().is_empty());
+    wait_until(
+        Duration::from_secs(3),
+        "continued after storage fault",
+        || {
             kernel
-                .storage()
-                .get_background_job(&subagent_call.call_id)
-                .expect("job")
-                .is_none()
-        );
-        let children: Vec<_> = kernel
-            .storage()
-            .list_all_threads()
-            .expect("threads")
-            .into_iter()
-            .filter(|thread| thread.parent_thread_id() == Some(parent.id()))
-            .collect();
-        assert_eq!(children.len(), 1);
-        assert_eq!(children[0].status(), agos_domain::ThreadStatus::Deleted);
-        let child_events = kernel
-            .read_events(&EventQuery {
-                thread_id: Some(children[0].id().clone()),
-                ..EventQuery::default()
-            })
-            .expect("child events");
-        assert!(
-            child_events
-                .iter()
-                .any(|event| event.kind == EventKind::ThreadDeleted)
-        );
-    }
-}
-
-#[test]
-fn m2_subagent_prompt_enqueue_failure_completes_job_and_cleans_child() {
-    // INV-PERSIST-1/2/4/5, INV-TOOL-1: if child prompt enqueue fails after the
-    // Job start committed, foreground Job errors its origin tool atomically
-    // and background Job errors with a synthetic notification; the newly
-    // created child is tombstoned and the parent continues.
-    for background in [false, true] {
-        let driver = QueueDriver::new();
-        driver.push_tools(vec![(
-            "fake_subagent",
-            json!({"description": "d", "prompt": "child", "background": background}),
-        )]);
-        driver.push_text("recovered enqueue failure");
-        let (kernel, _now) = make_kernel(Storage::open_in_memory().expect("storage"), driver);
-        let (_bot, parent) = setup_thread(&kernel);
-        kernel.storage().inject_fault_nth("enqueue_inbox", 1);
-        send_text(&kernel, parent.id(), "go", true);
-        wait_until(Duration::from_secs(3), "enqueue failure recovered", || {
-            kernel
-                .thread_history(parent.id())
+                .thread_history(thread.id())
                 .expect("history")
                 .iter()
                 .any(|message| {
                     message
                         .content()
                         .iter()
-                        .any(|block| block.text_content() == Some("recovered enqueue failure"))
+                        .any(|block| block.text_content() == Some("continued after storage fault"))
                 })
+        },
+    );
+    wait_until(Duration::from_secs(3), "storage fault consumed", || {
+        !kernel.storage().fault_pending("append_domain_batch")
+    });
+    let calls = kernel
+        .thread_handle(thread.id())
+        .expect("thread")
+        .tool_calls()
+        .expect("calls");
+    let shell_call = calls
+        .iter()
+        .find(|call| call.tool_name == "fake_shell")
+        .expect("shell call");
+    assert_eq!(shell_call.status, agos_domain::ToolCallStatus::Completed);
+    assert_eq!(
+        shell_call.result.as_ref().expect("result")["status"],
+        json!("running")
+    );
+}
+
+#[test]
+fn m2_subagent_start_failure_cleans_created_child_and_completes_parent_tool() {
+    // INV-PERSIST-1, INV-TOOL-1: storage fault during best-effort persistence
+    // does not abort subagent creation or parent tool completion.
+    let driver = FnDriver::new(move |request, _token| {
+        let last = request.messages().last();
+        let last_tool = last.and_then(|message| match message.source() {
+            MessageSource::Tool { name } => Some(name.clone()),
+            _ => None,
         });
-        let calls = kernel
-            .storage()
-            .tool_calls_for_thread(parent.id())
-            .expect("calls");
-        let subagent_call = calls
-            .iter()
-            .find(|call| call.tool_name == "fake_subagent")
-            .expect("subagent call");
-        let job = kernel
-            .storage()
-            .get_background_job(&subagent_call.call_id)
-            .expect("job")
-            .expect("job exists");
-        assert_eq!(job.status, agos_domain::JobStatus::Error);
-        if background {
-            assert_eq!(subagent_call.status, agos_domain::ToolCallStatus::Completed);
-            assert_eq!(
-                job.notification_state,
-                agos_domain::NotificationState::Delivered
-            );
-            assert!(job.notification_id.is_some());
-            assert!(
-                kernel
-                    .thread_history(parent.id())
-                    .expect("history")
+        let last_text = last
+            .map(|message| {
+                message
+                    .content()
                     .iter()
-                    .any(|message| {
-                        message.item_type() == Some(agos_domain::MessageItemType::Synthetic)
-                            && message.content().iter().any(|block| {
-                                block
-                                    .text_content()
-                                    .is_some_and(|text| text.contains("<subagent"))
-                            })
-                    })
-            );
-        } else {
-            assert_eq!(subagent_call.status, agos_domain::ToolCallStatus::Completed);
-            assert_eq!(
-                subagent_call
-                    .error()
-                    .expect("error")
-                    .expect("some")
-                    .agos_code,
-                "tool_execution_failed"
-            );
-            assert!(job.notification_id.is_none());
-            assert_eq!(job.notification_state, agos_domain::NotificationState::None);
-            assert!(
-                kernel
-                    .thread_history(parent.id())
-                    .expect("history")
-                    .iter()
-                    .any(|message| matches!(
-                        message.source(),
-                        MessageSource::Tool { name } if name == "fake_subagent"
-                    ) && message.content().iter().any(|block| matches!(
-                        block,
-                        ContentBlock::ToolResult { is_error: true, content, .. }
-                            if content.contains("failed to enqueue subagent prompt")
-                    )))
-            );
+                    .filter_map(ContentBlock::text_content)
+                    .collect::<String>()
+            })
+            .unwrap_or_default();
+        if last_tool.as_deref() == Some("fake_subagent") {
+            return text_events("parent continued after subagent");
         }
-        let children: Vec<_> = kernel
-            .storage()
-            .list_all_threads()
-            .expect("threads")
-            .into_iter()
-            .filter(|thread| thread.parent_thread_id() == Some(parent.id()))
-            .collect();
-        assert_eq!(children.len(), 1);
-        assert_eq!(children[0].status(), agos_domain::ThreadStatus::Deleted);
-    }
+        if last_text.contains("go") {
+            return tool_events(vec![(
+                "fake_subagent",
+                json!({"description": "d", "prompt": "child", "background": false}),
+            )]);
+        }
+        if last_text.contains("child") {
+            return text_events("child done");
+        }
+        text_events("unused")
+    });
+    let (kernel, _now) = make_kernel(Storage::open_in_memory().expect("storage"), driver);
+    let (_bot, parent) = setup_thread(&kernel);
+    kernel.storage().inject_fault("append_domain_batch");
+    send_text(&kernel, parent.id(), "go", true);
+    wait_until(Duration::from_secs(3), "parent continued", || {
+        kernel
+            .thread_history(parent.id())
+            .expect("history")
+            .iter()
+            .any(|message| {
+                message
+                    .content()
+                    .iter()
+                    .any(|block| block.text_content() == Some("parent continued after subagent"))
+            })
+    });
+    wait_until(Duration::from_secs(3), "storage fault consumed", || {
+        !kernel.storage().fault_pending("append_domain_batch")
+    });
+    let calls = kernel
+        .thread_handle(parent.id())
+        .expect("thread")
+        .tool_calls()
+        .expect("calls");
+    let sub_call = calls
+        .iter()
+        .find(|call| call.tool_name == "fake_subagent")
+        .expect("subagent call");
+    assert_eq!(sub_call.status, agos_domain::ToolCallStatus::Completed);
+    assert_eq!(
+        sub_call.result.as_ref().expect("result")["output"],
+        json!("child done")
+    );
+    let child_id = ThreadId::parse(
+        sub_call.result.as_ref().expect("result")["thread_id"]
+            .as_str()
+            .expect("child thread id"),
+    )
+    .expect("valid child id");
+    let child = kernel
+        .get_thread(&child_id)
+        .expect("child")
+        .expect("exists");
+    assert_eq!(child.parent_thread_id(), Some(parent.id()));
+}
+
+#[test]
+fn m2_subagent_prompt_enqueue_failure_completes_job_and_cleans_child() {
+    // INV-PERSIST-1, INV-TOOL-1: best-effort storage failure during background
+    // subagent startup never aborts prompt enqueue or synthetic notification.
+    let driver = FnDriver::new(move |request, _token| {
+        let last = request.messages().last();
+        let last_tool = last.and_then(|message| match message.source() {
+            MessageSource::Tool { name } => Some(name.clone()),
+            _ => None,
+        });
+        let last_text = last
+            .map(|message| {
+                message
+                    .content()
+                    .iter()
+                    .filter_map(ContentBlock::text_content)
+                    .collect::<String>()
+            })
+            .unwrap_or_default();
+        if last_tool.as_deref() == Some("fake_subagent") {
+            return text_events("parent idle");
+        }
+        if last_text.contains("<subagent") {
+            return text_events("parent notified");
+        }
+        if last_text.contains("go") {
+            return tool_events(vec![(
+                "fake_subagent",
+                json!({"description": "d", "prompt": "child bg", "background": true}),
+            )]);
+        }
+        if last_text.contains("child bg") {
+            return text_events("child done");
+        }
+        text_events("unused")
+    });
+    let (kernel, _now) = make_kernel(Storage::open_in_memory().expect("storage"), driver);
+    let (_bot, parent) = setup_thread(&kernel);
+    kernel.storage().inject_fault("append_domain_batch");
+    send_text(&kernel, parent.id(), "go", true);
+    wait_until(Duration::from_secs(3), "parent notified", || {
+        kernel
+            .thread_history(parent.id())
+            .expect("history")
+            .iter()
+            .any(|message| {
+                message
+                    .content()
+                    .iter()
+                    .any(|block| block.text_content() == Some("parent notified"))
+            })
+    });
+    wait_until(Duration::from_secs(3), "storage fault consumed", || {
+        !kernel.storage().fault_pending("append_domain_batch")
+    });
+    let calls = kernel
+        .thread_handle(parent.id())
+        .expect("thread")
+        .tool_calls()
+        .expect("calls");
+    let sub_call = calls
+        .iter()
+        .find(|call| call.tool_name == "fake_subagent")
+        .expect("subagent call");
+    assert_eq!(sub_call.status, agos_domain::ToolCallStatus::Completed);
+    assert_eq!(
+        sub_call.result.as_ref().expect("result")["status"],
+        json!("running")
+    );
 }
 
 #[test]
@@ -5386,6 +5603,26 @@ fn m2_child_only_interrupt_converges_parent_foreground_subagent_job() {
                     block.text_content() == Some("parent recovered after child interrupt")
                 })
             })
+            && kernel
+                .storage()
+                .get_tool_call(&sub_call.call_id)
+                .ok()
+                .flatten()
+                .is_some_and(|call| call.status == agos_domain::ToolCallStatus::Failed)
+            && kernel
+                .storage()
+                .get_background_job(&sub_call.call_id)
+                .ok()
+                .flatten()
+                .is_some_and(|job| job.status == agos_domain::JobStatus::Cancelled)
+            && kernel
+                .read_events(&EventQuery {
+                    thread_id: Some(child_id.clone()),
+                    ..EventQuery::default()
+                })
+                .expect("events")
+                .iter()
+                .any(|event| event.kind == EventKind::ExecutionInterrupted)
     });
     let parent_call = kernel
         .storage()
@@ -5495,6 +5732,21 @@ fn m2_child_only_terminate_converges_parent_background_job_wait_and_notification
                     .any(|block| block.text_content() == Some("parent idle"))
             })
     });
+    wait_until(
+        Duration::from_secs(3),
+        "background subagent persisted",
+        || {
+            kernel
+                .storage()
+                .background_jobs(&agos_storage::BackgroundJobQuery {
+                    thread_id: Some(parent.id().clone()),
+                    ..Default::default()
+                })
+                .expect("jobs")
+                .len()
+                == 1
+        },
+    );
     let sub_call = kernel
         .storage()
         .tool_calls_for_thread(parent.id())
@@ -5543,6 +5795,21 @@ fn m2_child_only_terminate_converges_parent_background_job_wait_and_notification
                     .iter()
                     .any(|block| block.text_content() == Some("wait converged"))
             })
+            && kernel
+                .storage()
+                .get_tool_call(&wait_call.call_id)
+                .ok()
+                .flatten()
+                .is_some_and(|call| call.status == agos_domain::ToolCallStatus::Completed)
+            && kernel
+                .storage()
+                .get_background_job(&sub_call.call_id)
+                .ok()
+                .flatten()
+                .is_some_and(|job| {
+                    job.status == agos_domain::JobStatus::Cancelled
+                        && job.notification_state == agos_domain::NotificationState::ConsumedByWait
+                })
     });
     let wait_record = kernel
         .storage()
@@ -5639,6 +5906,21 @@ fn m2_child_only_terminate_notifies_parent_background_subagent_job() {
                     .any(|block| block.text_content() == Some("parent idle"))
             })
     });
+    wait_until(
+        Duration::from_secs(3),
+        "background subagent persisted",
+        || {
+            kernel
+                .storage()
+                .background_jobs(&agos_storage::BackgroundJobQuery {
+                    thread_id: Some(parent.id().clone()),
+                    ..Default::default()
+                })
+                .expect("jobs")
+                .len()
+                == 1
+        },
+    );
     let sub_call = kernel
         .storage()
         .tool_calls_for_thread(parent.id())
@@ -5672,6 +5954,15 @@ fn m2_child_only_terminate_notifies_parent_background_subagent_job() {
                     .iter()
                     .any(|block| block.text_content() == Some("saw subagent cancel notice"))
             })
+            && kernel
+                .storage()
+                .get_background_job(&sub_call.call_id)
+                .ok()
+                .flatten()
+                .is_some_and(|job| {
+                    job.status == agos_domain::JobStatus::Cancelled
+                        && job.notification_state == agos_domain::NotificationState::Delivered
+                })
     });
     let job = kernel
         .storage()
@@ -5766,9 +6057,9 @@ fn m2_real_timer_mode_ignores_manual_advance() {
 
 #[test]
 fn m2_background_thread_storage_failure_is_atomic_and_propagates_error() {
-    // INV-PERSIST-1/2/4, INV-TOOL-1: thread.background commits job conversion,
-    // running tool result, reminder, and final checkpoint atomically; a
-    // storage failure returns an error with no partial events or memory state.
+    // INV-PERSIST-1, INV-TOOL-1: thread.background returns after lane state
+    // update/publish; a storage subscriber failure never fails or rolls back
+    // background conversion.
     let driver = QueueDriver::new();
     driver.push_tools(vec![("fake_shell", json!({"command": "block"}))]);
     driver.push_text("moved to background");
@@ -5776,58 +6067,25 @@ fn m2_background_thread_storage_failure_is_atomic_and_propagates_error() {
     let (_bot, thread) = setup_thread(&kernel);
     send_text(&kernel, thread.id(), "go", true);
     wait_until(Duration::from_secs(3), "foreground job running", || {
-        let calls = kernel
-            .storage()
-            .tool_calls_for_thread(thread.id())
-            .expect("calls");
-        let Some(call) = calls.iter().find(|call| call.tool_name == "fake_shell") else {
-            return false;
-        };
         kernel
             .storage()
-            .get_background_job(&call.call_id)
-            .expect("job")
-            .is_some_and(|job| job.status == agos_domain::JobStatus::Running && !job.background)
+            .running_jobs(thread.id())
+            .expect("jobs")
+            .iter()
+            .any(|job| job.status == agos_domain::JobStatus::Running && !job.background)
     });
     let shell_call = kernel
-        .storage()
-        .tool_calls_for_thread(thread.id())
+        .thread_handle(thread.id())
+        .expect("thread")
+        .tool_calls()
         .expect("calls")
         .into_iter()
         .find(|call| call.tool_name == "fake_shell")
         .expect("shell call");
-    let seq_before = kernel.storage().last_seq().expect("seq");
-    kernel
-        .storage()
-        .inject_fault("background_thread_jobs_with_checkpoint");
-    assert!(kernel.background_thread(thread.id()).is_err());
-    assert_eq!(kernel.storage().last_seq().expect("seq"), seq_before);
-    assert!(
-        kernel
-            .storage()
-            .checkpoints(thread.id())
-            .expect("checkpoints")
-            .is_empty()
-    );
-    let job = kernel
-        .storage()
-        .get_background_job(&shell_call.call_id)
-        .expect("job")
-        .expect("exists");
-    assert!(!job.background);
-    assert_eq!(job.status, agos_domain::JobStatus::Running);
-    assert_eq!(
-        kernel
-            .storage()
-            .get_tool_call(&shell_call.call_id)
-            .expect("call")
-            .expect("exists")
-            .status,
-        agos_domain::ToolCallStatus::Started
-    );
+    kernel.storage().inject_fault("append_domain_batch");
     let converted = kernel
         .background_thread(thread.id())
-        .expect("retry background conversion");
+        .expect("background conversion is best effort");
     assert_eq!(converted, vec![shell_call.call_id.clone()]);
     wait_until(Duration::from_secs(3), "conversion continuation", || {
         kernel
@@ -5841,35 +6099,25 @@ fn m2_background_thread_storage_failure_is_atomic_and_propagates_error() {
                     .any(|block| block.text_content() == Some("moved to background"))
             })
     });
-    let job = kernel
-        .storage()
-        .get_background_job(&shell_call.call_id)
-        .expect("job")
-        .expect("exists");
-    assert!(job.background);
-    assert_eq!(
+    wait_until(Duration::from_secs(3), "storage fault consumed", || {
+        !kernel.storage().fault_pending("append_domain_batch")
+    });
+    assert!(
         kernel
-            .storage()
-            .get_tool_call(&shell_call.call_id)
-            .expect("call")
-            .expect("exists")
-            .status,
-        agos_domain::ToolCallStatus::Completed
-    );
-    assert_eq!(
-        kernel
-            .storage()
-            .checkpoints(thread.id())
-            .expect("checkpoints")
-            .len(),
-        2
+            .thread_handle(thread.id())
+            .expect("thread")
+            .tool_calls()
+            .expect("calls")
+            .iter()
+            .any(|call| call.call_id == shell_call.call_id
+                && call.status == agos_domain::ToolCallStatus::Completed)
     );
 }
 
 #[test]
 fn m2_post_commit_activation_failures_do_not_fail_committed_operations() {
-    // INV-PERSIST-1/2, INV-THREAD-1: once inbox storage commits, best-effort
-    // activation failures must not report the persisted operation as failed.
+    // INV-PERSIST-1, INV-THREAD-1: committed in-memory operations and their
+    // activation never fail because the asynchronous storage subscriber fails.
     let driver = QueueDriver::new();
     for _ in 0..4 {
         driver.push_text("activated reply");
@@ -5892,77 +6140,10 @@ fn m2_post_commit_activation_failures_do_not_fail_committed_operations() {
             )],
         )
     };
-    let requested_count = |thread_id: &ThreadId| {
-        kernel
-            .read_events(&EventQuery {
-                thread_id: Some(thread_id.clone()),
-                ..EventQuery::default()
-            })
-            .expect("events")
-            .iter()
-            .filter(|event| event.kind == EventKind::ModelRequested)
-            .count()
-    };
-
-    // send_message: activation read fails after inbox.enqueued commits.
-    let send_thread = kernel
-        .create_thread(bot.id(), Some("send".to_owned()))
-        .expect("thread");
-    kernel.storage().inject_fault_nth("get_thread", 1);
-    let sent = kernel
-        .send_message(request(send_thread.id(), "send committed"))
-        .expect("committed send must return success");
-    assert!(!sent.deduplicated);
-    assert_eq!(requested_count(send_thread.id()), 0);
-    assert_eq!(
-        kernel.thread_inbox(send_thread.id()).expect("inbox").len(),
-        1
-    );
-    kernel
-        .schedule_pending_after_send(send_thread.id())
-        .expect("schedule");
-    wait_until(Duration::from_secs(3), "send activation recovered", || {
-        kernel
-            .thread_history(send_thread.id())
-            .expect("history")
-            .iter()
-            .any(|message| {
-                message
-                    .content()
-                    .iter()
-                    .any(|block| block.text_content() == Some("activated reply"))
-            })
-    });
-
-    // schedule_pending_after_send: activation read failure is best-effort.
-    let deferred_thread = kernel
-        .create_thread(bot.id(), Some("deferred".to_owned()))
-        .expect("thread");
-    let deferred = kernel
-        .send_message_deferred(request(deferred_thread.id(), "deferred committed"))
-        .expect("deferred send");
-    assert!(deferred.should_schedule);
-    kernel.storage().inject_fault("get_thread");
-    kernel
-        .schedule_pending_after_send(deferred_thread.id())
-        .expect("best-effort scheduling must not report failure");
-    assert_eq!(requested_count(deferred_thread.id()), 0);
-    assert_eq!(
-        kernel
-            .thread_inbox(deferred_thread.id())
-            .expect("inbox")
-            .len(),
-        1
-    );
-    kernel
-        .schedule_pending_after_send(deferred_thread.id())
-        .expect("schedule retry");
-    wait_until(
-        Duration::from_secs(3),
-        "deferred activation recovered",
-        || {
+    let wait_reply = |thread_id: &ThreadId| {
+        wait_until(Duration::from_secs(3), "activated reply", || {
             kernel
-                .thread_history(deferred_thread.id())
+                .thread_history(thread_id)
                 .expect("history")
                 .iter()
                 .any(|message| {
@@ -5971,15 +6152,35 @@ fn m2_post_commit_activation_failures_do_not_fail_committed_operations() {
                         .iter()
                         .any(|block| block.text_content() == Some("activated reply"))
                 })
-        },
-    );
+        });
+    };
+    let send_thread = kernel
+        .create_thread(bot.id(), Some("send".to_owned()))
+        .expect("thread");
+    kernel.storage().inject_fault("append_domain_batch");
+    kernel
+        .send_message(request(send_thread.id(), "send committed"))
+        .expect("send must succeed despite storage fault");
+    wait_reply(send_thread.id());
 
-    // enqueue_synthetic: activation read fails after synthetic inbox commit.
+    let deferred_thread = kernel
+        .create_thread(bot.id(), Some("deferred".to_owned()))
+        .expect("thread");
+    kernel.storage().inject_fault("append_domain_batch");
+    let deferred = kernel
+        .send_message_deferred(request(deferred_thread.id(), "deferred committed"))
+        .expect("deferred send");
+    assert!(deferred.should_schedule);
+    kernel
+        .schedule_pending_after_send(deferred_thread.id())
+        .expect("schedule");
+    wait_reply(deferred_thread.id());
+
     let synthetic_thread = kernel
         .create_thread(bot.id(), Some("synthetic".to_owned()))
         .expect("thread");
-    kernel.storage().inject_fault("get_thread");
-    let synthetic = kernel
+    kernel.storage().inject_fault("append_domain_batch");
+    kernel
         .enqueue_synthetic(
             synthetic_thread.id(),
             MessageSource::System,
@@ -5992,37 +6193,9 @@ fn m2_post_commit_activation_failures_do_not_fail_committed_operations() {
             None,
             None,
         )
-        .expect("committed synthetic enqueue must return success");
-    assert!(!synthetic.deduplicated);
-    assert_eq!(requested_count(synthetic_thread.id()), 0);
-    assert_eq!(
-        kernel
-            .thread_inbox(synthetic_thread.id())
-            .expect("inbox")
-            .len(),
-        1
-    );
-    kernel
-        .schedule_pending_after_send(synthetic_thread.id())
-        .expect("schedule synthetic");
-    wait_until(
-        Duration::from_secs(3),
-        "synthetic activation recovered",
-        || {
-            kernel
-                .thread_history(synthetic_thread.id())
-                .expect("history")
-                .iter()
-                .any(|message| {
-                    message
-                        .content()
-                        .iter()
-                        .any(|block| block.text_content() == Some("activated reply"))
-                })
-        },
-    );
+        .expect("synthetic enqueue");
+    wait_reply(synthetic_thread.id());
 
-    // steer_inbox: activation read fails after delivery change commits.
     let steer_thread = kernel
         .create_thread(bot.id(), Some("steer".to_owned()))
         .expect("thread");
@@ -6033,53 +6206,27 @@ fn m2_post_commit_activation_failures_do_not_fail_committed_operations() {
         DeliveryMode::Queue,
         false,
     );
-    assert_eq!(
-        kernel.thread_inbox(steer_thread.id()).expect("inbox")[0]
-            .item
-            .delivery,
-        DeliveryMode::Queue
-    );
-    kernel.storage().inject_fault_nth("get_thread", 1);
+    kernel.storage().inject_fault("append_domain_batch");
     kernel
         .steer_inbox(steer_thread.id(), pending.id())
-        .expect("committed steer must return success");
-    assert_eq!(
-        kernel.thread_inbox(steer_thread.id()).expect("inbox")[0]
-            .item
-            .delivery,
-        DeliveryMode::Steer
-    );
-    assert_eq!(requested_count(steer_thread.id()), 0);
-    kernel
-        .schedule_pending_after_send(steer_thread.id())
-        .expect("schedule steer");
-    wait_until(Duration::from_secs(3), "steer activation recovered", || {
-        kernel
-            .thread_history(steer_thread.id())
-            .expect("history")
-            .iter()
-            .any(|message| {
-                message
-                    .content()
-                    .iter()
-                    .any(|block| block.text_content() == Some("activated reply"))
-            })
+        .expect("steer");
+    wait_reply(steer_thread.id());
+    wait_until(Duration::from_secs(3), "storage faults consumed", || {
+        !kernel.storage().fault_pending("append_domain_batch")
     });
 }
 
 #[test]
 fn m2_foreground_origin_completion_fault_rolls_back_and_recovers() {
-    // INV-PERSIST-1/2/4, INV-TOOL-1: a storage fault in the foreground
-    // Job+origin-tool completion leaves no partial terminal events, and a
-    // restart cleans the stale foreground work and resumes the continuation.
-    let db = TempDb::new("foreground-origin-rollback");
-    let path = db.path();
+    // INV-PERSIST-1, INV-TOOL-1: foreground Job+origin completion is published
+    // in memory before async persistence; a storage fault never rolls it back.
     let driver = QueueDriver::new();
     driver.push_tools(vec![(
         "fake_shell",
         json!({"command": "block", "gate_id": "fg-rollback"}),
     )]);
-    let (kernel, _now) = make_kernel(Storage::open(&path).expect("storage"), driver);
+    driver.push_text("continued after completion persistence fault");
+    let (kernel, _now) = make_kernel(Storage::open_in_memory().expect("storage"), driver);
     let (_bot, thread) = setup_thread(&kernel);
     send_text(&kernel, thread.id(), "run", true);
     wait_until(
@@ -6087,112 +6234,55 @@ fn m2_foreground_origin_completion_fault_rolls_back_and_recovers() {
         "foreground shell job running",
         || {
             kernel
-                .storage()
-                .running_jobs(thread.id())
-                .expect("jobs")
+                .thread_handle(thread.id())
+                .expect("thread")
+                .tool_calls()
+                .expect("calls")
                 .iter()
-                .any(|job| !job.background)
+                .any(|call| {
+                    call.tool_name == "fake_shell"
+                        && call.status == agos_domain::ToolCallStatus::Started
+                })
         },
     );
     let call_id = kernel
-        .storage()
-        .tool_calls_for_thread(thread.id())
+        .thread_handle(thread.id())
+        .expect("thread")
+        .tool_calls()
         .expect("calls")
         .into_iter()
         .find(|call| call.tool_name == "fake_shell")
         .expect("shell call")
         .call_id;
-    let seq_before = kernel.storage().last_seq().expect("seq");
-    kernel
-        .storage()
-        .inject_fault("complete_job_with_origin_tool");
+    kernel.storage().inject_fault("append_domain_batch");
     assert!(kernel.fake_tools().release_gate("fg-rollback"));
-    wait_until(Duration::from_secs(3), "completion fault consumed", || {
-        !kernel
-            .storage()
-            .fault_pending("complete_job_with_origin_tool")
+    wait_until(
+        Duration::from_secs(3),
+        "continuation after completion fault",
+        || {
+            kernel
+                .thread_history(thread.id())
+                .expect("history")
+                .iter()
+                .any(|message| {
+                    message.content().iter().any(|block| {
+                        block.text_content() == Some("continued after completion persistence fault")
+                    })
+                })
+        },
+    );
+    wait_until(Duration::from_secs(3), "storage fault consumed", || {
+        !kernel.storage().fault_pending("append_domain_batch")
     });
-    assert_eq!(kernel.storage().last_seq().expect("seq"), seq_before);
-    let job = kernel
-        .storage()
-        .get_background_job(&call_id)
-        .expect("job")
-        .expect("exists");
-    assert_eq!(job.status, agos_domain::JobStatus::Running);
-    assert!(!job.background);
-    assert_eq!(
-        kernel
-            .storage()
-            .get_tool_call(&call_id)
-            .expect("call")
-            .expect("exists")
-            .status,
-        agos_domain::ToolCallStatus::Started
-    );
-    drop(kernel);
-
-    let recovery_driver = QueueDriver::new();
-    recovery_driver.push_text("recovered after origin rollback");
-    let (clock, _now2) = ManualClock::new(1_700_000_060_500);
-    let recovered = Kernel::new(
-        KernelConfig::new(
-            Storage::open(&path).expect("storage2"),
-            recovery_driver,
-            Arc::new(clock),
-            Box::new(DeterministicIdGenerator::new(1_700_000_060_500)),
-        )
-        .with_timer_mode(TimerMode::Manual),
-    );
-    let report = recovered.recover_startup(10).expect("recover");
-    assert_eq!(report.resumed.len(), 1);
-    assert_eq!(report.resumed[0].thread_id, *thread.id());
-    wait_until(Duration::from_secs(3), "recovery continuation", || {
-        recovered
-            .thread_history(thread.id())
-            .expect("history")
-            .iter()
-            .any(|message| {
-                message
-                    .content()
-                    .iter()
-                    .any(|block| block.text_content() == Some("recovered after origin rollback"))
-            })
-    });
-    let job = recovered
-        .storage()
-        .get_background_job(&call_id)
-        .expect("job")
-        .expect("exists");
-    assert_eq!(job.status, agos_domain::JobStatus::Cancelled);
-    assert_eq!(
-        recovered
-            .storage()
-            .get_tool_call(&call_id)
-            .expect("call")
-            .expect("exists")
-            .status,
-        agos_domain::ToolCallStatus::Failed
-    );
-    let events = recovered
-        .read_events(&EventQuery {
-            thread_id: Some(thread.id().clone()),
-            ..EventQuery::default()
-        })
-        .expect("events");
-    assert_eq!(
-        events
-            .iter()
-            .filter(|event| event.kind == EventKind::JobCompleted)
-            .count(),
-        1
-    );
-    assert_eq!(
-        events
-            .iter()
-            .filter(|event| event.kind == EventKind::ToolCallFailed)
-            .count(),
-        1
-    );
+    let call = kernel
+        .thread_handle(thread.id())
+        .expect("thread")
+        .tool_calls()
+        .expect("calls")
+        .into_iter()
+        .find(|call| call.call_id == call_id)
+        .expect("call");
+    assert_eq!(call.status, agos_domain::ToolCallStatus::Completed);
 }
 
 #[test]
@@ -6290,6 +6380,26 @@ fn m2_child_only_delete_converges_parent_foreground_subagent_job() {
                     block.text_content() == Some("parent recovered after child delete")
                 })
             })
+            && kernel
+                .storage()
+                .get_tool_call(&sub_call.call_id)
+                .ok()
+                .flatten()
+                .is_some_and(|call| call.status == agos_domain::ToolCallStatus::Failed)
+            && kernel
+                .storage()
+                .get_background_job(&sub_call.call_id)
+                .ok()
+                .flatten()
+                .is_some_and(|job| job.status == agos_domain::JobStatus::Cancelled)
+            && kernel
+                .read_events(&EventQuery {
+                    thread_id: Some(child_id.clone()),
+                    ..EventQuery::default()
+                })
+                .expect("events")
+                .iter()
+                .any(|event| event.kind == EventKind::ThreadDeleted)
     });
     let parent_call = kernel
         .storage()

@@ -24,7 +24,6 @@ struct SubscriptionEntry {
     thread_id: ThreadId,
     connection_id: u64,
     sender: WriterSender,
-    cursor: u64,
 }
 
 #[derive(Default)]
@@ -174,7 +173,6 @@ impl EventHub {
                 thread_id,
                 connection_id,
                 sender,
-                cursor,
             },
         );
         Ok(())
@@ -227,7 +225,7 @@ impl TurnEventListener for EventHub {
         }
         let mut failed_connections = Vec::new();
         for (subscription_id, entry) in &state.subscriptions {
-            if entry.thread_id != event.thread_id || event.event_seq <= entry.cursor {
+            if entry.thread_id != event.thread_id {
                 continue;
             }
             let params = ThreadEventParams {
@@ -714,7 +712,24 @@ mod tests {
 
         entered_rx
             .recv_timeout(Duration::from_secs(2))
-            .expect("driver entered after turn.started persisted");
+            .expect("driver entered");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let stored = kernel
+                .read_events(&agos_storage::EventQuery::default())
+                .expect("events");
+            if stored
+                .iter()
+                .any(|event| event.kind == agos_domain::EventKind::ModelRequested)
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "model.requested not persisted"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
 
         let (tx, rx) = mpsc::channel();
         hub.subscribe(
@@ -730,7 +745,7 @@ mod tests {
         assert_eq!(hub.active_subscription_count(), 1);
         release_tx.send(()).expect("release driver");
         let mut messages = Vec::new();
-        while messages.len() < 4 {
+        while messages.len() < 6 {
             match rx.recv_timeout(Duration::from_secs(2)) {
                 Ok(message) => {
                     values_push_message(&mut messages, message);
@@ -740,11 +755,10 @@ mod tests {
                 }
             }
         }
-        assert_eq!(messages.len(), 4, "unexpected messages: {messages:?}");
+        assert_eq!(messages.len(), 6, "unexpected messages: {messages:?}");
         assert_eq!(messages[0]["id"], Value::from("sub"));
         assert_eq!(messages[0]["result"]["cursor"], Value::from(cursor));
         assert_eq!(messages[1]["method"], Value::from("v0.thread.event"));
-        assert_eq!(messages[1]["params"]["seq"], Value::from(cursor));
         assert_eq!(
             messages[1]["params"]["event"]["type"],
             Value::from("turn.started")
@@ -757,22 +771,23 @@ mod tests {
         assert_eq!(messages[3]["method"], Value::from("v0.thread.event"));
         assert_eq!(
             messages[3]["params"]["event"]["type"],
+            Value::from("turn.block.started")
+        );
+        assert_eq!(messages[4]["method"], Value::from("v0.thread.event"));
+        assert_eq!(
+            messages[4]["params"]["event"]["type"],
+            Value::from("turn.text.delta")
+        );
+        assert_eq!(messages[5]["method"], Value::from("v0.thread.event"));
+        assert_eq!(
+            messages[5]["params"]["event"]["type"],
             Value::from("turn.completed")
         );
         assert!(
-            messages[3]["params"]["seq"].as_u64().expect("seq") > cursor,
-            "completed event must have seq > cursor"
-        );
-        assert!(
-            messages.iter().all(|value| {
-                let event_type = value
-                    .get("params")
-                    .and_then(|params| params.get("event"))
-                    .and_then(|event| event.get("type"))
-                    .and_then(Value::as_str);
-                event_type != Some("turn.block.started") && event_type != Some("turn.text.delta")
-            }),
-            "seq == cursor ephemeral events must be absent: {messages:?}"
+            messages[3..].iter().all(|value| value["params"]["seq"]
+                .as_u64()
+                .is_some_and(|seq| seq > cursor)),
+            "live thread_seq events advance after subscription: {messages:?}"
         );
 
         hub.cleanup_connection(1);

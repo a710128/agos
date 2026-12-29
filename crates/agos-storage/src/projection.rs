@@ -2114,6 +2114,14 @@ pub(crate) fn validate_transaction_invariants(
     Ok(())
 }
 
+pub(crate) fn validate_stream_batch_invariants(
+    conn: &Connection,
+    previous_last_seq: u64,
+) -> Result<(), StorageError> {
+    validate_response_pairing(conn, Some(previous_last_seq))?;
+    Ok(())
+}
+
 pub(crate) fn validate_global_invariants(conn: &Connection) -> Result<(), StorageError> {
     validate_ownership_invariants(conn)?;
     validate_response_pairing(conn, None)?;

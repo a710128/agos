@@ -5,7 +5,8 @@
 use crate::event::StoredEvent;
 use agos_domain::{
     BotId, DeliveryMode, ErrorInfo, FinishReason, InboxItem, InboxItemType, JobStatus, JobType,
-    Message, MessageId, NotificationState, ThreadId, Timestamp, ToolCallId, ToolCallStatus, TurnId,
+    Message, MessageId, NotificationState, Thread, ThreadId, Timestamp, ToolCallId, ToolCallStatus,
+    TurnId,
 };
 use serde_json::Value;
 
@@ -856,4 +857,80 @@ pub struct StoragePragmas {
     pub synchronous: i64,
     /// Current `recursive_triggers` numeric value (`1` means enabled).
     pub recursive_triggers: i64,
+}
+
+/// Restored turn row facts for Thread recovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryTurn {
+    /// Turn identifier.
+    pub turn_id: TurnId,
+    /// Trigger message identifier.
+    pub trigger_message_id: MessageId,
+    /// Reply message identifier.
+    pub reply_message_id: MessageId,
+    /// Message ids recorded on model.requested.
+    pub message_ids: Vec<MessageId>,
+    /// Global storage seq of model.requested.
+    pub requested_seq: Option<u64>,
+    /// Global storage seq of model.responded.
+    pub responded_seq: Option<u64>,
+    /// Global storage seq of model.failed.
+    pub failed_seq: Option<u64>,
+    /// Terminal error parsed from failed error_json.
+    pub failed_error: Option<ErrorInfo>,
+    /// Global storage seq of step.checkpointed.
+    pub checkpointed_seq: Option<u64>,
+}
+
+/// Restored checkpoint row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryCheckpoint {
+    /// Turn identifier.
+    pub turn_id: TurnId,
+    /// Reply message identifier.
+    pub reply_message_id: MessageId,
+    /// Consumed inbox message ids.
+    pub consumed_message_ids: Vec<MessageId>,
+}
+
+/// Restored terminal model error context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryTerminalError {
+    /// Terminal error details.
+    pub error: ErrorInfo,
+    /// Next user message after the error, if any.
+    pub target_message_id: Option<MessageId>,
+}
+
+/// Storage-owned read-only recovery snapshot for one Thread.
+#[derive(Debug, Clone)]
+pub struct ThreadRecoverySnapshot {
+    /// Thread entity metadata.
+    pub thread: Thread,
+    /// Canonical messages in order.
+    pub messages: Vec<Message>,
+    /// Internal storage first_seq per restored message.
+    pub message_first_seqs: std::collections::BTreeMap<MessageId, u64>,
+    /// Pending inbox items in enqueue order.
+    pub pending_inbox: Vec<InboxItem>,
+    /// Tool call ledger records in start order.
+    pub tool_calls: Vec<ToolCallRecord>,
+    /// Background Job ledger records in start order.
+    pub jobs: Vec<BackgroundJobRecord>,
+    /// Turn rows.
+    pub turns: Vec<RecoveryTurn>,
+    /// Checkpoints.
+    pub checkpoints: Vec<RecoveryCheckpoint>,
+    /// Resume attempt counts per trigger message.
+    pub resume_counts: std::collections::BTreeMap<MessageId, u32>,
+    /// Max resume storage seq per trigger message.
+    pub resume_max_seqs: std::collections::BTreeMap<MessageId, u64>,
+    /// Latest execution.interrupted seq.
+    pub latest_interrupt_seq: Option<u64>,
+    /// Latest terminal error context.
+    pub terminal_error: Option<RecoveryTerminalError>,
+    /// Whether persisted user interrupt suspends pending wake work.
+    pub interrupted_suspended: bool,
+    /// Pending inbox ids previously force-steered via inbox control.
+    pub steer_changed_inbox_ids: Vec<MessageId>,
 }

@@ -14,12 +14,14 @@ mod migrations;
 mod payload;
 mod projection;
 pub mod store;
+pub mod subscriber;
 pub mod view;
 
 pub use error::StorageError;
 pub use event::{EventQuery, NewEvent, StoredEvent};
 pub use migrations::CURRENT_SCHEMA_VERSION;
 pub use store::{Storage, render_error_context};
+pub use subscriber::StorageSubscriber;
 pub use view::{
     BackgroundJobQuery, BackgroundJobRecord, BackgroundJobStartWithCompletionOutcome,
     BackgroundJobStartWithCompletionRequest, BackgroundThreadOutcome, BotDeleteOutcome,
@@ -28,9 +30,10 @@ pub use view::{
     InterruptOutcome, JobCompletionOutcome, JobCompletionRequest, JobCompletionWithOriginRequest,
     JobStartRecord, LifecycleOutcome, MessageProjection, ModelFailedError, ModelFailedRecord,
     ModelRequestEntry, ModelRequestRecord, ModelResponseCommit, ModelResponseEntry,
-    ModelResponseOutcome, ModelTraceEntry, OriginToolCompletion, RebuildReport,
-    ResolveWaitTimeoutRequest, RestartRecoveryReport, RestartRecoveryRequest,
-    ResumeExhaustedReport, ResumeReport, StartToolCallRequest, StepCheckpoint, StepCheckpointInput,
-    StoragePragmas, ToolCallOutcome, ToolCallRecord, ToolCallStartSpec, ToolCompletionStatus,
-    WaitConsumeOutcome, WaitTargetError, WaitTimeoutOutcome, WaitToolCompletion,
+    ModelResponseOutcome, ModelTraceEntry, OriginToolCompletion, RebuildReport, RecoveryCheckpoint,
+    RecoveryTerminalError, RecoveryTurn, ResolveWaitTimeoutRequest, RestartRecoveryReport,
+    RestartRecoveryRequest, ResumeExhaustedReport, ResumeReport, StartToolCallRequest,
+    StepCheckpoint, StepCheckpointInput, StoragePragmas, ThreadRecoverySnapshot, ToolCallOutcome,
+    ToolCallRecord, ToolCallStartSpec, ToolCompletionStatus, WaitConsumeOutcome, WaitTargetError,
+    WaitTimeoutOutcome, WaitToolCompletion,
 };
