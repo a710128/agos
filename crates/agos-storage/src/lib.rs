@@ -1,10 +1,11 @@
-//! Event log, derived views, recovery, and checkpoints backed by SQLite WAL.
+//! Event log, derived views, queries, rebuild, and recovery snapshots backed by SQLite WAL.
 //!
 //! Spec: docs/architecture/persistence.md
 //!
 //! This crate owns the embedded SQLite engine, schema migrations, the append-only
-//! global event log, and all rebuildable projections. It does not depend on the
-//! protocol, server, or model driver layer.
+//! global event log, derived projection validation/application, read queries, and
+//! rebuildable views. It does not depend on the protocol, server, thread, or model
+//! driver layer, and it does not make business decisions.
 
 #![forbid(unsafe_code)]
 
@@ -20,20 +21,11 @@ pub mod view;
 pub use error::StorageError;
 pub use event::{EventQuery, NewEvent, StoredEvent};
 pub use migrations::CURRENT_SCHEMA_VERSION;
-pub use store::{Storage, render_error_context};
+pub use store::Storage;
 pub use subscriber::StorageSubscriber;
 pub use view::{
-    BackgroundJobQuery, BackgroundJobRecord, BackgroundJobStartWithCompletionOutcome,
-    BackgroundJobStartWithCompletionRequest, BackgroundThreadOutcome, BotDeleteOutcome,
-    CompleteToolCall, ConsumeWaitResultRequest, FailToolCall, ForkThreadOutcome, ForkThreadRequest,
-    IdempotencyCheck, InboxCancelReason, InboxDeliveryOutcome, InboxEnqueueOutcome, InboxEntry,
-    InterruptOutcome, JobCompletionOutcome, JobCompletionRequest, JobCompletionWithOriginRequest,
-    JobStartRecord, LifecycleOutcome, MessageProjection, ModelFailedError, ModelFailedRecord,
-    ModelRequestEntry, ModelRequestRecord, ModelResponseCommit, ModelResponseEntry,
-    ModelResponseOutcome, ModelTraceEntry, OriginToolCompletion, RebuildReport, RecoveryCheckpoint,
-    RecoveryTerminalError, RecoveryTurn, ResolveWaitTimeoutRequest, RestartRecoveryReport,
-    RestartRecoveryRequest, ResumeExhaustedReport, ResumeReport, StartToolCallRequest,
-    StepCheckpoint, StepCheckpointInput, StoragePragmas, ThreadRecoverySnapshot, ToolCallOutcome,
-    ToolCallRecord, ToolCallStartSpec, ToolCompletionStatus, WaitConsumeOutcome, WaitTargetError,
-    WaitTimeoutOutcome, WaitToolCompletion,
+    BackgroundJobQuery, BackgroundJobRecord, IdempotencyCheck, InboxEntry, MessageProjection,
+    ModelRequestEntry, ModelResponseEntry, ModelTraceEntry, RebuildReport, RecoveryCheckpoint,
+    RecoveryTerminalError, RecoveryTurn, StepCheckpoint, StoragePragmas, ThreadRecoverySnapshot,
+    ToolCallRecord,
 };

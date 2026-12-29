@@ -236,11 +236,6 @@ CREATE INDEX idx_background_jobs_thread ON background_jobs (thread_id, job_start
 CREATE INDEX idx_background_jobs_call ON background_jobs (call_id);
 CREATE INDEX idx_background_jobs_status ON background_jobs (status, background);
 
-CREATE TABLE job_completion_meta (
-    job_id TEXT PRIMARY KEY,
-    completed_seq INTEGER NOT NULL
-);
-
 CREATE TABLE job_wait_consumed (
     job_id TEXT PRIMARY KEY,
     seq INTEGER NOT NULL,

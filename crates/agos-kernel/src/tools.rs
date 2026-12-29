@@ -317,7 +317,59 @@ impl ToolHook for FakeToolHook {
     }
 
     fn start_tool_calls(&self, ctx: ToolStartContext, host: Arc<dyn HookHost>) {
+        let mut terminal_wait_groups: BTreeMap<ToolCallId, Vec<ToolStartRequest>> = BTreeMap::new();
+        let mut regular_calls = Vec::new();
         for call in ctx.calls {
+            if let Some(job_id) =
+                terminal_wait_target(&self.shared, host.as_ref(), &ctx.thread_id, &call)
+            {
+                terminal_wait_groups.entry(job_id).or_default().push(call);
+            } else {
+                regular_calls.push(call);
+            }
+        }
+        for (job_id, mut calls) in terminal_wait_groups {
+            calls.sort_by(|a, b| a.call_id.cmp(&b.call_id));
+            let wait_call_ids: Vec<ToolCallId> =
+                calls.iter().map(|call| call.call_id.clone()).collect();
+            for call in &calls {
+                self.shared
+                    .lock()
+                    .tool_tokens
+                    .insert(call.call_id.clone(), CancellationToken::new());
+            }
+            let shared = self.shared.clone();
+            let task_host = Arc::clone(&host);
+            let thread_id = ctx.thread_id.clone();
+            host.spawn_blocking(
+                format!("agos-wait-terminal-{job_id}"),
+                Box::new(move || {
+                    for call_id in &wait_call_ids {
+                        shared.remove_token(call_id);
+                    }
+                    let Some(thread) = task_host.thread(&thread_id) else {
+                        return;
+                    };
+                    let Some(job) = shared.lock().jobs.get(&job_id).cloned() else {
+                        return;
+                    };
+                    let now = task_host.now();
+                    let shared_owned = shared.clone();
+                    let _ = thread.commit(move |tx| {
+                        consume_terminal_wait_calls_tx(
+                            &shared_owned,
+                            &wait_call_ids,
+                            &job,
+                            tx,
+                            now,
+                        );
+                        Ok(())
+                    });
+                    let _ = thread.schedule_pending_after_send();
+                }),
+            );
+        }
+        for call in regular_calls {
             let token = CancellationToken::new();
             self.shared
                 .lock()
@@ -1288,6 +1340,43 @@ fn finish_immediate_tool(
     let _ = result;
 }
 
+fn terminal_wait_target(
+    shared: &FakeToolShared,
+    host: &dyn HookHost,
+    thread_id: &ThreadId,
+    call: &ToolStartRequest,
+) -> Option<ToolCallId> {
+    if call.tool_name != WAIT_TOOL {
+        return None;
+    }
+    let object = call.input.as_object()?;
+    let raw_job_id = object.get("job_id").and_then(Value::as_str)?;
+    let job_id = ToolCallId::parse(raw_job_id).ok()?;
+    if object.get("background").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    if let Some(value) = object.get("timeout_ms")
+        && !matches!(value.as_u64(), Some(ms) if ms > 0)
+    {
+        return None;
+    }
+    let job = shared.lock().jobs.get(&job_id).cloned()?;
+    if job.thread_id != *thread_id || !job.background || job.status == JobStatus::Running {
+        return None;
+    }
+    if let Some(child_id) = &job.child_thread_id {
+        let child = host.thread(child_id)?;
+        let parent_ok = child.entity().ok().is_some_and(|entity| {
+            entity.status() == agos_domain::ThreadStatus::Active
+                && entity.parent_thread_id() == Some(thread_id)
+        });
+        if !parent_ok {
+            return None;
+        }
+    }
+    Some(job_id)
+}
+
 fn handle_wait_tool(
     shared: &FakeToolShared,
     host: &Arc<dyn HookHost>,
@@ -1579,13 +1668,39 @@ fn consume_terminal_wait_tx(
     tx: &mut ThreadTxn<'_>,
     now: Timestamp,
 ) {
-    let started_ms = shared
-        .lock()
-        .wait_entries
-        .get(wait_call_id)
-        .map(|entry| entry.started_ms)
-        .unwrap_or_else(|| now.as_unix_millis());
-    let outcome = wait_outcome_from_job(&job.thread_id, wait_call_id, job, started_ms, now);
+    consume_terminal_wait_calls_tx(shared, std::slice::from_ref(wait_call_id), job, tx, now);
+}
+
+fn consume_terminal_wait_calls_tx(
+    shared: &FakeToolShared,
+    wait_call_ids: &[ToolCallId],
+    job: &JobRecord,
+    tx: &mut ThreadTxn<'_>,
+    now: Timestamp,
+) {
+    let mut call_ids = wait_call_ids.to_vec();
+    call_ids.sort();
+    call_ids.dedup();
+    if call_ids.is_empty() {
+        return;
+    }
+    let now_ms = now.as_unix_millis();
+    let started: Vec<(ToolCallId, u64)> = {
+        let state = shared.lock();
+        call_ids
+            .iter()
+            .map(|call_id| {
+                (
+                    call_id.clone(),
+                    state
+                        .wait_entries
+                        .get(call_id)
+                        .map(|entry| entry.started_ms)
+                        .unwrap_or(now_ms),
+                )
+            })
+            .collect()
+    };
     let mut state = shared.lock();
     let updated_job = state
         .jobs
@@ -1601,7 +1716,7 @@ fn consume_terminal_wait_tx(
     {
         let payload = EventPayload::JobWaitConsumed(JobWaitConsumedPayload {
             job_id: updated_job.job_id.to_string(),
-            wait_call_ids: vec![wait_call_id.to_string()],
+            wait_call_ids: call_ids.iter().map(ToString::to_string).collect(),
             notification_id: updated_job
                 .notification_id
                 .as_ref()
@@ -1622,18 +1737,28 @@ fn consume_terminal_wait_tx(
     if let Some(record) = state.jobs.get_mut(&job.job_id) {
         record.wait_consumed = true;
     }
-    if let Some(entry) = state.wait_entries.remove(wait_call_id)
-        && let Some(key) = entry.timeout_key
-    {
-        let _ = key;
-    }
-    let result = tx.complete_tool_call(outcome);
-    if result.is_ok() {
-        if let Some(child) = job.child_thread_id.clone() {
-            let _ = tx.scheduler_timeout_child_wait(&child, wait_call_id.as_str());
+    for call_id in &call_ids {
+        if let Some(entry) = state.wait_entries.remove(call_id)
+            && let Some(key) = entry.timeout_key
+        {
+            let _ = key;
         }
-        let now_ms = now.as_unix_millis();
-        tx.scheduler_finish_tool_call(wait_call_id, now_ms);
+    }
+    drop(state);
+    for (call_id, started_ms) in started {
+        let outcome = wait_outcome_from_job(
+            &updated_job.thread_id,
+            &call_id,
+            &updated_job,
+            started_ms,
+            now,
+        );
+        if tx.complete_tool_call(outcome).is_ok() {
+            if let Some(child) = updated_job.child_thread_id.clone() {
+                let _ = tx.scheduler_timeout_child_wait(&child, call_id.as_str());
+            }
+            tx.scheduler_finish_tool_call(&call_id, now_ms);
+        }
     }
 }
 

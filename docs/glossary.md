@@ -75,7 +75,7 @@
 | 通知状态（notification_state） | `background_jobs` 上由事件重建的状态：`none`/`pending`/`admitted`/`delivered`/`cancelled`/`consumed_by_wait`。 |
 | 超时（timeout） | `wait` 的 `timeout_ms` 到期只结束本次等待、不取消后台任务也不转后台；前台工具调用没有隐式等待超时；工具执行超时则由工具工作自身终止并返回成功结果带 `timeout:true`。 |
 | 词元（token） | 模型上下文/前缀缓存计量的词元序列；前缀保持 fork 要求已复制前缀的词元序列与源线程一致。 |
-| CAS（比较并交换） | 存储层条件更新操作，用于事件/ledger 状态迁移的幂等与并发保护。 |
+| CAS（比较并交换） | 条件更新语义，用于事件校验/投影与状态机状态迁移的幂等与并发保护；storage 不暴露业务写 CAS API。 |
 | Schema（结构） | 事件/数据库/线格式字段结构。 |
 | Wire（线格式） | 客户端-服务端协议 JSON 形状。 |
 | 工作线程（worker） | 内核/Server 中执行已获槽模型调用或后台处理的操作系统线程。 |

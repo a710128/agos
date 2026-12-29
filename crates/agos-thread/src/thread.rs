@@ -1900,7 +1900,8 @@ impl Thread {
                     || !tx.state.open_model_turns().is_empty()
                     || tx.state.step.is_some()
                     || !tx.state.pending_waking().is_empty()
-                    || tx.state.has_unconsumed_delivered_trigger();
+                    || (!tx.state.interrupted_suspended
+                        && tx.state.has_unconsumed_delivered_trigger());
                 if !has_work {
                     let hooks = tx
                         .inner

@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+pub mod events;
+
 use agos_domain::{DeterministicIdGenerator, Timestamp};
 use agos_kernel::Clock;
 use agos_server::{CliArgs, EnvVars, Server, ServerConfig, ServerPorts};

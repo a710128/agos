@@ -11,13 +11,16 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use agos_domain::events::{
-    EventKind, EventPayload, ThreadForkedPayload, TombstoneCauseKindPayload, TombstoneCausePayload,
-    ToolCallStartedPayload,
+    ContentBlockPayload, DeliveryPayload, EventKind, EventPayload, InboxDeliveredPayload,
+    InboxEnqueuedPayload, InboxItemPayload, ItemTypePayload, MessagePayload, MessageSourcePayload,
+    ProvenancePayload, ThreadCreatedPayload, ThreadForkedPayload, TombstoneCauseKindPayload,
+    TombstoneCausePayload, ToolCallStartedPayload,
 };
 use agos_domain::{
-    ContentBlock, DeterministicIdGenerator, FinishReason, IdGenerator, Message, MessageId,
-    MessageSource, Provenance, SubscribeOptions, ThreadEventDelivery, ThreadId, ThreadStatus,
-    ThreadSubscriber, Timestamp, ToolCallId, ToolCallStatus, TurnId,
+    ContentBlock, DeliveryMode, DeterministicIdGenerator, EventEnvelope, FinishReason, IdGenerator,
+    InboxItem, InboxItemType, Message, MessageId, MessageItemType, MessageSource, Provenance,
+    SubscribeOptions, ThreadEventDelivery, ThreadId, ThreadStatus, ThreadSubscriber, Timestamp,
+    ToolCallId, ToolCallStatus, TurnId,
 };
 use agos_model::{ModelDriver, ModelError, ModelEvent, ModelRequest, ModelStream};
 use agos_scheduler::types::{BackgroundOutcome, EnqueuedOutcome, InterruptOutcome};
@@ -1729,4 +1732,295 @@ fn inv_thread_9_tombstone_rejects_late_extension_and_timer_writes() {
         batches_after, batches_before,
         "no events may be published after tombstone"
     );
+}
+
+fn test_message_id(n: u16) -> MessageId {
+    MessageId::parse(format!("msg_0190a1b2-c3d4-7e5f-8a9b-{n:012x}")).expect("message id")
+}
+
+fn client_text_item(n: u16, text: &str, wake: bool) -> InboxItem {
+    InboxItem::new(
+        test_message_id(n),
+        InboxItemType::User,
+        DeliveryMode::Steer,
+        wake,
+        MessageSource::Client {
+            client_id: "cli".to_owned(),
+        },
+        vec![ContentBlock::text(
+            text,
+            Provenance::Client {
+                client_id: "cli".to_owned(),
+            },
+        )],
+        test_message_id(n).to_string(),
+        None,
+        Timestamp::from_unix_millis(1_700_000_000_100 + u64::from(n)),
+    )
+}
+
+fn client_item_payload(item: &InboxItem) -> InboxItemPayload {
+    InboxItemPayload {
+        id: item.id.to_string(),
+        item_type: ItemTypePayload::User,
+        delivery: DeliveryPayload::Steer,
+        wake: item.wake,
+        source: MessageSourcePayload::Client {
+            client_id: "cli".to_owned(),
+        },
+        content: vec![ContentBlockPayload::Text {
+            text: item
+                .content
+                .iter()
+                .find_map(ContentBlock::text_content)
+                .unwrap_or_default()
+                .to_owned(),
+            provenance: ProvenancePayload::Client {
+                client_id: "cli".to_owned(),
+            },
+        }],
+        dedup_key: item.dedup_key.clone(),
+        metadata: None,
+        created_at: item.created_at.as_unix_millis(),
+    }
+}
+
+fn client_message_from_item(thread_id: &ThreadId, item: &InboxItem) -> Message {
+    Message::from_parts(
+        item.id.clone(),
+        thread_id.clone(),
+        Some(MessageItemType::User),
+        item.source.clone(),
+        item.content.clone(),
+        item.wake,
+        item.dedup_key.clone(),
+        item.metadata.clone(),
+        item.created_at,
+    )
+}
+
+fn client_message_payload(message: &Message) -> MessagePayload {
+    MessagePayload {
+        id: message.id().to_string(),
+        thread_id: message.thread_id().to_string(),
+        item_type: Some(ItemTypePayload::User),
+        source: MessageSourcePayload::Client {
+            client_id: "cli".to_owned(),
+        },
+        content: vec![ContentBlockPayload::Text {
+            text: message
+                .content()
+                .iter()
+                .find_map(ContentBlock::text_content)
+                .unwrap_or_default()
+                .to_owned(),
+            provenance: ProvenancePayload::Client {
+                client_id: "cli".to_owned(),
+            },
+        }],
+        wake: message.wake(),
+        dedup_key: message.dedup_key().to_owned(),
+        metadata: None,
+        created_at: message.created_at().as_unix_millis(),
+    }
+}
+
+#[test]
+fn inv_persist_5_and_inv_thread_9_marker_only_interrupt_is_idempotent_and_not_recovered() {
+    // INV-PERSIST-1/5, INV-THREAD-9: a delivered input with no model.requested
+    // is interrupted marker-only (execution.interrupted), preserves pending
+    // inbox/history, repeated interrupt and recovery are no-ops, a new wake send
+    // clears the suspension and executes, and tombstoned threads reject interrupt.
+    let driver = ScriptedDriver::new(vec![text_events("new send reply")]);
+    let harness = build_thread(driver);
+    let entity = harness.thread.entity().expect("entity");
+    let delivered = client_text_item(1, "delivered no request", true);
+    let pending = client_text_item(2, "pending keep", true);
+    let delivered_message = client_message_from_item(entity.id(), &delivered);
+    let created_at = Timestamp::from_unix_millis(1_700_000_000_000);
+    let events = vec![
+        EventEnvelope {
+            kind: EventKind::ThreadCreated,
+            bot_id: entity.bot_id().clone(),
+            thread_id: Some(entity.id().clone()),
+            payload: EventPayload::ThreadCreated(ThreadCreatedPayload {
+                title: entity.title().map(str::to_owned),
+                parent_thread_id: None,
+                priority: entity.priority(),
+            }),
+            created_at,
+            copied_from: None,
+        },
+        EventEnvelope {
+            kind: EventKind::InboxEnqueued,
+            bot_id: entity.bot_id().clone(),
+            thread_id: Some(entity.id().clone()),
+            payload: EventPayload::InboxEnqueued(InboxEnqueuedPayload {
+                item: client_item_payload(&delivered),
+            }),
+            created_at: delivered.created_at,
+            copied_from: None,
+        },
+        EventEnvelope {
+            kind: EventKind::InboxDelivered,
+            bot_id: entity.bot_id().clone(),
+            thread_id: Some(entity.id().clone()),
+            payload: EventPayload::InboxDelivered(InboxDeliveredPayload {
+                inbox_id: delivered.id.to_string(),
+                item_type: ItemTypePayload::User,
+                message: client_message_payload(&delivered_message),
+            }),
+            created_at: delivered.created_at,
+            copied_from: None,
+        },
+        EventEnvelope {
+            kind: EventKind::InboxEnqueued,
+            bot_id: entity.bot_id().clone(),
+            thread_id: Some(entity.id().clone()),
+            payload: EventPayload::InboxEnqueued(InboxEnqueuedPayload {
+                item: client_item_payload(&pending),
+            }),
+            created_at: pending.created_at,
+            copied_from: None,
+        },
+    ];
+    let restored = Thread::restore(
+        agos_thread::ThreadRestoreInput {
+            thread: entity.clone(),
+            messages: vec![delivered_message.clone()],
+            events,
+            pending_inbox: vec![pending.clone()],
+            tool_calls: Vec::new(),
+            turns: Vec::new(),
+            checkpoints: Vec::new(),
+            resume_counts: BTreeMap::new(),
+            terminal_error: None,
+            interrupted_suspended: false,
+            steer_changed_inbox_ids: Vec::new(),
+        },
+        harness.deps.clone(),
+    )
+    .expect("restore");
+    let collector = Arc::new(CollectorSubscriber {
+        batches: Mutex::new(Vec::new()),
+    });
+    restored
+        .subscribe(
+            SubscribeOptions {
+                queue_capacity: Some(64),
+            },
+            collector.clone(),
+        )
+        .expect("subscribe");
+    assert!(restored.interrupt().expect("first interrupt"));
+    wait_until(Duration::from_secs(2), "interrupt marker delivered", || {
+        !collector
+            .batches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+    });
+    let first_events: Vec<EventEnvelope> = collector
+        .batches
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .flat_map(|delivery| delivery.batch.events.iter().cloned())
+        .collect();
+    assert_eq!(first_events.len(), 1);
+    assert_eq!(first_events[0].kind, EventKind::ExecutionInterrupted);
+    assert_eq!(
+        first_events[0].payload,
+        EventPayload::ExecutionInterrupted(agos_domain::events::ExecutionInterruptedPayload {
+            reason: "user".to_owned(),
+        })
+    );
+    assert_eq!(restored.status(), ThreadStatus::Active);
+    assert_eq!(restored.inbox().expect("inbox"), vec![pending.clone()]);
+    assert_eq!(
+        restored.history().expect("history"),
+        vec![delivered_message.clone()]
+    );
+
+    // Repeated interrupt is an idempotent no-op with no new events.
+    assert!(!restored.interrupt().expect("repeat interrupt"));
+    assert_eq!(
+        collector
+            .batches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .flat_map(|delivery| delivery.batch.events.iter())
+            .count(),
+        1
+    );
+
+    // Restart recovery does not resume the interrupted delivered input.
+    let recovery = restored
+        .recover(agos_thread::RecoveryInput {
+            now: Timestamp::from_unix_millis(1_700_000_002_000),
+            max_restart_resume_attempts: 10,
+        })
+        .expect("recover");
+    assert!(recovery.events.is_empty());
+    assert!(recovery.resumed.is_none());
+    assert!(recovery.exhausted.is_none());
+    assert!(!recovery.runnable);
+    assert_eq!(
+        restored.history().expect("history"),
+        vec![delivered_message]
+    );
+    assert_eq!(restored.inbox().expect("inbox"), vec![pending]);
+
+    // A new wake send clears suspension and executes while preserving pending work.
+    send_text(&restored, "new send after interrupt");
+    harness
+        .scheduler
+        .pump(std::slice::from_ref(&restored), 1_700_000_003_000);
+    wait_until(Duration::from_secs(2), "new send reply", || {
+        restored.history().expect("history").iter().any(|message| {
+            message
+                .content()
+                .iter()
+                .any(|block| block.text_content() == Some("new send reply"))
+        })
+    });
+
+    // Tombstoned thread interrupt returns false and appends no events.
+    restored
+        .close(
+            CloseOperation::Delete,
+            TombstoneCausePayload {
+                kind: TombstoneCauseKindPayload::ThreadDelete,
+                root_thread_id: Some(entity.id().to_string()),
+                bot_id: None,
+            },
+            None,
+        )
+        .expect("close");
+    wait_until(Duration::from_secs(2), "tombstone delivered", || {
+        collector
+            .batches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .flat_map(|delivery| delivery.batch.events.iter())
+            .any(|event| event.kind == EventKind::ThreadDeleted)
+    });
+    let count_before = collector
+        .batches
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .flat_map(|delivery| delivery.batch.events.iter())
+        .count();
+    assert!(!restored.interrupt().expect("tombstoned interrupt"));
+    let count_after = collector
+        .batches
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .flat_map(|delivery| delivery.batch.events.iter())
+        .count();
+    assert_eq!(count_after, count_before);
 }

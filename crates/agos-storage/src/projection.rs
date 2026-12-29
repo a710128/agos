@@ -1658,10 +1658,6 @@ pub(crate) fn apply_projection(
                     job_id.as_str()
                 ],
             )?;
-            conn.execute(
-                "INSERT INTO job_completion_meta (job_id, completed_seq) VALUES (?1, ?2)",
-                params![job_id.as_str(), seq_i64],
-            )?;
         }
         EventPayload::JobWaitConsumed(payload) => {
             let job_id = payload::parse_tool_call_id(&payload.job_id)?;
@@ -2041,19 +2037,11 @@ fn validate_tombstone_root(
     )))
 }
 
-pub(crate) fn validate_transaction_invariants(
-    conn: &Connection,
-    previous_last_seq: u64,
-) -> Result<(), StorageError> {
-    validate_response_pairing(conn, Some(previous_last_seq))
-}
-
 pub(crate) fn validate_stream_batch_invariants(
     conn: &Connection,
     previous_last_seq: u64,
 ) -> Result<(), StorageError> {
-    validate_response_pairing(conn, Some(previous_last_seq))?;
-    Ok(())
+    validate_response_pairing(conn, Some(previous_last_seq))
 }
 
 pub(crate) fn validate_global_invariants(conn: &Connection) -> Result<(), StorageError> {
