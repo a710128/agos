@@ -66,19 +66,22 @@ fn inv_sched_4_priority_model_defaults_inheritance_and_validation() {
     );
     assert_eq!(scheduler.base_priority(&inherited), Some(128));
 
-    // A specified priority must be strictly lower (numerically greater).
+    // A specified priority may equal the parent base or be lower priority
+    // (numerically greater); only a numerically smaller (higher-priority) value
+    // is rejected.
     let equal = thread_id(12);
     assert_eq!(
-        scheduler.register_subthread(equal.clone(), &root, Some(128)),
-        Err(SchedulerError::PriorityNotLower {
-            parent_base: 128,
-            requested: 128,
-        })
+        scheduler
+            .register_subthread(equal.clone(), &root, Some(128))
+            .unwrap(),
+        128
     );
+    assert_eq!(scheduler.base_priority(&equal), Some(128));
+    assert_eq!(scheduler.effective_priority(&equal), Some(128));
     let higher = thread_id(13);
     assert_eq!(
         scheduler.register_subthread(higher.clone(), &root, Some(127)),
-        Err(SchedulerError::PriorityNotLower {
+        Err(SchedulerError::PriorityHigherThanParent {
             parent_base: 128,
             requested: 127,
         })
@@ -90,6 +93,7 @@ fn inv_sched_4_priority_model_defaults_inheritance_and_validation() {
             .unwrap(),
         129
     );
+    assert_eq!(scheduler.base_priority(&lower), Some(129));
     let lowest = thread_id(15);
     assert_eq!(
         scheduler
@@ -97,8 +101,11 @@ fn inv_sched_4_priority_model_defaults_inheritance_and_validation() {
             .unwrap(),
         255
     );
+    assert_eq!(scheduler.base_priority(&lowest), Some(255));
 
-    // Priority 0 and 255 boundaries are representable for Bots and roots.
+    // Priority 0 and 255 boundaries are representable for Bots, roots, and
+    // subthreads; a parent at 0 cannot be given a higher-priority child because
+    // the range is 0..=255, while equality and lower priorities remain valid.
     let bot_zero = bot_id(2);
     scheduler.register_bot(bot_zero.clone(), 0).unwrap();
     let root_zero = thread_id(16);
@@ -107,6 +114,18 @@ fn inv_sched_4_priority_model_defaults_inheritance_and_validation() {
             .register_root_thread(root_zero.clone(), &bot_zero)
             .unwrap(),
         0
+    );
+    assert_eq!(
+        scheduler
+            .register_subthread(thread_id(22), &root_zero, Some(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        scheduler
+            .register_subthread(thread_id(23), &root_zero, Some(255))
+            .unwrap(),
+        255
     );
     let bot_max = bot_id(3);
     scheduler.register_bot(bot_max.clone(), 255).unwrap();
@@ -117,13 +136,20 @@ fn inv_sched_4_priority_model_defaults_inheritance_and_validation() {
             .unwrap(),
         255
     );
-    // A child of a priority-255 parent cannot be lower-priority numerically.
-    let child_max = thread_id(18);
+    // A child of a priority-255 parent may equal 255 but cannot be higher.
+    let child_max_equal = thread_id(18);
     assert_eq!(
-        scheduler.register_subthread(child_max, &root_max, Some(255)),
-        Err(SchedulerError::PriorityNotLower {
+        scheduler
+            .register_subthread(child_max_equal.clone(), &root_max, Some(255))
+            .unwrap(),
+        255
+    );
+    assert_eq!(scheduler.base_priority(&child_max_equal), Some(255));
+    assert_eq!(
+        scheduler.register_subthread(thread_id(24), &root_max, Some(254)),
+        Err(SchedulerError::PriorityHigherThanParent {
             parent_base: 255,
-            requested: 255,
+            requested: 254,
         })
     );
 
