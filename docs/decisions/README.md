@@ -51,6 +51,12 @@ ADR 记录关键架构决策的背景、理由与被考虑过的替代方案。�
 | [ADR-0010](ADR-0010-bot-thread-ownership-and-cascade-lifecycle.md) | Bot / Thread 所有权与级联生命周期 | superseded by ADR-0015 |
 | [ADR-0011](ADR-0011-explicit-block-streaming-and-closed-finish-reason.md) | 显式块级流式事件与封闭 finish_reason 枚举 | accepted |
 | [ADR-0012](ADR-0012-test-only-testkit-dependency-boundary.md) | 测试专用 agos-testkit 的仅开发依赖边界 | accepted |
-| [ADR-0013](ADR-0013-m2-scheduler-priority-config-retry-and-termination.md) | M2 调度优先级、并发配置、重试与强制终止 | accepted |
-| [ADR-0014](ADR-0014-m2-tool-invocation-persistence-and-idempotency-boundary.md) | M2 工具调用持久化、幂等边界与 at-most-once 恢复 | accepted |
-| [ADR-0015](ADR-0015-thread-lifecycle-status-and-deleted-tombstone.md) | Thread 生命周期状态与 deleted tombstone 澄清 | accepted |
+| [ADR-0013](ADR-0013-m2-scheduler-priority-config-retry-and-termination.md) | M2 调度优先级、并发配置、重试与强制终止 | superseded by ADR-0017 |
+| [ADR-0014](ADR-0014-m2-tool-invocation-persistence-and-idempotency-boundary.md) | M2 工具调用持久化、幂等边界与 at-most-once 恢复 | superseded by ADR-0018 |
+| [ADR-0015](ADR-0015-thread-lifecycle-status-and-deleted-tombstone.md) | Thread 生命周期状态与 deleted tombstone 澄清 | superseded by ADR-0019 |
+| [ADR-0016](ADR-0016-thread-centric-crate-boundaries.md) | Thread 中心 Crate 边界与依赖方向 | accepted |
+| [ADR-0017](ADR-0017-unified-subscribe-best-effort-persistence.md) | 统一 subscribe、最佳努力持久化与客户端原始 Thread 流 | accepted |
+| [ADR-0018](ADR-0018-tool-hooks-waitability-and-agos-tools.md) | Thread Hook、工具 waitability 与 agos-tools 扩展包 | accepted |
+| [ADR-0019](ADR-0019-infallible-idempotent-termination-and-convergence.md) | 终止/删除操作无错幂等与无事务级联收敛 | accepted |
+| [ADR-0020](ADR-0020-bot-owned-file-memory-model.md) | Bot 内文件式记忆模型与取消 agos-memory | accepted |
+| [ADR-0021](ADR-0021-model-rig-adapter-and-msrv.md) | ModelDriver rig 适配器、中性错误/取消与 MSRV | accepted |

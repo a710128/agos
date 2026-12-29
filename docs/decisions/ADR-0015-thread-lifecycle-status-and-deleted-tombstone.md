@@ -1,6 +1,6 @@
 # ADR-0015: Thread 生命周期状态与 deleted tombstone 澄清
 
-- 状态：accepted（2026-12-28）
+- 状态：superseded by ADR-0019
 - Supersedes：ADR-0010
 - 规范位置：[`../architecture/threads.md`](../architecture/threads.md)、[`../architecture/persistence.md`](../architecture/persistence.md)、[`../architecture/protocol.md`](../architecture/protocol.md)
 
