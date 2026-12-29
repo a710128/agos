@@ -134,11 +134,10 @@ pub struct ThreadTurnEvent {
 
 /// Callback port receiving kernel-side turn events in emission order.
 ///
-/// Callbacks run synchronously while the wake turn holds the kernel
-/// single-flight guard. Implementations MUST NOT synchronously re-enter
-/// [`Kernel::run_wake_turn`](crate::Kernel::run_wake_turn) or
-/// [`Kernel::rebuild_projections`](crate::Kernel::rebuild_projections) on the
-/// same kernel; defer the call or run it on another thread.
+/// Callbacks run asynchronously on the kernel emitter thread after the event
+/// is queued. Emission does not hold kernel state locks, so listeners may
+/// query the kernel, but callbacks should return promptly and MUST NOT block
+/// waiting for further turn events to be emitted on the same kernel.
 pub trait TurnEventListener: Send + Sync {
     /// Handle one turn event for `event.thread_id`.
     fn on_turn_event(&self, event: &ThreadTurnEvent);

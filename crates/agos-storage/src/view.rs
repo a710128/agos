@@ -542,6 +542,66 @@ pub struct WaitToolCompletion {
     pub result_message: Message,
 }
 
+/// Origin foreground tool completion committed together with Job completion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OriginToolCompletion {
+    /// Origin tool call identifier.
+    pub call_id: ToolCallId,
+    /// ok or tool-level error status for the origin tool call.
+    pub status: ToolCompletionStatus,
+    /// Structured tool result JSON.
+    pub result: Option<Value>,
+    /// Tool error details when status is error.
+    pub error: Option<ErrorInfo>,
+    /// Tool execution duration in milliseconds.
+    pub duration_ms: u64,
+    /// Origin tool result canonical Message.
+    pub result_message: Message,
+}
+
+/// Request to atomically complete a Job and its foreground origin tool call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobCompletionWithOriginRequest {
+    /// Job reaching a terminal state.
+    pub job_id: ToolCallId,
+    /// Terminal job status (not Running).
+    pub status: JobStatus,
+    /// Structured full result (required when status is Completed).
+    pub result: Option<Value>,
+    /// Extracted text output.
+    pub output: Option<String>,
+    /// Error details (required when status is Error).
+    pub error: Option<ErrorInfo>,
+    /// Execution timeout flag.
+    pub timeout: Option<bool>,
+    /// Foreground origin tool terminal completion committed in the same transaction.
+    pub origin: OriginToolCompletion,
+    /// Optional Step checkpoint written after the origin tool result.
+    pub checkpoint: Option<StepCheckpointInput>,
+    /// Whether a notification is suppressed by an active wait.
+    pub notification_suppressed_by_wait: bool,
+    /// Injected timestamp.
+    pub created_at: Timestamp,
+}
+
+/// Request to atomically start a background Job and commit its running tool result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackgroundJobStartWithCompletionRequest {
+    /// Job start record (must be background=true with a notification id).
+    pub job: JobStartRecord,
+    /// Origin tool running completion committed in the same transaction.
+    pub completion: CompleteToolCall,
+}
+
+/// Events committed by a background Job start with running tool completion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackgroundJobStartWithCompletionOutcome {
+    /// The `job.started` event.
+    pub job_started: EventEnvelope,
+    /// Origin tool terminal events and optional checkpoint.
+    pub tool_outcome: ToolCallOutcome,
+}
+
 /// Request to complete a running Job atomically with optional wait results.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobCompletionRequest {

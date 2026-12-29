@@ -22,6 +22,13 @@ pub(crate) enum SchedulerMessage {
         command: BoxedCommand,
         reply: Option<Sender<Box<dyn Any + Send>>>,
     },
+    PauseDispatch {
+        reply: Sender<()>,
+    },
+    ResumeDispatch {
+        now_ms: u64,
+        reply: Sender<()>,
+    },
     Shutdown,
 }
 
@@ -70,6 +77,31 @@ impl SchedulerHandle {
         });
     }
 
+    /// Pause dispatch directives until [`Self::resume_dispatch`] is called.
+    pub(crate) fn pause_dispatch(&self) -> Result<(), String> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.tx
+            .send(SchedulerMessage::PauseDispatch { reply: reply_tx })
+            .map_err(|_| "scheduler thread is not running".to_owned())?;
+        reply_rx
+            .recv()
+            .map_err(|_| "scheduler thread stopped before acknowledging pause".to_owned())
+    }
+
+    /// Resume dispatch and emit ready directives for all queued work.
+    pub(crate) fn resume_dispatch(&self, now_ms: u64) -> Result<(), String> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.tx
+            .send(SchedulerMessage::ResumeDispatch {
+                now_ms,
+                reply: reply_tx,
+            })
+            .map_err(|_| "scheduler thread is not running".to_owned())?;
+        reply_rx
+            .recv()
+            .map_err(|_| "scheduler thread stopped before acknowledging resume".to_owned())
+    }
+
     pub(crate) fn shutdown(&self) {
         let _ = self.tx.send(SchedulerMessage::Shutdown);
     }
@@ -94,22 +126,37 @@ pub(crate) fn spawn_scheduler_thread(
     thread::Builder::new()
         .name("agos-scheduler-core".to_owned())
         .spawn(move || {
+            let mut paused = false;
+            let dispatch = |scheduler: &mut Scheduler, now_ms: u64| {
+                let dispatches = scheduler.dispatch_ready(now_ms);
+                for dispatch in dispatches {
+                    let _ = coordinator_tx.send(CoordinatorEvent::Dispatch(dispatch));
+                }
+                let _ = timer_tx.send(crate::timer::TimerCommand::SetRetryDeadline(
+                    scheduler.next_retry_deadline_ms(),
+                ));
+            };
             while let Ok(message) = rx.recv() {
                 match message {
                     SchedulerMessage::Shutdown => break,
+                    SchedulerMessage::PauseDispatch { reply } => {
+                        paused = true;
+                        let _ = reply.send(());
+                    }
+                    SchedulerMessage::ResumeDispatch { now_ms, reply } => {
+                        paused = false;
+                        dispatch(&mut scheduler, now_ms);
+                        let _ = reply.send(());
+                    }
                     SchedulerMessage::Run {
                         now_ms,
                         command,
                         reply,
                     } => {
                         let result = command(&mut scheduler);
-                        let dispatches = scheduler.dispatch_ready(now_ms);
-                        for dispatch in dispatches {
-                            let _ = coordinator_tx.send(CoordinatorEvent::Dispatch(dispatch));
+                        if !paused {
+                            dispatch(&mut scheduler, now_ms);
                         }
-                        let _ = timer_tx.send(crate::timer::TimerCommand::SetRetryDeadline(
-                            scheduler.next_retry_deadline_ms(),
-                        ));
                         if let Some(reply) = reply {
                             let _ = reply.send(result);
                         }

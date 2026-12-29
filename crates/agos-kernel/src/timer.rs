@@ -32,7 +32,7 @@ pub(crate) enum TimerCommand {
     SetRetryDeadline(Option<u64>),
     Add { key: TimerKey, deadline_ms: u64 },
     Cancel { key: TimerKey },
-    Advance { now_ms: u64 },
+    Advance { now_ms: u64, reply: Sender<()> },
     Shutdown,
 }
 
@@ -56,9 +56,16 @@ impl TimerHandle {
     }
 
     pub(crate) fn advance(&self, now_ms: u64) -> Result<(), String> {
+        let (reply_tx, reply_rx) = mpsc::channel();
         self.tx
-            .send(TimerCommand::Advance { now_ms })
-            .map_err(|_| "timer thread is not running".to_owned())
+            .send(TimerCommand::Advance {
+                now_ms,
+                reply: reply_tx,
+            })
+            .map_err(|_| "timer thread is not running".to_owned())?;
+        reply_rx
+            .recv()
+            .map_err(|_| "timer thread stopped before acknowledging advance".to_owned())
     }
 
     pub(crate) fn shutdown(&self) {
@@ -67,6 +74,7 @@ impl TimerHandle {
 }
 
 struct TimerState {
+    manual: bool,
     waits: BTreeMap<TimerKey, u64>,
     retry_deadline: Option<u64>,
     manual_now: Option<u64>,
@@ -125,12 +133,17 @@ impl TimerState {
             TimerCommand::Cancel { key } => {
                 self.waits.remove(&key);
             }
-            TimerCommand::Advance { now_ms } => {
-                self.manual_now = Some(now_ms);
-                self.fire_due(now_ms, coordinator_tx);
+            TimerCommand::Advance { now_ms, reply } => {
+                if self.manual {
+                    self.manual_now = Some(now_ms);
+                    self.fire_due(now_ms, coordinator_tx);
+                }
+                let _ = reply.send(());
             }
         }
-        if let Some(now) = self.manual_now {
+        if self.manual
+            && let Some(now) = self.manual_now
+        {
             self.fire_due(now, coordinator_tx);
         }
         true
@@ -148,6 +161,7 @@ pub(crate) fn spawn_timer_thread(
         .name("agos-time-event-trigger".to_owned())
         .spawn(move || {
             let mut state = TimerState {
+                manual: matches!(mode, TimerMode::Manual),
                 waits: BTreeMap::new(),
                 retry_deadline: None,
                 manual_now: None,

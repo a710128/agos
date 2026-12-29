@@ -27,10 +27,11 @@ use agos_scheduler::{
     TurnRequest,
 };
 use agos_storage::{
-    BackgroundJobQuery, BackgroundJobRecord, CompleteToolCall, ConsumeWaitResultRequest,
-    EventEnvelope, EventKind, EventQuery, FailToolCall, ForkThreadOutcome, ForkThreadRequest,
-    InboxCancelReason, InboxEntry, JobCompletionRequest, JobStartRecord, MessageProjection,
-    ModelFailedError, ModelFailedRecord, ModelRequestRecord, ModelResponseCommit, NewEvent,
+    BackgroundJobQuery, BackgroundJobRecord, BackgroundJobStartWithCompletionRequest,
+    CompleteToolCall, ConsumeWaitResultRequest, EventEnvelope, EventKind, EventQuery, FailToolCall,
+    ForkThreadOutcome, ForkThreadRequest, InboxCancelReason, InboxEntry, JobCompletionRequest,
+    JobCompletionWithOriginRequest, JobStartRecord, MessageProjection, ModelFailedError,
+    ModelFailedRecord, ModelRequestRecord, ModelResponseCommit, OriginToolCompletion,
     RebuildReport, ResolveWaitTimeoutRequest, RestartRecoveryReport, RestartRecoveryRequest,
     StepCheckpointInput, Storage, ToolCallStartSpec, ToolCompletionStatus, WaitTargetError,
     WaitTimeoutOutcome, WaitToolCompletion,
@@ -560,9 +561,9 @@ impl Kernel {
         self.inner.storage.create_bot(&bot)?;
         let bot_id = bot.id().clone();
         let priority = bot.priority();
-        self.inner
-            .scheduler_exec(move |scheduler| scheduler.register_bot(bot_id, priority))?
-            .map_err(map_scheduler_error)?;
+        let _ = self
+            .inner
+            .scheduler_exec(move |scheduler| scheduler.register_bot(bot_id, priority));
         let _ = &mut *state;
         Ok(bot)
     }
@@ -586,11 +587,12 @@ impl Kernel {
             return Ok(LifecycleOutcome::default());
         }
         let bot_id_sched = bot_id.clone();
-        self.inner
-            .scheduler_exec(move |scheduler| scheduler.delete_bot(&bot_id_sched))?
-            .map_err(map_scheduler_error)?;
+        let _ = self
+            .inner
+            .scheduler_exec(move |scheduler| scheduler.delete_bot(&bot_id_sched));
         let affected: BTreeSet<ThreadId> = outcome.affected_thread_ids.iter().cloned().collect();
         cleanup_runtime_for_threads(&self.inner, &mut state, &affected);
+        reconcile_cross_boundary_events(&self.inner, &mut state, &affected, &outcome.events, now);
         Ok(LifecycleOutcome {
             affected_thread_ids: outcome.affected_thread_ids,
         })
@@ -629,11 +631,9 @@ impl Kernel {
         self.inner.storage.create_thread(&thread)?;
         let thread_id = thread.id().clone();
         let bot_id_sched = bot_id.clone();
-        self.inner
-            .scheduler_exec(move |scheduler| {
-                scheduler.register_root_thread(thread_id, &bot_id_sched)
-            })?
-            .map_err(map_scheduler_error)?;
+        let _ = self.inner.scheduler_exec(move |scheduler| {
+            scheduler.register_root_thread(thread_id, &bot_id_sched)
+        });
         let _ = &mut *state;
         Ok(thread)
     }
@@ -700,19 +700,12 @@ impl Kernel {
             &mut **ids,
         )?;
         drop(ids);
-        let parent_base = source.priority();
-        let requested = if resolved_priority == parent_base {
-            None
-        } else {
-            Some(resolved_priority)
-        };
         let thread_id = outcome.thread.id().clone();
         let parent_id = source_thread_id.clone();
-        self.inner
-            .scheduler_exec(move |scheduler| {
-                scheduler.register_subthread(thread_id, &parent_id, requested)
-            })?
-            .map_err(map_scheduler_error)?;
+        let requested = Some(resolved_priority);
+        let _ = self.inner.scheduler_exec(move |scheduler| {
+            scheduler.register_subthread(thread_id, &parent_id, requested)
+        });
         let _ = &mut *state;
         Ok(outcome)
     }
@@ -920,13 +913,14 @@ impl Kernel {
             return Ok(false);
         }
         let root = thread_id.clone();
-        self.inner
-            .scheduler_exec(move |scheduler| scheduler.interrupt(&root))?
-            .map_err(map_scheduler_error)?;
+        let _ = self
+            .inner
+            .scheduler_exec(move |scheduler| scheduler.interrupt(&root));
         let affected: BTreeSet<ThreadId> = outcome.affected_thread_ids.iter().cloned().collect();
         cleanup_runtime_for_threads(&self.inner, &mut state, &affected);
+        reconcile_cross_boundary_events(&self.inner, &mut state, &affected, &outcome.events, now);
         if resume {
-            activate_thread_locked(&self.inner, &mut state, thread_id, true, None)?;
+            let _ = activate_thread_locked(&self.inner, &mut state, thread_id, true, None);
         }
         Ok(true)
     }
@@ -945,17 +939,35 @@ impl Kernel {
         if thread.status() != ThreadStatus::Active {
             return Ok(Vec::new());
         }
+        drop(thread);
         let now = self.inner.now();
+        let foreground_jobs = self.inner.storage.background_jobs(&BackgroundJobQuery {
+            thread_id: Some(thread_id.clone()),
+            status: Some(agos_domain::JobStatus::Running),
+            background: Some(false),
+            ..BackgroundJobQuery::default()
+        })?;
+        if foreground_jobs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let planned_call_ids: Vec<ToolCallId> = foreground_jobs
+            .iter()
+            .map(|job| job.job_id.clone())
+            .collect();
+        let plan = plan_step_checkpoint(&state, thread_id, &planned_call_ids);
         let mut ids = lock(&self.inner.ids);
-        let outcome = self
-            .inner
-            .storage
-            .background_thread_jobs(thread_id, now, &mut **ids)?;
+        let outcome = self.inner.storage.background_thread_jobs_with_checkpoint(
+            thread_id,
+            now,
+            &mut **ids,
+            plan.checkpoint(),
+        )?;
         drop(ids);
         if outcome.backgrounded_job_ids.is_empty() {
             return Ok(Vec::new());
         }
         let call_ids: Vec<ToolCallId> = outcome.backgrounded_job_ids.clone();
+        plan.apply(&mut state);
         for job_id in &call_ids {
             state.converted_jobs.insert(job_id.clone());
             if state.shell_timeouts.remove(job_id).is_some() {
@@ -964,28 +976,19 @@ impl Kernel {
                     .cancel(TimerKey::ShellTimeout(job_id.clone()));
             }
         }
-        let plan = plan_step_checkpoint(&state, thread_id, &call_ids);
-        if let Some(checkpoint) = plan.checkpoint() {
-            let _ = append_step_checkpoint_event(&self.inner, &thread, &checkpoint, now);
-        }
-        plan.apply(&mut state);
         for job_id in &call_ids {
             let call = job_id.as_str().to_owned();
             let parent_id = thread_id.clone();
-            self.inner
-                .scheduler_exec(move |scheduler| {
-                    scheduler.background_foreground_tool(&parent_id, &call)
-                })?
-                .map_err(map_scheduler_error)?;
+            let _ = self.inner.scheduler_exec(move |scheduler| {
+                scheduler.background_foreground_tool(&parent_id, &call)
+            });
             let call2 = job_id.as_str().to_owned();
             let parent2 = thread_id.clone();
-            self.inner
-                .scheduler_exec(move |scheduler| {
-                    scheduler.finish_tool_call(&parent2, &call2, now.as_unix_millis())
-                })?
-                .map_err(map_scheduler_error)?;
+            let _ = self.inner.scheduler_exec(move |scheduler| {
+                scheduler.finish_tool_call(&parent2, &call2, now.as_unix_millis())
+            });
         }
-        activate_thread_locked(&self.inner, &mut state, thread_id, false, None)?;
+        let _ = activate_thread_locked(&self.inner, &mut state, thread_id, false, None);
         Ok(outcome.backgrounded_job_ids)
     }
 
@@ -1022,11 +1025,12 @@ impl Kernel {
             return Ok(LifecycleOutcome::default());
         }
         let root = thread_id.clone();
-        self.inner
-            .scheduler_exec(move |scheduler| scheduler.apply_lifecycle(&root, operation))?
-            .map_err(map_scheduler_error)?;
+        let _ = self
+            .inner
+            .scheduler_exec(move |scheduler| scheduler.apply_lifecycle(&root, operation));
         let affected: BTreeSet<ThreadId> = outcome.affected_thread_ids.iter().cloned().collect();
         cleanup_runtime_for_threads(&self.inner, &mut state, &affected);
+        reconcile_cross_boundary_events(&self.inner, &mut state, &affected, &outcome.events, now);
         Ok(LifecycleOutcome {
             affected_thread_ids: outcome.affected_thread_ids,
         })
@@ -1086,93 +1090,104 @@ impl Kernel {
                 &mut **ids,
             )?
         };
-        // Fresh scheduler state for the recovered process.
-        let fresh = Scheduler::new(self.inner.scheduler_config.clone())
-            .map_err(|error| KernelError::InvalidInput(error.to_string()))?;
-        self.inner.scheduler_exec(move |scheduler| {
-            *scheduler = fresh;
-        })?;
-        let bots = self.inner.storage.list_bots()?;
-        for bot in &bots {
-            let bot_id = bot.id().clone();
-            let priority = bot.priority();
-            self.inner
-                .scheduler_exec(move |scheduler| scheduler.register_bot(bot_id, priority))?
-                .map_err(map_scheduler_error)?;
-        }
-        let threads = self.inner.storage.list_all_threads()?;
-        let mut by_parent: HashMap<Option<ThreadId>, Vec<Thread>> = HashMap::new();
-        for thread in threads {
-            if thread.status() != ThreadStatus::Active {
-                continue;
+        self.inner
+            .scheduler
+            .pause_dispatch()
+            .map_err(KernelError::Unavailable)?;
+        let rebuild_result = (|| -> Result<(), KernelError> {
+            // Fresh scheduler state for the recovered process.
+            let fresh = Scheduler::new(self.inner.scheduler_config.clone())
+                .map_err(|error| KernelError::InvalidInput(error.to_string()))?;
+            self.inner.scheduler_exec(move |scheduler| {
+                *scheduler = fresh;
+            })?;
+            let bots = self.inner.storage.list_bots()?;
+            for bot in &bots {
+                let bot_id = bot.id().clone();
+                let priority = bot.priority();
+                self.inner
+                    .scheduler_exec(move |scheduler| scheduler.register_bot(bot_id, priority))?
+                    .map_err(map_scheduler_error)?;
             }
-            by_parent
-                .entry(thread.parent_thread_id().cloned())
-                .or_default()
-                .push(thread);
-        }
-        let mut ordered = Vec::new();
-        let mut stack: Vec<Thread> = by_parent
-            .remove(&None)
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
-        stack.sort_by(|a, b| a.id().cmp(b.id()));
-        stack.reverse();
-        while let Some(thread) = stack.pop() {
-            let tid = thread.id().clone();
-            if let Some(children) = by_parent.remove(&Some(tid.clone())) {
-                let mut children = children;
-                children.sort_by(|a, b| a.id().cmp(b.id()));
-                children.reverse();
-                stack.extend(children);
+            let threads = self.inner.storage.list_all_threads()?;
+            let mut by_parent: HashMap<Option<ThreadId>, Vec<Thread>> = HashMap::new();
+            for thread in threads {
+                if thread.status() != ThreadStatus::Active {
+                    continue;
+                }
+                by_parent
+                    .entry(thread.parent_thread_id().cloned())
+                    .or_default()
+                    .push(thread);
             }
-            ordered.push(thread);
-        }
-        for thread in &ordered {
-            let thread_id = thread.id().clone();
-            let priority = thread.priority();
-            if let Some(parent_id) = thread.parent_thread_id().cloned() {
-                let parent_priority = self
-                    .inner
-                    .storage
-                    .get_thread(&parent_id)?
-                    .map(|parent| parent.priority())
-                    .unwrap_or(priority);
-                let requested = if priority == parent_priority {
-                    None
+            let mut ordered = Vec::new();
+            let mut stack: Vec<Thread> = by_parent
+                .remove(&None)
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            stack.sort_by(|a, b| a.id().cmp(b.id()));
+            stack.reverse();
+            while let Some(thread) = stack.pop() {
+                let tid = thread.id().clone();
+                if let Some(children) = by_parent.remove(&Some(tid.clone())) {
+                    let mut children = children;
+                    children.sort_by(|a, b| a.id().cmp(b.id()));
+                    children.reverse();
+                    stack.extend(children);
+                }
+                ordered.push(thread);
+            }
+            for thread in &ordered {
+                let thread_id = thread.id().clone();
+                let priority = thread.priority();
+                if let Some(parent_id) = thread.parent_thread_id().cloned() {
+                    let parent = parent_id.clone();
+                    let requested = Some(priority);
+                    self.inner
+                        .scheduler_exec(move |scheduler| {
+                            scheduler.register_subthread(thread_id, &parent, requested)
+                        })?
+                        .map_err(map_scheduler_error)?;
                 } else {
-                    Some(priority)
-                };
-                let parent = parent_id.clone();
-                self.inner
-                    .scheduler_exec(move |scheduler| {
-                        scheduler.register_subthread(thread_id, &parent, requested)
-                    })?
-                    .map_err(map_scheduler_error)?;
-            } else {
-                let bot_id = thread.bot_id().clone();
-                self.inner
-                    .scheduler_exec(move |scheduler| {
-                        scheduler.register_root_thread(thread_id, &bot_id)
-                    })?
-                    .map_err(map_scheduler_error)?;
+                    let bot_id = thread.bot_id().clone();
+                    self.inner
+                        .scheduler_exec(move |scheduler| {
+                            scheduler.register_root_thread(thread_id, &bot_id)
+                        })?
+                        .map_err(map_scheduler_error)?;
+                }
             }
-        }
-        state.recovered_triggers.clear();
-        for resumed in &report.resumed {
-            state.recovered_triggers.insert(
-                resumed.thread_id.clone(),
-                resumed.trigger_message_id.clone(),
-            );
-        }
-        for resumable in &report.runnable_thread_ids {
-            if let Some(trigger) = state.recovered_triggers.get(resumable).cloned() {
-                activate_thread_locked(&self.inner, &mut state, resumable, false, Some(trigger))?;
-            } else {
-                activate_thread_locked(&self.inner, &mut state, resumable, false, None)?;
+            state.recovered_triggers.clear();
+            for resumed in &report.resumed {
+                state.recovered_triggers.insert(
+                    resumed.thread_id.clone(),
+                    resumed.trigger_message_id.clone(),
+                );
             }
-        }
+            for resumable in &report.runnable_thread_ids {
+                if let Some(trigger) = state.recovered_triggers.get(resumable).cloned() {
+                    activate_thread_locked(
+                        &self.inner,
+                        &mut state,
+                        resumable,
+                        false,
+                        Some(trigger),
+                    )?;
+                } else {
+                    activate_thread_locked(&self.inner, &mut state, resumable, false, None)?;
+                }
+            }
+            Ok(())
+        })();
+        let resume_now = self.inner.now_ms();
+        let resume_result = self
+            .inner
+            .scheduler
+            .resume_dispatch(resume_now)
+            .map_err(KernelError::Unavailable);
+        rebuild_result?;
+        resume_result?;
         Ok(report)
     }
 
@@ -1294,7 +1309,9 @@ fn map_scheduler_error(error: SchedulerError) -> KernelError {
         SchedulerError::QuotaExceeded { max_queued_turns } => {
             KernelError::QuotaExceeded { max_queued_turns }
         }
-        SchedulerError::PriorityNotLower { .. } => KernelError::InvalidInput(error.to_string()),
+        SchedulerError::PriorityHigherThanParent { .. } => {
+            KernelError::InvalidInput(error.to_string())
+        }
         other => KernelError::Conflict(other.to_string()),
     }
 }
@@ -1472,19 +1489,15 @@ fn activate_thread_locked(
     let tid = thread_id.clone();
     let now = inner.now_ms();
     let result =
-        inner.scheduler_exec(move |scheduler| scheduler.enqueue_turn(&tid, turn_request, now))?;
+        inner.scheduler_exec(move |scheduler| scheduler.enqueue_turn(&tid, turn_request, now));
     match result {
-        Ok(_) => {
+        Ok(Ok(_)) => {
             state.recovered_triggers.remove(thread_id);
             Ok(true)
         }
-        Err(SchedulerError::QuotaExceeded { .. }) => {
+        Ok(Err(_)) | Err(_) => {
             state.turn_metas.remove(&turn_id);
             Ok(false)
-        }
-        Err(error) => {
-            state.turn_metas.remove(&turn_id);
-            Err(map_scheduler_error(error))
         }
     }
 }
@@ -1573,18 +1586,11 @@ fn create_subthread_locked(
         inner.now(),
     );
     inner.storage.create_thread(&thread)?;
-    let requested = if resolved == parent.priority() {
-        None
-    } else {
-        Some(resolved)
-    };
     let thread_id = thread.id().clone();
     let parent_id = parent_thread_id.clone();
-    inner
-        .scheduler_exec(move |scheduler| {
-            scheduler.register_subthread(thread_id, &parent_id, requested)
-        })?
-        .map_err(map_scheduler_error)?;
+    let _ = inner.scheduler_exec(move |scheduler| {
+        scheduler.register_subthread(thread_id, &parent_id, Some(resolved))
+    });
     let _ = &mut *state;
     Ok(thread)
 }
@@ -1652,31 +1658,6 @@ fn plan_step_checkpoint(
     }
 }
 
-fn append_step_checkpoint_event(
-    inner: &Inner,
-    thread: &Thread,
-    checkpoint: &StepCheckpointInput,
-    created_at: Timestamp,
-) -> Result<EventEnvelope, KernelError> {
-    let payload = json!({
-        "turn_id": checkpoint.turn_id.to_string(),
-        "reply_message_id": checkpoint.reply_message_id.to_string(),
-        "consumed_message_ids": checkpoint
-            .consumed_message_ids
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>(),
-    });
-    let event = inner.storage.append_event(NewEvent::new(
-        EventKind::StepCheckpointed,
-        thread.bot_id().clone(),
-        Some(thread.id().clone()),
-        payload,
-        created_at,
-    ))?;
-    Ok(event)
-}
-
 fn cleanup_runtime_for_threads(
     inner: &Inner,
     state: &mut RuntimeState,
@@ -1732,6 +1713,99 @@ fn cleanup_runtime_for_threads(
     state
         .recovered_triggers
         .retain(|thread_id, _| !affected.contains(thread_id));
+}
+
+fn reconcile_cross_boundary_events(
+    inner: &Inner,
+    state: &mut RuntimeState,
+    affected: &BTreeSet<ThreadId>,
+    events: &[EventEnvelope],
+    now: Timestamp,
+) {
+    let now_ms = now.as_unix_millis();
+    let mut touched: BTreeSet<ThreadId> = BTreeSet::new();
+    let mut finished_calls: Vec<(ThreadId, ToolCallId)> = Vec::new();
+    for event in events {
+        let Some(thread_id) = event.thread_id.as_ref() else {
+            continue;
+        };
+        if affected.contains(thread_id) {
+            continue;
+        }
+        match event.kind {
+            EventKind::ToolCallCompleted | EventKind::ToolCallFailed => {
+                let Some(call_id) = event
+                    .payload
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .and_then(|raw| ToolCallId::parse(raw).ok())
+                else {
+                    continue;
+                };
+                if let Some(entry) = state.wait_entries.remove(&call_id)
+                    && let Some(key) = entry.timeout_key
+                {
+                    inner.timer.cancel(key);
+                }
+                if let Some(lease) = state.tool_leases.remove(&call_id) {
+                    lease.cancellation.cancel();
+                }
+                if let Some(step) = state.step_states.get_mut(thread_id) {
+                    step.pending.remove(&call_id);
+                }
+                finished_calls.push((thread_id.clone(), call_id));
+                touched.insert(thread_id.clone());
+            }
+            EventKind::JobCompleted => {
+                let Some(job_id) = event
+                    .payload
+                    .get("job_id")
+                    .and_then(Value::as_str)
+                    .and_then(|raw| ToolCallId::parse(raw).ok())
+                else {
+                    continue;
+                };
+                state.shell_timeouts.remove(&job_id);
+                inner.timer.cancel(TimerKey::ShellTimeout(job_id.clone()));
+                state.converted_jobs.remove(&job_id);
+                if let Some(lease) = state.tool_leases.remove(&job_id) {
+                    lease.cancellation.cancel();
+                }
+                let waiting: Vec<ToolCallId> = state
+                    .wait_entries
+                    .iter()
+                    .filter(|(_, entry)| entry.job_id == job_id)
+                    .map(|(call_id, _)| call_id.clone())
+                    .collect();
+                for call_id in waiting {
+                    if let Some(entry) = state.wait_entries.remove(&call_id)
+                        && let Some(key) = entry.timeout_key
+                    {
+                        inner.timer.cancel(key);
+                    }
+                }
+                touched.insert(thread_id.clone());
+            }
+            EventKind::StepCheckpointed => {
+                state.step_states.remove(thread_id);
+                touched.insert(thread_id.clone());
+            }
+            EventKind::InboxEnqueued => {
+                touched.insert(thread_id.clone());
+            }
+            _ => {}
+        }
+    }
+    for (thread_id, call_id) in finished_calls {
+        state.subagent_jobs.retain(|_, job_id| job_id != &call_id);
+        let tid = thread_id.clone();
+        let call = call_id.as_str().to_owned();
+        let _ =
+            inner.scheduler_exec(move |scheduler| scheduler.finish_tool_call(&tid, &call, now_ms));
+    }
+    for thread_id in touched {
+        let _ = activate_thread_locked(inner, state, &thread_id, false, None);
+    }
 }
 
 fn project_messages(projections: &[MessageProjection]) -> Vec<Message> {
@@ -3265,7 +3339,7 @@ fn handle_wait_tool(inner: &Inner, task: ToolTask, token: &CancellationToken) {
                 SchedulerError::WaitChildAlreadyFinished { .. }
                 | SchedulerError::WaitChildNotActive { .. },
             )) => {}
-            Ok(Err(_)) => {
+            Ok(Err(_)) | Err(_) => {
                 state.tool_leases.remove(&task.call_id);
                 commit_tool_outcome_locked(
                     inner,
@@ -3282,7 +3356,6 @@ fn handle_wait_tool(inner: &Inner, task: ToolTask, token: &CancellationToken) {
                 );
                 return;
             }
-            Err(_) => return,
         }
     }
     let now_ms = now.as_unix_millis();
@@ -3523,21 +3596,6 @@ fn complete_job_locked(
     }
     if let Some(spec) = origin_foreground {
         let plan = plan_step_checkpoint(state, &job.thread_id, std::slice::from_ref(&spec.call_id));
-        let request = JobCompletionRequest {
-            job_id: job.job_id.clone(),
-            status: job_status,
-            result: result_value,
-            output,
-            error,
-            timeout,
-            notification_suppressed_by_wait: false,
-            wait_completions: Vec::new(),
-            checkpoints: Vec::new(),
-            created_at: now,
-        };
-        if inner.storage.complete_job(request).is_err() {
-            return false;
-        }
         let is_error = spec.status == ToolCompletionStatus::Error;
         let result_message = make_tool_result_message(
             inner,
@@ -3549,17 +3607,30 @@ fn complete_job_locked(
             now,
         );
         let duration_ms = now_ms.saturating_sub(job.started_at.as_unix_millis());
-        let completion = CompleteToolCall {
-            call_id: spec.call_id.clone(),
-            status: spec.status,
-            result: spec.result,
-            error: spec.error,
-            duration_ms,
-            result_message,
+        let request = JobCompletionWithOriginRequest {
+            job_id: job.job_id.clone(),
+            status: job_status,
+            result: result_value,
+            output,
+            error,
+            timeout,
+            origin: OriginToolCompletion {
+                call_id: spec.call_id.clone(),
+                status: spec.status,
+                result: spec.result,
+                error: spec.error,
+                duration_ms,
+                result_message,
+            },
             checkpoint: plan.checkpoint(),
+            notification_suppressed_by_wait: false,
             created_at: now,
         };
-        if inner.storage.complete_tool_call(completion).is_err() {
+        if inner
+            .storage
+            .complete_job_with_origin_tool(request)
+            .is_err()
+        {
             return false;
         }
         plan.apply(state);
@@ -3698,10 +3769,13 @@ fn handle_fake_shell(inner: Arc<Inner>, task: ToolTask, token: CancellationToken
         return;
     }
     let existing = inner.storage.get_tool_call(&task.call_id);
-    if !matches!(existing, Ok(Some(record)) if record.status == ToolCallStatus::Started) {
-        state.tool_leases.remove(&task.call_id);
-        return;
-    }
+    let started_at = match existing {
+        Ok(Some(record)) if record.status == ToolCallStatus::Started => record.started_at,
+        _ => {
+            state.tool_leases.remove(&task.call_id);
+            return;
+        }
+    };
     let now = inner.now();
     let now_ms = now.as_unix_millis();
     let notification_id = if background {
@@ -3714,7 +3788,7 @@ fn handle_fake_shell(inner: Arc<Inner>, task: ToolTask, token: CancellationToken
         .get("description")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let started = inner.storage.start_job(JobStartRecord {
+    let job_record = JobStartRecord {
         thread_id: task.thread_id.clone(),
         job_id: task.call_id.clone(),
         call_id: task.call_id.clone(),
@@ -3728,9 +3802,97 @@ fn handle_fake_shell(inner: Arc<Inner>, task: ToolTask, token: CancellationToken
         notification_id,
         child_thread_id: None,
         created_at: now,
-    });
-    if started.is_err() {
+    };
+    if background {
+        let output = format!(
+            "Command moved to the background (shell ID: {})",
+            task.call_id
+        );
+        let result = json!({
+            "status": "running",
+            "output": output,
+            "truncated": false,
+            "shellID": task.call_id.to_string(),
+        });
+        let plan =
+            plan_step_checkpoint(&state, &task.thread_id, std::slice::from_ref(&task.call_id));
+        let result_message = make_tool_result_message(
+            &inner,
+            &task.thread_id,
+            &task.tool_name,
+            &task.call_id,
+            &output,
+            false,
+            now,
+        );
+        let completion = CompleteToolCall {
+            call_id: task.call_id.clone(),
+            status: ToolCompletionStatus::Ok,
+            result: Some(result),
+            error: None,
+            duration_ms: now_ms.saturating_sub(started_at.as_unix_millis()),
+            result_message,
+            checkpoint: plan.checkpoint(),
+            created_at: now,
+        };
+        let started = inner.storage.start_background_job_with_completion(
+            BackgroundJobStartWithCompletionRequest {
+                job: job_record,
+                completion,
+            },
+        );
+        if let Err(error) = started {
+            state.tool_leases.remove(&task.call_id);
+            let message = format!("failed to start background shell job: {error}");
+            commit_tool_outcome_locked(
+                &inner,
+                &mut state,
+                &task,
+                ToolRunOutcome::ExecutionFailed {
+                    error: ErrorInfo::non_retryable("tool_execution_failed", message.clone()),
+                    content: message,
+                },
+                now,
+            );
+            return;
+        }
+        plan.apply(&mut state);
+        if let Some(ms) = timeout_ms {
+            state
+                .shell_timeouts
+                .insert(task.call_id.clone(), ShellTimeoutInfo { timeout_ms: ms });
+            inner.timer.add(
+                TimerKey::ShellTimeout(task.call_id.clone()),
+                now_ms.saturating_add(ms),
+            );
+        }
+        let thread_id = task.thread_id.clone();
+        let call_id = task.call_id.as_str().to_owned();
+        let _ = inner.scheduler_exec(move |scheduler| {
+            scheduler.finish_tool_call(&thread_id, &call_id, now_ms)
+        });
+        drop(state);
+        let inner_clone = Arc::clone(&inner);
+        let call_id = task.call_id.clone();
+        inner.spawn_worker(format!("agos-shell-job-{call_id}"), move || {
+            run_shell_job(inner_clone, task, descriptor, token);
+        });
+        return;
+    }
+    let started = inner.storage.start_job(job_record);
+    if let Err(error) = started {
         state.tool_leases.remove(&task.call_id);
+        let message = format!("failed to start shell job: {error}");
+        commit_tool_outcome_locked(
+            &inner,
+            &mut state,
+            &task,
+            ToolRunOutcome::ExecutionFailed {
+                error: ErrorInfo::non_retryable("tool_execution_failed", message.clone()),
+                content: message,
+            },
+            now,
+        );
         return;
     }
     if let Some(ms) = timeout_ms {
@@ -3742,31 +3904,8 @@ fn handle_fake_shell(inner: Arc<Inner>, task: ToolTask, token: CancellationToken
             now_ms.saturating_add(ms),
         );
     }
-    if background {
-        let output = format!(
-            "Command moved to the background (shell ID: {})",
-            task.call_id
-        );
-        let outcome = ToolRunOutcome::Ok {
-            result: json!({
-                "status": "running",
-                "output": output,
-                "truncated": false,
-                "shellID": task.call_id.to_string(),
-            }),
-            content: output,
-        };
-        commit_tool_outcome_locked(&inner, &mut state, &task, outcome, now);
-        drop(state);
-        let inner_clone = Arc::clone(&inner);
-        let call_id = task.call_id.clone();
-        inner.spawn_worker(format!("agos-shell-job-{call_id}"), move || {
-            run_shell_job(inner_clone, task, descriptor, token);
-        });
-    } else {
-        drop(state);
-        run_shell_job(Arc::clone(&inner), task, descriptor, token);
-    }
+    drop(state);
+    run_shell_job(Arc::clone(&inner), task, descriptor, token);
 }
 
 fn run_shell_job(
@@ -4038,6 +4177,32 @@ fn enqueue_child_prompt_locked(
     Ok(())
 }
 
+fn cleanup_failed_subagent_child_locked(
+    inner: &Inner,
+    state: &mut RuntimeState,
+    child_id: &ThreadId,
+    newly_created: bool,
+    now: Timestamp,
+) {
+    if !newly_created {
+        return;
+    }
+    state.subagent_jobs.remove(child_id);
+    let mut ids = lock(&inner.ids);
+    let outcome = inner.storage.delete_thread(child_id, None, now, &mut **ids);
+    drop(ids);
+    let Ok(outcome) = outcome else {
+        return;
+    };
+    let child = child_id.clone();
+    let _ = inner.scheduler_exec(move |scheduler| {
+        scheduler.apply_lifecycle(&child, agos_scheduler::LifecycleOperation::Delete)
+    });
+    let affected: BTreeSet<ThreadId> = outcome.affected_thread_ids.into_iter().collect();
+    cleanup_runtime_for_threads(inner, state, &affected);
+    reconcile_cross_boundary_events(inner, state, &affected, &outcome.events, now);
+}
+
 fn handle_fake_subagent(inner: &Inner, task: ToolTask, token: &CancellationToken) {
     let Some(object) = task.input.as_object() else {
         finish_tool_error(
@@ -4154,6 +4319,16 @@ fn handle_fake_subagent(inner: &Inner, task: ToolTask, token: &CancellationToken
         return;
     }
     let now = inner.now();
+    let now_ms = now.as_unix_millis();
+    let existing_tool = inner.storage.get_tool_call(&task.call_id);
+    let started_at = match existing_tool {
+        Ok(Some(record)) if record.status == ToolCallStatus::Started => record.started_at,
+        _ => {
+            state.tool_leases.remove(&task.call_id);
+            return;
+        }
+    };
+    let mut newly_created = false;
     let child = if let Some(child_id) = reuse_thread {
         let Some(child) = inner.storage.get_thread(&child_id).ok().flatten() else {
             commit_subagent_tool_error(
@@ -4208,16 +4383,19 @@ fn handle_fake_subagent(inner: &Inner, task: ToolTask, token: &CancellationToken
         };
         let child_thread_id = outcome.thread.id().clone();
         let parent_id = task.thread_id.clone();
+        let child_priority = Some(outcome.thread.priority());
         if let Err(error) = inner
             .scheduler_exec(move |scheduler| {
-                scheduler.register_subthread(child_thread_id, &parent_id, None)
+                scheduler.register_subthread(child_thread_id, &parent_id, child_priority)
             })
             .and_then(|result| result.map_err(map_scheduler_error))
         {
+            cleanup_failed_subagent_child_locked(inner, &mut state, outcome.thread.id(), true, now);
             let message = format!("failed to register fork subagent thread: {error}");
             commit_subagent_tool_error(inner, &mut state, &task, message);
             return;
         }
+        newly_created = true;
         outcome.thread
     } else {
         match create_subthread_locked(
@@ -4227,7 +4405,10 @@ fn handle_fake_subagent(inner: &Inner, task: ToolTask, token: &CancellationToken
             Some(description.clone()),
             None,
         ) {
-            Ok(thread) => thread,
+            Ok(thread) => {
+                newly_created = true;
+                thread
+            }
             Err(error) => {
                 let message = format!("failed to create subagent thread: {error}");
                 commit_subagent_tool_error(inner, &mut state, &task, message);
@@ -4240,7 +4421,7 @@ fn handle_fake_subagent(inner: &Inner, task: ToolTask, token: &CancellationToken
     } else {
         None
     };
-    let started = inner.storage.start_job(JobStartRecord {
+    let job_record = JobStartRecord {
         thread_id: task.thread_id.clone(),
         job_id: task.call_id.clone(),
         call_id: task.call_id.clone(),
@@ -4254,31 +4435,92 @@ fn handle_fake_subagent(inner: &Inner, task: ToolTask, token: &CancellationToken
         notification_id,
         child_thread_id: Some(child.id().clone()),
         created_at: now,
-    });
-    if started.is_err() {
-        commit_subagent_tool_error(
+    };
+    if background {
+        let output = "Subagent moved to the background".to_owned();
+        let result = json!({
+            "status": "running",
+            "thread_id": child.id().to_string(),
+            "output": output,
+        });
+        let plan =
+            plan_step_checkpoint(&state, &task.thread_id, std::slice::from_ref(&task.call_id));
+        let result_message = make_tool_result_message(
+            inner,
+            &task.thread_id,
+            &task.tool_name,
+            &task.call_id,
+            &output,
+            false,
+            now,
+        );
+        let completion = CompleteToolCall {
+            call_id: task.call_id.clone(),
+            status: ToolCompletionStatus::Ok,
+            result: Some(result),
+            error: None,
+            duration_ms: now_ms.saturating_sub(started_at.as_unix_millis()),
+            result_message,
+            checkpoint: plan.checkpoint(),
+            created_at: now,
+        };
+        let started = inner.storage.start_background_job_with_completion(
+            BackgroundJobStartWithCompletionRequest {
+                job: job_record,
+                completion,
+            },
+        );
+        match started {
+            Ok(_) => {
+                plan.apply(&mut state);
+                let tid = task.thread_id.clone();
+                let call = task.call_id.as_str().to_owned();
+                let _ = inner.scheduler_exec(move |scheduler| {
+                    scheduler.finish_tool_call(&tid, &call, now_ms)
+                });
+            }
+            Err(error) => {
+                state.tool_leases.remove(&task.call_id);
+                let message = format!("failed to start subagent job: {error}");
+                cleanup_failed_subagent_child_locked(
+                    inner,
+                    &mut state,
+                    child.id(),
+                    newly_created,
+                    now,
+                );
+                commit_tool_outcome_locked(
+                    inner,
+                    &mut state,
+                    &task,
+                    ToolRunOutcome::ExecutionFailed {
+                        error: ErrorInfo::non_retryable("tool_execution_failed", message.clone()),
+                        content: message,
+                    },
+                    now,
+                );
+                return;
+            }
+        }
+    } else if let Err(error) = inner.storage.start_job(job_record) {
+        state.tool_leases.remove(&task.call_id);
+        let message = format!("failed to start subagent job: {error}");
+        cleanup_failed_subagent_child_locked(inner, &mut state, child.id(), newly_created, now);
+        commit_tool_outcome_locked(
             inner,
             &mut state,
             &task,
-            "failed to start subagent job".to_owned(),
+            ToolRunOutcome::ExecutionFailed {
+                error: ErrorInfo::non_retryable("tool_execution_failed", message.clone()),
+                content: message,
+            },
+            now,
         );
         return;
     }
     state
         .subagent_jobs
         .insert(child.id().clone(), task.call_id.clone());
-    if background {
-        let output = "Subagent moved to the background".to_owned();
-        let outcome = ToolRunOutcome::Ok {
-            result: json!({
-                "status": "running",
-                "thread_id": child.id().to_string(),
-                "output": output,
-            }),
-            content: output,
-        };
-        commit_tool_outcome_locked(inner, &mut state, &task, outcome, now);
-    }
     if let Err(error) = enqueue_child_prompt_locked(
         inner,
         &mut state,
@@ -4290,7 +4532,34 @@ fn handle_fake_subagent(inner: &Inner, task: ToolTask, token: &CancellationToken
     ) {
         state.subagent_jobs.remove(child.id());
         state.tool_leases.remove(&task.call_id);
-        let _ = error;
+        let message = format!("failed to enqueue subagent prompt: {error}");
+        let error_info = ErrorInfo::non_retryable("tool_execution_failed", message.clone());
+        if let Ok(Some(job)) = inner.storage.get_background_job(&task.call_id) {
+            let origin_spec = if background {
+                None
+            } else {
+                Some(JobToolSpec {
+                    call_id: job.call_id.clone(),
+                    status: ToolCompletionStatus::Error,
+                    result: None,
+                    error: Some(error_info.clone()),
+                    content: message.clone(),
+                })
+            };
+            let _ = complete_job_locked(
+                inner,
+                &mut state,
+                &job,
+                agos_domain::JobStatus::Error,
+                None,
+                None,
+                Some(error_info),
+                None,
+                origin_spec,
+                now,
+            );
+        }
+        cleanup_failed_subagent_child_locked(inner, &mut state, child.id(), newly_created, now);
         return;
     }
     if !background {
