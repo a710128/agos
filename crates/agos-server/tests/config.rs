@@ -298,3 +298,223 @@ fn cli_parser_accepts_flag_forms_and_rejects_bad_arguments() {
     assert!(parse_cli_args(["--home", ""]).is_err());
     assert!(parse_cli_args(["positional"]).is_err());
 }
+
+#[test]
+fn scheduler_retry_recovery_config_defaults_and_nested_toml() {
+    let temp = TempDir::with_prefix("config-m2");
+    let home = temp.join("home");
+    let script = temp.join("mock.json");
+    write_file(&script, script_json());
+    let mut args = cli(Some(&home));
+    args.mock_script = Some(script.clone());
+    let config = ServerConfig::resolve(&args, &EnvVars::new(), temp.path()).expect("defaults");
+    assert_eq!(config.scheduler.max_concurrent_requests, 0);
+    assert_eq!(config.scheduler.max_queued_turns, 1024);
+    assert!(config.scheduler.model_pools.is_empty());
+    assert_eq!(config.scheduler.retry.max_retry_attempts, -1);
+    assert_eq!(config.scheduler.retry.max_timeout_retries, -1);
+    assert_eq!(config.scheduler.retry.initial_delay_ms, 2000);
+    assert_eq!(config.scheduler.retry.backoff_multiplier, 2);
+    assert_eq!(config.scheduler.retry.max_delay_ms, 10_000);
+    assert_eq!(config.scheduler.retry.jitter_fraction, 0.20);
+    assert_eq!(config.scheduler.retry.retry_after_max_ms, 900_000);
+    assert_eq!(config.recovery_max_restart_resume_attempts, 10);
+
+    write_file(&home.join("mock.json"), script_json());
+    write_file(
+        &home.join("config.toml"),
+        r#"
+mock_script = "mock.json"
+
+[scheduler]
+max_concurrent_requests = 3
+max_queued_turns = 7
+
+[[scheduler.model_pools]]
+name = "mock"
+driver = "mock"
+model = "*"
+max_concurrent_requests = 2
+
+[[scheduler.model_pools]]
+name = "all-fn"
+driver = "fn-*"
+model = "m-*"
+max_concurrent_requests = 0
+
+[retry]
+max_retry_attempts = 4
+max_timeout_retries = 1
+initial_delay_ms = 25
+backoff_multiplier = 3
+max_delay_ms = 500
+jitter_fraction = 0.0
+retry_after_max_ms = 1234
+
+[recovery]
+max_restart_resume_attempts = 3
+"#,
+    );
+    let config = ServerConfig::resolve(&cli(Some(&home)), &EnvVars::new(), temp.path())
+        .expect("nested config");
+    assert_eq!(config.scheduler.max_concurrent_requests, 3);
+    assert_eq!(config.scheduler.max_queued_turns, 7);
+    assert_eq!(config.scheduler.model_pools.len(), 2);
+    assert_eq!(config.scheduler.model_pools[0].name, "mock");
+    assert_eq!(config.scheduler.model_pools[0].max_concurrent_requests, 2);
+    assert_eq!(config.scheduler.model_pools[1].driver, "fn-*");
+    assert_eq!(config.scheduler.retry.max_retry_attempts, 4);
+    assert_eq!(config.scheduler.retry.max_timeout_retries, 1);
+    assert_eq!(config.scheduler.retry.initial_delay_ms, 25);
+    assert_eq!(config.scheduler.retry.backoff_multiplier, 3);
+    assert_eq!(config.scheduler.retry.max_delay_ms, 500);
+    assert_eq!(config.scheduler.retry.jitter_fraction, 0.0);
+    assert_eq!(config.scheduler.retry.retry_after_max_ms, 1234);
+    assert_eq!(config.recovery_max_restart_resume_attempts, 3);
+
+    // Environment overrides file/retry/recovery values but not model pools.
+    let env = EnvVars {
+        agos_scheduler_max_concurrent_requests: Some("8".to_owned()),
+        agos_scheduler_max_queued_turns: Some("9".to_owned()),
+        agos_retry_max_retry_attempts: Some("0".to_owned()),
+        agos_retry_max_timeout_retries: Some("-1".to_owned()),
+        agos_retry_initial_delay_ms: Some("10".to_owned()),
+        agos_retry_backoff_multiplier: Some("1".to_owned()),
+        agos_retry_max_delay_ms: Some("20".to_owned()),
+        agos_retry_jitter_fraction: Some("0.5".to_owned()),
+        agos_retry_retry_after_max_ms: Some("30".to_owned()),
+        agos_recovery_max_restart_resume_attempts: Some("2".to_owned()),
+        ..EnvVars::new()
+    };
+    let config =
+        ServerConfig::resolve(&cli(Some(&home)), &env, temp.path()).expect("env overrides");
+    assert_eq!(config.scheduler.max_concurrent_requests, 8);
+    assert_eq!(config.scheduler.max_queued_turns, 9);
+    assert_eq!(config.scheduler.retry.max_retry_attempts, 0);
+    assert_eq!(config.scheduler.retry.max_timeout_retries, -1);
+    assert_eq!(config.scheduler.retry.initial_delay_ms, 10);
+    assert_eq!(config.scheduler.retry.backoff_multiplier, 1);
+    assert_eq!(config.scheduler.retry.max_delay_ms, 20);
+    assert_eq!(config.scheduler.retry.jitter_fraction, 0.5);
+    assert_eq!(config.scheduler.retry.retry_after_max_ms, 30);
+    assert_eq!(config.recovery_max_restart_resume_attempts, 2);
+    assert_eq!(config.scheduler.model_pools.len(), 2);
+}
+
+#[test]
+fn invalid_scheduler_retry_recovery_configs_and_env_fail_clearly() {
+    let temp = TempDir::with_prefix("config-m2-invalid");
+    let home = temp.join("home");
+    let script = temp.join("mock.json");
+    write_file(&script, script_json());
+    let mut args = cli(Some(&home));
+    args.mock_script = Some(script.clone());
+    let env = EnvVars::new();
+    let cases: &[(&str, &str, &[&str])] = &[
+        (
+            "scheduler unknown key",
+            "[scheduler]\nmax_concurrent_requests = 1\nbogus = 2\n",
+            &["unknown key"],
+        ),
+        (
+            "negative scheduler limit",
+            "[scheduler]\nmax_concurrent_requests = -1\n",
+            &["must be >= 0"],
+        ),
+        ("unknown retry key", "[retry]\nnope = 1\n", &["unknown key"]),
+        (
+            "backoff multiplier below one",
+            "[retry]\nbackoff_multiplier = 0\n",
+            &["must be >= 1"],
+        ),
+        (
+            "max delay below one",
+            "[retry]\nmax_delay_ms = 0\n",
+            &["must be >= 1"],
+        ),
+        (
+            "jitter out of range",
+            "[retry]\njitter_fraction = 1.5\n",
+            &["0.0..=1.0"],
+        ),
+        (
+            "negative jitter",
+            "[retry]\njitter_fraction = -0.1\n",
+            &["0.0..=1.0"],
+        ),
+        (
+            "unknown recovery key",
+            "[recovery]\nunknown = 1\n",
+            &["unknown key"],
+        ),
+        (
+            "negative recovery attempts",
+            "[recovery]\nmax_restart_resume_attempts = -1\n",
+            &["must be >= 0"],
+        ),
+        (
+            "duplicate pool names",
+            "[[scheduler.model_pools]]\nname = \"p\"\ndriver = \"mock\"\nmodel = \"*\"\nmax_concurrent_requests = 0\n[[scheduler.model_pools]]\nname = \"p\"\ndriver = \"mock\"\nmodel = \"*\"\nmax_concurrent_requests = 0\n",
+            &["duplicate model pool name"],
+        ),
+        (
+            "empty pool name",
+            "[[scheduler.model_pools]]\nname = \"\"\ndriver = \"mock\"\nmodel = \"*\"\nmax_concurrent_requests = 0\n",
+            &["must not be empty"],
+        ),
+        (
+            "empty pool pattern",
+            "[[scheduler.model_pools]]\nname = \"p\"\ndriver = \"\"\nmodel = \"*\"\nmax_concurrent_requests = 0\n",
+            &["must not be empty"],
+        ),
+        (
+            "missing pool field",
+            "[[scheduler.model_pools]]\nname = \"p\"\ndriver = \"mock\"\nmodel = \"*\"\n",
+            &["missing key \"max_concurrent_requests\""],
+        ),
+        (
+            "pool unknown field",
+            "[[scheduler.model_pools]]\nname = \"p\"\ndriver = \"mock\"\nmodel = \"*\"\nmax_concurrent_requests = 0\nextra = 1\n",
+            &["unknown key"],
+        ),
+    ];
+    for (label, contents, fragments) in cases {
+        write_file(&home.join("config.toml"), contents);
+        let error = ServerConfig::resolve(&args, &env, temp.path())
+            .expect_err(&format!("{label} must fail"));
+        let text = error.to_string();
+        for fragment in *fragments {
+            assert!(
+                text.contains(fragment),
+                "{label}: expected {fragment:?} in {text:?}"
+            );
+        }
+    }
+    // Invalid environment values.
+    write_file(&home.join("config.toml"), "");
+    let bad_envs = [
+        EnvVars {
+            agos_scheduler_max_concurrent_requests: Some("-1".to_owned()),
+            ..EnvVars::new()
+        },
+        EnvVars {
+            agos_retry_max_retry_attempts: Some("x".to_owned()),
+            ..EnvVars::new()
+        },
+        EnvVars {
+            agos_retry_backoff_multiplier: Some("0".to_owned()),
+            ..EnvVars::new()
+        },
+        EnvVars {
+            agos_retry_jitter_fraction: Some("2.0".to_owned()),
+            ..EnvVars::new()
+        },
+        EnvVars {
+            agos_recovery_max_restart_resume_attempts: Some("-1".to_owned()),
+            ..EnvVars::new()
+        },
+    ];
+    for bad in bad_envs {
+        assert!(ServerConfig::resolve(&args, &bad, temp.path()).is_err());
+    }
+}

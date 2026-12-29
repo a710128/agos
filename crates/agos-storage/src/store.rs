@@ -41,6 +41,13 @@ use std::time::Duration;
 #[derive(Debug)]
 pub struct Storage {
     conn: Mutex<Connection>,
+    fault: Mutex<Option<InjectedFault>>,
+}
+
+#[derive(Debug)]
+struct InjectedFault {
+    operation: String,
+    remaining: usize,
 }
 
 impl Storage {
@@ -64,11 +71,61 @@ impl Storage {
         conn.execute_batch("PRAGMA synchronous = FULL;")?;
         Ok(Self {
             conn: Mutex::new(conn),
+            fault: Mutex::new(None),
         })
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Connection>, StorageError> {
         self.conn.lock().map_err(|_| StorageError::LockPoisoned)
+    }
+
+    /// Test-only fault injection hook: fail the next call to `operation`.
+    #[doc(hidden)]
+    pub fn inject_fault(&self, operation: &str) {
+        self.inject_fault_nth(operation, 0);
+    }
+
+    /// Test-only fault injection hook: fail the `(skip + 1)`-th call to `operation`.
+    #[doc(hidden)]
+    pub fn inject_fault_nth(&self, operation: &str, skip: usize) {
+        *self
+            .fault
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(InjectedFault {
+            operation: operation.to_owned(),
+            remaining: skip.saturating_add(1),
+        });
+    }
+
+    /// Test-only query: whether a fault for `operation` is still pending.
+    #[doc(hidden)]
+    pub fn fault_pending(&self, operation: &str) -> bool {
+        self.fault
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|fault| fault.operation == operation)
+    }
+
+    fn check_fault(&self, operation: &str) -> Result<(), StorageError> {
+        let mut guard = self
+            .fault
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(fault) = guard.as_mut() else {
+            return Ok(());
+        };
+        if fault.operation != operation {
+            return Ok(());
+        }
+        if fault.remaining > 1 {
+            fault.remaining -= 1;
+            return Ok(());
+        }
+        *guard = None;
+        Err(StorageError::InvalidArgument(format!(
+            "injected storage fault at {operation}"
+        )))
     }
 
     /// Current database schema version.
@@ -180,6 +237,7 @@ impl Storage {
 
     /// Append `thread.created` for a caller-constructed Thread.
     pub fn create_thread(&self, thread: &Thread) -> Result<EventEnvelope, StorageError> {
+        self.check_fault("create_thread")?;
         if thread.status() != ThreadStatus::Active {
             return Err(StorageError::InvalidArgument(
                 "new Thread must have active status".to_owned(),
@@ -201,6 +259,7 @@ impl Storage {
 
     /// Load a Thread from the derived view.
     pub fn get_thread(&self, thread_id: &ThreadId) -> Result<Option<Thread>, StorageError> {
+        self.check_fault("get_thread")?;
         let guard = self.lock()?;
         load_thread(&guard, thread_id)
     }
@@ -244,6 +303,7 @@ impl Storage {
         thread_id: &ThreadId,
         item: InboxItem,
     ) -> Result<InboxEnqueueOutcome, StorageError> {
+        self.check_fault("enqueue_inbox")?;
         let mut guard = self.lock()?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let previous = last_seq_tx(&tx)?;
@@ -893,6 +953,7 @@ impl Storage {
         &self,
         request: CompleteToolCall,
     ) -> Result<ToolCallOutcome, StorageError> {
+        self.check_fault("complete_tool_call")?;
         let mut guard = self.lock()?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let previous = last_seq_tx(&tx)?;
@@ -927,6 +988,7 @@ impl Storage {
 
     /// Commit `tool.call.failed`, its error result message, and optional checkpoint.
     pub fn fail_tool_call(&self, request: FailToolCall) -> Result<ToolCallOutcome, StorageError> {
+        self.check_fault("fail_tool_call")?;
         let mut guard = self.lock()?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let previous = last_seq_tx(&tx)?;
@@ -1058,6 +1120,7 @@ impl Storage {
 
     /// Append a `job.started` event before executing backgroundable work.
     pub fn start_job(&self, record: JobStartRecord) -> Result<EventEnvelope, StorageError> {
+        self.check_fault("start_job")?;
         let mut guard = self.lock()?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let previous = last_seq_tx(&tx)?;
@@ -1093,6 +1156,90 @@ impl Storage {
         Ok(event)
     }
 
+    /// Atomically start a background Job and commit its running origin tool result.
+    pub fn start_background_job_with_completion(
+        &self,
+        request: BackgroundJobStartWithCompletionRequest,
+    ) -> Result<BackgroundJobStartWithCompletionOutcome, StorageError> {
+        self.check_fault("start_background_job_with_completion")?;
+        let record = request.job;
+        let completion = request.completion;
+        if !record.background || record.notification_id.is_none() {
+            return Err(StorageError::InvalidArgument(
+                "background job start requires background=true and notification_id".to_owned(),
+            ));
+        }
+        if completion.call_id != record.call_id {
+            return Err(StorageError::InvalidArgument(
+                "background job start completion call_id must equal origin call_id".to_owned(),
+            ));
+        }
+        let mut guard = self.lock()?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let previous = last_seq_tx(&tx)?;
+        let bot_id = ensure_thread_active_for_write(&tx, &record.thread_id)?;
+        let payload = payload_value(&JobStartedPayload {
+            job_id: record.job_id.to_string(),
+            call_id: record.call_id.to_string(),
+            turn_id: record.turn_id.to_string(),
+            reply_message_id: record.reply_message_id.to_string(),
+            tool_name: record.tool_name.clone(),
+            job_type: match record.job_type {
+                JobType::Shell => JobTypePayload::Shell,
+                JobType::Subagent => JobTypePayload::Subagent,
+            },
+            description: record.description.clone(),
+            input: record.input.clone(),
+            background: record.background,
+            notification_id: record.notification_id.as_ref().map(ToString::to_string),
+            child_thread_id: record.child_thread_id.as_ref().map(ToString::to_string),
+        })?;
+        let job_started = append_event_tx(
+            &tx,
+            NewEvent::new(
+                EventKind::JobStarted,
+                bot_id.clone(),
+                Some(record.thread_id.clone()),
+                payload,
+                record.created_at,
+            ),
+        )?;
+        let outcome = append_tool_completed_tx(
+            &tx,
+            &bot_id,
+            &record.thread_id,
+            &completion.call_id,
+            completion.status,
+            completion.result,
+            completion.error,
+            completion.duration_ms,
+            &completion.result_message,
+            record.created_at,
+        )?;
+        let checkpoint = completion
+            .checkpoint
+            .map(|checkpoint| {
+                append_step_checkpoint_tx(
+                    &tx,
+                    &bot_id,
+                    &record.thread_id,
+                    checkpoint,
+                    record.created_at,
+                )
+            })
+            .transpose()?;
+        validate_transaction_invariants(&tx, previous)?;
+        tx.commit()?;
+        Ok(BackgroundJobStartWithCompletionOutcome {
+            job_started,
+            tool_outcome: ToolCallOutcome {
+                terminal_event: outcome.0,
+                result_message_event: outcome.1,
+                checkpoint,
+            },
+        })
+    }
+
     /// Atomically convert all running foreground backgroundable Jobs of a
     /// Thread to background observation.
     pub fn background_thread_jobs(
@@ -1101,6 +1248,18 @@ impl Storage {
         created_at: Timestamp,
         ids: &mut dyn IdGenerator,
     ) -> Result<BackgroundThreadOutcome, StorageError> {
+        self.background_thread_jobs_with_checkpoint(thread_id, created_at, ids, None)
+    }
+
+    /// Atomically convert foreground Jobs and optionally append a Step checkpoint.
+    pub fn background_thread_jobs_with_checkpoint(
+        &self,
+        thread_id: &ThreadId,
+        created_at: Timestamp,
+        ids: &mut dyn IdGenerator,
+        checkpoint: Option<StepCheckpointInput>,
+    ) -> Result<BackgroundThreadOutcome, StorageError> {
+        self.check_fault("background_thread_jobs_with_checkpoint")?;
         let mut guard = self.lock()?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let previous = last_seq_tx(&tx)?;
@@ -1205,6 +1364,10 @@ impl Storage {
             events.push(reminder);
             job_ids.push(job.job_id);
         }
+        if let Some(checkpoint) = checkpoint {
+            let event = append_step_checkpoint_tx(&tx, &bot_id, thread_id, checkpoint, created_at)?;
+            events.push(event);
+        }
         validate_transaction_invariants(&tx, previous)?;
         tx.commit()?;
         Ok(BackgroundThreadOutcome {
@@ -1218,6 +1381,58 @@ impl Storage {
         &self,
         request: JobCompletionRequest,
     ) -> Result<JobCompletionOutcome, StorageError> {
+        self.complete_job_impl(request, None)
+    }
+
+    /// Complete a foreground Job and its origin tool call in one transaction.
+    pub fn complete_job_with_origin_tool(
+        &self,
+        request: JobCompletionWithOriginRequest,
+    ) -> Result<JobCompletionOutcome, StorageError> {
+        let JobCompletionWithOriginRequest {
+            job_id,
+            status,
+            result,
+            output,
+            error,
+            timeout,
+            origin,
+            checkpoint,
+            notification_suppressed_by_wait,
+            created_at,
+        } = request;
+        let completion = JobCompletionRequest {
+            job_id,
+            status,
+            result,
+            output,
+            error,
+            timeout,
+            notification_suppressed_by_wait,
+            wait_completions: Vec::new(),
+            checkpoints: checkpoint.into_iter().collect(),
+            created_at,
+        };
+        self.complete_job_impl(completion, Some(origin))
+    }
+
+    fn complete_job_impl(
+        &self,
+        request: JobCompletionRequest,
+        origin: Option<OriginToolCompletion>,
+    ) -> Result<JobCompletionOutcome, StorageError> {
+        if origin.is_some() {
+            self.check_fault("complete_job_with_origin_tool")?;
+        } else {
+            self.check_fault("complete_job")?;
+        }
+        if let Some(origin) = &origin
+            && origin.call_id != request.job_id
+        {
+            return Err(StorageError::InvalidArgument(
+                "origin call_id must equal job_id".to_owned(),
+            ));
+        }
         let mut guard = self.lock()?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let previous = last_seq_tx(&tx)?;
@@ -1305,6 +1520,25 @@ impl Storage {
                 completion.error.clone(),
                 completion.duration_ms,
                 &completion.result_message,
+                request.created_at,
+            )?;
+            wait_tool_events.push(ToolCallOutcome {
+                terminal_event: outcome.0,
+                result_message_event: outcome.1,
+                checkpoint: None,
+            });
+        }
+        if let Some(origin) = origin {
+            let outcome = append_tool_completed_tx(
+                &tx,
+                &job.bot_id,
+                &job.thread_id,
+                &origin.call_id,
+                origin.status,
+                origin.result,
+                origin.error,
+                origin.duration_ms,
+                &origin.result_message,
                 request.created_at,
             )?;
             wait_tool_events.push(ToolCallOutcome {
@@ -1545,7 +1779,8 @@ impl Storage {
             let Ok(Some(child)) = load_thread(&guard, child_id) else {
                 return Err(WaitTargetError::Unavailable);
             };
-            if child.parent_thread_id() != Some(thread_id) {
+            if child.status() != ThreadStatus::Active || child.parent_thread_id() != Some(thread_id)
+            {
                 return Err(WaitTargetError::Unavailable);
             }
         }
@@ -1680,6 +1915,9 @@ impl Storage {
             events.push(event);
             affected_ids.push(thread.id().clone());
         }
+        let affected_set: HashSet<ThreadId> = affected_ids.iter().cloned().collect();
+        let cross = close_cross_boundary_child_jobs_tx(&tx, &affected_set, created_at, ids)?;
+        events.extend(cross);
         validate_transaction_invariants(&tx, previous)?;
         tx.commit()?;
         Ok(LifecycleOutcome {
@@ -1751,6 +1989,9 @@ impl Storage {
             events.push(event);
             affected_ids.push(thread.id().clone());
         }
+        let affected_set: HashSet<ThreadId> = affected_ids.iter().cloned().collect();
+        let cross = close_cross_boundary_child_jobs_tx(&tx, &affected_set, created_at, ids)?;
+        events.extend(cross);
         validate_transaction_invariants(&tx, previous)?;
         tx.commit()?;
         Ok(LifecycleOutcome {
@@ -1833,6 +2074,9 @@ impl Storage {
             events.push(event);
             affected_ids.push(thread.id().clone());
         }
+        let affected_set: HashSet<ThreadId> = affected_ids.iter().cloned().collect();
+        let cross = close_cross_boundary_child_jobs_tx(&tx, &affected_set, created_at, ids)?;
+        events.extend(cross);
         validate_transaction_invariants(&tx, previous)?;
         tx.commit()?;
         Ok(BotDeleteOutcome {
@@ -1907,6 +2151,9 @@ impl Storage {
             events.push(marker);
             affected_ids.push(thread.id().clone());
         }
+        let affected_set: HashSet<ThreadId> = affected_ids.iter().cloned().collect();
+        let cross = close_cross_boundary_child_jobs_tx(&tx, &affected_set, created_at, ids)?;
+        events.extend(cross);
         cancelled_open_turns.sort();
         cancelled_open_turns.dedup();
         validate_transaction_invariants(&tx, previous)?;
@@ -1929,6 +2176,7 @@ impl Storage {
         request: ForkThreadRequest,
         ids: &mut dyn IdGenerator,
     ) -> Result<ForkThreadOutcome, StorageError> {
+        self.check_fault("fork_thread")?;
         let mut guard = self.lock()?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let previous = last_seq_tx(&tx)?;
@@ -2534,6 +2782,8 @@ impl Storage {
                 Some(trigger.clone())
             } else if let Some((_, trigger)) = &pre.responded_incomplete {
                 Some(trigger.clone())
+            } else if let Some(trigger) = find_continuation_due_trigger(&tx, thread.id())? {
+                Some(trigger)
             } else {
                 find_unconsumed_delivered_trigger(&tx, thread.id())?
             };
@@ -4904,6 +5154,315 @@ fn trigger_cycle_settled_for_notice(
         }
     }
     Ok(false)
+}
+
+fn find_continuation_due_trigger(
+    conn: &Connection,
+    thread_id: &ThreadId,
+) -> Result<Option<MessageId>, StorageError> {
+    type ContinuationTurnRow = (String, String, Option<i64>, Option<i64>, Option<i64>, i64);
+    let latest: Option<ContinuationTurnRow> = conn
+        .query_row(
+            "SELECT turn_id, trigger_message_id, responded_seq, failed_seq, checkpointed_seq,
+                    MAX(
+                        COALESCE(requested_seq, 0),
+                        COALESCE(responded_seq, 0),
+                        COALESCE(failed_seq, 0),
+                        COALESCE(checkpointed_seq, 0)
+                    )
+             FROM turns WHERE thread_id = ?1
+             ORDER BY MAX(
+                 COALESCE(requested_seq, 0),
+                 COALESCE(responded_seq, 0),
+                 COALESCE(failed_seq, 0),
+                 COALESCE(checkpointed_seq, 0)
+             ) DESC, turn_id DESC
+             LIMIT 1",
+            params![thread_id.as_str()],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((turn_id, trigger, responded, failed, checkpointed, activity_seq)) = latest else {
+        return Ok(None);
+    };
+    if responded.is_none() || failed.is_some() || checkpointed.is_none() {
+        return Ok(None);
+    }
+    let max_resume_seq: Option<i64> = conn
+        .query_row(
+            "SELECT MAX(seq) FROM turn_resumes
+             WHERE thread_id = ?1 AND trigger_message_id = ?2",
+            params![thread_id.as_str(), trigger.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    if max_resume_seq.is_some_and(|resume_seq| resume_seq > activity_seq) {
+        return Ok(None);
+    }
+    if let Some(interrupt_seq) = latest_interruption_seq(conn, thread_id)?
+        && interrupt_seq >= u64::try_from(activity_seq).unwrap_or(u64::MAX)
+    {
+        return Ok(None);
+    }
+    let has_tool: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM tool_calls WHERE thread_id = ?1 AND turn_id = ?2 LIMIT 1",
+            params![thread_id.as_str(), turn_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if has_tool.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(payload::parse_message_id(&trigger)?))
+}
+
+fn append_ready_checkpoints_for_thread_tx(
+    tx: &Transaction<'_>,
+    thread_id: &ThreadId,
+    bot_id: &BotId,
+    created_at: Timestamp,
+    events: &mut Vec<EventEnvelope>,
+) -> Result<(), StorageError> {
+    for row in query_turn_rows(tx, thread_id)? {
+        if row.responded_seq.is_none() || row.failed_seq.is_some() || row.checkpointed_seq.is_some()
+        {
+            continue;
+        }
+        let started = query_tool_calls(
+            tx,
+            "WHERE thread_id = ?1 AND turn_id = ?2 AND status = 'started'",
+            params![thread_id.as_str(), row.turn_id.as_str()],
+        )?;
+        if !started.is_empty() {
+            continue;
+        }
+        let mapped_ids: Vec<String> = match row.message_ids_json.as_deref() {
+            Some(json) => serde_json::from_str::<Vec<String>>(json)?,
+            None => Vec::new(),
+        };
+        let consumed = consumed_ids_for_turn(tx, thread_id, &mapped_ids)?;
+        let checkpoint = append_step_checkpoint_tx(
+            tx,
+            bot_id,
+            thread_id,
+            StepCheckpointInput {
+                turn_id: payload::parse_turn_id(&row.turn_id)?,
+                reply_message_id: payload::parse_message_id(&row.reply_message_id)?,
+                consumed_message_ids: consumed,
+            },
+            created_at,
+        )?;
+        events.push(checkpoint);
+    }
+    Ok(())
+}
+
+fn tool_wait_target_matches(tool: &ToolCallRecord, job_id: &ToolCallId) -> bool {
+    let Ok(input) = tool.input() else {
+        return false;
+    };
+    input
+        .get("job_id")
+        .and_then(Value::as_str)
+        .is_some_and(|value| value == job_id.as_str())
+}
+
+fn close_cross_boundary_child_jobs_tx(
+    tx: &Transaction<'_>,
+    affected: &HashSet<ThreadId>,
+    created_at: Timestamp,
+    ids: &mut dyn IdGenerator,
+) -> Result<Vec<EventEnvelope>, StorageError> {
+    let mut events = Vec::new();
+    let mut jobs = query_background_jobs(
+        tx,
+        &BackgroundJobQuery {
+            status: Some(JobStatus::Running),
+            ..BackgroundJobQuery::default()
+        },
+    )?;
+    jobs.sort_by(|a, b| (a.job_started_seq, &a.job_id).cmp(&(b.job_started_seq, &b.job_id)));
+    for job in jobs {
+        let Some(child_id) = &job.child_thread_id else {
+            continue;
+        };
+        if !affected.contains(child_id) || affected.contains(&job.thread_id) {
+            continue;
+        }
+        let Some(parent) = load_thread(tx, &job.thread_id)? else {
+            continue;
+        };
+        let bot_id = parent.bot_id().clone();
+        let parent_active = parent.status() == ThreadStatus::Active;
+        let parent_bot_active = load_bot_status(tx, &bot_id)?.0 == "active";
+        if !job.background {
+            let origin = query_tool_call(tx, &job.call_id)?;
+            let origin_started = origin
+                .as_ref()
+                .is_some_and(|tool| tool.status == ToolCallStatus::Started);
+            if origin_started {
+                let failed = append_event_tx(
+                    tx,
+                    NewEvent::new(
+                        EventKind::ToolCallFailed,
+                        bot_id.clone(),
+                        Some(job.thread_id.clone()),
+                        payload_value(&ToolCallFailedPayload {
+                            call_id: job.call_id.to_string(),
+                            error: ErrorPayload::from_domain(&ErrorInfo::non_retryable(
+                                "cancelled",
+                                "Tool call cancelled",
+                            )),
+                        })?,
+                        created_at,
+                    ),
+                )?;
+                events.push(failed);
+            }
+            let completed = append_job_completed_tx(
+                tx,
+                &job,
+                JobStatus::Cancelled,
+                None,
+                None,
+                Some(ErrorInfo::non_retryable("cancelled", "Job cancelled")),
+                None,
+                false,
+                created_at,
+            )?;
+            events.push(completed);
+            if origin_started {
+                let tool = origin.expect("checked started origin");
+                let result_message = tool_result_message(
+                    ids.next_message_id(),
+                    &job.thread_id,
+                    &tool.tool_name,
+                    &job.call_id,
+                    "Tool call cancelled",
+                    true,
+                    created_at,
+                );
+                let message_event = append_event_tx(
+                    tx,
+                    NewEvent::new(
+                        EventKind::MessageAppended,
+                        bot_id.clone(),
+                        Some(job.thread_id.clone()),
+                        payload_value(&MessagePayload::from_domain(&result_message)?)?,
+                        created_at,
+                    ),
+                )?;
+                events.push(message_event);
+                append_ready_checkpoints_for_thread_tx(
+                    tx,
+                    &job.thread_id,
+                    &bot_id,
+                    created_at,
+                    &mut events,
+                )?;
+            }
+            continue;
+        }
+        let started_tools = query_tool_calls(
+            tx,
+            "WHERE thread_id = ?1 AND status = 'started' AND tool_name = 'wait'
+             ORDER BY rowid ASC, call_id ASC",
+            params![job.thread_id.as_str()],
+        )?;
+        let matching: Vec<ToolCallRecord> = started_tools
+            .into_iter()
+            .filter(|tool| tool_wait_target_matches(tool, &job.job_id))
+            .collect();
+        if !matching.is_empty() {
+            let completed = append_job_completed_tx(
+                tx,
+                &job,
+                JobStatus::Cancelled,
+                None,
+                None,
+                Some(ErrorInfo::non_retryable("cancelled", "Job cancelled")),
+                None,
+                true,
+                created_at,
+            )?;
+            events.push(completed);
+            let error = ErrorInfo::non_retryable("cancelled", "Job cancelled");
+            for tool in matching {
+                let result_message = tool_result_message(
+                    ids.next_message_id(),
+                    &job.thread_id,
+                    &tool.tool_name,
+                    &tool.call_id,
+                    "Job cancelled",
+                    true,
+                    created_at,
+                );
+                let duration_ms = created_at
+                    .as_unix_millis()
+                    .saturating_sub(tool.started_at.as_unix_millis());
+                let outcome = append_tool_completed_tx(
+                    tx,
+                    &bot_id,
+                    &job.thread_id,
+                    &tool.call_id,
+                    ToolCompletionStatus::Error,
+                    None,
+                    Some(error.clone()),
+                    duration_ms,
+                    &result_message,
+                    created_at,
+                )?;
+                events.push(outcome.0);
+                events.push(outcome.1);
+            }
+            append_ready_checkpoints_for_thread_tx(
+                tx,
+                &job.thread_id,
+                &bot_id,
+                created_at,
+                &mut events,
+            )?;
+            continue;
+        }
+        let completed = append_job_completed_tx(
+            tx,
+            &job,
+            JobStatus::Cancelled,
+            None,
+            None,
+            Some(ErrorInfo::non_retryable("cancelled", "Job cancelled")),
+            None,
+            false,
+            created_at,
+        )?;
+        events.push(completed);
+        if parent_active
+            && parent_bot_active
+            && let Some(updated) = query_background_job_conn(tx, &job.job_id)?
+            && let Some(event) = enqueue_notification_tx(
+                tx,
+                &updated,
+                JobStatus::Cancelled,
+                true,
+                false,
+                created_at,
+            )?
+        {
+            events.push(event);
+        }
+    }
+    Ok(events)
 }
 
 fn find_unconsumed_delivered_trigger(

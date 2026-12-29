@@ -21,12 +21,14 @@ pub use event::{CopiedFrom, EventEnvelope, EventKind, EventQuery, NewEvent};
 pub use migrations::CURRENT_SCHEMA_VERSION;
 pub use store::{Storage, render_error_context};
 pub use view::{
-    BackgroundJobQuery, BackgroundJobRecord, BackgroundThreadOutcome, BotDeleteOutcome,
+    BackgroundJobQuery, BackgroundJobRecord, BackgroundJobStartWithCompletionOutcome,
+    BackgroundJobStartWithCompletionRequest, BackgroundThreadOutcome, BotDeleteOutcome,
     CompleteToolCall, ConsumeWaitResultRequest, FailToolCall, ForkThreadOutcome, ForkThreadRequest,
     IdempotencyCheck, InboxCancelReason, InboxDeliveryOutcome, InboxEnqueueOutcome, InboxEntry,
-    InterruptOutcome, JobCompletionOutcome, JobCompletionRequest, JobStartRecord, LifecycleOutcome,
-    MessageProjection, ModelFailedError, ModelFailedRecord, ModelRequestEntry, ModelRequestRecord,
-    ModelResponseCommit, ModelResponseEntry, ModelResponseOutcome, ModelTraceEntry, RebuildReport,
+    InterruptOutcome, JobCompletionOutcome, JobCompletionRequest, JobCompletionWithOriginRequest,
+    JobStartRecord, LifecycleOutcome, MessageProjection, ModelFailedError, ModelFailedRecord,
+    ModelRequestEntry, ModelRequestRecord, ModelResponseCommit, ModelResponseEntry,
+    ModelResponseOutcome, ModelTraceEntry, OriginToolCompletion, RebuildReport,
     ResolveWaitTimeoutRequest, RestartRecoveryReport, RestartRecoveryRequest,
     ResumeExhaustedReport, ResumeReport, StartToolCallRequest, StepCheckpoint, StepCheckpointInput,
     StoragePragmas, ToolCallOutcome, ToolCallRecord, ToolCallStartSpec, ToolCompletionStatus,

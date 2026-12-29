@@ -38,6 +38,17 @@ pub fn map_kernel_error(error: KernelError) -> RpcError {
     match error {
         KernelError::NotFound { entity, id } => map_not_found(entity, &id),
         KernelError::InvalidInput(detail) => invalid_params(detail),
+        KernelError::Conflict(detail) => conflict(detail),
+        KernelError::InboxConflict(detail) => {
+            RpcError::application(APP_CONFLICT, detail, "inbox_conflict", false)
+        }
+        KernelError::QuotaExceeded { max_queued_turns } => RpcError::application(
+            APP_UNAVAILABLE,
+            format!("scheduling ready queue limit exceeded: {max_queued_turns}"),
+            "quota_exceeded",
+            true,
+        ),
+        KernelError::Unavailable(detail) => unavailable(detail),
         KernelError::Storage(error) => map_storage_error(error),
     }
 }

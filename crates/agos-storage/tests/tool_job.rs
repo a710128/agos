@@ -5,14 +5,16 @@
 
 use agos_domain::{
     Bot, BotId, ContentBlock, DeliveryMode, DeterministicIdGenerator, ErrorInfo, FinishReason,
-    InboxItem, InboxItemType, JobStatus, JobType, Message, MessageId, MessageSource,
+    IdGenerator, InboxItem, InboxItemType, JobStatus, JobType, Message, MessageId, MessageSource,
     NotificationState, Provenance, Thread, ThreadId, ThreadStatus, Timestamp, ToolCallId, TurnId,
 };
 use agos_storage::{
-    BackgroundJobQuery, CompleteToolCall, EventKind, EventQuery, FailToolCall, IdempotencyCheck,
-    InboxCancelReason, JobCompletionRequest, JobStartRecord, ModelFailedRecord, ModelRequestRecord,
-    ModelResponseCommit, ResolveWaitTimeoutRequest, RestartRecoveryRequest, StartToolCallRequest,
-    Storage, StorageError, ToolCallStartSpec, ToolCompletionStatus, WaitToolCompletion,
+    BackgroundJobQuery, BackgroundJobStartWithCompletionRequest, CompleteToolCall, EventKind,
+    EventQuery, FailToolCall, IdempotencyCheck, InboxCancelReason, JobCompletionRequest,
+    JobCompletionWithOriginRequest, JobStartRecord, ModelFailedRecord, ModelRequestRecord,
+    ModelResponseCommit, OriginToolCompletion, ResolveWaitTimeoutRequest, RestartRecoveryRequest,
+    StartToolCallRequest, StepCheckpointInput, Storage, StorageError, ToolCallStartSpec,
+    ToolCompletionStatus, WaitToolCompletion,
 };
 use serde_json::{Value, json};
 
@@ -1042,8 +1044,20 @@ fn notification_state_user_cancel_delivery_and_wait_cancel() {
             &mut ids,
         )
         .expect("recover");
-    let _ = report;
-    assert!(storage.inbox_pending(&thread).expect("pending").is_empty());
+    assert_eq!(report.resumed.len(), 1);
+    assert_eq!(report.resumed[0].thread_id, thread);
+    let pending = storage.inbox_pending(&thread).expect("pending");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].item.id, report.resumed[0].notice_message_id);
+    assert_ne!(pending[0].item.id, message_id(50));
+    assert_eq!(
+        storage
+            .get_background_job(&call_id(10))
+            .expect("job")
+            .expect("exists")
+            .notification_state,
+        NotificationState::Cancelled
+    );
 
     // Delivered notification state transitions to delivered and is never duplicated.
     start_turn_with_tools(
@@ -1404,7 +1418,15 @@ fn restart_matrix_background_subagent_cancels_child_without_resume_and_notifies_
             &mut ids,
         )
         .expect("recover");
-    assert!(report.resumed.is_empty(), "subagent child must not resume");
+    assert_eq!(report.resumed.len(), 1);
+    assert_eq!(report.resumed[0].thread_id, thread);
+    assert!(
+        report
+            .resumed
+            .iter()
+            .all(|resume| resume.thread_id != *child.id()),
+        "subagent child must not resume"
+    );
     let job = storage
         .get_background_job(&call_id(10))
         .expect("job")
@@ -1416,6 +1438,11 @@ fn restart_matrix_background_subagent_cancels_child_without_resume_and_notifies_
         .find(|entry| entry.item.id == message_id(50))
         .expect("subagent cancel notification");
     assert!(!notice.item.wake);
+    let restart_notice = pending
+        .iter()
+        .find(|entry| entry.item.id == report.resumed[0].notice_message_id)
+        .expect("parent restart notice");
+    assert!(restart_notice.item.wake);
     let text = notice.item.content[0].text_content().expect("text");
     assert!(text.contains("<subagent "));
     assert!(text.contains("state=\"cancelled\""));
@@ -1487,10 +1514,16 @@ fn restart_matrix_terminal_job_missing_and_present_notifications_are_idempotent(
             &mut ids,
         )
         .expect("recover");
-    let _ = report;
+    assert_eq!(report.resumed.len(), 1);
+    assert_eq!(report.resumed[0].thread_id, thread);
     let pending = storage.inbox_pending(&thread).expect("pending");
-    assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].item.id, message_id(50));
+    assert_eq!(pending.len(), 2);
+    assert!(pending.iter().any(|entry| entry.item.id == message_id(50)));
+    assert!(
+        pending
+            .iter()
+            .any(|entry| entry.item.id == report.resumed[0].notice_message_id)
+    );
     assert_eq!(
         storage
             .get_background_job(&call_id(10))
@@ -1511,7 +1544,7 @@ fn restart_matrix_terminal_job_missing_and_present_notifications_are_idempotent(
         )
         .expect("recover 2");
     assert_eq!(storage.last_seq().expect("seq"), seq_before);
-    assert_eq!(storage.inbox_pending(&thread).expect("pending").len(), 1);
+    assert_eq!(storage.inbox_pending(&thread).expect("pending").len(), 2);
 }
 
 #[test]
@@ -2582,4 +2615,839 @@ fn restart_notice_attempt_cap_exhausts_once_and_keeps_other_threads_unaffected()
         .count();
     assert_eq!(exhausted_count, 1);
     assert!(!storage.thread_has_active_work(&thread).expect("active"));
+}
+
+#[test]
+fn complete_job_with_origin_tool_commits_atomically_and_rebuilds() {
+    // INV-PERSIST-1/2/4, INV-TOOL-1: foreground Job completion, origin tool
+    // completion, result message, and final Step checkpoint commit atomically.
+    let (storage, _bot, thread) = setup();
+    storage
+        .enqueue_inbox(&thread, user_item(1, "go"))
+        .expect("enqueue");
+    storage
+        .deliver_inbox(&thread, &message_id(1), ts(300))
+        .expect("deliver");
+    start_turn_with_tools(
+        &storage,
+        1,
+        2,
+        1,
+        &[(10, "fake_shell", json!({"command":"block"}))],
+    );
+    start_job(
+        &storage,
+        call_id(10),
+        "fake_shell",
+        JobType::Shell,
+        false,
+        None,
+        None,
+    );
+    let seq_before = storage.last_seq().expect("seq");
+    let mismatched_origin = storage.complete_job_with_origin_tool(JobCompletionWithOriginRequest {
+        job_id: call_id(10),
+        status: JobStatus::Completed,
+        result: Some(json!({"status":"completed","output":"done","truncated":false,"exit":0})),
+        output: Some("done".to_owned()),
+        error: None,
+        timeout: None,
+        origin: OriginToolCompletion {
+            call_id: call_id(11),
+            status: ToolCompletionStatus::Ok,
+            result: Some(json!({"status":"completed","output":"done"})),
+            error: None,
+            duration_ms: 5,
+            result_message: result_message(30, &call_id(11), "fake_shell", "done", false),
+        },
+        checkpoint: None,
+        notification_suppressed_by_wait: false,
+        created_at: ts(999),
+    });
+    assert!(matches!(
+        mismatched_origin,
+        Err(StorageError::InvalidArgument(_))
+    ));
+    assert_eq!(storage.last_seq().expect("seq"), seq_before);
+    let invalid = storage.complete_job_with_origin_tool(JobCompletionWithOriginRequest {
+        job_id: call_id(10),
+        status: JobStatus::Completed,
+        result: Some(json!({"status":"completed","output":"done","truncated":false,"exit":0})),
+        output: Some("done".to_owned()),
+        error: None,
+        timeout: None,
+        origin: OriginToolCompletion {
+            call_id: call_id(10),
+            status: ToolCompletionStatus::Ok,
+            result: Some(json!({"status":"completed","output":"done"})),
+            error: None,
+            duration_ms: 5,
+            // Wrong call id fails result-message validation after job.completed
+            // was appended inside the transaction, proving rollback.
+            result_message: result_message(30, &call_id(99), "fake_shell", "done", false),
+        },
+        checkpoint: Some(StepCheckpointInput {
+            turn_id: turn_id(1),
+            reply_message_id: message_id(2),
+            consumed_message_ids: Vec::new(),
+        }),
+        notification_suppressed_by_wait: false,
+        created_at: ts(1000),
+    });
+    assert!(invalid.is_err());
+    assert_eq!(storage.last_seq().expect("seq"), seq_before);
+    assert_eq!(
+        storage
+            .get_background_job(&call_id(10))
+            .expect("job")
+            .expect("exists")
+            .status,
+        JobStatus::Running
+    );
+    assert_eq!(
+        storage
+            .get_tool_call(&call_id(10))
+            .expect("call")
+            .expect("exists")
+            .status,
+        agos_domain::ToolCallStatus::Started
+    );
+
+    let outcome = storage
+        .complete_job_with_origin_tool(JobCompletionWithOriginRequest {
+            job_id: call_id(10),
+            status: JobStatus::Completed,
+            result: Some(json!({"status":"completed","output":"done","truncated":false,"exit":0})),
+            output: Some("done".to_owned()),
+            error: None,
+            timeout: None,
+            origin: OriginToolCompletion {
+                call_id: call_id(10),
+                status: ToolCompletionStatus::Ok,
+                result: Some(json!({"status":"completed","output":"done"})),
+                error: None,
+                duration_ms: 7,
+                result_message: result_message(31, &call_id(10), "fake_shell", "done", false),
+            },
+            checkpoint: Some(StepCheckpointInput {
+                turn_id: turn_id(1),
+                reply_message_id: message_id(2),
+                consumed_message_ids: Vec::new(),
+            }),
+            notification_suppressed_by_wait: false,
+            created_at: ts(1001),
+        })
+        .expect("complete atomically");
+    assert_eq!(outcome.job_completed.kind, EventKind::JobCompleted);
+    assert!(outcome.notification_event.is_none());
+    assert_eq!(outcome.wait_tool_events.len(), 1);
+    assert_eq!(
+        outcome.wait_tool_events[0].terminal_event.kind,
+        EventKind::ToolCallCompleted
+    );
+    assert_eq!(outcome.checkpoints.len(), 1);
+    assert_eq!(outcome.checkpoints[0].kind, EventKind::StepCheckpointed);
+    let job = storage
+        .get_background_job(&call_id(10))
+        .expect("job")
+        .expect("exists");
+    assert_eq!(job.status, JobStatus::Completed);
+    assert_eq!(job.output().expect("output"), Some("done".to_owned()));
+    assert_eq!(
+        job.result().expect("result"),
+        Some(json!({"status":"completed","output":"done","truncated":false,"exit":0}))
+    );
+    let call = storage
+        .get_tool_call(&call_id(10))
+        .expect("call")
+        .expect("exists");
+    assert_eq!(call.status, agos_domain::ToolCallStatus::Completed);
+    assert_eq!(
+        call.result().expect("result"),
+        Some(json!({"status":"completed","output":"done"}))
+    );
+    let checkpoints = storage.checkpoints(&thread).expect("checkpoints");
+    assert_eq!(
+        checkpoints
+            .iter()
+            .filter(|checkpoint| checkpoint.turn_id == turn_id(1))
+            .count(),
+        1
+    );
+    let appended: Vec<EventKind> = storage
+        .read_events(&EventQuery {
+            thread_id: Some(thread.clone()),
+            ..EventQuery::default()
+        })
+        .expect("events")
+        .into_iter()
+        .filter(|event| event.seq > seq_before)
+        .map(|event| event.kind)
+        .collect();
+    assert_eq!(
+        appended,
+        vec![
+            EventKind::JobCompleted,
+            EventKind::ToolCallCompleted,
+            EventKind::MessageAppended,
+            EventKind::StepCheckpointed
+        ]
+    );
+    storage.rebuild_projections().expect("rebuild");
+    assert_eq!(
+        storage
+            .get_background_job(&call_id(10))
+            .expect("job")
+            .expect("exists"),
+        job
+    );
+    assert_eq!(
+        storage
+            .get_tool_call(&call_id(10))
+            .expect("call")
+            .expect("exists"),
+        call
+    );
+}
+
+#[test]
+fn start_background_job_with_completion_commits_atomically_and_rebuilds() {
+    // INV-PERSIST-1/2/4, INV-TOOL-1: background=true start commits job.started,
+    // running tool completion, result message, and checkpoint in one transaction.
+    let (storage, _bot, thread) = setup();
+    storage
+        .enqueue_inbox(&thread, user_item(1, "go"))
+        .expect("enqueue");
+    storage
+        .deliver_inbox(&thread, &message_id(1), ts(300))
+        .expect("deliver");
+    start_turn_with_tools(
+        &storage,
+        1,
+        2,
+        1,
+        &[(
+            10,
+            "fake_shell",
+            json!({"command":"sleep","background":true}),
+        )],
+    );
+    let request = || BackgroundJobStartWithCompletionRequest {
+        job: JobStartRecord {
+            thread_id: thread.clone(),
+            job_id: call_id(10),
+            call_id: call_id(10),
+            turn_id: turn_id(1),
+            reply_message_id: message_id(2),
+            tool_name: "fake_shell".to_owned(),
+            job_type: JobType::Shell,
+            description: None,
+            input: json!({"command":"sleep","background":true}),
+            background: true,
+            notification_id: Some(message_id(50)),
+            child_thread_id: None,
+            created_at: ts(900),
+        },
+        completion: CompleteToolCall {
+            call_id: call_id(10),
+            status: ToolCompletionStatus::Ok,
+            result: Some(json!({"status":"running","output":"background"})),
+            error: None,
+            duration_ms: 0,
+            result_message: result_message(30, &call_id(10), "fake_shell", "background", false),
+            checkpoint: Some(StepCheckpointInput {
+                turn_id: turn_id(1),
+                reply_message_id: message_id(2),
+                consumed_message_ids: Vec::new(),
+            }),
+            created_at: ts(900),
+        },
+    };
+    let seq_before = storage.last_seq().expect("seq");
+    storage.inject_fault("start_background_job_with_completion");
+    assert!(
+        storage
+            .start_background_job_with_completion(request())
+            .is_err()
+    );
+    assert_eq!(storage.last_seq().expect("seq"), seq_before);
+    assert!(
+        storage
+            .get_background_job(&call_id(10))
+            .expect("job")
+            .is_none()
+    );
+    assert_eq!(
+        storage
+            .get_tool_call(&call_id(10))
+            .expect("call")
+            .expect("exists")
+            .status,
+        agos_domain::ToolCallStatus::Started
+    );
+
+    let outcome = storage
+        .start_background_job_with_completion(request())
+        .expect("start atomically");
+    assert_eq!(outcome.job_started.kind, EventKind::JobStarted);
+    assert_eq!(
+        outcome.tool_outcome.terminal_event.kind,
+        EventKind::ToolCallCompleted
+    );
+    assert_eq!(
+        outcome.tool_outcome.result_message_event.kind,
+        EventKind::MessageAppended
+    );
+    assert_eq!(
+        outcome
+            .tool_outcome
+            .checkpoint
+            .as_ref()
+            .map(|event| event.kind),
+        Some(EventKind::StepCheckpointed)
+    );
+    let appended: Vec<EventKind> = storage
+        .read_events(&EventQuery {
+            thread_id: Some(thread.clone()),
+            ..EventQuery::default()
+        })
+        .expect("events")
+        .into_iter()
+        .filter(|event| event.seq > seq_before)
+        .map(|event| event.kind)
+        .collect();
+    assert_eq!(
+        appended,
+        vec![
+            EventKind::JobStarted,
+            EventKind::ToolCallCompleted,
+            EventKind::MessageAppended,
+            EventKind::StepCheckpointed
+        ]
+    );
+    let job = storage
+        .get_background_job(&call_id(10))
+        .expect("job")
+        .expect("exists");
+    assert_eq!(job.status, JobStatus::Running);
+    assert!(job.background);
+    assert_eq!(job.notification_id, Some(message_id(50)));
+    assert_eq!(job.notification_state, NotificationState::Pending);
+    let call = storage
+        .get_tool_call(&call_id(10))
+        .expect("call")
+        .expect("exists");
+    assert_eq!(call.status, agos_domain::ToolCallStatus::Completed);
+    assert_eq!(
+        call.result().expect("result"),
+        Some(json!({"status":"running","output":"background"}))
+    );
+    storage.rebuild_projections().expect("rebuild");
+    assert_eq!(
+        storage
+            .get_background_job(&call_id(10))
+            .expect("job")
+            .expect("exists"),
+        job
+    );
+    assert_eq!(
+        storage
+            .get_tool_call(&call_id(10))
+            .expect("call")
+            .expect("exists"),
+        call
+    );
+}
+
+#[test]
+fn background_conversion_with_checkpoint_rolls_back_and_commits_atomically() {
+    // INV-PERSIST-1/2/4, INV-TOOL-1: thread.background conversion plus final
+    // Step checkpoint commit atomically and roll back without partial events.
+    let (storage, _bot, thread) = setup();
+    storage
+        .enqueue_inbox(&thread, user_item(1, "go"))
+        .expect("enqueue");
+    storage
+        .deliver_inbox(&thread, &message_id(1), ts(300))
+        .expect("deliver");
+    start_turn_with_tools(
+        &storage,
+        1,
+        2,
+        1,
+        &[(10, "fake_shell", json!({"command":"sleep"}))],
+    );
+    start_job(
+        &storage,
+        call_id(10),
+        "fake_shell",
+        JobType::Shell,
+        false,
+        None,
+        None,
+    );
+    let mut ids = DeterministicIdGenerator::new(9_100);
+    let seq_before = storage.last_seq().expect("seq");
+    assert!(
+        storage
+            .background_thread_jobs_with_checkpoint(
+                &thread,
+                ts(900),
+                &mut ids,
+                Some(StepCheckpointInput {
+                    turn_id: turn_id(1),
+                    reply_message_id: message_id(99),
+                    consumed_message_ids: Vec::new(),
+                }),
+            )
+            .is_err()
+    );
+    assert_eq!(storage.last_seq().expect("seq"), seq_before);
+    let job = storage
+        .get_background_job(&call_id(10))
+        .expect("job")
+        .expect("exists");
+    assert!(!job.background);
+    assert_eq!(job.status, JobStatus::Running);
+    assert_eq!(
+        storage
+            .get_tool_call(&call_id(10))
+            .expect("call")
+            .expect("exists")
+            .status,
+        agos_domain::ToolCallStatus::Started
+    );
+
+    let outcome = storage
+        .background_thread_jobs_with_checkpoint(
+            &thread,
+            ts(901),
+            &mut ids,
+            Some(StepCheckpointInput {
+                turn_id: turn_id(1),
+                reply_message_id: message_id(2),
+                consumed_message_ids: Vec::new(),
+            }),
+        )
+        .expect("background conversion");
+    assert_eq!(outcome.backgrounded_job_ids, vec![call_id(10)]);
+    let kinds: Vec<EventKind> = outcome.events.iter().map(|event| event.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            EventKind::JobBackgrounded,
+            EventKind::ToolCallCompleted,
+            EventKind::MessageAppended,
+            EventKind::InboxEnqueued,
+            EventKind::StepCheckpointed
+        ]
+    );
+    assert!(
+        storage
+            .get_background_job(&call_id(10))
+            .expect("job")
+            .expect("exists")
+            .background
+    );
+    assert_eq!(storage.checkpoints(&thread).expect("checkpoints").len(), 1);
+    storage.rebuild_projections().expect("rebuild");
+    assert_eq!(
+        storage
+            .checkpoints(&thread)
+            .expect("checkpoints after")
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn continuation_recovery_after_tool_checkpoint_is_idempotent_and_bounds_attempts() {
+    // INV-PERSIST-3/4, INV-TOOL-1: a checkpointed tool phase resumes once on
+    // restart, repeated recovery without new crash activity is idempotent, and
+    // repeated resume crashes exhaust at max_restart_resume_attempts.
+    let (storage, _bot, thread) = setup();
+    storage
+        .enqueue_inbox(&thread, user_item(1, "go"))
+        .expect("enqueue");
+    storage
+        .deliver_inbox(&thread, &message_id(1), ts(300))
+        .expect("deliver");
+    start_turn_with_tools(
+        &storage,
+        1,
+        2,
+        1,
+        &[(10, "fake_echo", json!({"text":"hi"}))],
+    );
+    storage
+        .complete_tool_call(CompleteToolCall {
+            call_id: call_id(10),
+            status: ToolCompletionStatus::Ok,
+            result: Some(json!({"output":"hi"})),
+            error: None,
+            duration_ms: 1,
+            result_message: result_message(30, &call_id(10), "fake_echo", "hi", false),
+            checkpoint: Some(StepCheckpointInput {
+                turn_id: turn_id(1),
+                reply_message_id: message_id(2),
+                consumed_message_ids: Vec::new(),
+            }),
+            created_at: ts(900),
+        })
+        .expect("tool checkpoint");
+    let mut ids = DeterministicIdGenerator::new(190_000);
+    let report = storage
+        .recover_after_restart(
+            RestartRecoveryRequest {
+                max_restart_resume_attempts: 10,
+                created_at: ts(1000),
+            },
+            &mut ids,
+        )
+        .expect("recover continuation");
+    assert_eq!(report.resumed.len(), 1);
+    assert_eq!(report.resumed[0].thread_id, thread);
+    assert_eq!(report.resumed[0].trigger_message_id, message_id(1));
+    assert_eq!(report.resumed[0].attempt, 1);
+    let pending = storage.inbox_pending(&thread).expect("pending");
+    assert!(
+        pending
+            .iter()
+            .any(|entry| entry.item.id == report.resumed[0].notice_message_id && entry.item.wake)
+    );
+    let seq_before = storage.last_seq().expect("seq");
+    let again = storage
+        .recover_after_restart(
+            RestartRecoveryRequest {
+                max_restart_resume_attempts: 10,
+                created_at: ts(1001),
+            },
+            &mut ids,
+        )
+        .expect("recover again");
+    assert!(again.events.is_empty());
+    assert!(again.resumed.is_empty());
+    assert!(again.exhausted.is_empty());
+    assert_eq!(storage.last_seq().expect("seq"), seq_before);
+    storage.rebuild_projections().expect("rebuild");
+    let after_rebuild = storage
+        .recover_after_restart(
+            RestartRecoveryRequest {
+                max_restart_resume_attempts: 10,
+                created_at: ts(1002),
+            },
+            &mut ids,
+        )
+        .expect("recover after rebuild");
+    assert!(after_rebuild.events.is_empty());
+    assert_eq!(storage.last_seq().expect("seq"), seq_before);
+
+    // Simulate crashes after each resumed model request was persisted.
+    for attempt in 2..=10u32 {
+        let next_turn = ids.next_turn_id();
+        let next_reply = ids.next_message_id();
+        storage
+            .record_model_request(ModelRequestRecord {
+                thread_id: thread.clone(),
+                turn_id: next_turn,
+                trigger_message_id: message_id(1),
+                reply_message_id: next_reply,
+                message_ids: Vec::new(),
+                created_at: ts(1100 + u64::from(attempt)),
+            })
+            .expect("resumed request");
+        let report = storage
+            .recover_after_restart(
+                RestartRecoveryRequest {
+                    max_restart_resume_attempts: 10,
+                    created_at: ts(1200 + u64::from(attempt)),
+                },
+                &mut ids,
+            )
+            .expect("recover attempt");
+        assert_eq!(report.resumed.len(), 1, "attempt {attempt}");
+        assert_eq!(report.resumed[0].attempt, attempt);
+        assert_eq!(report.resumed[0].thread_id, thread);
+        assert!(report.exhausted.is_empty());
+    }
+    let final_turn = ids.next_turn_id();
+    let final_reply = ids.next_message_id();
+    storage
+        .record_model_request(ModelRequestRecord {
+            thread_id: thread.clone(),
+            turn_id: final_turn,
+            trigger_message_id: message_id(1),
+            reply_message_id: final_reply,
+            message_ids: Vec::new(),
+            created_at: ts(1350),
+        })
+        .expect("final open request");
+    let exhausted = storage
+        .recover_after_restart(
+            RestartRecoveryRequest {
+                max_restart_resume_attempts: 10,
+                created_at: ts(1400),
+            },
+            &mut ids,
+        )
+        .expect("recover exhausted");
+    assert!(exhausted.resumed.is_empty());
+    assert_eq!(exhausted.exhausted.len(), 1);
+    assert_eq!(exhausted.exhausted[0].trigger_message_id, message_id(1));
+    assert_eq!(
+        exhausted.exhausted[0].event.payload["error"]["agos_code"],
+        json!("resume_exhausted")
+    );
+    let seq_done = storage.last_seq().expect("seq done");
+    let repeat = storage
+        .recover_after_restart(
+            RestartRecoveryRequest {
+                max_restart_resume_attempts: 10,
+                created_at: ts(1401),
+            },
+            &mut ids,
+        )
+        .expect("recover repeat");
+    assert!(repeat.events.is_empty());
+    assert!(repeat.resumed.is_empty());
+    assert!(repeat.exhausted.is_empty());
+    assert_eq!(storage.last_seq().expect("seq done"), seq_done);
+}
+
+#[test]
+fn child_only_interrupt_and_terminate_converge_parent_jobs_and_waits() {
+    // INV-PERSIST-1/2/4/5, INV-SCHED-4, INV-TOOL-1: interrupting or terminating
+    // only a child closes parent-owned Jobs/waits atomically so parent work
+    // converges without tombstoning the parent.
+    let (storage, _bot, thread) = setup();
+    let child = Thread::from_parts(
+        thread_id(2),
+        bot_id(1),
+        Some("child".to_owned()),
+        Some(thread.clone()),
+        128,
+        ThreadStatus::Active,
+        ts(102),
+    );
+    storage.create_thread(&child).expect("child");
+    storage
+        .enqueue_inbox(&thread, user_item(1, "go"))
+        .expect("enqueue");
+    storage
+        .deliver_inbox(&thread, &message_id(1), ts(300))
+        .expect("deliver");
+    start_turn_with_tools(
+        &storage,
+        1,
+        2,
+        1,
+        &[(10, "fake_subagent", json!({"description":"d"}))],
+    );
+    start_job(
+        &storage,
+        call_id(10),
+        "fake_subagent",
+        JobType::Subagent,
+        false,
+        None,
+        Some(child.id().clone()),
+    );
+    storage
+        .enqueue_inbox(child.id(), user_item(90, "child work"))
+        .expect("child enqueue");
+    storage
+        .deliver_inbox(child.id(), &message_id(90), ts(390))
+        .expect("child deliver");
+    storage
+        .record_model_request(ModelRequestRecord {
+            thread_id: child.id().clone(),
+            turn_id: turn_id(20),
+            trigger_message_id: message_id(90),
+            reply_message_id: message_id(91),
+            message_ids: vec![message_id(90)],
+            created_at: ts(400),
+        })
+        .expect("child request");
+    let mut ids = DeterministicIdGenerator::new(200_000);
+    let interrupted = storage
+        .interrupt_thread(child.id(), ts(1000), &mut ids)
+        .expect("interrupt child");
+    assert!(interrupted.interrupted);
+    assert_eq!(interrupted.affected_thread_ids, vec![child.id().clone()]);
+    let parent_kinds: Vec<EventKind> = interrupted
+        .events
+        .iter()
+        .filter(|event| event.thread_id.as_ref() == Some(&thread))
+        .map(|event| event.kind)
+        .collect();
+    assert_eq!(
+        parent_kinds,
+        vec![
+            EventKind::ToolCallFailed,
+            EventKind::JobCompleted,
+            EventKind::MessageAppended,
+            EventKind::StepCheckpointed
+        ]
+    );
+    let job = storage
+        .get_background_job(&call_id(10))
+        .expect("job")
+        .expect("exists");
+    assert_eq!(job.status, JobStatus::Cancelled);
+    assert_eq!(
+        storage
+            .get_tool_call(&call_id(10))
+            .expect("call")
+            .expect("exists")
+            .status,
+        agos_domain::ToolCallStatus::Failed
+    );
+    assert_eq!(
+        storage
+            .get_thread(&thread)
+            .expect("parent")
+            .expect("exists")
+            .status(),
+        ThreadStatus::Active
+    );
+    assert!(interrupted.events.iter().any(|event| {
+        event.thread_id.as_ref() == Some(child.id())
+            && event.kind == EventKind::ExecutionInterrupted
+    }));
+    let seq_before = storage.last_seq().expect("seq");
+    let repeat = storage
+        .interrupt_thread(child.id(), ts(1001), &mut ids)
+        .expect("interrupt repeat");
+    assert!(!repeat.interrupted);
+    assert!(repeat.events.is_empty());
+    assert_eq!(storage.last_seq().expect("seq"), seq_before);
+
+    // Background subagent Job actively waited by the parent.
+    let child3 = Thread::from_parts(
+        thread_id(3),
+        bot_id(1),
+        Some("child3".to_owned()),
+        Some(thread.clone()),
+        128,
+        ThreadStatus::Active,
+        ts(103),
+    );
+    storage.create_thread(&child3).expect("child3");
+    start_turn_with_tools(
+        &storage,
+        2,
+        4,
+        1,
+        &[(12, "fake_subagent", json!({"description":"bg"}))],
+    );
+    start_job(
+        &storage,
+        call_id(12),
+        "fake_subagent",
+        JobType::Subagent,
+        true,
+        Some(51),
+        Some(child3.id().clone()),
+    );
+    start_turn_with_tools(
+        &storage,
+        3,
+        5,
+        1,
+        &[(11, "wait", json!({"job_id": call_id(12).to_string()}))],
+    );
+    let terminated = storage
+        .terminate_thread(child3.id(), None, ts(1200), &mut ids)
+        .expect("terminate child3");
+    assert_eq!(terminated.affected_thread_ids, vec![child3.id().clone()]);
+    let wait_kinds: Vec<EventKind> = terminated
+        .events
+        .iter()
+        .filter(|event| event.thread_id.as_ref() == Some(&thread))
+        .map(|event| event.kind)
+        .collect();
+    assert_eq!(
+        wait_kinds,
+        vec![
+            EventKind::JobCompleted,
+            EventKind::ToolCallCompleted,
+            EventKind::MessageAppended,
+            EventKind::StepCheckpointed
+        ]
+    );
+    let job = storage
+        .get_background_job(&call_id(12))
+        .expect("job")
+        .expect("exists");
+    assert_eq!(job.status, JobStatus::Cancelled);
+    assert_eq!(job.notification_state, NotificationState::ConsumedByWait);
+    let wait = storage
+        .get_tool_call(&call_id(11))
+        .expect("wait")
+        .expect("exists");
+    assert_eq!(wait.status, agos_domain::ToolCallStatus::Completed);
+    assert_eq!(
+        wait.error().expect("error").expect("some").agos_code,
+        "cancelled"
+    );
+    assert!(storage.inbox_pending(&thread).expect("pending").is_empty());
+    assert!(
+        storage
+            .checkpoints(&thread)
+            .expect("checkpoints")
+            .iter()
+            .any(|checkpoint| checkpoint.turn_id == turn_id(3))
+    );
+    assert_eq!(
+        storage
+            .get_thread(child3.id())
+            .expect("child3")
+            .expect("exists")
+            .status(),
+        ThreadStatus::Terminated
+    );
+}
+
+#[test]
+fn wait_target_rejects_inactive_child_thread() {
+    // INV-THREAD-5, INV-SCHED-4: wait only targets a running background Job
+    // whose child Thread is still Active.
+    let (storage, _bot, thread) = setup();
+    let child = Thread::from_parts(
+        thread_id(2),
+        bot_id(1),
+        Some("child".to_owned()),
+        Some(thread.clone()),
+        128,
+        ThreadStatus::Active,
+        ts(102),
+    );
+    storage.create_thread(&child).expect("child");
+    let mut ids = DeterministicIdGenerator::new(210_000);
+    storage
+        .terminate_thread(child.id(), None, ts(150), &mut ids)
+        .expect("terminate child");
+    storage
+        .enqueue_inbox(&thread, user_item(1, "go"))
+        .expect("enqueue");
+    storage
+        .deliver_inbox(&thread, &message_id(1), ts(300))
+        .expect("deliver");
+    start_turn_with_tools(
+        &storage,
+        1,
+        2,
+        1,
+        &[(10, "fake_subagent", json!({"description":"d"}))],
+    );
+    start_job(
+        &storage,
+        call_id(10),
+        "fake_subagent",
+        JobType::Subagent,
+        true,
+        Some(50),
+        Some(child.id().clone()),
+    );
+    assert!(storage.wait_target(&thread, &call_id(10)).is_err());
 }

@@ -88,6 +88,7 @@ pub struct ModelError {
     message: String,
     retryable: Option<bool>,
     agos_code: Option<String>,
+    timeout: bool,
     diagnostic: Option<String>,
 }
 
@@ -98,6 +99,7 @@ impl ModelError {
             message: message.into(),
             retryable: None,
             agos_code: None,
+            timeout: false,
             diagnostic: None,
         }
     }
@@ -135,6 +137,12 @@ impl ModelError {
         self
     }
 
+    /// Mark whether this failure is a request-timeout class error.
+    pub fn with_timeout(mut self, timeout: bool) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
     /// Attach internal provider diagnostics.
     pub fn with_diagnostic(mut self, diagnostic: impl Into<String>) -> Self {
         self.diagnostic = Some(diagnostic.into());
@@ -159,6 +167,16 @@ impl ModelError {
     /// Explicit machine-readable failure code when provided by the driver.
     pub fn agos_code(&self) -> Option<&str> {
         self.agos_code.as_deref()
+    }
+
+    /// Whether this error is a timeout-class failure subject to
+    /// `retry.max_timeout_retries`.
+    pub fn is_timeout(&self) -> bool {
+        self.timeout
+            || self.agos_code().is_some_and(|code| {
+                let lowered = code.to_ascii_lowercase();
+                lowered.contains("timeout") || lowered.contains("timed_out")
+            })
     }
 
     /// Internal provider diagnostic detail, if any.

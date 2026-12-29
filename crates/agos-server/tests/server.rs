@@ -654,7 +654,7 @@ fn failed_turn_live_and_replay_and_pending_inbox() {
     // INV-PERSIST-2: failed turn events replay from the event log.
     let temp = TempDir::with_prefix("failed-replay");
     let home = temp.join("home");
-    let script = mock_error_script("model_unavailable", "boom", true);
+    let script = mock_error_script("model_unavailable", "boom", false);
     let (_script_guard, server) = start_server(&home, &script);
     let client = connect(&server);
     let (_bot_id, thread_id) = create_bot_thread(&client);
@@ -1255,7 +1255,7 @@ fn restart_rebuilds_projections_and_preserves_inbox_history_checkpoints() {
         "name": "restart-one",
         "steps": [
             {"text_chunks": ["initial"], "finish_reason": "stop"},
-            {"error": {"agos_code": "model_unavailable", "message": "boom", "retryable": true}}
+            {"error": {"agos_code": "model_unavailable", "message": "boom", "retryable": false}}
         ]
     }"#;
     let (_script_guard, server) = start_server(&home, script_one);
@@ -1338,7 +1338,10 @@ fn restart_rebuilds_projections_and_preserves_inbox_history_checkpoints() {
                 {"content": [{"text": "initial"}]},
                 {"content": [{"text": "queued"}]},
                 {"content": [{"text": "trigger"}]},
-                {"content": [{"text": "new"}]}
+                {"content": [
+                    {"text": "new"},
+                    {"text": "<agos_error_context>{\"agos_code\":\"model_unavailable\",\"message\":\"boom\",\"retryable\":false}</agos_error_context>"}
+                ]}
             ]}}, "text_chunks": ["recovered"], "finish_reason": "stop"},
             {"text_chunks": ["later"], "finish_reason": "stop"}
         ]
@@ -2017,5 +2020,206 @@ fn binary_logs_oversized_notification_and_closes_connection() {
     assert!(
         stderr.contains("closing connection"),
         "stderr must record connection close: {stderr}"
+    );
+}
+
+#[test]
+fn startup_recovery_resumes_top_level_open_turn_with_restart_notice() {
+    // INV-PERSIST-3: server startup recovery resumes an open top-level turn
+    // with a deterministic restart continuation notice and no repeated input consumption.
+    let temp = TempDir::with_prefix("server-resume");
+    let home = temp.join("home");
+    std::fs::create_dir_all(home.join("data")).expect("data dir");
+    let db_path = home.join("data/agos.db");
+    let bot_id = BotId::parse(BOT_ID).expect("bot id");
+    let thread_id = ThreadId::parse(THREAD_ID).expect("thread id");
+    let trigger = MessageId::parse(MESSAGE_ID).expect("msg id");
+    let reply = MessageId::parse("msg_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a60").expect("reply");
+    let turn = agos_domain::TurnId::parse(TURN_ID).expect("turn");
+    {
+        let storage = Storage::open(&db_path).expect("open storage");
+        let bot = Bot::new(
+            bot_id.clone(),
+            Some("assistant".to_owned()),
+            Timestamp::from_unix_millis(100),
+        );
+        storage.create_bot(&bot).expect("bot");
+        let thread = Thread::from_parts(
+            thread_id.clone(),
+            bot_id.clone(),
+            Some("main".to_owned()),
+            None,
+            128,
+            agos_domain::ThreadStatus::Active,
+            Timestamp::from_unix_millis(101),
+        );
+        storage.create_thread(&thread).expect("thread");
+        let item = agos_domain::InboxItem::new(
+            trigger.clone(),
+            agos_domain::InboxItemType::User,
+            agos_domain::DeliveryMode::Steer,
+            true,
+            MessageSource::Client {
+                client_id: "cli".to_owned(),
+            },
+            vec![ContentBlock::text(
+                "resume after crash",
+                Provenance::Client {
+                    client_id: "cli".to_owned(),
+                },
+            )],
+            "resume-1",
+            None,
+            Timestamp::from_unix_millis(102),
+        );
+        storage.enqueue_inbox(&thread_id, item).expect("enqueue");
+        storage
+            .deliver_inbox(&thread_id, &trigger, Timestamp::from_unix_millis(103))
+            .expect("deliver");
+        storage
+            .record_model_request(agos_storage::ModelRequestRecord {
+                thread_id: thread_id.clone(),
+                turn_id: turn.clone(),
+                trigger_message_id: trigger.clone(),
+                reply_message_id: reply.clone(),
+                message_ids: vec![trigger.clone()],
+                created_at: Timestamp::from_unix_millis(104),
+            })
+            .expect("model.requested");
+    }
+    let script = r#"{
+        "name": "server-resume",
+        "steps": [{
+            "expect": {"subset": {"messages": [
+                {"content": [{"text": "resume after crash"}]},
+                {"content": [{"text": "The server restarted while you were working. Continue from where you left off without repeating completed work."}]}
+            ]}},
+            "text_chunks": ["resumed reply"],
+            "finish_reason": "stop"
+        }]
+    }"#;
+    let (_script_guard, server) = start_server(&home, script);
+    let client = connect(&server);
+    wait_until(TIMEOUT, "resumed reply committed", || {
+        client
+            .thread_get(&ThreadGetParams {
+                thread_id: thread_id.to_string(),
+            })
+            .map(|result| result.messages.len() == 3)
+            .unwrap_or(false)
+    });
+    let history = client
+        .thread_get(&ThreadGetParams {
+            thread_id: thread_id.to_string(),
+        })
+        .expect("thread.get");
+    let texts: Vec<String> = history
+        .messages
+        .iter()
+        .filter_map(|message| match message.content.first() {
+            Some(ContentBlockDto::Text { text, .. }) => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts.len(), 3);
+    assert_eq!(texts[0], "resume after crash");
+    assert_eq!(
+        texts[1],
+        "The server restarted while you were working. Continue from where you left off without repeating completed work."
+    );
+    assert_eq!(texts[2], "resumed reply");
+    let events = Storage::open(&db_path)
+        .expect("storage after resume")
+        .read_events(&EventQuery::default())
+        .expect("events");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind == EventKind::TurnResumed)
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.kind == EventKind::ModelRequested)
+            .count(),
+        2
+    );
+    drop(client);
+    drop(server);
+}
+
+#[test]
+fn server_config_wires_retry_exhaustion_and_quota_admission_errors() {
+    // INV-SCHED-5: max_queued_turns=0 rejects fresh ready turns with -32004 quota_exceeded
+    // without writing events; retry.max_retry_attempts=0 persists retry_exhausted once.
+    let temp = TempDir::with_prefix("server-config-wire");
+    let home = temp.join("home");
+    std::fs::create_dir_all(&home).expect("home dir");
+    write_file(
+        &home.join("config.toml"),
+        "[scheduler]\nmax_queued_turns = 0\n[retry]\nmax_retry_attempts = 0\ninitial_delay_ms = 1\njitter_fraction = 0.0\n",
+    );
+    let script = r#"{
+        "name": "retry-exhaust",
+        "steps": [{"error": {"agos_code": "transient", "message": "boom", "retryable": true}}]
+    }"#;
+    let (_script_guard, config) = config_for(&home, script);
+    let server = start_config(config);
+    let client = connect(&server);
+    let (_bot_id, thread_id) = create_bot_thread(&client);
+    let error = client
+        .thread_send(&thread_send_params(&thread_id, "quota", Some(true), None))
+        .expect_err("quota exceeded");
+    assert_rpc_error(&error, -32004, Some("quota_exceeded"), Some(true));
+    let storage = Storage::open(home.join("data/agos.db")).expect("storage open");
+    assert!(
+        storage
+            .inbox_pending(&thread_id.parse().expect("tid"))
+            .expect("pending")
+            .is_empty()
+    );
+    drop(storage);
+    // wake=false does not create a ready turn and is admitted.
+    let parked = send_text(&client, &thread_id, "parked", Some(false), None);
+    assert!(!parked.deduplicated);
+    drop(server);
+    drop(client);
+
+    // A second server without queue limit retries with max_retry_attempts=0 -> retry_exhausted.
+    let home2 = temp.join("home2");
+    std::fs::create_dir_all(&home2).expect("home2");
+    write_file(
+        &home2.join("config.toml"),
+        "[retry]\nmax_retry_attempts = 0\ninitial_delay_ms = 1\njitter_fraction = 0.0\n",
+    );
+    let (_script_guard2, config2) = config_for(&home2, script);
+    let server2 = start_config(config2);
+    let client2 = connect(&server2);
+    let (_bot_id2, thread_id2) = create_bot_thread(&client2);
+    let live = subscribe_live(&client2, &thread_id2);
+    send_text(&client2, &thread_id2, "will exhaust", None, None);
+    let events = collect_turn_events(&live);
+    assert_eq!(events.len(), 2);
+    match &events.last().expect("terminal").event {
+        ThreadEventDto::TurnFailed { error, .. } => {
+            assert_eq!(error.agos_code, "retry_exhausted");
+            assert!(!error.retryable);
+            assert!(error.message.contains("Retry attempts exhausted"));
+        }
+        other => panic!("expected turn.failed retry_exhausted, got {other:?}"),
+    }
+    let storage2 = Storage::open(home2.join("data/agos.db")).expect("storage2");
+    let failed_events: Vec<_> = storage2
+        .read_events(&EventQuery::default())
+        .expect("events")
+        .into_iter()
+        .filter(|event| event.kind == EventKind::ModelFailed)
+        .collect();
+    assert_eq!(failed_events.len(), 1);
+    assert_eq!(
+        failed_events[0].payload["error"]["agos_code"],
+        json!("retry_exhausted")
     );
 }

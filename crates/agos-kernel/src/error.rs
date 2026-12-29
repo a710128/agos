@@ -17,8 +17,19 @@ pub enum KernelError {
         /// Missing entity identifier.
         id: String,
     },
-    /// A message or request violates M1 domain constraints.
+    /// A message or request violates domain constraints.
     InvalidInput(String),
+    /// A lifecycle or state conflict (for example sending to a tombstoned Thread).
+    Conflict(String),
+    /// An inbox control conflict on a delivered/missing/tombstoned item.
+    InboxConflict(String),
+    /// A retryable scheduling admission quota rejection.
+    QuotaExceeded {
+        /// Configured global ready-queue turn limit.
+        max_queued_turns: usize,
+    },
+    /// The runtime is shutting down or unavailable.
+    Unavailable(String),
 }
 
 impl fmt::Display for KernelError {
@@ -27,6 +38,15 @@ impl fmt::Display for KernelError {
             Self::Storage(error) => write!(f, "storage error: {error}"),
             Self::NotFound { entity, id } => write!(f, "{entity} not found: {id}"),
             Self::InvalidInput(detail) => write!(f, "invalid kernel input: {detail}"),
+            Self::Conflict(detail) => write!(f, "conflict: {detail}"),
+            Self::InboxConflict(detail) => write!(f, "inbox conflict: {detail}"),
+            Self::QuotaExceeded { max_queued_turns } => {
+                write!(
+                    f,
+                    "scheduling ready queue limit exceeded: {max_queued_turns}"
+                )
+            }
+            Self::Unavailable(detail) => write!(f, "kernel unavailable: {detail}"),
         }
     }
 }
