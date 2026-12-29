@@ -38,9 +38,9 @@ pub use payload::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Durability {
-    /// Persisted by storage and included in replay.
+    /// Persisted by storage for restart recovery, history queries, and audit.
     Durable,
-    /// Stream-only event filtered out by storage and excluded from replay.
+    /// Stream-only event filtered out by storage and never persisted.
     Ephemeral,
 }
 
@@ -179,7 +179,7 @@ impl EventKind {
         }
     }
 
-    /// Durability classification for storage filtering and replay.
+    /// Durability classification for storage filtering and history persistence.
     pub const fn durability(self) -> Durability {
         match self {
             Self::TurnStarted
@@ -191,12 +191,12 @@ impl EventKind {
         }
     }
 
-    /// Whether storage persists and replay includes this event kind.
+    /// Whether storage persists this event kind.
     pub const fn is_durable(self) -> bool {
         matches!(self.durability(), Durability::Durable)
     }
 
-    /// Whether storage filters this stream-only event kind out.
+    /// Whether this is a stream-only event kind filtered out by storage.
     pub const fn is_ephemeral(self) -> bool {
         matches!(self.durability(), Durability::Ephemeral)
     }
@@ -318,7 +318,11 @@ pub struct CopiedFrom {
 /// intentionally not part of this type.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct EventEnvelope {
-    /// Thread-local monotonic event sequence assigned at publication.
+    /// Thread-local real-time ordering sequence assigned at publication.
+    ///
+    /// Used for ordering within one live subscription connection, streaming
+    /// block ordering, and debugging; it is not a cross-reconnect/restart
+    /// cursor and may be reseeded/reused after restart.
     pub thread_seq: u64,
     /// Event kind discriminator.
     pub kind: EventKind,
@@ -396,25 +400,15 @@ impl ThreadEventBatch {
     }
 }
 
-/// Options for subscribing to a Thread event stream.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Options for subscribing to a Thread volatile real-time event stream.
+///
+/// Subscriptions have no cursor/replay boundary (`after_seq` or equivalent);
+/// queue overflow disconnects the slow subscription/connection instead of
+/// blocking the Thread or other subscribers.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SubscribeOptions {
-    /// Optional Thread-local sequence boundary requested by the subscriber.
-    pub after_seq: Option<u64>,
     /// Optional per-subscription bounded queue capacity.
     pub queue_capacity: Option<usize>,
-    /// Whether an overflowing subscriber may drop ephemeral events first.
-    pub drop_ephemeral_on_overflow: bool,
-}
-
-impl Default for SubscribeOptions {
-    fn default() -> Self {
-        Self {
-            after_seq: None,
-            queue_capacity: None,
-            drop_ephemeral_on_overflow: true,
-        }
-    }
 }
 
 /// One event delivery from a Thread subscription.
@@ -445,39 +439,29 @@ pub trait ThreadSubscriber: Send + Sync {
 
 /// Handle returned by a Thread subscription registration.
 ///
-/// The Thread lane captures `cursor` atomically when registering the
-/// real-time subscription and returns it with the registration result; it is
-/// the Thread-local `thread_seq` high-water snapshot used for replay/live
-/// handoff (protocol `v0.thread.subscribe` `cursor` field, `INV-PROTO-4`).
+/// The handle carries only the opaque subscription identifier; the volatile
+/// real-time stream exposes no cursor, `after_seq`, or replay snapshot
+/// (protocol `v0.thread.subscribe`, `INV-PROTO-4`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SubscriptionHandle {
     subscription_id: SubscriptionId,
-    cursor: u64,
 }
 
 impl SubscriptionHandle {
-    /// Construct a handle with the atomically captured `thread_seq` cursor.
-    pub fn new(subscription_id: SubscriptionId, cursor: u64) -> Self {
-        Self {
-            subscription_id,
-            cursor,
-        }
+    /// Construct a handle for a subscription identifier.
+    pub fn new(subscription_id: SubscriptionId) -> Self {
+        Self { subscription_id }
     }
 
     /// Return the subscription identifier.
     pub fn id(&self) -> &SubscriptionId {
         &self.subscription_id
     }
-
-    /// Return the Thread-local `thread_seq` high-water snapshot captured at registration.
-    pub const fn cursor(&self) -> u64 {
-        self.cursor
-    }
 }
 
-impl From<(SubscriptionId, u64)> for SubscriptionHandle {
-    fn from((subscription_id, cursor): (SubscriptionId, u64)) -> Self {
-        Self::new(subscription_id, cursor)
+impl From<SubscriptionId> for SubscriptionHandle {
+    fn from(subscription_id: SubscriptionId) -> Self {
+        Self::new(subscription_id)
     }
 }
 
@@ -593,17 +577,12 @@ mod tests {
         let _: Arc<dyn ThreadSubscriber> = subscriber.clone();
         subscriber.on_delivery(&delivery);
         assert_eq!(subscriber.0.load(Ordering::SeqCst), 1);
-        let handle = SubscriptionHandle::new(subscription_id.clone(), 42);
+        let handle = SubscriptionHandle::new(subscription_id.clone());
         assert_eq!(handle.id(), &subscription_id);
-        assert_eq!(handle.cursor(), 42);
-        assert_eq!(
-            SubscriptionHandle::from((subscription_id.clone(), 42)),
-            handle
-        );
-        // INV-PROTO-4: registration atomically captures the cursor snapshot.
-        assert_eq!(handle.cursor(), 42);
+        assert_eq!(SubscriptionHandle::from(subscription_id.clone()), handle);
+        // INV-PROTO-4: volatile subscription handles carry only the
+        // subscription id (no cursor/after_seq/replay snapshot).
         let options = SubscribeOptions::default();
-        assert_eq!(options.after_seq, None);
-        assert!(options.drop_ephemeral_on_overflow);
+        assert_eq!(options.queue_capacity, None);
     }
 }

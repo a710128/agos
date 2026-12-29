@@ -103,9 +103,9 @@ v0 至少支持三类驱动，共用同一 `ModelDriver` 接口：
 
 ## 转换与投影语义
 
-- 内部自定义内容块（`memory_context`、`MemoryChangeBlock`、错误上下文注记、synthetic 输入、系统注记等）由 ModelDriver 投影层按供应商能力投影；不得丢失来源标识或篡改角色语义，规则见 [`threads.md`](threads.md)。
+- 内部自定义内容块（`memory_context`、`MemoryChangeBlock`、错误上下文注记、工具失效注记、synthetic 输入、系统注记等）由 ModelDriver 投影层按供应商能力投影；不得丢失来源标识或篡改角色语义，规则见 [`threads.md`](threads.md) 与 [`tools.md`](tools.md)。
 - 动态记忆块由 Thread 追加在 Thread 尾部，转换层不得搬到系统提示词顶部。目标协议要求上下文位于当前用户角色消息或请求中（OpenCode 风格）时，ModelDriver **可以**把 `memory_context` 与 `MemoryChangeBlock` 投影到当前用户角色消息或出站请求中，但必须：使用显式稳定标记 `<agos_memory_context>` 风格并保留 provenance；不修改持久化用户原文或更早轮次；确定性稳定渲染；保证已提交前缀投影字节/token 稳定，只有显式上下文压缩可改变旧前缀（`INV-THREAD-8`）。
-- 错误上下文注记按 [`threads.md`](threads.md) 的 `<agos_error_context>` 规则确定性投影到对应用户消息，保留 `system` provenance，不修改持久化原文。synthetic 输入参考 opencode 最新实现投影为用户角色消息，但保留内部非用户 `source`/`provenance` 与确定性 `<shell>`/`<subagent>`/重启续接说明标记，不伪装用户原文。
+- 错误上下文注记按 [`threads.md`](threads.md) 的 `<agos_error_context>` 规则确定性投影到对应用户消息，保留 `system` provenance，不修改持久化原文；工具失效注记按 [`tools.md`](tools.md) 的 `<agos_tool_unavailable>` 规则作为模型投影尾部系统说明输出（`system` 来源/provenance、固定标记+确定性 JSON），与错误上下文独立并存，不修改持久化原文/旧前缀。synthetic 输入参考 opencode 最新实现投影为用户角色消息，但保留内部非用户 `source`/`provenance` 与确定性 `<shell>`/`<subagent>`/重启续接说明标记，不伪装用户原文。
 - 稳定的记忆索引/系统说明可放系统提示词；内容改变时接受模型前缀缓存失效。
 - 模型返回工具调用以内部 ToolCall 内容块追加到 thread store，再由工具子系统执行（见 [`tools.md`](tools.md)）；M2 冻结 `ContentBlock::ToolCall`/`ToolResult` 领域类型，协议转换层工具块/工具调用增量映射在 M4 完善（`agos-model-rig`）。`wait` 工具作为普通模型工具定义进入工具列表（Agos 扩展），其结果/错误按普通工具结果块处理，不新增模型协议特殊格式。
 - ModelDriver 必须把供应商结束原因归一化为共享强类型封闭 `FinishReason`（wire snake_case `stop`/`length`/`tool_calls`/`content_filter`/`error`/`unknown`）；未识别值映射 `unknown`，原始值只可保留内部 provenance/诊断，不得作为任意 wire 字符串输出。
@@ -122,7 +122,7 @@ v0 至少支持三类驱动，共用同一 `ModelDriver` 接口：
 
 - **INV-MODEL-1**：内核其他模块不得依赖具体供应商协议或 SDK 类型；只通过中性请求/事件类型交互；`agos-model-rig` 是唯一接触 `rig-core`/HTTP/`tokio` 的适配器 crate，且不被 thread/storage/scheduler/bot/tools/kernel 依赖。
 - **INV-MODEL-2**：内部 thread 内容块到模型协议的转换只发生在 ModelDriver 层（真实驱动经 `agos-model-rig` 与 `agos-model` 纯投影 helper），见 [`threads.md`](threads.md)。
-- **INV-MODEL-3**：ModelDriver 对记忆块、错误上下文注记与 synthetic 输入的投影必须保留 provenance、使用显式稳定标记，且不得修改持久化原文或更早轮次；已提交前缀的投影必须字节/token 稳定，渲染确定；fork 已复制前缀的模型投影必须与源线程在 fork 时点一致（前缀保持），fork 新增内容只允许追加尾部。
+- **INV-MODEL-3**：ModelDriver 对记忆块、错误上下文注记、工具失效注记与 synthetic 输入的投影必须保留 provenance、使用显式稳定标记，且不得修改持久化原文或更早轮次；已提交前缀的投影必须字节/token 稳定，渲染确定；fork 已复制前缀的模型投影必须与源线程在 fork 时点一致（前缀保持），fork 新增内容只允许追加尾部。
 - **INV-MODEL-4**：ModelDriver 必须把供应商结束原因归一化为共享封闭枚举 `FinishReason` 的 6 个 wire 值之一；未识别值映射为 `unknown`，原始值仅可保留在内部诊断/provenance，不得作为任意 wire 字符串泄漏。
 
 ## 待定问题

@@ -1,6 +1,6 @@
 # ADR-0018: Thread Hook、工具 waitability 与 agos-tools 扩展包
 
-- 状态：accepted（2026-12-29）
+- 状态：superseded by ADR-0023（部分取代：仅关闭 Q-TOOL-5 并补充缺失/改名工具失效注记；waitability 不持久化、工具 hooks 与其余语义继续有效；正文保持不变）
 - Supersedes：ADR-0014
 - 规范位置：[`../architecture/tools.md`](../architecture/tools.md)、[`../architecture/threads.md`](../architecture/threads.md)、[`../architecture/persistence.md`](../architecture/persistence.md)、[`../architecture/protocol.md`](../architecture/protocol.md)
 
