@@ -21,9 +21,9 @@ v0 目标布局如下；创建阶段指该 crate 首次落地里程碑（M2 的 
 
 | Crate | 职责 | 创建阶段 |
 |---|---|---|
-| `agos-domain` | 纯领域类型（Bot/Thread/Message/ContentBlock/InboxItem/ToolCallId 等）与**全部共享 subscribe 事件类型**（事件 payload、信封、事件 kind、订阅契约类型）；无 I/O、无 SQL、无协议 wire、无校验/投影逻辑 | M1 |
+| `agos-domain` | 纯领域类型（Bot/Thread/Message/ContentBlock/InboxItem/ToolCallId 等）与**全部共享 subscribe 事件类型**（事件 payload、信封含 `thread_seq`、事件 kind、订阅契约类型）；无 I/O、无 SQL、无协议 wire、无校验/投影逻辑 | M1 |
 | `agos-protocol` | JSON-RPC 2.0 DTO 与 NDJSON 编解码；独立 wire DTO 与 domain 显式互转 | M1 |
-| `agos-storage` | SQLite WAL、迁移、事件信封落库 schema、校验/CAS、全局 seq、投影/查询/重建、按 Thread 恢复快照读取；只做持久化，不做业务决策 | M1 |
+| `agos-storage` | SQLite WAL、迁移、事件信封落库 schema、校验/CAS、storage 内部落库全局 `seq`（非 domain 信封字段）、事件级 `(thread_id, thread_seq)` 幂等、投影/查询/重建、按 Thread 恢复快照读取；只做持久化，不做业务决策 | M1 |
 | `agos-model` | 中性 `ModelDriver` trait、`ModelInput`、流式事件、中性 `ModelError`、取消令牌、纯投影 helper、确定性 Mock 驱动 | M1 |
 | `agos-kernel` | 薄胶水：facade、注册表、Scheduler 宿主与全局定时线程、共享执行线程池、subscribe 接线、启动恢复装配、终止/级联编排 | M1 |
 | `agos-server` | `agos-server` 二进制；薄组合根、UDS 监听、配置与启动、构造并注入 `agos-model-rig` 驱动 | M1 |
@@ -45,7 +45,7 @@ v0 目标布局如下；创建阶段指该 crate 首次落地里程碑（M2 的 
 - `agos-scheduler`：**纯策略库**，只依赖 `agos-domain` 与 `std`；`SchedulerApi` 及命令/结果类型定义于此；禁止 I/O、线程创建、sleep、真实定时器、存储/模型/工具调用，不依赖 `agos-thread`。调度核心单线程命令循环由 kernel 宿主线程驱动，规则见 [`scheduler.md`](scheduler.md)。
 - `agos-thread`：只依赖 `agos-domain`、`agos-model`、`agos-scheduler`、`serde`/`serde_json`（工具输入 schema）；**直接依赖 `agos-scheduler` 的 `SchedulerApi`**；不得依赖 `agos-storage`、`agos-bot`、`agos-tools`、`agos-kernel`、`agos-server`、`agos-protocol`、`rusqlite`、`rig-core`、`tokio`。不包含具体工具名/Job/memory/供应商投影/SQL。
 - `agos-storage`：只依赖 `agos-domain`、`serde`、`serde_json`、`rusqlite`；**不得依赖 `agos-thread`、`agos-thread-api`、`agos-bot`、`agos-tools`、`agos-kernel`、`agos-model`、`agos-scheduler`、`rig-core`、`tokio`**。与 `agos-thread` 双向零依赖；通过实现 `agos-domain` 的订阅契约接收事件、通过 storage 自有只读 DTO 提供恢复数据。
-- `agos-bot`：与 `agos-thread` 平级，**允许 `agos-bot -> agos-thread` 单向**（Bot 管理多个 Thread、调用 Thread 方法/准备接口、注入 memory hooks）；不得依赖 `agos-storage`、`agos-kernel`、`agos-server`、`agos-protocol`；`agos-thread` 禁止依赖 `agos-bot` 或 memory 术语。memory 实现在 `agos-bot` 包内。
+- `agos-bot`：与 `agos-thread` 平级，**允许 `agos-bot -> agos-thread` 单向**（Bot 管理多个 Thread、调用 Thread 方法、注入 memory hooks）；允许依赖白名单为 `agos-domain`、`agos-thread`、`agos-model` 与纯 `serde`/`serde_json`；不得依赖 `agos-storage`、`agos-tools`、`agos-scheduler`、`agos-kernel`、`agos-server`、`agos-protocol`、`rusqlite`、`rig-core`、`tokio`；仅 `agos-kernel` 可依赖 `agos-bot`，`agos-thread` 禁止依赖 `agos-bot` 或 memory 术语。memory 实现在 `agos-bot` 包内。
 - `agos-tools`：**允许 `agos-tools -> agos-thread` 单向**；可依赖 `agos-domain`、`agos-thread`、`agos-scheduler`、`agos-model`、`serde_json`；不得依赖 `agos-storage`、`agos-kernel`、`agos-server`、`agos-protocol`、`rig-core`、`tokio`。通过 hook/端口注入 Thread，不写 Thread 状态。
 - `agos-model`：只允许依赖 `agos-domain` 与纯 `serde`/`serde_json`；不含供应商 SDK、HTTP client、存储/协议/Server crate 或 `tokio`，不包含供应商协议/wire 类型。
 - `agos-model-rig`：**唯一允许依赖 `rig-core`、HTTP client 与 `tokio` 的 crate**；实现 `ModelDriver`；不得被 `agos-thread`/`agos-storage`/`agos-scheduler`/`agos-bot`/`agos-tools`/`agos-kernel` 依赖；由 `agos-server` 组合根构造并注入。
@@ -56,7 +56,7 @@ v0 目标布局如下；创建阶段指该 crate 首次落地里程碑（M2 的 
 - `agos-mcp`：隔离 MCP wire 类型，不泄漏到内核对象模型；只依赖独立协议依赖与 `agos-tools` 执行器端口，不依赖 kernel/thread 内部类型。
 - `agos-testkit`：test-only 辅助 crate，只依赖 `agos-protocol` 与 `serde_json`；只能出现在 `[dev-dependencies]`。
 - 所有内部 crate 设置 `publish = false`；每个 crate 启用 `#![forbid(unsafe_code)]`，顶部文档注释以 `Spec: docs/architecture/<file>.md` 指向归属规范。
-- **manifest 守卫要求**（后续 WP 用测试断言，不在 WP-S1 改代码）：按本节白名单检查各 crate 的 `[dependencies]`/`[build-dependencies]`；断言 `agos-storage` 不出现 `agos-thread`/`agos-thread-api`/`agos-bot`/`agos-tools`/`agos-kernel`/`agos-model`/`agos-scheduler`/`rig-core`/`tokio`；`agos-thread` 不出现 `agos-storage`/`agos-bot`/`agos-tools`/`agos-kernel`/`agos-server`/`agos-protocol`/`rusqlite`/`rig-core`/`tokio`；`agos-scheduler` 不出现 `agos-thread`；`agos-model` 之外只有 `agos-model-rig` 可出现 `rig-core`/`tokio`/HTTP，且其不被前五者依赖；`agos-bot` 不依赖 storage 且不被 thread 依赖；`agos-tools` 不依赖 storage/kernel/server/protocol/rig/tokio；`agos-kernel` 不出现 `rig-core`/`tokio`/UDS/供应商 SDK。
+- **manifest 守卫要求**（后续 WP 用测试断言，不在 WP-S1 改代码）：按本节白名单检查各 crate 的 `[dependencies]`/`[build-dependencies]`；断言 `agos-storage` 依赖白名单仅 `agos-domain`/`serde`/`serde_json`/`rusqlite`，不出现 `agos-thread`/`agos-thread-api`/`agos-bot`/`agos-tools`/`agos-kernel`/`agos-model`/`agos-scheduler`/`rig-core`/`tokio`；`agos-thread` 依赖白名单仅 `agos-domain`/`agos-model`/`agos-scheduler`/`serde`/`serde_json`，不出现 `agos-storage`/`agos-bot`/`agos-tools`/`agos-kernel`/`agos-server`/`agos-protocol`/`rusqlite`/`rig-core`/`tokio`；`agos-scheduler` 仅 `agos-domain`+`std` 且不出现 `agos-thread`；`agos-model` 仅 `agos-domain`/`serde`/`serde_json`；`agos-model-rig` 是唯一可出现 `rig-core`/`tokio`/HTTP 的 crate，且 `agos-thread`/`agos-storage`/`agos-scheduler`/`agos-bot`/`agos-tools`/`agos-kernel` 均不得依赖 `agos-model-rig`、`rig-core`、`tokio` 或 HTTP 客户端；`agos-bot` 依赖白名单仅 `agos-domain`/`agos-thread`/`agos-model`/`serde`/`serde_json`（不得含 storage/tools/scheduler/kernel/server/protocol/rusqlite/rig-core/tokio），且仅 `agos-kernel` 可出现 `agos-bot` 依赖（`agos-thread` 不得依赖 `agos-bot`）；`agos-tools` 依赖白名单仅 `agos-domain`/`agos-thread`/`agos-scheduler`/`agos-model`/`serde_json`，不依赖 storage/kernel/server/protocol/rusqlite/rig-core/tokio；`agos-kernel` 不出现 `rig-core`/`tokio`/UDS/供应商 SDK。
 
 ## 拆分阶段
 
@@ -89,7 +89,7 @@ M2 拆分按 WP 独立提交、可回归（范围与里程碑见 [`../roadmap.md
 - **INV-REPO-6**：`agos-protocol` 只依赖 `serde`、`serde_json` 与纯 domain 转换，wire DTO 与 domain 类型分离并显式转换，不得依赖 `tokio`、UDS、Server、直接存储引擎或供应商 SDK。
 - **INV-REPO-7**：`agos-kernel` 不得依赖 UDS、CLI、供应商 SDK、`rig-core` 或 `tokio`；只做薄胶水，不承载 Thread 状态机、工具/Job/记忆语义或调度策略；`agos-server` 只是薄组合根。
 - **INV-REPO-8**：`agos-testkit` 仅依赖 `agos-protocol` 与 `serde_json`，是 test-only 辅助 crate；所有 workspace crate 仅允许在 `[dev-dependencies]` 使用 `agos-testkit`，任何 crate 的 `[dependencies]` 与 `[build-dependencies]` 均不得出现 `agos-testkit`。
-- **INV-REPO-9**：依赖方向必须满足本节矩阵：`agos-storage` 与 `agos-thread` 双向零依赖且不存在 `agos-thread-api`；`agos-thread -> agos-scheduler` 单向且 `agos-scheduler` 不依赖 thread；`agos-bot -> agos-thread` 与 `agos-tools -> agos-thread` 单向、thread 不依赖 bot/tools；无独立 `agos-memory` crate（memory 位于 `agos-bot`）；`agos-storage` 仅依赖 domain 与存储引擎，事件类型全部来自 `agos-domain`。manifest 守卫测试必须断言这些白名单。
+- **INV-REPO-9**：依赖方向必须满足本节矩阵：`agos-storage` 与 `agos-thread` 双向零依赖且不存在 `agos-thread-api`；`agos-thread -> agos-scheduler` 单向且 `agos-scheduler` 不依赖 thread；`agos-bot -> agos-thread` 与 `agos-tools -> agos-thread` 单向、thread 不依赖 bot/tools；`agos-bot` 仅允许依赖 `agos-domain`/`agos-thread`/`agos-model`/`serde`/`serde_json`、仅 `agos-kernel` 可依赖 `agos-bot`、不依赖 storage/tools/scheduler/kernel/server/protocol；`agos-tools` 仅允许依赖 `agos-domain`/`agos-thread`/`agos-scheduler`/`agos-model`/`serde_json`、不依赖 storage/kernel/server/protocol/rig/tokio；无独立 `agos-memory` crate（memory 位于 `agos-bot`）；`agos-storage` 仅依赖 domain 与存储引擎，事件类型（含 `thread_seq` 信封）全部来自 `agos-domain`，storage 只额外持有内部全局 `seq`。manifest 守卫测试必须断言这些白名单。
 
 ## 实现入口
 

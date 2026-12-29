@@ -10,7 +10,7 @@ ADR-0015 确立 `active`/`terminated`/`deleted` 单调生命周期与 deleted to
 
 ## 决策
 
-`thread.terminate`、`thread.delete`、`bot.delete` 等终止/删除由 kernel 调用受影响 Thread 编排：合法参数下**无错误返回**（不返回 not_found/conflict/内部错误；目标不存在/已终态按幂等 no-op 返回空 `affected_thread_ids`）、幂等、并发安全（per-thread lane 与协调串行化）、总能收敛到终态；级联按确定性顺序（`bot.delete` 先 `bot.deleted` 再森林前序；`thread.terminate/delete` 子树前序；同层 `thread_id` 升序）逐 Thread 在 lane 内发送关闭事件与 tombstone 批次，不要求跨 Thread 单 SQLite 事务、不等待 storage 确认、无失败回滚/重载；kernel 立即移除注册表、通知 scheduler 清理队列/等待边/发取消并尽力清理 hooks/资源；重启时按 storage 实际已持久内容收敛：拥有者已持久 tombstone 而后代仍 active/未达同级终态时，kernel 继续对其调用对应 terminate/delete 收敛，不留下可运行孤儿；若尾部事件全部丢失则接受回到操作前状态。状态单调性与 tombstone 可见性规则见 [`../architecture/threads.md`](../architecture/threads.md) 与 [`../architecture/protocol.md`](../architecture/protocol.md)。
+`thread.terminate`、`thread.delete`、`bot.delete` 等终止/删除由 kernel 调用受影响 Thread 编排：合法参数下**无错误返回**（不返回 not_found/conflict/内部错误；目标不存在/已终态按幂等 no-op 返回空 `affected_thread_ids`）、幂等、并发安全（各受影响 Thread 的 per-thread lane 串行执行、kernel 按确定顺序逐个调用）、总能收敛到终态；级联按确定性顺序（`bot.delete` 先 `bot.deleted` 再森林前序；`thread.terminate/delete` 子树前序；同层 `thread_id` 升序）逐 Thread 在 lane 内发送关闭事件与 tombstone 批次，不要求跨 Thread 单 SQLite 事务、不等待 storage 确认、无失败回滚/重载；kernel 立即移除注册表、通知 scheduler 清理队列/等待边/发取消并尽力清理 hooks/资源；重启时按 storage 实际已持久内容收敛：拥有者已持久 tombstone 而后代仍 active/未达同级终态时，kernel 继续对其调用对应 terminate/delete 收敛，不留下可运行孤儿；若尾部事件全部丢失则接受回到操作前状态。状态单调性与 tombstone 可见性规则见 [`../architecture/threads.md`](../architecture/threads.md) 与 [`../architecture/protocol.md`](../architecture/protocol.md)。
 
 ## 考虑过的替代方案
 
