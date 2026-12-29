@@ -592,14 +592,13 @@ fn synthesize_replay(
 mod tests {
     use super::*;
     use agos_domain::{ContentBlock, DeterministicIdGenerator, MessageSource, Provenance};
-    use agos_kernel::{KernelConfig, SendMessageRequest, SystemClock, WakeOutcome};
+    use agos_kernel::{KernelConfig, SendMessageRequest, SystemClock};
     use agos_model::{
         FinishReason, ModelDriver, ModelError, ModelEvent, ModelRequest, ModelStream,
     };
     use agos_storage::Storage;
     use std::sync::Arc;
     use std::sync::mpsc::{self, Receiver};
-    use std::thread;
     use std::time::Duration;
 
     struct GateDriver {
@@ -663,18 +662,14 @@ mod tests {
         }
     }
 
-    fn decode_queued_lines(rx: &Receiver<WriterMessage>) -> Vec<Value> {
-        let mut values = Vec::new();
-        while let Ok(message) = rx.try_recv() {
-            match message {
-                WriterMessage::Line(line) => {
-                    let body = line.strip_suffix(b"\n").unwrap_or(&line);
-                    values.push(serde_json::from_slice(body).expect("queued line JSON"));
-                }
-                WriterMessage::Close => panic!("unexpected writer Close"),
+    fn values_push_message(values: &mut Vec<Value>, message: WriterMessage) {
+        match message {
+            WriterMessage::Line(line) => {
+                let body = line.strip_suffix(b"\n").unwrap_or(&line);
+                values.push(serde_json::from_slice(body).expect("queued line JSON"));
             }
+            WriterMessage::Close => panic!("unexpected writer Close"),
         }
-        values
     }
 
     #[test]
@@ -717,16 +712,6 @@ mod tests {
             .expect("send message");
         assert!(!outcome.deduplicated);
 
-        let turn_kernel = Arc::clone(&kernel);
-        let turn_thread_id = thread.id().clone();
-        let turn = thread::spawn(move || {
-            matches!(
-                turn_kernel
-                    .run_wake_turn(&turn_thread_id)
-                    .expect("wake turn"),
-                WakeOutcome::Completed { .. }
-            )
-        });
         entered_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("driver entered after turn.started persisted");
@@ -744,9 +729,17 @@ mod tests {
         let cursor = kernel.storage().last_seq().expect("cursor");
         assert_eq!(hub.active_subscription_count(), 1);
         release_tx.send(()).expect("release driver");
-        assert!(turn.join().expect("turn thread"));
-
-        let messages = decode_queued_lines(&rx);
+        let mut messages = Vec::new();
+        while messages.len() < 4 {
+            match rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(message) => {
+                    values_push_message(&mut messages, message);
+                }
+                Err(error) => {
+                    panic!("timed out waiting for hub messages: {error}; got {messages:?}")
+                }
+            }
+        }
         assert_eq!(messages.len(), 4, "unexpected messages: {messages:?}");
         assert_eq!(messages[0]["id"], Value::from("sub"));
         assert_eq!(messages[0]["result"]["cursor"], Value::from(cursor));

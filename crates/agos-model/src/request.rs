@@ -284,6 +284,30 @@ impl ModelRequest {
                         hasher.write_str(&provenance_key(provenance));
                         hasher.write_str(text);
                     }
+                    ContentBlock::ToolCall {
+                        call_id,
+                        name,
+                        input,
+                        provenance,
+                    } => {
+                        hasher.write_str("tool_call");
+                        hasher.write_str(&provenance_key(provenance));
+                        hasher.write_str(name);
+                        hasher.write_str(input);
+                        hasher.write_str(call_id.as_str());
+                    }
+                    ContentBlock::ToolResult {
+                        call_id,
+                        content,
+                        is_error,
+                        provenance,
+                    } => {
+                        hasher.write_str("tool_result");
+                        hasher.write_str(&provenance_key(provenance));
+                        hasher.write_str(call_id.as_str());
+                        hasher.write_bytes(&[u8::from(*is_error)]);
+                        hasher.write_str(content);
+                    }
                     _ => hasher.write_str("other-content-block"),
                 }
             }
@@ -319,6 +343,7 @@ fn source_to_json(source: &MessageSource) -> Value {
         MessageSource::Subthread { thread_id } => {
             json!({"kind": "subthread", "thread_id": thread_id.as_str()})
         }
+        MessageSource::System => json!({"kind": "system"}),
         _ => json!({"kind": "other"}),
     }
 }
@@ -353,6 +378,34 @@ fn content_block_to_json(block: &ContentBlock) -> Value {
             "text": text,
             "provenance": provenance_to_json(provenance),
         }),
+        ContentBlock::ToolCall {
+            call_id,
+            name,
+            input,
+            provenance,
+        } => {
+            let input_value = serde_json::from_str::<Value>(input)
+                .unwrap_or_else(|_| Value::String(input.clone()));
+            json!({
+                "type": "tool_call",
+                "call_id": call_id.as_str(),
+                "name": name,
+                "input": input_value,
+                "provenance": provenance_to_json(provenance),
+            })
+        }
+        ContentBlock::ToolResult {
+            call_id,
+            content,
+            is_error,
+            provenance,
+        } => json!({
+            "type": "tool_result",
+            "call_id": call_id.as_str(),
+            "content": content,
+            "is_error": is_error,
+            "provenance": provenance_to_json(provenance),
+        }),
         _ => json!({"type": "other"}),
     }
 }
@@ -367,6 +420,7 @@ fn source_key(source: &MessageSource) -> String {
         MessageSource::Timer { timer_id } => format!("timer:{timer_id}"),
         MessageSource::Webhook { webhook_id } => format!("webhook:{webhook_id}"),
         MessageSource::Subthread { thread_id } => format!("subthread:{thread_id}"),
+        MessageSource::System => "system".to_owned(),
         _ => "source:other".to_owned(),
     }
 }

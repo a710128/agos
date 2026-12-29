@@ -11,7 +11,7 @@ use crate::logging::Logger;
 use crate::outbound::{WriterMessage, WriterSender};
 use agos_domain::{BotId, IdGenerator, MessageId, MessageSource, Provenance, ThreadId, Timestamp};
 use agos_kernel::{
-    Clock, Kernel, KernelConfig, SendMessageRequest, SystemClock, TurnEventListener, WakeOutcome,
+    Clock, Kernel, KernelConfig, SendMessageRequest, SystemClock, TurnEventListener,
 };
 use agos_model::MockDriver;
 use agos_protocol::{
@@ -35,7 +35,7 @@ use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 
@@ -122,19 +122,11 @@ struct ServerShared {
     next_connection_id: AtomicU64,
     connections: Mutex<HashMap<u64, UnixStream>>,
     connection_threads: Mutex<Vec<JoinHandle<()>>>,
-    wake_tx: Mutex<Option<Sender<ThreadId>>>,
     lifecycle: Mutex<LifecycleState>,
     lifecycle_cv: Condvar,
 }
 
 impl ServerShared {
-    fn send_wake(&self, thread_id: ThreadId) {
-        let guard = lock_or_recover(&self.wake_tx);
-        if let Some(tx) = guard.as_ref() {
-            let _ = tx.send(thread_id);
-        }
-    }
-
     fn shutdown_connections(&self) {
         let connections = lock_or_recover(&self.connections);
         for stream in connections.values() {
@@ -155,7 +147,6 @@ fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct Server {
     shared: Option<Arc<ServerShared>>,
     accept_thread: Option<JoinHandle<()>>,
-    wake_thread: Option<JoinHandle<()>>,
     lock_file: Option<File>,
     socket: PathBuf,
     _socket_guard: SocketGuard,
@@ -220,26 +211,30 @@ impl Server {
 
         let driver = Arc::new(MockDriver::new(config.mock_script.clone()));
         let shared_ids = Arc::new(Mutex::new(id_generator));
-        let kernel = Arc::new(Kernel::new(KernelConfig::new(
-            storage,
-            driver,
-            clock,
-            Box::new(SharedIdGenerator::new(Arc::clone(&shared_ids))),
-        )));
-        kernel.rebuild_projections().map_err(|error| {
-            ServerError::new(format!(
-                "failed to rebuild projections from event log in {}: {error}",
-                db_path.display()
-            ))
-        })?;
-        enforce_db_permissions(&data_dir)?;
-        logger.debug("storage migrated and projections rebuilt");
-
         let hub = Arc::new(EventHub::with_parts(
             logger,
             Box::new(SharedIdGenerator::new(Arc::clone(&shared_ids))),
         ));
+        let kernel = Arc::new(Kernel::new(
+            KernelConfig::new(
+                storage,
+                driver,
+                clock,
+                Box::new(SharedIdGenerator::new(Arc::clone(&shared_ids))),
+            )
+            .with_scheduler_config(config.scheduler.clone()),
+        ));
         kernel.add_turn_listener(Arc::clone(&hub) as Arc<dyn TurnEventListener>);
+        kernel
+            .recover_startup(config.recovery_max_restart_resume_attempts)
+            .map_err(|error| {
+                ServerError::new(format!(
+                    "failed to rebuild projections and recover runtime from {}: {error}",
+                    db_path.display()
+                ))
+            })?;
+        enforce_db_permissions(&data_dir)?;
+        logger.debug("storage migrated, projections rebuilt, and runtime recovered");
 
         prepare_socket_path(&config.socket)?;
         let listener = UnixListener::bind(&config.socket).map_err(|error| {
@@ -257,15 +252,6 @@ impl Server {
                 ))
             },
         )?;
-        let (wake_tx, wake_rx) = mpsc::channel::<ThreadId>();
-        let kernel_for_wake = Arc::clone(&kernel);
-        let wake_thread = thread::Builder::new()
-            .name("agos-server-wake".to_owned())
-            .spawn(move || wake_loop(wake_rx, kernel_for_wake))
-            .map_err(|error| {
-                ServerError::new(format!("failed to spawn wake worker thread: {error}"))
-            })?;
-
         let shared = Arc::new(ServerShared {
             kernel,
             hub,
@@ -274,7 +260,6 @@ impl Server {
             next_connection_id: AtomicU64::new(1),
             connections: Mutex::new(HashMap::new()),
             connection_threads: Mutex::new(Vec::new()),
-            wake_tx: Mutex::new(Some(wake_tx)),
             lifecycle: Mutex::new(LifecycleState::default()),
             lifecycle_cv: Condvar::new(),
         });
@@ -287,7 +272,6 @@ impl Server {
             Ok(handle) => handle,
             Err(error) => {
                 drop(shared);
-                let _ = wake_thread.join();
                 return Err(ServerError::new(format!(
                     "failed to spawn accept thread: {error}"
                 )));
@@ -299,7 +283,6 @@ impl Server {
         Ok(Self {
             shared: Some(shared),
             accept_thread: Some(accept_thread),
-            wake_thread: Some(wake_thread),
             lock_file: Some(lock_file),
             socket: config.socket,
             _socket_guard: socket_guard,
@@ -366,9 +349,6 @@ impl Drop for Server {
             // Dropping the shared state closes the wake channel.
             drop(shared);
         }
-        if let Some(handle) = self.wake_thread.take() {
-            let _ = handle.join();
-        }
         // Remove the socket while still holding the single-instance lock.
         if let Ok(metadata) = fs::symlink_metadata(&self.socket)
             && metadata.file_type().is_socket()
@@ -376,21 +356,6 @@ impl Drop for Server {
             let _ = fs::remove_file(&self.socket);
         }
         self.lock_file.take();
-    }
-}
-
-fn wake_loop(rx: Receiver<ThreadId>, kernel: Arc<Kernel>) {
-    while let Ok(thread_id) = rx.recv() {
-        loop {
-            match kernel.run_wake_turn(&thread_id) {
-                Ok(WakeOutcome::Completed { .. }) => {
-                    // Drain additional pending waking messages for this thread.
-                    continue;
-                }
-                Ok(WakeOutcome::Idle | WakeOutcome::Failed { .. }) => break,
-                Err(_) => break,
-            }
-        }
     }
 }
 
@@ -785,10 +750,11 @@ fn dispatch(
             if let Some(key) = dedup_key {
                 request = request.with_dedup_key(key);
             }
-            let outcome = shared
+            let deferred = shared
                 .kernel
-                .send_message(request)
+                .send_message_deferred(request)
                 .map_err(map_kernel_error)?;
+            let outcome = deferred.outcome;
             let deduplicated = outcome.deduplicated;
             let result = ThreadSendResult {
                 message: outcome.message.into(),
@@ -797,10 +763,14 @@ fn dispatch(
             let response = JsonRpcResponse::success_typed(request_id.clone(), &result)
                 .map_err(|error| internal_error(format!("failed to encode response: {error}")))?;
             send_response(tx, request_id.clone(), &response, shared);
-            // Queue the RPC response before signaling the wake worker so any
-            // turn notifications for this send are written after its response.
-            if !deduplicated && wake {
-                shared.send_wake(thread_id);
+            // Queue the RPC response before scheduling asynchronous execution so
+            // turn notifications are emitted after the send response.
+            if deferred.should_schedule
+                && let Err(error) = shared.kernel.schedule_pending_after_send(&thread_id)
+            {
+                shared.logger.error(format!(
+                    "failed to schedule pending work after send for thread {thread_id}: {error}"
+                ));
             }
             Ok(DispatchOutcome::Handled)
         }

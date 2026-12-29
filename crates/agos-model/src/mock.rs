@@ -606,7 +606,11 @@ fn build_events(outcome: &MockOutcome) -> VecDeque<ModelEvent> {
         } => {
             let error = ModelError::failed(message.clone())
                 .with_agos_code(agos_code.clone())
-                .with_optional_retryable(Some(*retryable));
+                .with_optional_retryable(Some(*retryable))
+                .with_timeout({
+                    let lowered = agos_code.to_ascii_lowercase();
+                    lowered.contains("timeout") || lowered.contains("timed_out")
+                });
             events.push_back(ModelEvent::Error(error));
         }
     }
