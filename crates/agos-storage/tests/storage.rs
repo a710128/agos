@@ -1479,3 +1479,92 @@ fn inbox_delivered_strict_fields_and_steer_wake_false_semantics() {
     assert!(!waking_two[0].item.wake);
     assert_eq!(waking_two[0].delivery(), DeliveryMode::Steer);
 }
+
+#[test]
+fn metadata_json_comparison_is_structural_not_raw_string() {
+    // INV-PERSIST-1/2: metadata idempotency and delivered validation compare
+    // parsed JSON values, accepting equivalent key order/whitespace and
+    // rejecting semantically different values.
+    let storage = Storage::open_in_memory().expect("open");
+    let thread = setup_thread(&storage, 1);
+    let mut item = user_item(1, "meta", true, "meta-dedup");
+    item.metadata = Some(r#"{ "b": 1, "a": [2, 3] }"#.to_owned());
+    let first = storage
+        .enqueue_inbox(thread.id(), item.clone())
+        .expect("first");
+    assert!(!first.deduplicated);
+    assert_eq!(first.item.metadata.as_deref(), Some(r#"{"a":[2,3],"b":1}"#));
+    let seq_after_first = storage.last_seq().expect("seq");
+
+    // Same logical JSON with different whitespace and key order reconciles.
+    let mut equivalent = user_item(1, "meta", true, "meta-dedup");
+    equivalent.metadata = Some(r#"{"a":[2,3],"b":1}"#.to_owned());
+    let dup = storage
+        .enqueue_inbox(thread.id(), equivalent)
+        .expect("equivalent metadata dedups");
+    assert!(dup.deduplicated);
+    assert!(dup.event.is_none());
+    assert_eq!(storage.last_seq().expect("seq"), seq_after_first);
+
+    // Different JSON value conflicts.
+    let mut different = user_item(1, "meta", true, "meta-dedup");
+    different.metadata = Some(r#"{"a":[2,4],"b":1}"#.to_owned());
+    assert!(matches!(
+        storage.enqueue_inbox(thread.id(), different),
+        Err(StorageError::Conflict(_))
+    ));
+    assert_eq!(storage.last_seq().expect("seq"), seq_after_first);
+
+    // Deliver and repeat the equivalent raw metadata enqueue after delivery.
+    storage
+        .deliver_inbox(thread.id(), &message_id(1), ts(700))
+        .expect("deliver");
+    let mut equivalent_after = user_item(1, "meta", true, "meta-dedup");
+    equivalent_after.metadata = Some(r#"{ "a": [2, 3], "b": 1 }"#.to_owned());
+    let dup_delivered = storage
+        .enqueue_inbox(thread.id(), equivalent_after)
+        .expect("equivalent delivered metadata dedups");
+    assert!(dup_delivered.deduplicated);
+    assert_eq!(dup_delivered.message.id(), &message_id(1));
+
+    // Raw inbox.delivered projection with equivalent metadata JSON value in a
+    // different object key order is accepted; a different value is rejected.
+    let mut item_two = user_item(2, "meta two", true, "meta-dedup-2");
+    item_two.metadata = Some(r#"{"a": 2, "b": 1}"#.to_owned());
+    storage
+        .enqueue_inbox(thread.id(), item_two.clone())
+        .expect("enqueue two");
+    let delivered_payload = json!({
+        "inbox_id": message_id(2).to_string(),
+        "item_type": "user",
+        "message": {
+            "id": message_id(2).to_string(),
+            "thread_id": thread.id().to_string(),
+            "item_type": "user",
+            "source": {"kind": "client", "client_id": "cli"},
+            "content": [{
+                "type": "text",
+                "text": "meta two",
+                "provenance": {"kind": "client", "client_id": "cli"}
+            }],
+            "wake": true,
+            "dedup_key": "meta-dedup-2",
+            "metadata": {"b": 1, "a": 2},
+            "created_at": item_two.created_at.as_unix_millis()
+        }
+    });
+    storage
+        .append_event(NewEvent::new(
+            EventKind::InboxDelivered,
+            bot_id(1),
+            Some(thread.id().clone()),
+            delivered_payload,
+            ts(710),
+        ))
+        .expect("equivalent metadata delivery accepted");
+    let delivered = storage
+        .get_message(&message_id(2))
+        .expect("get")
+        .expect("exists");
+    assert_eq!(delivered.metadata(), Some(r#"{"a":2,"b":1}"#));
+}

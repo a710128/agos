@@ -2220,3 +2220,366 @@ fn tool_result_message_strict_shape_validation_rolls_back_atomically() {
     ));
     assert_eq!(storage.last_seq().expect("seq"), seq_done);
 }
+
+#[test]
+fn restart_notice_after_resume_exhausted_never_repeats_or_revives_trigger() {
+    let (storage, _bot, thread) = setup();
+    storage
+        .enqueue_inbox(&thread, user_item(1, "go"))
+        .expect("enqueue");
+    storage
+        .deliver_inbox(&thread, &message_id(1), ts(300))
+        .expect("deliver");
+    let mut ids = DeterministicIdGenerator::new(170_000);
+    let first = storage
+        .recover_after_restart(
+            RestartRecoveryRequest {
+                max_restart_resume_attempts: 1,
+                created_at: ts(2000),
+            },
+            &mut ids,
+        )
+        .expect("first recover");
+    assert_eq!(first.resumed.len(), 1);
+    assert_eq!(first.resumed[0].attempt, 1);
+    let notice_id = first.resumed[0].notice_message_id.clone();
+    storage
+        .deliver_inbox(&thread, &notice_id, ts(2001))
+        .expect("deliver restart notice");
+    // Second recovery exceeds max attempts and writes resume_exhausted once.
+    let exhausted_report = storage
+        .recover_after_restart(
+            RestartRecoveryRequest {
+                max_restart_resume_attempts: 1,
+                created_at: ts(2002),
+            },
+            &mut ids,
+        )
+        .expect("exhausted recover");
+    assert!(exhausted_report.resumed.is_empty());
+    assert_eq!(exhausted_report.exhausted.len(), 1);
+    assert_eq!(
+        exhausted_report.exhausted[0].trigger_message_id,
+        message_id(1)
+    );
+    let exhausted_event_seq = exhausted_report.exhausted[0].event.seq;
+    let resume_exhausted_count = |storage: &Storage| {
+        storage
+            .read_events(&EventQuery {
+                thread_id: Some(thread.clone()),
+                ..EventQuery::default()
+            })
+            .expect("events")
+            .into_iter()
+            .filter(|event| {
+                event.kind == EventKind::ModelFailed
+                    && event.payload["error"]["agos_code"] == "resume_exhausted"
+            })
+            .count()
+    };
+    let requested_count = |storage: &Storage| {
+        storage
+            .read_events(&EventQuery {
+                thread_id: Some(thread.clone()),
+                ..EventQuery::default()
+            })
+            .expect("events")
+            .into_iter()
+            .filter(|event| event.kind == EventKind::ModelRequested)
+            .count()
+    };
+    assert_eq!(resume_exhausted_count(&storage), 1);
+    assert_eq!(requested_count(&storage), 0);
+    assert!(!storage.thread_has_active_work(&thread).expect("active"));
+    let seq_before = storage.last_seq().expect("seq");
+    let history_before = storage.thread_history(&thread).expect("history");
+
+    storage.rebuild_projections().expect("rebuild");
+    for round in 0..3 {
+        let report = storage
+            .recover_after_restart(
+                RestartRecoveryRequest {
+                    max_restart_resume_attempts: 1,
+                    created_at: ts(2003 + round),
+                },
+                &mut ids,
+            )
+            .expect("repeat recover");
+        assert!(report.events.is_empty(), "round {round}");
+        assert!(report.resumed.is_empty());
+        assert!(report.exhausted.is_empty());
+        assert_eq!(storage.last_seq().expect("seq"), seq_before);
+    }
+    assert_eq!(resume_exhausted_count(&storage), 1);
+    assert_eq!(requested_count(&storage), 0);
+    assert_eq!(
+        storage.thread_history(&thread).expect("history"),
+        history_before
+    );
+    assert!(
+        !storage
+            .thread_has_active_work(&thread)
+            .expect("active after")
+    );
+    assert!(storage.inbox_pending(&thread).expect("pending").is_empty());
+    let interrupted = storage
+        .interrupt_thread(&thread, ts(2010), &mut ids)
+        .expect("interrupt");
+    assert!(!interrupted.interrupted);
+    assert!(interrupted.events.is_empty());
+    assert_eq!(storage.last_seq().expect("seq"), seq_before);
+    let _ = exhausted_event_seq;
+}
+
+#[test]
+fn restart_notice_skips_completed_or_terminal_continuations_with_empty_lists() {
+    let (storage, _bot, thread) = setup();
+    // Thread 1: continuation completes with empty message_ids and consumed lists.
+    storage
+        .enqueue_inbox(&thread, user_item(1, "go"))
+        .expect("enqueue");
+    storage
+        .deliver_inbox(&thread, &message_id(1), ts(300))
+        .expect("deliver");
+    let mut ids = DeterministicIdGenerator::new(180_000);
+    let first = storage
+        .recover_after_restart(
+            RestartRecoveryRequest {
+                max_restart_resume_attempts: 10,
+                created_at: ts(2100),
+            },
+            &mut ids,
+        )
+        .expect("recover 1");
+    assert_eq!(first.resumed.len(), 1);
+    let notice_id = first.resumed[0].notice_message_id.clone();
+    storage
+        .deliver_inbox(&thread, &notice_id, ts(2101))
+        .expect("deliver notice");
+    storage
+        .record_model_request(ModelRequestRecord {
+            thread_id: thread.clone(),
+            turn_id: turn_id(10),
+            trigger_message_id: message_id(1),
+            reply_message_id: message_id(10),
+            message_ids: Vec::new(),
+            created_at: ts(2102),
+        })
+        .expect("continuation request");
+    let reply = Message::new(
+        message_id(10),
+        thread.clone(),
+        MessageSource::Model,
+        vec![ContentBlock::text(
+            "done",
+            Provenance::Model {
+                driver: "mock".to_owned(),
+                model: "script".to_owned(),
+            },
+        )],
+        false,
+        "reply-10",
+        ts(2103),
+    );
+    storage
+        .commit_model_response(ModelResponseCommit {
+            thread_id: thread.clone(),
+            turn_id: turn_id(10),
+            reply: reply.clone(),
+            finish_reason: FinishReason::Stop,
+            usage: None,
+            tool_calls: Vec::new(),
+            consumed_message_ids: Vec::new(),
+            created_at: ts(2104),
+        })
+        .expect("continuation complete");
+    assert!(!storage.thread_has_active_work(&thread).expect("active"));
+    let seq_before = storage.last_seq().expect("seq");
+    let report = storage
+        .recover_after_restart(
+            RestartRecoveryRequest {
+                max_restart_resume_attempts: 10,
+                created_at: ts(2105),
+            },
+            &mut ids,
+        )
+        .expect("recover completed");
+    assert!(report.events.is_empty());
+    assert!(report.resumed.is_empty());
+    assert!(report.exhausted.is_empty());
+    assert_eq!(storage.last_seq().expect("seq"), seq_before);
+    storage.rebuild_projections().expect("rebuild");
+    let report = storage
+        .recover_after_restart(
+            RestartRecoveryRequest {
+                max_restart_resume_attempts: 10,
+                created_at: ts(2106),
+            },
+            &mut ids,
+        )
+        .expect("recover completed after rebuild");
+    assert!(report.events.is_empty());
+    assert_eq!(storage.last_seq().expect("seq"), seq_before);
+    assert_eq!(
+        storage.thread_history(&thread).expect("history"),
+        vec![
+            storage.get_message(&message_id(1)).expect("m").expect("m1"),
+            storage
+                .get_message(&notice_id)
+                .expect("notice")
+                .expect("exists"),
+            reply
+        ]
+    );
+
+    // Thread 2: continuation terminates with a non-retryable failure.
+    let thread_two_id = thread_id(2);
+    let thread_two = Thread::from_parts(
+        thread_two_id.clone(),
+        bot_id(1),
+        Some("second".to_owned()),
+        None,
+        128,
+        ThreadStatus::Active,
+        ts(102),
+    );
+    storage.create_thread(&thread_two).expect("thread two");
+    storage
+        .enqueue_inbox(&thread_two_id, user_item(90, "go two"))
+        .expect("enqueue two");
+    storage
+        .deliver_inbox(&thread_two_id, &message_id(90), ts(301))
+        .expect("deliver two");
+    let second = storage
+        .recover_after_restart(
+            RestartRecoveryRequest {
+                max_restart_resume_attempts: 10,
+                created_at: ts(2110),
+            },
+            &mut ids,
+        )
+        .expect("recover two");
+    assert_eq!(second.resumed.len(), 1);
+    assert_eq!(second.resumed[0].thread_id, thread_two.id().clone());
+    assert_eq!(second.resumed[0].trigger_message_id, message_id(90));
+    let notice_two = second.resumed[0].notice_message_id.clone();
+    storage
+        .deliver_inbox(&thread_two_id, &notice_two, ts(2111))
+        .expect("deliver notice two");
+    storage
+        .record_model_request(ModelRequestRecord {
+            thread_id: thread_two_id.clone(),
+            turn_id: turn_id(20),
+            trigger_message_id: message_id(90),
+            reply_message_id: message_id(91),
+            message_ids: Vec::new(),
+            created_at: ts(2112),
+        })
+        .expect("request two");
+    storage
+        .record_model_failed(agos_storage::ModelFailedRecord {
+            thread_id: thread_two_id.clone(),
+            turn_id: turn_id(20),
+            trigger_message_id: message_id(90),
+            reply_message_id: message_id(91),
+            error: ErrorInfo::non_retryable("model_unavailable", "down"),
+            created_at: ts(2113),
+        })
+        .expect("fail two");
+    assert!(
+        !storage
+            .thread_has_active_work(&thread_two_id)
+            .expect("active two")
+    );
+    let seq_before_two = storage.last_seq().expect("seq two");
+    let report = storage
+        .recover_after_restart(
+            RestartRecoveryRequest {
+                max_restart_resume_attempts: 10,
+                created_at: ts(2114),
+            },
+            &mut ids,
+        )
+        .expect("recover terminal two");
+    assert!(report.events.is_empty());
+    assert_eq!(storage.last_seq().expect("seq two"), seq_before_two);
+    // Thread 1 remains settled as well.
+    assert!(!storage.thread_has_active_work(&thread).expect("active one"));
+}
+
+#[test]
+fn restart_notice_attempt_cap_exhausts_once_and_keeps_other_threads_unaffected() {
+    let (storage, _bot, thread) = setup();
+    storage
+        .enqueue_inbox(&thread, user_item(1, "cap"))
+        .expect("enqueue");
+    storage
+        .deliver_inbox(&thread, &message_id(1), ts(300))
+        .expect("deliver");
+    let mut ids = DeterministicIdGenerator::new(190_000);
+    let mut attempts = Vec::new();
+    for expected_attempt in 1..=2u32 {
+        let report = storage
+            .recover_after_restart(
+                RestartRecoveryRequest {
+                    max_restart_resume_attempts: 2,
+                    created_at: ts(2200 + u64::from(expected_attempt)),
+                },
+                &mut ids,
+            )
+            .expect("recover attempt");
+        assert_eq!(report.resumed.len(), 1);
+        assert_eq!(report.resumed[0].attempt, expected_attempt);
+        assert_eq!(report.resumed[0].trigger_message_id, message_id(1));
+        attempts.push(report.resumed[0].attempt);
+        let notice = report.resumed[0].notice_message_id.clone();
+        storage
+            .deliver_inbox(&thread, &notice, ts(2210 + u64::from(expected_attempt)))
+            .expect("deliver notice");
+    }
+    assert_eq!(attempts, vec![1, 2]);
+    let exhausted_report = storage
+        .recover_after_restart(
+            RestartRecoveryRequest {
+                max_restart_resume_attempts: 2,
+                created_at: ts(2220),
+            },
+            &mut ids,
+        )
+        .expect("exhausted");
+    assert!(exhausted_report.resumed.is_empty());
+    assert_eq!(exhausted_report.exhausted.len(), 1);
+    assert_eq!(
+        exhausted_report.exhausted[0].trigger_message_id,
+        message_id(1)
+    );
+    let seq_before = storage.last_seq().expect("seq");
+    storage.rebuild_projections().expect("rebuild");
+    for round in 0..3 {
+        let report = storage
+            .recover_after_restart(
+                RestartRecoveryRequest {
+                    max_restart_resume_attempts: 2,
+                    created_at: ts(2221 + round),
+                },
+                &mut ids,
+            )
+            .expect("repeat after exhausted");
+        assert!(report.events.is_empty());
+    }
+    assert_eq!(storage.last_seq().expect("seq"), seq_before);
+    let exhausted_count = storage
+        .read_events(&EventQuery {
+            thread_id: Some(thread.clone()),
+            ..EventQuery::default()
+        })
+        .expect("events")
+        .into_iter()
+        .filter(|event| {
+            event.kind == EventKind::ModelFailed
+                && event.payload["error"]["agos_code"] == "resume_exhausted"
+        })
+        .count();
+    assert_eq!(exhausted_count, 1);
+    assert!(!storage.thread_has_active_work(&thread).expect("active"));
+}

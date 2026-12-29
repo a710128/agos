@@ -1912,3 +1912,150 @@ fn fork_copies_dedup_keys_deterministically_and_rejects_late_copied_events() {
         .expect_err("late copied_from must fail");
     assert!(err.to_string().contains("after thread.forked"), "{err}");
 }
+
+#[test]
+fn thread_active_work_ignores_wake_false_hints_notifications_and_settled_threads() {
+    let storage = Storage::open_in_memory().expect("open");
+    create_bot(&storage);
+    create_thread(&storage, 1, None, 128);
+    // A real unfinished turn is active work.
+    deliver_user(&storage, 1, 1, "active input", 300);
+    assert!(
+        storage
+            .thread_has_active_work(&thread_id(1))
+            .expect("active")
+    );
+    let mut ids = DeterministicIdGenerator::new(160_000);
+    let interrupted = storage
+        .interrupt_thread(&thread_id(1), ts(3600), &mut ids)
+        .expect("interrupt active");
+    assert!(interrupted.interrupted);
+    assert!(
+        !storage
+            .thread_has_active_work(&thread_id(1))
+            .expect("settled after interrupt")
+    );
+
+    // A completed normal thread is not active work.
+    create_thread(&storage, 2, None, 128);
+    deliver_user(&storage, 2, 2, "completed input", 301);
+    simple_reply(&storage, 2, 1, 3, 2);
+    assert!(
+        !storage
+            .thread_has_active_work(&thread_id(2))
+            .expect("completed")
+    );
+    let idle_interrupt = storage
+        .interrupt_thread(&thread_id(2), ts(3601), &mut ids)
+        .expect("idle interrupt");
+    assert!(!idle_interrupt.interrupted);
+    assert!(idle_interrupt.events.is_empty());
+
+    // A delivered wake=false synthetic notification does not make a completed
+    // thread active work or schedulable.
+    let wake_false_notice = InboxItem::new(
+        message_id(60),
+        InboxItemType::Synthetic,
+        DeliveryMode::Steer,
+        false,
+        MessageSource::System,
+        vec![ContentBlock::text("no wake notice", Provenance::System)],
+        "no-wake-notice",
+        None,
+        ts(302),
+    );
+    storage
+        .enqueue_inbox(&thread_id(2), wake_false_notice)
+        .expect("enqueue wake=false notice");
+    assert!(
+        storage
+            .pending_waking_inbox(&thread_id(2))
+            .expect("waking")
+            .is_empty()
+    );
+    storage
+        .deliver_inbox(&thread_id(2), &message_id(60), ts(303))
+        .expect("deliver wake=false notice");
+    assert!(
+        !storage
+            .thread_has_active_work(&thread_id(2))
+            .expect("wake=false delivered")
+    );
+    let interrupt_after_notice = storage
+        .interrupt_thread(&thread_id(2), ts(3602), &mut ids)
+        .expect("interrupt after wake=false notice");
+    assert!(!interrupt_after_notice.interrupted);
+    assert!(interrupt_after_notice.events.is_empty());
+
+    // A fork thread whose only delivered message is the wake=false fork hint is
+    // not active work and is never auto-resumed.
+    create_thread(&storage, 3, None, 128);
+    let fork = storage
+        .fork_thread(
+            ForkThreadRequest {
+                source_thread_id: thread_id(3),
+                title: Some("idle fork".to_owned()),
+                priority: None,
+                created_at: ts(3603),
+            },
+            &mut ids,
+        )
+        .expect("fork empty source");
+    let fork_id = fork.thread.id().clone();
+    assert!(!fork_hint_wake(
+        &storage,
+        &fork_id,
+        &fork.fork_hint_message_id
+    ));
+    assert!(
+        !storage
+            .thread_has_active_work(&fork_id)
+            .expect("fork active")
+    );
+    assert!(
+        storage
+            .pending_waking_inbox(&fork_id)
+            .expect("fork waking")
+            .is_empty()
+    );
+    assert!(
+        storage
+            .inbox_pending(&fork_id)
+            .expect("fork pending")
+            .is_empty()
+    );
+    let fork_interrupt = storage
+        .interrupt_thread(&fork_id, ts(3604), &mut ids)
+        .expect("fork interrupt");
+    assert!(!fork_interrupt.interrupted);
+    assert!(fork_interrupt.events.is_empty());
+
+    let seq_before = storage.last_seq().expect("seq");
+    let report = storage
+        .recover_after_restart(
+            RestartRecoveryRequest {
+                max_restart_resume_attempts: 10,
+                created_at: ts(3605),
+            },
+            &mut ids,
+        )
+        .expect("recover settled threads");
+    assert!(report.events.is_empty());
+    assert!(report.resumed.is_empty());
+    assert!(report.exhausted.is_empty());
+    assert_eq!(storage.last_seq().expect("seq"), seq_before);
+    storage.rebuild_projections().expect("rebuild");
+    assert!(!storage.thread_has_active_work(&thread_id(1)).expect("t1"));
+    assert!(!storage.thread_has_active_work(&thread_id(2)).expect("t2"));
+    assert!(!storage.thread_has_active_work(&fork_id).expect("fork"));
+}
+
+fn fork_hint_wake(storage: &Storage, fork_id: &ThreadId, hint_id: &MessageId) -> bool {
+    storage
+        .thread_history(fork_id)
+        .expect("history")
+        .into_iter()
+        .find(|message| message.id() == hint_id)
+        .expect("hint")
+        .wake()
+}

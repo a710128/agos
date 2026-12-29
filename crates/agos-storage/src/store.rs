@@ -250,6 +250,9 @@ impl Storage {
         let bot_id = ensure_thread_active_for_write(&tx, thread_id)?;
         let mut item = item;
         item.dedup_key = effective_dedup_key_string(&item.dedup_key, item.id.as_str());
+        let normalized = InboxItemPayload::from_domain(&item)?.into_domain()?;
+        let mut item = normalized;
+        item.dedup_key = effective_dedup_key_string(&item.dedup_key, item.id.as_str());
 
         if let Some((existing_thread, existing_type, item_json)) =
             query_inbox_row_by_id(&tx, &item.id)?
@@ -2464,6 +2467,19 @@ impl Storage {
         })
     }
 
+    /// Whether a Thread has unsettled active work (including wake events or
+    /// live turns/tools/Jobs); settled/exhausted/completed Threads return false.
+    pub fn thread_has_active_work(&self, thread_id: &ThreadId) -> Result<bool, StorageError> {
+        let guard = self.lock()?;
+        if load_thread(&guard, thread_id)?.is_none() {
+            return Err(StorageError::NotFound {
+                entity: "thread",
+                id: thread_id.to_string(),
+            });
+        }
+        thread_has_active_work(&guard, thread_id)
+    }
+
     // ---------------------------------------------------------------------
     // Startup restart recovery
     // ---------------------------------------------------------------------
@@ -3119,11 +3135,13 @@ fn ensure_same_inbox_content(
     existing: &InboxItem,
 ) -> Result<(), StorageError> {
     let incoming_dedup = effective_dedup_key_string(&incoming.dedup_key, incoming.id.as_str());
+    let metadata_matches =
+        payload::metadata_json_equal(existing.metadata.as_deref(), incoming.metadata.as_deref())?;
     if existing.source != incoming.source
         || existing.content != incoming.content
         || existing.wake != incoming.wake
         || existing.dedup_key != incoming_dedup
-        || existing.metadata != incoming.metadata
+        || !metadata_matches
     {
         return Err(StorageError::Conflict(format!(
             "inbox item {} already exists with different idempotency fields",
@@ -3139,11 +3157,13 @@ fn ensure_same_message_content(
 ) -> Result<(), StorageError> {
     let incoming_dedup = effective_dedup_key_string(&incoming.dedup_key, incoming.id.as_str());
     let existing_dedup = effective_dedup_key_string(message.dedup_key(), message.id().as_str());
+    let metadata_matches =
+        payload::metadata_json_equal(message.metadata(), incoming.metadata.as_deref())?;
     if message.source() != &incoming.source
         || message.content() != incoming.content.as_slice()
         || message.wake() != incoming.wake
         || existing_dedup != incoming_dedup
-        || message.metadata() != incoming.metadata.as_deref()
+        || !metadata_matches
     {
         return Err(StorageError::Conflict(format!(
             "message {} already exists with different idempotency fields",
@@ -4833,12 +4853,65 @@ fn inspect_thread_pre_recovery(
     Ok(state)
 }
 
+fn turn_error_code(error_json: Option<&str>) -> Option<String> {
+    let raw = error_json?;
+    let value: Value = serde_json::from_str(raw).ok()?;
+    value
+        .get("agos_code")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+fn trigger_cycle_settled_for_notice(
+    conn: &Connection,
+    thread_id: &ThreadId,
+    trigger_id: &MessageId,
+    notice_id: &MessageId,
+    resume_seq_i64: i64,
+) -> Result<bool, StorageError> {
+    // A restart notice continues its originating trigger cycle only while that
+    // cycle is still unsettled. It must not revive a trigger that is already
+    // terminal (including resume_exhausted) or a continuation that completed
+    // or terminated after this notice was delivered.
+    let mut stmt = conn.prepare(
+        "SELECT trigger_message_id, failed_seq, checkpointed_seq, error_json
+         FROM turns WHERE thread_id = ?1",
+    )?;
+    let rows = stmt.query_map(params![thread_id.as_str()], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<i64>>(1)?,
+            row.get::<_, Option<i64>>(2)?,
+            row.get::<_, Option<String>>(3)?,
+        ))
+    })?;
+    let rows = rows.collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    for (trigger, failed_seq, checkpointed_seq, error_json) in rows {
+        let affects_cycle = trigger == trigger_id.as_str() || trigger == notice_id.as_str();
+        if !affects_cycle {
+            continue;
+        }
+        if trigger == trigger_id.as_str()
+            && turn_error_code(error_json.as_deref()).as_deref() == Some("resume_exhausted")
+        {
+            return Ok(true);
+        }
+        if failed_seq.is_some_and(|seq| seq > resume_seq_i64)
+            || checkpointed_seq.is_some_and(|seq| seq > resume_seq_i64)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn find_unconsumed_delivered_trigger(
     conn: &Connection,
     thread_id: &ThreadId,
 ) -> Result<Option<MessageId>, StorageError> {
-    // A delivered inbox message is an unconsumed trigger only while it has not
-    // been settled by any of:
+    // A delivered inbox message is an unconsumed trigger only while it is
+    // wake=true and has not been settled by any of:
     // - an execution.interrupted marker at or after delivery (interrupt closes
     //   the pending execution intent before a model.requested exists);
     // - a turn row whose trigger/message_ids or checkpoint consumed list
@@ -4846,8 +4919,9 @@ fn find_unconsumed_delivered_trigger(
     // - a turn.resumed attempt recorded for this trigger (the continuation
     //   notice is tracked separately as pending/delivered work).
     let latest_interrupt = latest_interruption_seq(conn, thread_id)?;
+    let steer_changed = inbox_steer_changed_ids(conn, thread_id)?;
     let mut stmt = conn.prepare(
-        "SELECT id, first_seq, message_json FROM messages
+        "SELECT id, first_seq, wake, message_json FROM messages
          WHERE thread_id = ?1 AND item_type IS NOT NULL
          ORDER BY first_seq DESC",
     )?;
@@ -4855,19 +4929,25 @@ fn find_unconsumed_delivered_trigger(
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, i64>(1)?,
-            row.get::<_, String>(2)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, String>(3)?,
         ))
     })?;
     let raw = rows.collect::<Result<Vec<_>, _>>()?;
     drop(stmt);
-    for (raw_id, first_seq, message_json) in raw {
+    for (raw_id, first_seq, wake, message_json) in raw {
         let first_seq_u64 = u64_from_i64(first_seq)?;
+        let message_id = payload::parse_message_id(&raw_id)?;
+        if wake == 0 && !steer_changed.contains(raw_id.as_str()) {
+            // wake=false notifications/hints/inputs are not schedulable active
+            // work unless explicitly activated by inbox.steer control.
+            continue;
+        }
         if let Some(interrupt_seq) = latest_interrupt
             && first_seq_u64 <= interrupt_seq
         {
             continue;
         }
-        let message_id = payload::parse_message_id(&raw_id)?;
         let trigger_terminal: Option<i64> = conn
             .query_row(
                 "SELECT 1 FROM turns
@@ -4927,7 +5007,8 @@ fn find_unconsumed_delivered_trigger(
             .unwrap_or(false);
         if is_restart_notice {
             // A delivered restart notice continues its originating trigger
-            // cycle. It is superseded once a later turn.resumed exists.
+            // cycle. It is superseded once a later turn.resumed exists, and it
+            // is ignored when the originating trigger/continuation is settled.
             let latest_resume: Option<(i64, String)> = conn
                 .query_row(
                     "SELECT seq, trigger_message_id FROM turn_resumes
@@ -4938,7 +5019,17 @@ fn find_unconsumed_delivered_trigger(
                 .optional()?;
             match latest_resume {
                 Some((resume_seq, trigger)) if resume_seq < first_seq => {
-                    return Ok(Some(payload::parse_message_id(&trigger)?));
+                    let trigger_id = payload::parse_message_id(&trigger)?;
+                    if trigger_cycle_settled_for_notice(
+                        conn,
+                        thread_id,
+                        &trigger_id,
+                        &message_id,
+                        resume_seq,
+                    )? {
+                        continue;
+                    }
+                    return Ok(Some(trigger_id));
                 }
                 _ => continue,
             }

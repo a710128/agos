@@ -1119,6 +1119,25 @@ fn parse_metadata(value: &Option<String>) -> Result<Option<Value>, StorageError>
         .map_err(|error| StorageError::InvalidEvent(format!("metadata is not valid JSON: {error}")))
 }
 
+pub(crate) fn metadata_json_equal(
+    left: Option<&str>,
+    right: Option<&str>,
+) -> Result<bool, StorageError> {
+    match (left, right) {
+        (None, None) => Ok(true),
+        (Some(left), Some(right)) => {
+            let left: Value = serde_json::from_str(left).map_err(|error| {
+                StorageError::InvalidEvent(format!("metadata is not valid JSON: {error}"))
+            })?;
+            let right: Value = serde_json::from_str(right).map_err(|error| {
+                StorageError::InvalidEvent(format!("metadata is not valid JSON: {error}"))
+            })?;
+            Ok(left == right)
+        }
+        _ => Ok(false),
+    }
+}
+
 fn encode_metadata(value: Option<Value>) -> Result<Option<String>, StorageError> {
     value
         .map(|value| serde_json::to_string(&value))

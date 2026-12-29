@@ -788,10 +788,12 @@ pub(crate) fn apply_projection(
                     "inbox.delivered message.item_type does not match item_type".to_owned(),
                 ));
             }
+            let metadata_matches =
+                payload::metadata_json_equal(message.metadata(), pending_item.metadata.as_deref())?;
             if message.source() != &pending_item.source
                 || message.content() != pending_item.content.as_slice()
                 || message.wake() != pending_item.wake
-                || message.metadata() != pending_item.metadata.as_deref()
+                || !metadata_matches
                 || message.created_at() != pending_item.created_at
                 || effective_dedup_key_string(message.dedup_key(), message.id().as_str())
                     != pending_item.dedup_key
