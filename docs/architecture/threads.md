@@ -70,7 +70,7 @@ InboxItem 含：唯一 ID（`msg_...`）、目标 Thread、`type`、`delivery`�
 2. **交付输入**：按 `delivery`/安全边界规则提升待交付 inbox 项为可见 canonical 消息（多条用户消息保持独立有序，禁止合并正文）。
 3. **事前扩展检索 fork**（`ContextHook::pre_retrieval`）：对当前上下文只读快照并按 hook 计划启动临时 Subthread（M3 实现语义见 [`memory-retrieval.md`](memory-retrieval.md)）。
 4. **注入扩展上下文**（`ContextHook::inject_context`）：在触发消息批次之后追加 hook 返回的整合上下文块（M3 实现语义见 [`memory-retrieval.md`](memory-retrieval.md)）。
-5. **主模型调用**：Thread 装配 canonical `ModelInput` 后调用 `ModelDriver`；模型返回工具调用时持久化/发布工具阶段并按 Step 语义执行，结果写回 canonical history 后以同一触发消息开启续接 turn（事件节点见 [`persistence.md`](persistence.md)）。
+5. **主模型调用**：Thread 装配 canonical `ModelInput` 后调用 `ModelDriver`；模型返回工具调用时更新 Thread 状态并发布工具阶段事件批次（进入工具阶段），按 Step 语义执行，结果写回 canonical history 后以同一触发消息开启续接 turn（事件节点见 [`persistence.md`](persistence.md)）。
 
 顺序约束：扩展上下文同步必须发生在事前扩展检索 fork 之前；扩展上下文块追加在 Thread 尾部，不注入系统提示词顶部；具体块格式/预算/业务规则由对应归属文档定义。
 

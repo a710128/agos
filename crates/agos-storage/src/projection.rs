@@ -3,14 +3,21 @@
 //! Spec: docs/architecture/persistence.md
 
 use crate::error::StorageError;
-use crate::event::{CopiedFrom, EventKind};
 use crate::payload::{
-    self, ErrorPayload, ParsedPayload, ThreadForkedPayload, ThreadTombstonePayload,
-    TombstoneCauseKindPayload, TombstoneOperationPayload,
+    self, DeliveryPayloadCodec, ErrorPayloadCodec, InboxItemPayloadCodec, ItemTypePayloadCodec,
+    JobCompletedStatusPayloadCodec, JobTypePayloadCodec, MessagePayloadCodec,
+    ModelFailedPayloadCodec, ModelRequestPayloadCodec, PayloadPartCodec,
+    StepCheckpointPayloadCodec, ToolCallStartedPayloadCodec,
+};
+use agos_domain::events::{
+    ContentBlockPayload, ErrorPayload, EventPayload, InboxCancelReasonPayload, InboxItemPayload,
+    JobTypePayload, MessagePayload, ThreadForkedPayload, ThreadTombstonePayload,
+    TombstoneCauseKindPayload, TombstoneOperationPayload, ToolCompletedStatusPayload,
 };
 use agos_domain::{
-    BotId, ContentBlock, InboxItem, InboxItemType, JobStatus, Message, MessageId, MessageItemType,
-    NotificationState, ThreadId, ThreadStatus, Timestamp, ToolCallId,
+    BotId, ContentBlock, CopiedFrom, EventKind, InboxItem, InboxItemType, JobStatus, JsonValue,
+    Message, MessageId, MessageItemType, NotificationState, ThreadId, ThreadStatus, Timestamp,
+    ToolCallId,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
@@ -213,7 +220,7 @@ fn insert_message_row(
             message.thread_id()
         )));
     }
-    let message_json = serde_json::to_string(&payload::MessagePayload::from_domain(message)?)?;
+    let message_json = serde_json::to_string(&MessagePayload::from_domain(message)?)?;
     let item_type = message.item_type().map(MessageItemType::as_str);
     conn.execute(
         "INSERT INTO messages
@@ -365,7 +372,7 @@ fn load_pending_inbox(
             "pending inbox item {inbox_id} does not exist in thread {thread_id}"
         ))
     })?;
-    let payload: payload::InboxItemPayload = serde_json::from_str(&item_json)?;
+    let payload: InboxItemPayload = serde_json::from_str(&item_json)?;
     let item = payload.into_domain()?;
     Ok((item, enqueue_seq))
 }
@@ -533,7 +540,7 @@ pub(crate) fn apply_projection(
     seq: u64,
     bot_id: &BotId,
     thread_id: Option<&ThreadId>,
-    parsed: ParsedPayload,
+    parsed: EventPayload,
     created_at: Timestamp,
     copied_from: Option<&CopiedFrom>,
 ) -> Result<(), StorageError> {
@@ -563,7 +570,7 @@ pub(crate) fn apply_projection(
         refresh_fork_state_from_copied(conn, thread_id, copied_from)?;
     }
     match parsed {
-        ParsedPayload::BotCreated(payload) => {
+        EventPayload::BotCreated(payload) => {
             require_no_thread(thread_id, kind)?;
             let exists: Option<i64> = conn
                 .query_row(
@@ -589,7 +596,7 @@ pub(crate) fn apply_projection(
                 ],
             )?;
         }
-        ParsedPayload::ThreadCreated(payload) => {
+        EventPayload::ThreadCreated(payload) => {
             let thread_id = require_thread_id(thread_id, kind)?;
             let (bot_priority,) = ensure_bot_active(conn, bot_id)?;
             let exists: Option<i64> = conn
@@ -650,12 +657,12 @@ pub(crate) fn apply_projection(
                 ],
             )?;
         }
-        ParsedPayload::ThreadForked(payload) => {
+        EventPayload::ThreadForked(payload) => {
             let thread_id = require_thread_id(thread_id, kind)?;
             ensure_thread_writable(conn, thread_id, bot_id, kind)?;
             validate_thread_forked(conn, seq_i64, thread_id, bot_id, created_i64, payload)?;
         }
-        ParsedPayload::InboxEnqueued(payload) => {
+        EventPayload::InboxEnqueued(payload) => {
             let thread_id = require_thread_id(thread_id, kind)?;
             ensure_thread_writable(conn, thread_id, bot_id, kind)?;
             let mut item = payload.item.into_domain()?;
@@ -727,7 +734,7 @@ pub(crate) fn apply_projection(
                     }
                 }
             }
-            let item_payload = payload::InboxItemPayload::from_domain(&item)?;
+            let item_payload = InboxItemPayload::from_domain(&item)?;
             let item_json = serde_json::to_string(&item_payload)?;
             conn.execute(
                 "INSERT INTO inbox_items
@@ -752,7 +759,7 @@ pub(crate) fn apply_projection(
                 )?;
             }
         }
-        ParsedPayload::InboxDelivered(payload) => {
+        EventPayload::InboxDelivered(payload) => {
             let thread_id = require_thread_id(thread_id, kind)?;
             ensure_thread_writable(conn, thread_id, bot_id, kind)?;
             let inbox_id = payload::parse_message_id(&payload.inbox_id)?;
@@ -814,7 +821,7 @@ pub(crate) fn apply_projection(
                 NotificationState::Delivered,
             )?;
         }
-        ParsedPayload::InboxCancelled(payload) => {
+        EventPayload::InboxCancelled(payload) => {
             let thread_id = require_thread_id(thread_id, kind)?;
             ensure_thread_writable(conn, thread_id, bot_id, kind)?;
             let inbox_id = payload::parse_message_id(&payload.inbox_id)?;
@@ -824,10 +831,8 @@ pub(crate) fn apply_projection(
                 params![inbox_id.as_str(), thread_id.as_str()],
             )?;
             let target = match payload.reason {
-                payload::InboxCancelReasonPayload::User => NotificationState::Cancelled,
-                payload::InboxCancelReasonPayload::WaitConsumed => {
-                    NotificationState::ConsumedByWait
-                }
+                InboxCancelReasonPayload::User => NotificationState::Cancelled,
+                InboxCancelReasonPayload::WaitConsumed => NotificationState::ConsumedByWait,
             };
             update_notification_state_for_inbox(
                 conn,
@@ -836,14 +841,14 @@ pub(crate) fn apply_projection(
                 target,
             )?;
         }
-        ParsedPayload::InboxDeliveryChanged(payload) => {
+        EventPayload::InboxDeliveryChanged(payload) => {
             let thread_id = require_thread_id(thread_id, kind)?;
             ensure_thread_writable(conn, thread_id, bot_id, kind)?;
             let inbox_id = payload::parse_message_id(&payload.inbox_id)?;
             let delivery = payload.delivery.into_domain();
             let (mut item, _) = load_pending_inbox(conn, thread_id, &inbox_id)?;
             item.delivery = delivery;
-            let item_json = serde_json::to_string(&payload::InboxItemPayload::from_domain(&item)?)?;
+            let item_json = serde_json::to_string(&InboxItemPayload::from_domain(&item)?)?;
             conn.execute(
                 "UPDATE inbox_items SET delivery = ?1, item_json = ?2
                  WHERE id = ?3 AND thread_id = ?4",
@@ -861,7 +866,7 @@ pub(crate) fn apply_projection(
                 )?;
             }
         }
-        ParsedPayload::ModelRequested(payload) => {
+        EventPayload::ModelRequested(payload) => {
             let thread_id = require_thread_id(thread_id, kind)?;
             ensure_thread_writable(conn, thread_id, bot_id, kind)?;
             let (turn_id, trigger_message_id, reply_message_id, message_ids) = payload.parse()?;
@@ -935,7 +940,7 @@ pub(crate) fn apply_projection(
                 ],
             )?;
         }
-        ParsedPayload::ModelResponded(payload) => {
+        EventPayload::ModelResponded(payload) => {
             let thread_id = require_thread_id(thread_id, kind)?;
             ensure_thread_writable(conn, thread_id, bot_id, kind)?;
             let turn_id = payload::parse_turn_id(&payload.turn_id)?;
@@ -944,7 +949,7 @@ pub(crate) fn apply_projection(
                 .content
                 .iter()
                 .cloned()
-                .map(payload::ContentBlockPayload::into_domain)
+                .map(ContentBlockPayload::into_domain)
                 .collect::<Result<Vec<ContentBlock>, _>>()?;
             let content_json = serde_json::to_string(&payload.content)?;
             let usage_json = payload
@@ -1013,7 +1018,7 @@ pub(crate) fn apply_projection(
                 ],
             )?;
         }
-        ParsedPayload::ModelFailed(payload) => {
+        EventPayload::ModelFailed(payload) => {
             let thread_id = require_thread_id(thread_id, kind)?;
             ensure_thread_writable(conn, thread_id, bot_id, kind)?;
             let (turn_id, trigger_message_id, reply_message_id) = payload.parse()?;
@@ -1063,7 +1068,7 @@ pub(crate) fn apply_projection(
                 )?;
             }
         }
-        ParsedPayload::MessageAppended(payload) => {
+        EventPayload::MessageAppended(payload) => {
             let thread_id = require_thread_id(thread_id, kind)?;
             ensure_thread_writable(conn, thread_id, bot_id, kind)?;
             let message = payload.into_domain()?;
@@ -1081,7 +1086,7 @@ pub(crate) fn apply_projection(
             validate_appended_message_shape(conn, thread_id, &message, read_only)?;
             insert_message_row(conn, &message, seq_i64, created_i64)?;
         }
-        ParsedPayload::StepCheckpointed(payload) => {
+        EventPayload::StepCheckpointed(payload) => {
             let thread_id = require_thread_id(thread_id, kind)?;
             ensure_thread_writable(conn, thread_id, bot_id, kind)?;
             let (turn_id, reply_message_id, consumed_message_ids) = payload.parse()?;
@@ -1185,7 +1190,7 @@ pub(crate) fn apply_projection(
                 params![seq_i64, thread_id.as_str(), turn_id.as_str()],
             )?;
         }
-        ParsedPayload::ExecutionInterrupted(payload) => {
+        EventPayload::ExecutionInterrupted(payload) => {
             let thread_id = require_thread_id(thread_id, kind)?;
             ensure_thread_writable(conn, thread_id, bot_id, kind)?;
             if payload.reason != "user" {
@@ -1206,7 +1211,7 @@ pub(crate) fn apply_projection(
                 ],
             )?;
         }
-        ParsedPayload::TurnResumed(payload) => {
+        EventPayload::TurnResumed(payload) => {
             let thread_id = require_thread_id(thread_id, kind)?;
             ensure_thread_writable(conn, thread_id, bot_id, kind)?;
             let trigger_message_id = payload::parse_message_id(&payload.trigger_message_id)?;
@@ -1245,7 +1250,7 @@ pub(crate) fn apply_projection(
                 ],
             )?;
         }
-        ParsedPayload::ToolCallStarted(payload) => {
+        EventPayload::ToolCallStarted(payload) => {
             let thread_id = require_thread_id(thread_id, kind)?;
             ensure_thread_writable(conn, thread_id, bot_id, kind)?;
             let (call_id, turn_id, reply_message_id) = payload.parse_ids()?;
@@ -1335,20 +1340,20 @@ pub(crate) fn apply_projection(
                 ],
             )?;
         }
-        ParsedPayload::ToolCallCompleted(payload) => {
+        EventPayload::ToolCallCompleted(payload) => {
             let thread_id = require_thread_id(thread_id, kind)?;
             ensure_thread_writable(conn, thread_id, bot_id, kind)?;
             let call_id = payload::parse_tool_call_id(&payload.call_id)?;
             let error = payload.error.map(ErrorPayload::into_domain).transpose()?;
             match payload.status {
-                payload::ToolCompletedStatusPayload::Ok => {
+                ToolCompletedStatusPayload::Ok => {
                     if error.is_some() {
                         return Err(StorageError::InvalidEvent(
                             "tool.call.completed status ok must have error null".to_owned(),
                         ));
                     }
                 }
-                payload::ToolCompletedStatusPayload::Error => {
+                ToolCompletedStatusPayload::Error => {
                     if error.is_none() {
                         return Err(StorageError::InvalidEvent(
                             "tool.call.completed status error requires error details".to_owned(),
@@ -1389,8 +1394,8 @@ pub(crate) fn apply_projection(
                 .map(|error| serde_json::to_string(&ErrorPayload::from_domain(error)))
                 .transpose()?;
             let status_str = match payload.status {
-                payload::ToolCompletedStatusPayload::Ok => "completed",
-                payload::ToolCompletedStatusPayload::Error => "completed",
+                ToolCompletedStatusPayload::Ok => "completed",
+                ToolCompletedStatusPayload::Error => "completed",
             };
             conn.execute(
                 "UPDATE tool_calls
@@ -1405,7 +1410,7 @@ pub(crate) fn apply_projection(
                 ],
             )?;
         }
-        ParsedPayload::ToolCallFailed(payload) => {
+        EventPayload::ToolCallFailed(payload) => {
             let thread_id = require_thread_id(thread_id, kind)?;
             ensure_thread_writable(conn, thread_id, bot_id, kind)?;
             let call_id = payload::parse_tool_call_id(&payload.call_id)?;
@@ -1441,7 +1446,7 @@ pub(crate) fn apply_projection(
                 params![error_json, created_i64, call_id.as_str()],
             )?;
         }
-        ParsedPayload::JobStarted(payload) => {
+        EventPayload::JobStarted(payload) => {
             let thread_id = require_thread_id(thread_id, kind)?;
             ensure_thread_writable(conn, thread_id, bot_id, kind)?;
             let job_id = payload::parse_tool_call_id(&payload.job_id)?;
@@ -1542,7 +1547,7 @@ pub(crate) fn apply_projection(
                 ],
             )?;
         }
-        ParsedPayload::JobBackgrounded(payload) => {
+        EventPayload::JobBackgrounded(payload) => {
             let thread_id = require_thread_id(thread_id, kind)?;
             ensure_thread_writable(conn, thread_id, bot_id, kind)?;
             let job_id = payload::parse_tool_call_id(&payload.job_id)?;
@@ -1591,15 +1596,15 @@ pub(crate) fn apply_projection(
                 params![notification_id.as_str(), job_id.as_str()],
             )?;
         }
-        ParsedPayload::JobCompleted(payload) => {
+        EventPayload::JobCompleted(payload) => {
             let thread_id = require_thread_id(thread_id, kind)?;
             ensure_thread_writable(conn, thread_id, bot_id, kind)?;
             let job_id = payload::parse_tool_call_id(&payload.job_id)?;
-            let status = payload.status.clone().into_domain();
+            let status = payload.status.into_domain();
             let error = payload.error.map(ErrorPayload::into_domain).transpose()?;
             match status {
                 JobStatus::Completed => {
-                    if payload.result.is_none() || payload.result == Some(Value::Null) {
+                    if payload.result.is_none() || payload.result == Some(JsonValue::Null) {
                         return Err(StorageError::InvalidEvent(
                             "job.completed completed status requires non-null result".to_owned(),
                         ));
@@ -1691,7 +1696,7 @@ pub(crate) fn apply_projection(
                 params![job_id.as_str(), seq_i64],
             )?;
         }
-        ParsedPayload::JobWaitConsumed(payload) => {
+        EventPayload::JobWaitConsumed(payload) => {
             let job_id = payload::parse_tool_call_id(&payload.job_id)?;
             let notification_id = payload
                 .notification_id
@@ -1781,7 +1786,7 @@ pub(crate) fn apply_projection(
                 params![job_id.as_str()],
             )?;
         }
-        ParsedPayload::BotDeleted(payload) => {
+        EventPayload::BotDeleted(payload) => {
             require_no_thread(thread_id, kind)?;
             let (status, _, _) = load_bot_status(conn, bot_id)?;
             if status != "active" {
@@ -1795,12 +1800,12 @@ pub(crate) fn apply_projection(
                 params![bot_id.as_str()],
             )?;
         }
-        ParsedPayload::ThreadTerminated(payload) => {
+        EventPayload::ThreadTerminated(payload) => {
             let thread_id = require_thread_id(thread_id, kind)?;
             ensure_thread_writable(conn, thread_id, bot_id, kind)?;
             apply_thread_tombstone(conn, thread_id, bot_id, &payload, true, created_i64)?;
         }
-        ParsedPayload::ThreadDeleted(payload) => {
+        EventPayload::ThreadDeleted(payload) => {
             let thread_id = require_thread_id(thread_id, kind)?;
             // thread.deleted is allowed on active/terminated Threads, including
             // after bot.deleted in the same transaction.
@@ -1812,37 +1817,22 @@ pub(crate) fn apply_projection(
             }
             apply_thread_tombstone(conn, thread_id, bot_id, &payload, false, created_i64)?;
         }
+        EventPayload::TurnStarted(_)
+        | EventPayload::TurnBlockStarted(_)
+        | EventPayload::TurnTextDelta(_)
+        | EventPayload::TurnCompleted(_)
+        | EventPayload::TurnFailed(_) => {
+            return Err(StorageError::InvalidEvent(format!(
+                "{} is ephemeral and cannot be projected",
+                kind.as_str()
+            )));
+        }
     }
     Ok(())
 }
 
-fn parsed_kind(parsed: &ParsedPayload) -> EventKind {
-    match parsed {
-        ParsedPayload::BotCreated(_) => EventKind::BotCreated,
-        ParsedPayload::ThreadCreated(_) => EventKind::ThreadCreated,
-        ParsedPayload::ThreadForked(_) => EventKind::ThreadForked,
-        ParsedPayload::InboxEnqueued(_) => EventKind::InboxEnqueued,
-        ParsedPayload::InboxDelivered(_) => EventKind::InboxDelivered,
-        ParsedPayload::InboxCancelled(_) => EventKind::InboxCancelled,
-        ParsedPayload::InboxDeliveryChanged(_) => EventKind::InboxDeliveryChanged,
-        ParsedPayload::ModelRequested(_) => EventKind::ModelRequested,
-        ParsedPayload::ModelResponded(_) => EventKind::ModelResponded,
-        ParsedPayload::ModelFailed(_) => EventKind::ModelFailed,
-        ParsedPayload::MessageAppended(_) => EventKind::MessageAppended,
-        ParsedPayload::StepCheckpointed(_) => EventKind::StepCheckpointed,
-        ParsedPayload::ExecutionInterrupted(_) => EventKind::ExecutionInterrupted,
-        ParsedPayload::TurnResumed(_) => EventKind::TurnResumed,
-        ParsedPayload::ToolCallStarted(_) => EventKind::ToolCallStarted,
-        ParsedPayload::ToolCallCompleted(_) => EventKind::ToolCallCompleted,
-        ParsedPayload::ToolCallFailed(_) => EventKind::ToolCallFailed,
-        ParsedPayload::JobStarted(_) => EventKind::JobStarted,
-        ParsedPayload::JobBackgrounded(_) => EventKind::JobBackgrounded,
-        ParsedPayload::JobCompleted(_) => EventKind::JobCompleted,
-        ParsedPayload::JobWaitConsumed(_) => EventKind::JobWaitConsumed,
-        ParsedPayload::BotDeleted(_) => EventKind::BotDeleted,
-        ParsedPayload::ThreadTerminated(_) => EventKind::ThreadTerminated,
-        ParsedPayload::ThreadDeleted(_) => EventKind::ThreadDeleted,
-    }
+fn parsed_kind(parsed: &EventPayload) -> EventKind {
+    parsed.kind()
 }
 
 fn validate_thread_forked(
@@ -1927,8 +1917,8 @@ fn validate_thread_forked(
         let _ = payload::parse_tool_call_id(&job.job_id)?;
         let _ = payload::parse_tool_call_id(&job.call_id)?;
         let _ = match job.job_type {
-            payload::JobTypePayload::Shell => agos_domain::JobType::Shell,
-            payload::JobTypePayload::Subagent => agos_domain::JobType::Subagent,
+            JobTypePayload::Shell => agos_domain::JobType::Shell,
+            JobTypePayload::Subagent => agos_domain::JobType::Subagent,
         };
         let _ = JobStatus::parse(&job.status).map_err(StorageError::InvalidEvent)?;
         if let Some(child) = job.child_thread_id.as_deref() {

@@ -3,14 +3,15 @@
 //! Spec: docs/architecture/persistence.md, docs/architecture/tools.md,
 //! docs/architecture/threads.md
 
+use agos_domain::EventKind;
 use agos_domain::{
     Bot, BotId, ContentBlock, DeliveryMode, DeterministicIdGenerator, ErrorInfo, FinishReason,
     IdGenerator, InboxItem, InboxItemType, JobStatus, JobType, Message, MessageId, MessageSource,
     NotificationState, Provenance, Thread, ThreadId, ThreadStatus, Timestamp, ToolCallId, TurnId,
 };
 use agos_storage::{
-    BackgroundJobQuery, BackgroundJobStartWithCompletionRequest, CompleteToolCall, EventKind,
-    EventQuery, FailToolCall, IdempotencyCheck, InboxCancelReason, JobCompletionRequest,
+    BackgroundJobQuery, BackgroundJobStartWithCompletionRequest, CompleteToolCall, EventQuery,
+    FailToolCall, IdempotencyCheck, InboxCancelReason, JobCompletionRequest,
     JobCompletionWithOriginRequest, JobStartRecord, ModelFailedRecord, ModelRequestRecord,
     ModelResponseCommit, OriginToolCompletion, ResolveWaitTimeoutRequest, RestartRecoveryRequest,
     StartToolCallRequest, StepCheckpointInput, Storage, StorageError, ToolCallStartSpec,

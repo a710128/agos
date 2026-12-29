@@ -10,12 +10,21 @@
 
 #![forbid(unsafe_code)]
 
+pub mod api;
 pub mod config;
 pub mod error;
 pub mod metrics;
 pub mod scheduler;
 pub mod types;
 
+pub use api::{
+    ApplyLifecycleCommand, BackgroundForegroundToolCommand, BeginChildWaitCommand,
+    ChildTurnFinishedCommand, DeleteBotCommand, DispatchCommand, EndChildWaitCommand,
+    EnqueueTurnCommand, FinishToolCallCommand, InterruptCommand, MetricsSnapshotCommand,
+    ModelFatalFailureCommand, ModelSuccessCommand, RegisterBotCommand, RegisterRootThreadCommand,
+    RegisterSubthreadCommand, ReleaseModelSlotCommand, ReportJobCountsCommand,
+    RetryableModelFailureCommand, SchedulerApi, SetBasePriorityCommand, TickCommand,
+};
 pub use config::{ModelPoolConfig, RetryPolicy, SchedulerConfig};
 pub use error::SchedulerError;
 pub use metrics::{

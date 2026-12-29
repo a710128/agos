@@ -17,7 +17,7 @@ pub mod store;
 pub mod view;
 
 pub use error::StorageError;
-pub use event::{CopiedFrom, EventEnvelope, EventKind, EventQuery, NewEvent};
+pub use event::{EventQuery, NewEvent, StoredEvent};
 pub use migrations::CURRENT_SCHEMA_VERSION;
 pub use store::{Storage, render_error_context};
 pub use view::{

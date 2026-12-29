@@ -4,11 +4,20 @@
 //! Spec: docs/architecture/persistence.md
 
 use crate::error::StorageError;
-use crate::event::{CopiedFrom, EventEnvelope, EventKind, EventQuery, NewEvent};
+use crate::event::{EventQuery, NewEvent, StoredEvent, parse_event_kind};
 use crate::migrations;
 use crate::payload::{
-    self, BotCreatedPayload, BotDeletedPayload, ContentBlockPayload, ErrorPayload,
-    ExecutionInterruptedPayload, InboxCancelReasonPayload, InboxCancelledPayload,
+    self, ErrorPayloadCodec, InboxItemPayloadCodec, MessagePayloadCodec, PayloadPartCodec,
+    value_to_json,
+};
+use crate::projection::{
+    apply_projection, effective_dedup_key_string, u64_from_i64, u64_to_i64,
+    validate_global_invariants, validate_transaction_invariants,
+};
+use crate::view::*;
+use agos_domain::events::{
+    BotCreatedPayload, BotDeletedPayload, ContentBlockPayload, DeliveryPayload, ErrorPayload,
+    EventKind, ExecutionInterruptedPayload, InboxCancelReasonPayload, InboxCancelledPayload,
     InboxDeliveredPayload, InboxDeliveryChangedPayload, InboxEnqueuedPayload, InboxItemPayload,
     ItemTypePayload, JobBackgroundedPayload, JobCompletedPayload, JobCompletedStatusPayload,
     JobStartedPayload, JobTypePayload, JobWaitConsumedPayload, MessagePayload, ModelFailedPayload,
@@ -19,14 +28,9 @@ use crate::payload::{
     ToolCallCompletedPayload, ToolCallFailedPayload, ToolCallStartedPayload,
     ToolCompletedStatusPayload, TurnResumedPayload,
 };
-use crate::projection::{
-    apply_projection, effective_dedup_key_string, u64_from_i64, u64_to_i64,
-    validate_global_invariants, validate_transaction_invariants,
-};
-use crate::view::*;
 use agos_domain::{
-    Bot, BotId, BotStatus, ContentBlock, DeliveryMode, ErrorInfo, FinishReason, IdGenerator,
-    InboxItem, InboxItemType, JobStatus, JobType, Message, MessageId, MessageItemType,
+    Bot, BotId, BotStatus, ContentBlock, CopiedFrom, DeliveryMode, ErrorInfo, FinishReason,
+    IdGenerator, InboxItem, InboxItemType, JobStatus, JobType, Message, MessageId, MessageItemType,
     MessageSource, NotificationState, Provenance, Thread, ThreadId, ThreadStatus, Timestamp,
     ToolCallId, ToolCallStatus, TurnId,
 };
@@ -155,7 +159,7 @@ impl Storage {
     }
 
     /// Append one validated event and atomically apply its projection.
-    pub fn append_event(&self, event: NewEvent) -> Result<EventEnvelope, StorageError> {
+    pub fn append_event(&self, event: NewEvent) -> Result<StoredEvent, StorageError> {
         let mut guard = self.lock()?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let previous = last_seq_tx(&tx)?;
@@ -166,13 +170,13 @@ impl Storage {
     }
 
     /// Read committed events matching `query` in ascending global `seq` order.
-    pub fn read_events(&self, query: &EventQuery) -> Result<Vec<EventEnvelope>, StorageError> {
+    pub fn read_events(&self, query: &EventQuery) -> Result<Vec<StoredEvent>, StorageError> {
         let guard = self.lock()?;
         read_events_with_conn(&guard, query)
     }
 
     /// Read one committed event by global `seq`.
-    pub fn get_event(&self, seq: u64) -> Result<Option<EventEnvelope>, StorageError> {
+    pub fn get_event(&self, seq: u64) -> Result<Option<StoredEvent>, StorageError> {
         let seq_i64 = u64_to_i64(seq)?;
         let guard = self.lock()?;
         let row = guard
@@ -188,7 +192,7 @@ impl Storage {
     }
 
     /// Append `bot.created` for a caller-constructed Bot.
-    pub fn create_bot(&self, bot: &Bot) -> Result<EventEnvelope, StorageError> {
+    pub fn create_bot(&self, bot: &Bot) -> Result<StoredEvent, StorageError> {
         // TODO(M3): atomically create the Bot's unique maintainer Thread
         // when the memory subsystem lands; M2 records bot.created only.
         if bot.status() != BotStatus::Active {
@@ -236,7 +240,7 @@ impl Storage {
     }
 
     /// Append `thread.created` for a caller-constructed Thread.
-    pub fn create_thread(&self, thread: &Thread) -> Result<EventEnvelope, StorageError> {
+    pub fn create_thread(&self, thread: &Thread) -> Result<StoredEvent, StorageError> {
         self.check_fault("create_thread")?;
         if thread.status() != ThreadStatus::Active {
             return Err(StorageError::InvalidArgument(
@@ -464,7 +468,7 @@ impl Storage {
         inbox_id: &MessageId,
         reason: InboxCancelReason,
         created_at: Timestamp,
-    ) -> Result<EventEnvelope, StorageError> {
+    ) -> Result<StoredEvent, StorageError> {
         let mut guard = self.lock()?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let previous = last_seq_tx(&tx)?;
@@ -503,7 +507,7 @@ impl Storage {
         inbox_id: &MessageId,
         delivery: DeliveryMode,
         created_at: Timestamp,
-    ) -> Result<EventEnvelope, StorageError> {
+    ) -> Result<StoredEvent, StorageError> {
         let mut guard = self.lock()?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let previous = last_seq_tx(&tx)?;
@@ -528,8 +532,8 @@ impl Storage {
                 payload_value(&InboxDeliveryChangedPayload {
                     inbox_id: inbox_id.to_string(),
                     delivery: match delivery {
-                        DeliveryMode::Steer => payload::DeliveryPayload::Steer,
-                        DeliveryMode::Queue => payload::DeliveryPayload::Queue,
+                        DeliveryMode::Steer => DeliveryPayload::Steer,
+                        DeliveryMode::Queue => DeliveryPayload::Queue,
                     },
                 })?,
                 created_at,
@@ -600,7 +604,7 @@ impl Storage {
     // ---------------------------------------------------------------------
 
     /// Append `message.appended` to a Thread's canonical history.
-    pub fn append_message(&self, message: &Message) -> Result<EventEnvelope, StorageError> {
+    pub fn append_message(&self, message: &Message) -> Result<StoredEvent, StorageError> {
         let mut guard = self.lock()?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let previous = last_seq_tx(&tx)?;
@@ -624,7 +628,7 @@ impl Storage {
     pub fn record_model_request(
         &self,
         record: ModelRequestRecord,
-    ) -> Result<EventEnvelope, StorageError> {
+    ) -> Result<StoredEvent, StorageError> {
         let mut guard = self.lock()?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let previous = last_seq_tx(&tx)?;
@@ -654,7 +658,7 @@ impl Storage {
     pub fn record_model_failed(
         &self,
         record: ModelFailedRecord,
-    ) -> Result<EventEnvelope, StorageError> {
+    ) -> Result<StoredEvent, StorageError> {
         let mut guard = self.lock()?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let previous = last_seq_tx(&tx)?;
@@ -717,7 +721,7 @@ impl Storage {
                 .map(ContentBlockPayload::from_domain)
                 .collect::<Result<Vec<_>, _>>()?,
             finish_reason: commit.finish_reason,
-            usage: commit.usage.clone(),
+            usage: commit.usage.clone().map(value_to_json),
         })?;
         let model_responded = append_event_tx(
             &tx,
@@ -767,7 +771,7 @@ impl Storage {
                             reply_message_id: commit.reply.id().to_string(),
                             provider_call_id: spec.provider_call_id.clone(),
                             tool_name: spec.tool_name.clone(),
-                            input: spec.input.clone(),
+                            input: value_to_json(spec.input.clone()),
                             idempotency_key: spec.idempotency_key.clone(),
                             attempt: spec.attempt,
                         })?,
@@ -872,7 +876,7 @@ impl Storage {
         trigger_message_id: &MessageId,
         attempt: u32,
         created_at: Timestamp,
-    ) -> Result<EventEnvelope, StorageError> {
+    ) -> Result<StoredEvent, StorageError> {
         let mut guard = self.lock()?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let previous = last_seq_tx(&tx)?;
@@ -919,7 +923,7 @@ impl Storage {
     pub fn start_tool_call(
         &self,
         request: StartToolCallRequest,
-    ) -> Result<EventEnvelope, StorageError> {
+    ) -> Result<StoredEvent, StorageError> {
         let mut guard = self.lock()?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let previous = last_seq_tx(&tx)?;
@@ -936,7 +940,7 @@ impl Storage {
                     reply_message_id: request.reply_message_id.to_string(),
                     provider_call_id: request.spec.provider_call_id.clone(),
                     tool_name: request.spec.tool_name.clone(),
-                    input: request.spec.input.clone(),
+                    input: value_to_json(request.spec.input.clone()),
                     idempotency_key: request.spec.idempotency_key.clone(),
                     attempt: request.spec.attempt,
                 })?,
@@ -1119,7 +1123,7 @@ impl Storage {
     // ---------------------------------------------------------------------
 
     /// Append a `job.started` event before executing backgroundable work.
-    pub fn start_job(&self, record: JobStartRecord) -> Result<EventEnvelope, StorageError> {
+    pub fn start_job(&self, record: JobStartRecord) -> Result<StoredEvent, StorageError> {
         self.check_fault("start_job")?;
         let mut guard = self.lock()?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1136,7 +1140,7 @@ impl Storage {
                 JobType::Subagent => JobTypePayload::Subagent,
             },
             description: record.description.clone(),
-            input: record.input.clone(),
+            input: value_to_json(record.input.clone()),
             background: record.background,
             notification_id: record.notification_id.as_ref().map(ToString::to_string),
             child_thread_id: record.child_thread_id.as_ref().map(ToString::to_string),
@@ -1189,7 +1193,7 @@ impl Storage {
                 JobType::Subagent => JobTypePayload::Subagent,
             },
             description: record.description.clone(),
-            input: record.input.clone(),
+            input: value_to_json(record.input.clone()),
             background: record.background,
             notification_id: record.notification_id.as_ref().map(ToString::to_string),
             child_thread_id: record.child_thread_id.as_ref().map(ToString::to_string),
@@ -1465,7 +1469,7 @@ impl Storage {
                 JobStatus::Cancelled => JobCompletedStatusPayload::Cancelled,
                 JobStatus::Running => unreachable!(),
             },
-            result: request.result.clone(),
+            result: request.result.clone().map(value_to_json),
             output: request.output.clone(),
             error: request.error.as_ref().map(ErrorPayload::from_domain),
             timeout: request.timeout,
@@ -2950,7 +2954,7 @@ impl Storage {
                 copied_source_seq,
             ) = raw;
             let seq_u64 = u64_from_i64(seq)?;
-            let kind = EventKind::parse(&kind)?;
+            let kind = parse_event_kind(&kind)?;
             let bot_id = payload::parse_bot_id(&bot_id)?;
             let thread_id = thread_id
                 .as_deref()
@@ -3021,7 +3025,7 @@ fn raw_event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawEventRow> {
     ))
 }
 
-fn decode_event_row(raw: RawEventRow) -> Result<EventEnvelope, StorageError> {
+fn decode_event_row(raw: RawEventRow) -> Result<StoredEvent, StorageError> {
     let (seq, kind, bot_id, thread_id, payload, created_at, copied_thread, copied_seq) = raw;
     let payload: Value = serde_json::from_str(&payload)?;
     let copied_from = match (copied_thread, copied_seq) {
@@ -3036,9 +3040,9 @@ fn decode_event_row(raw: RawEventRow) -> Result<EventEnvelope, StorageError> {
             ));
         }
     };
-    Ok(EventEnvelope {
+    Ok(StoredEvent {
         seq: u64_from_i64(seq)?,
-        kind: EventKind::parse(&kind)?,
+        kind: parse_event_kind(&kind)?,
         bot_id: payload::parse_bot_id(&bot_id)?,
         thread_id: thread_id
             .as_deref()
@@ -3053,7 +3057,7 @@ fn decode_event_row(raw: RawEventRow) -> Result<EventEnvelope, StorageError> {
 fn read_events_with_conn(
     conn: &Connection,
     query: &EventQuery,
-) -> Result<Vec<EventEnvelope>, StorageError> {
+) -> Result<Vec<StoredEvent>, StorageError> {
     let bot_id = query.bot_id.as_ref().map(ToString::to_string);
     let thread_id = query.thread_id.as_ref().map(ToString::to_string);
     let after_seq = query.after_seq.unwrap_or(0);
@@ -3095,7 +3099,7 @@ fn last_seq_tx(tx: &Transaction<'_>) -> Result<u64, StorageError> {
     u64_from_i64(seq)
 }
 
-fn append_event_tx(tx: &Transaction<'_>, event: NewEvent) -> Result<EventEnvelope, StorageError> {
+fn append_event_tx(tx: &Transaction<'_>, event: NewEvent) -> Result<StoredEvent, StorageError> {
     let parsed = payload::parse_event_payload(event.kind, &event.payload)?;
     let next_seq: i64 = tx.query_row(
         "SELECT COALESCE(MAX(seq), 0) + 1 FROM event_log",
@@ -3137,7 +3141,7 @@ fn append_event_tx(tx: &Transaction<'_>, event: NewEvent) -> Result<EventEnvelop
         event.created_at,
         event.copied_from.as_ref(),
     )?;
-    Ok(EventEnvelope {
+    Ok(StoredEvent {
         seq,
         kind: event.kind,
         bot_id: event.bot_id,
@@ -3533,7 +3537,7 @@ fn append_inbox_enqueued_tx(
     thread_id: &ThreadId,
     item: &InboxItem,
     created_at: Timestamp,
-) -> Result<EventEnvelope, StorageError> {
+) -> Result<StoredEvent, StorageError> {
     let mut normalized = item.clone();
     normalized.dedup_key =
         effective_dedup_key_string(&normalized.dedup_key, normalized.id.as_str());
@@ -3586,7 +3590,7 @@ fn append_step_checkpoint_tx(
     thread_id: &ThreadId,
     input: StepCheckpointInput,
     created_at: Timestamp,
-) -> Result<EventEnvelope, StorageError> {
+) -> Result<StoredEvent, StorageError> {
     append_event_tx(
         tx,
         NewEvent::new(
@@ -3617,7 +3621,7 @@ fn append_model_failed_tx(
     reply_message_id: &MessageId,
     error: &ErrorInfo,
     created_at: Timestamp,
-) -> Result<EventEnvelope, StorageError> {
+) -> Result<StoredEvent, StorageError> {
     append_event_tx(
         tx,
         NewEvent::new(
@@ -3738,7 +3742,7 @@ fn append_tool_completed_tx(
     duration_ms: u64,
     result_message: &Message,
     created_at: Timestamp,
-) -> Result<(EventEnvelope, EventEnvelope), StorageError> {
+) -> Result<(StoredEvent, StoredEvent), StorageError> {
     let is_error = status == ToolCompletionStatus::Error;
     validate_tool_result_message(result_message, thread_id, call_id, is_error)?;
     if !is_error && error.is_some() {
@@ -3763,7 +3767,7 @@ fn append_tool_completed_tx(
                     ToolCompletionStatus::Ok => ToolCompletedStatusPayload::Ok,
                     ToolCompletionStatus::Error => ToolCompletedStatusPayload::Error,
                 },
-                result,
+                result: result.map(value_to_json),
                 error: error.as_ref().map(ErrorPayload::from_domain),
                 duration_ms,
             })?,
@@ -3791,7 +3795,7 @@ fn append_tool_failed_tx(
     error: &ErrorInfo,
     result_message: &Message,
     created_at: Timestamp,
-) -> Result<(EventEnvelope, EventEnvelope), StorageError> {
+) -> Result<(StoredEvent, StoredEvent), StorageError> {
     validate_tool_result_message(result_message, thread_id, call_id, true)?;
     let terminal = append_event_tx(
         tx,
@@ -4521,7 +4525,7 @@ fn enqueue_notification_tx(
     wake: bool,
     restart_cancel: bool,
     created_at: Timestamp,
-) -> Result<Option<EventEnvelope>, StorageError> {
+) -> Result<Option<StoredEvent>, StorageError> {
     let Some(notification_id) = job.notification_id.clone() else {
         return Ok(None);
     };
@@ -4725,7 +4729,7 @@ fn close_tools_and_jobs_tx(
     created_at: Timestamp,
     ids: &mut dyn IdGenerator,
     emit_restart_notifications: bool,
-) -> Result<Vec<EventEnvelope>, StorageError> {
+) -> Result<Vec<StoredEvent>, StorageError> {
     let mut events = Vec::new();
     let mut closed_jobs: HashSet<String> = HashSet::new();
     let started_tools = query_tool_calls(
@@ -4868,7 +4872,7 @@ fn append_job_completed_tx(
     timeout: Option<bool>,
     suppressed: bool,
     created_at: Timestamp,
-) -> Result<EventEnvelope, StorageError> {
+) -> Result<StoredEvent, StorageError> {
     let status_payload = match status {
         JobStatus::Completed => JobCompletedStatusPayload::Completed,
         JobStatus::Error => JobCompletedStatusPayload::Error,
@@ -4888,7 +4892,7 @@ fn append_job_completed_tx(
             payload_value(&JobCompletedPayload {
                 job_id: job.job_id.to_string(),
                 status: status_payload,
-                result,
+                result: result.map(value_to_json),
                 output,
                 error: error.as_ref().map(ErrorPayload::from_domain),
                 timeout,
@@ -4906,7 +4910,7 @@ fn close_thread_events_tx(
     created_at: Timestamp,
     ids: &mut dyn IdGenerator,
     include_checkpoint: bool,
-) -> Result<(Vec<EventEnvelope>, Vec<TurnId>), StorageError> {
+) -> Result<(Vec<StoredEvent>, Vec<TurnId>), StorageError> {
     let mut events = close_tools_and_jobs_tx(tx, thread_id, bot_id, created_at, ids, false)?;
     let mut cancelled_open_turns = Vec::new();
     let rows = query_turn_rows(tx, thread_id)?;
@@ -4968,7 +4972,7 @@ fn cleanup_stale_tools_and_jobs_tx(
     thread: &Thread,
     created_at: Timestamp,
     ids: &mut dyn IdGenerator,
-) -> Result<Vec<EventEnvelope>, StorageError> {
+) -> Result<Vec<StoredEvent>, StorageError> {
     let mut events =
         close_tools_and_jobs_tx(tx, thread.id(), thread.bot_id(), created_at, ids, true)?;
     let rows = query_turn_rows(tx, thread.id())?;
@@ -5010,7 +5014,7 @@ fn close_open_model_attempts_tx(
     tx: &Transaction<'_>,
     thread: &Thread,
     created_at: Timestamp,
-) -> Result<(Vec<EventEnvelope>, Option<MessageId>), StorageError> {
+) -> Result<(Vec<StoredEvent>, Option<MessageId>), StorageError> {
     let mut events = Vec::new();
     let mut trigger = None;
     for row in query_turn_rows(tx, thread.id())? {
@@ -5039,7 +5043,7 @@ fn enqueue_missing_terminal_job_notifications_tx(
     tx: &Transaction<'_>,
     thread: &Thread,
     created_at: Timestamp,
-) -> Result<Vec<EventEnvelope>, StorageError> {
+) -> Result<Vec<StoredEvent>, StorageError> {
     let mut events = Vec::new();
     let jobs = query_background_jobs(
         tx,
@@ -5232,7 +5236,7 @@ fn append_ready_checkpoints_for_thread_tx(
     thread_id: &ThreadId,
     bot_id: &BotId,
     created_at: Timestamp,
-    events: &mut Vec<EventEnvelope>,
+    events: &mut Vec<StoredEvent>,
 ) -> Result<(), StorageError> {
     for row in query_turn_rows(tx, thread_id)? {
         if row.responded_seq.is_none() || row.failed_seq.is_some() || row.checkpointed_seq.is_some()
@@ -5283,7 +5287,7 @@ fn close_cross_boundary_child_jobs_tx(
     affected: &HashSet<ThreadId>,
     created_at: Timestamp,
     ids: &mut dyn IdGenerator,
-) -> Result<Vec<EventEnvelope>, StorageError> {
+) -> Result<Vec<StoredEvent>, StorageError> {
     let mut events = Vec::new();
     let mut jobs = query_background_jobs(
         tx,

@@ -13,9 +13,9 @@ use crate::port::{NoopPreRetrieval, PreRetrievalHook, PreRetrievalSnapshot};
 use crate::scheduler_host::{CoordinatorEvent, SchedulerHandle, spawn_scheduler_thread};
 use crate::timer::{TimerHandle, TimerKey, TimerMode, spawn_timer_thread};
 use agos_domain::{
-    Bot, BotId, BotStatus, ContentBlock, DeliveryMode, ErrorInfo, FinishReason, IdGenerator,
-    InboxItem, InboxItemType, Message, MessageId, MessageSource, Provenance, Thread, ThreadId,
-    ThreadStatus, Timestamp, ToolCallId, ToolCallStatus, TurnId,
+    Bot, BotId, BotStatus, ContentBlock, DeliveryMode, ErrorInfo, EventKind, FinishReason,
+    IdGenerator, InboxItem, InboxItemType, Message, MessageId, MessageSource, Provenance, Thread,
+    ThreadId, ThreadStatus, Timestamp, ToolCallId, ToolCallStatus, TurnId,
 };
 use agos_model::{
     CancellationToken, ModelDriver, ModelError, ModelErrorKind, ModelEvent, ModelRequest,
@@ -28,13 +28,13 @@ use agos_scheduler::{
 };
 use agos_storage::{
     BackgroundJobQuery, BackgroundJobRecord, BackgroundJobStartWithCompletionRequest,
-    CompleteToolCall, ConsumeWaitResultRequest, EventEnvelope, EventKind, EventQuery, FailToolCall,
-    ForkThreadOutcome, ForkThreadRequest, InboxCancelReason, InboxEntry, JobCompletionRequest,
+    CompleteToolCall, ConsumeWaitResultRequest, EventQuery, FailToolCall, ForkThreadOutcome,
+    ForkThreadRequest, InboxCancelReason, InboxEntry, JobCompletionRequest,
     JobCompletionWithOriginRequest, JobStartRecord, MessageProjection, ModelFailedError,
     ModelFailedRecord, ModelRequestRecord, ModelResponseCommit, OriginToolCompletion,
     RebuildReport, ResolveWaitTimeoutRequest, RestartRecoveryReport, RestartRecoveryRequest,
-    StepCheckpointInput, Storage, ToolCallStartSpec, ToolCompletionStatus, WaitTargetError,
-    WaitTimeoutOutcome, WaitToolCompletion,
+    StepCheckpointInput, Storage, StoredEvent, ToolCallStartSpec, ToolCompletionStatus,
+    WaitTargetError, WaitTimeoutOutcome, WaitToolCompletion,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -536,7 +536,7 @@ impl Kernel {
     }
 
     /// Read committed events matching `query` in ascending global `seq` order.
-    pub fn read_events(&self, query: &EventQuery) -> Result<Vec<EventEnvelope>, KernelError> {
+    pub fn read_events(&self, query: &EventQuery) -> Result<Vec<StoredEvent>, KernelError> {
         Ok(self.inner.storage.read_events(query)?)
     }
 
@@ -1714,7 +1714,7 @@ fn reconcile_cross_boundary_events(
     inner: &Inner,
     state: &mut RuntimeState,
     affected: &BTreeSet<ThreadId>,
-    events: &[EventEnvelope],
+    events: &[StoredEvent],
     now: Timestamp,
 ) {
     let now_ms = now.as_unix_millis();
