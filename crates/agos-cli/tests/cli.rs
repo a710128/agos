@@ -73,10 +73,7 @@ impl CapturedCli {
         let stdout_sink = Arc::clone(&stdout);
         let stdout_reader = thread::spawn(move || {
             let mut chunk = [0_u8; 4096];
-            loop {
-                let Ok(read) = stdout_pipe.read(&mut chunk) else {
-                    break;
-                };
+            while let Ok(read) = stdout_pipe.read(&mut chunk) {
                 if read == 0 {
                     break;
                 }
@@ -86,10 +83,7 @@ impl CapturedCli {
         let stderr_sink = Arc::clone(&stderr);
         let stderr_reader = thread::spawn(move || {
             let mut chunk = [0_u8; 4096];
-            loop {
-                let Ok(read) = stderr_pipe.read(&mut chunk) else {
-                    break;
-                };
+            while let Ok(read) = stderr_pipe.read(&mut chunk) {
                 if read == 0 {
                     break;
                 }
