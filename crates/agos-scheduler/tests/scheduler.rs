@@ -902,6 +902,243 @@ fn inv_sched_1_slot_atomic_pool_limits_first_match_and_zero_unlimited() {
     assert_eq!(metrics.slots.global.limit, 0);
 }
 
+// INV-SCHED-1 and INV-SCHED-3: dispatch scans queued candidates in
+// (effective_priority, wake_seq) order and skips a candidate whose matched model
+// pool is full; a lower-priority candidate with a free pool/global permit may run
+// first, the blocked candidate keeps its queue position and wake/priority, remains
+// ahead of later candidates for the same pool, and is dispatched once its pool
+// releases. Same-pool order is never bypassed and global+pool permits never oversell.
+#[test]
+fn inv_sched_1_inv_sched_3_pool_full_candidate_skip_preserves_order_without_oversell() {
+    let config = SchedulerConfig {
+        max_concurrent_requests: 3,
+        max_queued_turns: 16,
+        model_pools: vec![
+            ModelPoolConfig::new("p1", "driver-a", "model-a", 1),
+            ModelPoolConfig::new("p2", "driver-b", "model-b", 1),
+        ],
+        ..SchedulerConfig::default()
+    };
+    let mut scheduler = scheduler_with(config);
+
+    // Occupier holds the only p1 permit (and one global permit).
+    let occupier = add_root(&mut scheduler, 1, 2200, 5);
+    let a = add_root(&mut scheduler, 2, 2201, 10);
+    let b = add_root(&mut scheduler, 3, 2202, 100);
+    let c = add_root(&mut scheduler, 4, 2203, 100);
+    let a_later_same_pool = add_root(&mut scheduler, 5, 2204, 120);
+    let p1_occupier = turn_req_for(3001, "driver-a", "model-a");
+    let p1_a = turn_req_for(3000, "driver-a", "model-a");
+    let p2_b = turn_req_for(3002, "driver-b", "model-b");
+    let p2_c = turn_req_for(3003, "driver-b", "model-b");
+    let p1_later = turn_req_for(3004, "driver-a", "model-a");
+
+    scheduler.enqueue_turn(&occupier, p1_occupier, 0).unwrap();
+    let occupier_dispatch = scheduler.dispatch_ready(0).pop().unwrap();
+    assert_eq!(occupier_dispatch.thread_id, occupier);
+    assert_eq!(occupier_dispatch.pool_name.as_deref(), Some("p1"));
+    assert_eq!(scheduler.metrics_snapshot(0).slots.global.used, 1);
+    assert_eq!(scheduler.metrics_snapshot(0).slots.pools[0].used, 1);
+
+    // Enqueue order gives A the earliest wake, B/C equal priority and later
+    // wakes, and A_later a lower priority for the same p1 pool.
+    let wake_a = scheduler.enqueue_turn(&a, p1_a, 10).unwrap().wake_seq;
+    let wake_b = scheduler.enqueue_turn(&b, p2_b, 20).unwrap().wake_seq;
+    let wake_c = scheduler.enqueue_turn(&c, p2_c, 30).unwrap().wake_seq;
+    let wake_a2 = scheduler
+        .enqueue_turn(&a_later_same_pool, p1_later, 40)
+        .unwrap()
+        .wake_seq;
+    assert!(wake_a < wake_b && wake_b < wake_c && wake_c < wake_a2);
+    assert_eq!(
+        scheduler.ready_order(),
+        vec![a.clone(), b.clone(), c.clone(), a_later_same_pool.clone()]
+    );
+
+    // Global permits are available (used 1 of 3), but A's matched p1 pool is
+    // full. The scan skips A, grants B (p2), and skips C (p2 now full) and
+    // A_later (p1 full). A remains first in queue with priority/wake unchanged.
+    let first = scheduler.dispatch_ready(100);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].thread_id, b);
+    assert_eq!(first[0].pool_name.as_deref(), Some("p2"));
+    assert_eq!(first[0].wake_seq, wake_b);
+    let b_request = first[0].request_id;
+    assert_eq!(scheduler.phase(&a), Some(ThreadPhase::QueuedForSlot));
+    assert_eq!(scheduler.phase(&b), Some(ThreadPhase::RunningModel));
+    assert_eq!(scheduler.phase(&c), Some(ThreadPhase::QueuedForSlot));
+    assert_eq!(
+        scheduler.phase(&a_later_same_pool),
+        Some(ThreadPhase::QueuedForSlot)
+    );
+    assert_eq!(
+        scheduler.queued_for_slot_order(),
+        vec![a.clone(), c.clone(), a_later_same_pool.clone()]
+    );
+    assert_eq!(scheduler.effective_priority(&a), Some(10));
+    let metrics = scheduler.metrics_snapshot(100);
+    assert_eq!(metrics.slots.global.used, 2);
+    assert_eq!(metrics.slots.pools[0].used, 1);
+    assert_eq!(metrics.slots.pools[0].limit, 1);
+    assert_eq!(metrics.slots.pools[1].used, 1);
+    assert_eq!(metrics.slots.pools[1].limit, 1);
+
+    // Release the p1 occupier: A is now feasible and is dispatched before the
+    // later same-pool candidate; C stays blocked by the still-full p2 pool.
+    scheduler.complete_model_success(occupier_dispatch.request_id, ModelCompletion::Finished, 110);
+    let second = scheduler.dispatch_ready(120);
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].thread_id, a);
+    assert_eq!(second[0].pool_name.as_deref(), Some("p1"));
+    assert_eq!(second[0].wake_seq, wake_a);
+    let a_request = second[0].request_id;
+    assert_eq!(scheduler.phase(&a), Some(ThreadPhase::RunningModel));
+    assert_eq!(
+        scheduler.queued_for_slot_order(),
+        vec![c.clone(), a_later_same_pool.clone()]
+    );
+    let metrics = scheduler.metrics_snapshot(120);
+    assert_eq!(metrics.slots.global.used, 2);
+    assert_eq!(metrics.slots.pools[0].used, 1);
+    assert_eq!(metrics.slots.pools[1].used, 1);
+
+    // Release B: C's p2 pool becomes free and C dispatches; A_later still waits
+    // for p1 held by A (same-pool order is preserved).
+    scheduler.complete_model_success(b_request, ModelCompletion::Finished, 125);
+    let third = scheduler.dispatch_ready(130);
+    assert_eq!(third.len(), 1);
+    assert_eq!(third[0].thread_id, c);
+    assert_eq!(third[0].pool_name.as_deref(), Some("p2"));
+    assert_eq!(third[0].wake_seq, wake_c);
+    let c_request = third[0].request_id;
+    assert_eq!(
+        scheduler.queued_for_slot_order(),
+        vec![a_later_same_pool.clone()]
+    );
+    let metrics = scheduler.metrics_snapshot(130);
+    assert_eq!(metrics.slots.global.used, 2);
+    assert_eq!(metrics.slots.pools[0].used, 1);
+    assert_eq!(metrics.slots.pools[1].used, 1);
+
+    // Release A: p1 is free and A_later (the next same-pool candidate) gets it
+    // only after A has been dispatched, preserving same-pool order.
+    scheduler.complete_model_success(a_request, ModelCompletion::Finished, 135);
+    let fourth = scheduler.dispatch_ready(140);
+    assert_eq!(fourth.len(), 1);
+    assert_eq!(fourth[0].thread_id, a_later_same_pool);
+    assert_eq!(fourth[0].pool_name.as_deref(), Some("p1"));
+    assert_eq!(fourth[0].wake_seq, wake_a2);
+    let a2_request = fourth[0].request_id;
+    assert!(scheduler.queued_for_slot_order().is_empty());
+    let metrics = scheduler.metrics_snapshot(140);
+    assert_eq!(metrics.slots.global.used, 2);
+    assert_eq!(metrics.slots.pools[0].used, 1);
+    assert_eq!(metrics.slots.pools[1].used, 1);
+
+    // Release remaining requests: no leaked permits and no oversell.
+    scheduler.complete_model_success(c_request, ModelCompletion::Finished, 150);
+    scheduler.complete_model_success(a2_request, ModelCompletion::Finished, 160);
+    let metrics = scheduler.metrics_snapshot(160);
+    assert_eq!(metrics.slots.global.used, 0);
+    assert_eq!(metrics.slots.pools[0].used, 0);
+    assert_eq!(metrics.slots.pools[1].used, 0);
+
+    // No candidate can acquire global + matched pool even though a global permit
+    // remains free: both pools are full, so dispatch returns no directive and
+    // candidates retain their exact queue order. An unmatched candidate only
+    // needs global and may still pass the blocked higher-priority pool candidates.
+    let mut blocked = scheduler_with(SchedulerConfig {
+        max_concurrent_requests: 3,
+        max_queued_turns: 16,
+        model_pools: vec![
+            ModelPoolConfig::new("p1", "d1", "m1", 1),
+            ModelPoolConfig::new("p2", "d2", "m2", 1),
+        ],
+        ..SchedulerConfig::default()
+    });
+    let o1 = add_root(&mut blocked, 10, 2210, 5);
+    let o2 = add_root(&mut blocked, 11, 2211, 5);
+    let k1 = add_root(&mut blocked, 12, 2212, 10);
+    let k2 = add_root(&mut blocked, 13, 2213, 20);
+    let unmatched = add_root(&mut blocked, 14, 2214, 30);
+    blocked
+        .enqueue_turn(&o1, turn_req_for(3100, "d1", "m1"), 0)
+        .unwrap();
+    blocked
+        .enqueue_turn(&o2, turn_req_for(3101, "d2", "m2"), 0)
+        .unwrap();
+    let occupied = blocked.dispatch_ready(0);
+    assert_eq!(occupied.len(), 2);
+    let o1_request = occupied
+        .iter()
+        .find(|dispatch| dispatch.thread_id == o1)
+        .unwrap()
+        .request_id;
+    let o2_request = occupied
+        .iter()
+        .find(|dispatch| dispatch.thread_id == o2)
+        .unwrap()
+        .request_id;
+    blocked
+        .enqueue_turn(&k1, turn_req_for(3102, "d1", "m1"), 10)
+        .unwrap();
+    blocked
+        .enqueue_turn(&k2, turn_req_for(3103, "d2", "m2"), 20)
+        .unwrap();
+    assert!(blocked.dispatch_ready(20).is_empty());
+    assert_eq!(
+        blocked.queued_for_slot_order(),
+        vec![k1.clone(), k2.clone()]
+    );
+    let metrics = blocked.metrics_snapshot(20);
+    assert_eq!(metrics.slots.global.used, 2);
+    assert_eq!(metrics.slots.global.limit, 3);
+    assert_eq!(metrics.slots.pools[0].used, 1);
+    assert_eq!(metrics.slots.pools[1].used, 1);
+
+    blocked
+        .enqueue_turn(&unmatched, turn_req_for(3104, "other", "model"), 25)
+        .unwrap();
+    let unmatched_dispatch = blocked.dispatch_ready(30);
+    assert_eq!(unmatched_dispatch.len(), 1);
+    assert_eq!(unmatched_dispatch[0].thread_id, unmatched);
+    assert_eq!(unmatched_dispatch[0].pool_name, None);
+    assert_eq!(
+        blocked.queued_for_slot_order(),
+        vec![k1.clone(), k2.clone()]
+    );
+    assert_eq!(blocked.metrics_snapshot(30).slots.global.used, 3);
+
+    // Release unmatched: global permit returns, but both matched pools stay full.
+    blocked.complete_model_success(
+        unmatched_dispatch[0].request_id,
+        ModelCompletion::Finished,
+        35,
+    );
+    assert!(blocked.dispatch_ready(40).is_empty());
+    assert_eq!(
+        blocked.queued_for_slot_order(),
+        vec![k1.clone(), k2.clone()]
+    );
+
+    // Releasing p1 dispatches k1 (not k2, whose p2 is still full); releasing p2
+    // then dispatches k2 in same-pool/priority queue order.
+    blocked.complete_model_success(o1_request, ModelCompletion::Finished, 50);
+    let k1_dispatch = blocked.dispatch_ready(55);
+    assert_eq!(k1_dispatch.len(), 1);
+    assert_eq!(k1_dispatch[0].thread_id, k1);
+    assert_eq!(k1_dispatch[0].pool_name.as_deref(), Some("p1"));
+    assert_eq!(blocked.queued_for_slot_order(), vec![k2.clone()]);
+
+    blocked.complete_model_success(o2_request, ModelCompletion::Finished, 60);
+    let k2_dispatch = blocked.dispatch_ready(65);
+    assert_eq!(k2_dispatch.len(), 1);
+    assert_eq!(k2_dispatch[0].thread_id, k2);
+    assert_eq!(k2_dispatch[0].pool_name.as_deref(), Some("p2"));
+    assert!(blocked.queued_for_slot_order().is_empty());
+    assert_eq!(blocked.metrics_snapshot(65).slots.global.used, 2);
+}
+
 // INV-SCHED-2: RunningTools, WaitingChild, RetryWait and background jobs never
 // occupy model slots; only model requests hold global/pool permits.
 #[test]
