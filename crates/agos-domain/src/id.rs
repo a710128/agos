@@ -17,6 +17,8 @@ pub const TURN_ID_PREFIX: &str = "turn_";
 pub const SUBTHREAD_ID_PREFIX: &str = "sub_";
 /// Prefix for Subscription identifiers.
 pub const SUBSCRIPTION_ID_PREFIX: &str = "subscription_";
+/// Prefix for ToolCall identifiers.
+pub const CALL_ID_PREFIX: &str = "call_";
 
 /// Error returned when a prefixed identifier string is invalid.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,6 +183,12 @@ define_id!(
     SUBSCRIPTION_ID_PREFIX
 );
 
+define_id!(
+    /// Opaque identifier for a tool call (`call_` + UUIDv7).
+    ToolCallId,
+    CALL_ID_PREFIX
+);
+
 /// Port for generating domain identifiers without reading the wall clock in domain code.
 ///
 /// Runtime implementations inject their clock and randomness; tests can use
@@ -198,6 +206,8 @@ pub trait IdGenerator {
     fn next_turn_id(&mut self) -> TurnId;
     /// Generate a new Subscription identifier.
     fn next_subscription_id(&mut self) -> SubscriptionId;
+    /// Generate a new ToolCall identifier.
+    fn next_tool_call_id(&mut self) -> ToolCallId;
 }
 
 /// Pure deterministic [`IdGenerator`] driven by an injected timestamp and a counter.
@@ -284,6 +294,11 @@ impl IdGenerator for DeterministicIdGenerator {
     fn next_subscription_id(&mut self) -> SubscriptionId {
         SubscriptionId::parse(self.next_prefixed(SUBSCRIPTION_ID_PREFIX))
             .expect("generated SubscriptionId is valid")
+    }
+
+    fn next_tool_call_id(&mut self) -> ToolCallId {
+        ToolCallId::parse(self.next_prefixed(CALL_ID_PREFIX))
+            .expect("generated ToolCallId is valid")
     }
 }
 
@@ -389,10 +404,12 @@ mod tests {
         let subthread = first.next_subthread_id();
         let message = first.next_message_id();
         let subscription = first.next_subscription_id();
+        let tool_call = first.next_tool_call_id();
         assert!(turn.as_str().starts_with("turn_"));
         assert!(subthread.as_str().starts_with("sub_"));
         assert!(message.as_str().starts_with("msg_"));
         assert!(subscription.as_str().starts_with("subscription_"));
+        assert!(tool_call.as_str().starts_with("call_"));
         assert_ne!(turn, first.next_turn_id());
     }
 

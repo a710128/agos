@@ -53,7 +53,7 @@ Thread 生命周期状态为 `Active` / `Terminated` / `Deleted`（见 [`threads
 ## 优先级与继承
 
 - 优先级是 **0–255 整数，0 最高、255 最低**；默认 Bot 优先级为 `128`。Bot 创建时可指定优先级，M2 不提供修改 Bot 优先级 API（见 [`protocol.md`](protocol.md) 与 [`kernel.md`](kernel.md)）。
-- Bot 创建的根 Thread 继承 Bot 优先级；内部创建 Subthread 时可指定一个**更低**优先级（即更大的数值，范围 `0–255`），不传则继承父 Thread 的 base priority；非法值返回 invalid input / invalid params。每个 Thread 有自己的 `base_priority`。
+- Bot 创建的根 Thread 继承 Bot 优先级；内部创建 Subthread 时可指定不超过父 base 的优先级（数值 >= 父 base，允许相等；数值越小优先级越高，比父更高优先级/数值更小非法，范围 `0–255`），不传则继承父 Thread 的 base priority；非法值返回 invalid input / invalid params。每个 Thread 有自己的 `base_priority`。
 - **等待关系运行时状态**：等待关系是父子所有权树的子集，每个 Thread 最多只有一个等待它的 Thread——其唯一创建者父线程（`waiters(t)` 至多包含 `parent_thread_id(t)`），不存在多父、祖父、兄弟或 fork 线程直接等待同一子线程；父线程可同时等待多个不同子线程（`waiting_on` 是父线程当前正在等待的子线程集合）。底层等待边按 `(parent_thread_id, child_thread_id)` 唯一建边，且必须满足 `parent_thread_id == child.parent_thread_id`、与父子层级一致且无环；每条边保存非空 `wait_call_ids` 引用集合（活跃阻塞调用 ID：前台 `fake_subagent` 的 call_id 或 `wait` 工具 call_id）。同一父 Thread 对同一子线程有多个并发阻塞调用时共享同一条边并各自加入 call_id，不重复建边；`wait_call_ids` 仅在边存在且非空时有效，边属于运行时/调度状态，不持久化。尝试等待非自己创建的子线程后台任务（兄弟、祖父、fork 派生线程、其他线程）一律返回通用工具错误且不建立等待边、不泄露跨线程状态。
 - 优先级继承：只有子线程的唯一创建者父线程可以等待它；当父线程 `p` 正在等待其直接子线程 `t`（等待边 `(parent_thread_id(t), t)` 的 `wait_call_ids` 非空）时，`t` 继承 `p` 的有效优先级（`p` 自身若被祖父母等待则已递归提升）；父线程同时等待多个子线程时各子线程分别继承其有效优先级。可递归定义为：
 

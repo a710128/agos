@@ -12,8 +12,8 @@ use agos_client::{
     ThreadSubscribeParams, ThreadUnsubscribeParams, ThreadUnsubscribeResult,
 };
 use agos_domain::{
-    Bot, BotId, ContentBlock, DeterministicIdGenerator, FinishReason, Message, MessageId,
-    MessageSource, Provenance, Thread, ThreadId, Timestamp,
+    Bot, BotId, ContentBlock, DeterministicIdGenerator, FinishReason, MessageId, MessageSource,
+    Provenance, Thread, ThreadId, Timestamp,
 };
 use agos_kernel::Clock;
 use agos_server::{Server, ServerPorts};
@@ -678,16 +678,22 @@ fn failed_turn_live_and_replay_and_pending_inbox() {
             error: agos_protocol::TurnFailedErrorDto {
                 agos_code: "model_unavailable".to_owned(),
                 message: "boom".to_owned(),
-                retryable: true,
+                retryable: false,
             },
         }
     );
+    // M2 node 1 delivers the input before model.requested, so the failed turn's
+    // input is already committed history while the pending inbox is empty.
     let history = client
         .thread_get(&ThreadGetParams {
             thread_id: thread_id.clone(),
         })
         .expect("thread.get");
-    assert!(history.messages.is_empty());
+    assert_eq!(history.messages.len(), 1);
+    assert!(matches!(
+        &history.messages[0].content[0],
+        ContentBlockDto::Text { text, .. } if text == "will fail"
+    ));
 
     let replay_client = connect(&server);
     let replay_sub = replay_client
@@ -1277,7 +1283,7 @@ fn restart_rebuilds_projections_and_preserves_inbox_history_checkpoints() {
         })
         .expect("thread.get")
         .messages;
-    assert_eq!(history_before.len(), 2);
+    assert_eq!(history_before.len(), 4);
     assert_eq!(
         history_before[0].content[0],
         ContentBlockDto::Text {
@@ -1290,6 +1296,14 @@ fn restart_rebuilds_projections_and_preserves_inbox_history_checkpoints() {
     assert!(matches!(
         &history_before[1].content[0],
         ContentBlockDto::Text { text, .. } if text == "initial"
+    ));
+    assert!(matches!(
+        &history_before[2].content[0],
+        ContentBlockDto::Text { text, .. } if text == "queued"
+    ));
+    assert!(matches!(
+        &history_before[3].content[0],
+        ContentBlockDto::Text { text, .. } if text == "trigger"
     ));
 
     drop(live);
@@ -1305,11 +1319,8 @@ fn restart_rebuilds_projections_and_preserves_inbox_history_checkpoints() {
     let pending = storage
         .inbox_pending(&thread_id.parse().expect("thread id"))
         .expect("pending inbox");
-    assert_eq!(pending.len(), 2);
-    assert_eq!(
-        pending[0].message.id(),
-        &queued.message.id.parse().expect("msg id")
-    );
+    assert!(pending.is_empty());
+    let _ = queued;
     let events = storage.read_events(&EventQuery::default()).expect("events");
     assert!(
         events
@@ -1326,7 +1337,8 @@ fn restart_rebuilds_projections_and_preserves_inbox_history_checkpoints() {
                 {"content": [{"text": "first"}]},
                 {"content": [{"text": "initial"}]},
                 {"content": [{"text": "queued"}]},
-                {"content": [{"text": "trigger"}]}
+                {"content": [{"text": "trigger"}]},
+                {"content": [{"text": "new"}]}
             ]}}, "text_chunks": ["recovered"], "finish_reason": "stop"},
             {"text_chunks": ["later"], "finish_reason": "stop"}
         ]
@@ -1352,12 +1364,12 @@ fn restart_rebuilds_projections_and_preserves_inbox_history_checkpoints() {
 
     let live2 = subscribe_live(&client2, &thread_id);
     send_text(&client2, &thread_id, "new", None, None);
-    // One wake signal retries the failed pending batch then drains the new message.
     let turn_one = collect_turn_events(&live2);
     assert!(matches!(
         turn_one.last().expect("terminal").event,
         ThreadEventDto::TurnCompleted { .. }
     ));
+    send_text(&client2, &thread_id, "after", None, None);
     let turn_two = collect_turn_events(&live2);
     assert!(matches!(
         turn_two.last().expect("terminal").event,
@@ -1384,8 +1396,9 @@ fn restart_rebuilds_projections_and_preserves_inbox_history_checkpoints() {
             "initial",
             "queued",
             "trigger",
-            "recovered",
             "new",
+            "recovered",
+            "after",
             "later"
         ]
     );
@@ -1814,9 +1827,11 @@ fn legacy_incompatible_database_refuses_startup() {
             Timestamp::from_unix_millis(101),
         );
         storage.create_thread(&thread).expect("create thread");
-        let message = Message::new(
+        let item = agos_domain::InboxItem::new(
             message_id.clone(),
-            thread_id.clone(),
+            agos_domain::InboxItemType::User,
+            agos_domain::DeliveryMode::Steer,
+            true,
             MessageSource::Client {
                 client_id: "cli".to_owned(),
             },
@@ -1826,11 +1841,13 @@ fn legacy_incompatible_database_refuses_startup() {
                     client_id: "cli".to_owned(),
                 },
             )],
-            true,
             "dedup-1",
+            None,
             Timestamp::from_unix_millis(102),
         );
-        storage.enqueue_message(&message).expect("enqueue message");
+        storage
+            .enqueue_inbox(&thread_id, item)
+            .expect("enqueue inbox");
     }
     {
         let connection = rusqlite::Connection::open(&db_path).expect("raw open db");

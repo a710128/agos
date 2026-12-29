@@ -31,6 +31,11 @@ pub enum StorageError {
         /// Highest schema version supported by this build.
         supported: u32,
     },
+    /// The database uses an incompatible old M1 schema and must be recreated.
+    LegacySchema {
+        /// Schema version found in the database.
+        found: u32,
+    },
     /// The database schema version is malformed.
     InvalidSchemaVersion(i64),
     /// The database schema version is inconsistent with its migration metadata.
@@ -53,6 +58,10 @@ impl fmt::Display for StorageError {
             Self::UnsupportedSchemaVersion { found, supported } => write!(
                 f,
                 "database schema version {found} is newer than supported version {supported}"
+            ),
+            Self::LegacySchema { found } => write!(
+                f,
+                "incompatible old-version database (schema version {found}); create a new data directory and restart"
             ),
             Self::InvalidSchemaVersion(found) => {
                 write!(f, "database schema version {found} is invalid")

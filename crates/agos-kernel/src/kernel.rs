@@ -10,13 +10,14 @@ use crate::error::KernelError;
 use crate::event::{ThreadTurnEvent, TurnBlockType, TurnEvent, TurnEventListener, TurnFailure};
 use crate::port::{NoopPreRetrieval, PreRetrievalHook, PreRetrievalSnapshot};
 use agos_domain::{
-    Bot, BotId, ContentBlock, FinishReason, IdGenerator, Message, MessageId, MessageSource,
-    Provenance, Thread, ThreadId, Timestamp, TurnId,
+    Bot, BotId, ContentBlock, DeliveryMode, FinishReason, IdGenerator, InboxItem, InboxItemType,
+    Message, MessageId, MessageSource, Provenance, Thread, ThreadId, ThreadStatus, Timestamp,
+    TurnId,
 };
 use agos_model::{ModelDriver, ModelError, ModelEvent, ModelRequest};
 use agos_storage::{
     EventEnvelope, EventQuery, ModelFailedError, ModelFailedRecord, ModelRequestRecord,
-    RebuildReport, StepCommit, Storage,
+    ModelResponseCommit, RebuildReport, Storage,
 };
 use serde_json::Value;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -222,10 +223,20 @@ impl Kernel {
         bot_id: &BotId,
         title: Option<String>,
     ) -> Result<Thread, KernelError> {
-        let thread = Thread::new(
+        let bot = self
+            .storage
+            .get_bot(bot_id)?
+            .ok_or_else(|| KernelError::NotFound {
+                entity: "bot",
+                id: bot_id.to_string(),
+            })?;
+        let thread = Thread::from_parts(
             self.next_thread_id(),
             bot_id.clone(),
             title,
+            None,
+            bot.priority(),
+            ThreadStatus::Active,
             self.clock.now(),
         );
         self.storage.create_thread(&thread)?;
@@ -270,16 +281,18 @@ impl Kernel {
         let dedup_key = request
             .dedup_key
             .unwrap_or_else(|| message_id.as_str().to_owned());
-        let message = Message::new(
+        let item = InboxItem::new(
             message_id,
-            request.thread_id,
+            InboxItemType::User,
+            DeliveryMode::Steer,
+            request.wake,
             request.source,
             request.content,
-            request.wake,
             dedup_key,
+            None,
             self.clock.now(),
         );
-        let outcome = self.storage.enqueue_message(&message)?;
+        let outcome = self.storage.enqueue_inbox(&request.thread_id, item)?;
         Ok(SendMessageOutcome {
             message: outcome.message,
             deduplicated: outcome.deduplicated,
@@ -307,21 +320,22 @@ impl Kernel {
         self.require_thread(thread_id)?;
 
         let pending = self.storage.inbox_pending(thread_id)?;
-        let Some(trigger_index) = pending.iter().position(|entry| entry.message.wake()) else {
+        let Some(trigger_index) = pending.iter().position(|entry| entry.item.wake) else {
             return Ok(WakeOutcome::Idle);
         };
-        let batch = pending[..=trigger_index]
+        let batch_ids: Vec<MessageId> = pending[..=trigger_index]
             .iter()
-            .map(|entry| entry.message.clone())
-            .collect::<Vec<_>>();
-        let trigger_message_id = batch
+            .map(|entry| entry.item.id.clone())
+            .collect();
+        let trigger_message_id = batch_ids
             .last()
             .expect("trigger index always selects at least one message")
-            .id()
             .clone();
-
-        let mut context = self.storage.thread_history(thread_id)?;
-        context.extend(batch.iter().cloned());
+        let delivery = self
+            .storage
+            .deliver_inbox_batch(thread_id, &batch_ids, self.clock.now())?;
+        let context = self.storage.thread_history(thread_id)?;
+        let _ = delivery;
 
         let turn_id = self.next_turn_id();
         let reply_message_id = self.next_message_id();
@@ -452,17 +466,14 @@ impl Kernel {
             reply_message_id.as_str().to_owned(),
             committed_at,
         );
-        let consumed_message_ids = batch
-            .iter()
-            .map(|message| message.id().clone())
-            .collect::<Vec<_>>();
-        let commit = self.storage.commit_step(StepCommit {
+        let commit = self.storage.commit_model_response(ModelResponseCommit {
             thread_id: thread_id.clone(),
             turn_id: turn_id.clone(),
             reply: reply.clone(),
             finish_reason,
             usage: usage.clone(),
-            consumed_message_ids,
+            tool_calls: Vec::new(),
+            consumed_message_ids: batch_ids,
             created_at: committed_at,
         })?;
 
@@ -497,7 +508,10 @@ impl Kernel {
         reply_message_id: &MessageId,
         error: ModelError,
     ) -> Result<WakeOutcome, KernelError> {
-        let failure = TurnFailure::from_model_error(&error);
+        // M2 persisted terminal model failures always carry retryable=false;
+        // retryable failures belong to in-memory retry handling (scheduler WP).
+        let mut failure = TurnFailure::from_model_error(&error);
+        failure.retryable = false;
         // INV-PERSIST-1: model.failed must commit to the event log before the
         // failure becomes observable through turn.failed.
         let failed_event = self.storage.record_model_failed(ModelFailedRecord {

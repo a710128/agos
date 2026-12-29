@@ -1648,8 +1648,7 @@ fn real_binary_restart_rebuilds_views_and_preserves_inbox_history_checkpoints() 
             .inbox_pending(&thread_typed)
             .expect("pending inbox after SIGKILL");
         assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].message.id().as_str(), queued_id);
-        assert!(!pending[0].consumed);
+        assert_eq!(pending[0].item.id.as_str(), queued_id);
         let events = storage
             .read_events(&EventQuery::default())
             .expect("read event log");
@@ -1678,8 +1677,8 @@ fn real_binary_restart_rebuilds_views_and_preserves_inbox_history_checkpoints() 
         let queued_enqueue_events = events
             .iter()
             .filter(|event| {
-                event.kind == EventKind::MessageEnqueued
-                    && event.payload["id"].as_str() == Some(queued_id.as_str())
+                event.kind == EventKind::InboxEnqueued
+                    && event.payload["item"]["id"].as_str() == Some(queued_id.as_str())
             })
             .count();
         assert_eq!(queued_enqueue_events, 1);
