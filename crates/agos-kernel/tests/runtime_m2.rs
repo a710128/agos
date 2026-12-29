@@ -7989,3 +7989,1305 @@ fn m2_bot_global_events_are_async_best_effort_without_storage_error_paths() {
         agos_domain::BotStatus::Deleted
     );
 }
+
+#[test]
+fn m2_fork_empty_source_and_fork_of_fork_are_ordinary_subthreads() {
+    // INV-THREAD-4, INV-THREAD-8, INV-PERSIST-2: an empty source fork copies
+    // zero events and only appends the synthetic hint; fork-of-fork is an
+    // ordinary Subthread that copies the prior fork's hint pair.
+    let driver = QueueDriver::new();
+    let (kernel, _now) = make_kernel(Storage::open_in_memory().expect("storage"), driver.clone());
+    let (_bot, source) = setup_thread(&kernel);
+    let fork = kernel
+        .fork_thread(source.id(), None, Some(200))
+        .expect("fork empty source");
+    assert_eq!(fork.copied_event_count, 0);
+    assert_eq!(fork.thread.parent_thread_id(), Some(source.id()));
+    assert_eq!(fork.thread.priority(), 200);
+    assert_eq!(
+        fork.events.first().map(|event| event.kind),
+        Some(EventKind::ThreadCreated)
+    );
+    let forked = fork
+        .events
+        .iter()
+        .find(|event| event.kind == EventKind::ThreadForked)
+        .expect("thread.forked");
+    match &forked.payload {
+        EventPayload::ThreadForked(payload) => {
+            assert_eq!(payload.source_thread_id, source.id().to_string());
+            assert_eq!(
+                payload.copied.as_ref().map(|copied| copied.event_count),
+                Some(0)
+            );
+            assert!(payload.referenced_background_jobs.is_empty());
+        }
+        other => panic!("expected thread.forked, got {other:?}"),
+    }
+    let fork_history = kernel
+        .thread_history(fork.thread.id())
+        .expect("fork history");
+    assert_eq!(fork_history.len(), 1);
+    assert_eq!(fork_history[0].id(), &fork.fork_hint_message_id);
+    assert_eq!(
+        fork_history[0].item_type(),
+        Some(agos_domain::MessageItemType::Synthetic)
+    );
+    assert!(!fork_history[0].wake());
+    assert!(
+        kernel
+            .thread_history(source.id())
+            .expect("source history")
+            .is_empty()
+    );
+
+    let second = kernel
+        .fork_thread(fork.thread.id(), Some("fork2".to_owned()), Some(210))
+        .expect("fork of fork");
+    assert_eq!(second.thread.parent_thread_id(), Some(fork.thread.id()));
+    assert_eq!(second.copied_event_count, 2);
+    let second_history = kernel
+        .thread_history(second.thread.id())
+        .expect("second history");
+    assert_eq!(second_history.len(), 2);
+    assert_eq!(second_history[0].content(), fork_history[0].content());
+    assert_eq!(second_history[1].id(), &second.fork_hint_message_id);
+    assert!(
+        second
+            .events
+            .iter()
+            .filter(|event| event.copied_from.is_some())
+            .all(|event| {
+                event
+                    .copied_from
+                    .as_ref()
+                    .is_some_and(|copied| &copied.source_thread_id == fork.thread.id())
+            })
+    );
+}
+
+#[test]
+fn m2_fork_copies_delivered_inbox_pairs_dedup_mapping_and_excludes_child_history() {
+    // INV-THREAD-8, INV-PERSIST-2: delivered inbox enqueued+delivered pairs are
+    // copied with deterministic mapped IDs and item_type, id-derived dedup keys
+    // follow mapped IDs while explicit keys are preserved, and source child
+    // thread history is never copied into the fork.
+    let driver = QueueDriver::new();
+    driver.push_text("child reply");
+    driver.push_text("source default reply");
+    driver.push_text("source explicit reply");
+    let (kernel, _now) = make_kernel(Storage::open_in_memory().expect("storage"), driver);
+    let (_bot, source) = setup_thread(&kernel);
+    let child = kernel
+        .create_subthread(source.id(), Some("child".to_owned()), None)
+        .expect("child");
+    send_text(&kernel, child.id(), "child secret history", true);
+    wait_until(Duration::from_secs(3), "child reply", || {
+        kernel.thread_history(child.id()).expect("history").len() == 2
+    });
+
+    let default_outcome = send_text(&kernel, source.id(), "source default", true);
+    wait_until(Duration::from_secs(3), "source default reply", || {
+        kernel.thread_history(source.id()).expect("history").len() == 2
+    });
+    let explicit = kernel
+        .send_message(
+            SendMessageRequest::new(
+                source.id().clone(),
+                MessageSource::Client {
+                    client_id: "cli".to_owned(),
+                },
+                vec![ContentBlock::text(
+                    "source explicit",
+                    Provenance::Client {
+                        client_id: "cli".to_owned(),
+                    },
+                )],
+            )
+            .with_dedup_key("explicit-key"),
+        )
+        .expect("explicit send")
+        .message;
+    wait_until(Duration::from_secs(3), "source explicit reply", || {
+        kernel.thread_history(source.id()).expect("history").len() == 4
+    });
+    let source_history = kernel.thread_history(source.id()).expect("source history");
+    let source_default_user = source_history
+        .iter()
+        .find(|message| {
+            message.item_type() == Some(agos_domain::MessageItemType::User)
+                && message.content()[0].text_content() == Some("source default")
+        })
+        .expect("source default user");
+    let source_explicit_user = source_history
+        .iter()
+        .find(|message| {
+            message.item_type() == Some(agos_domain::MessageItemType::User)
+                && message.content()[0].text_content() == Some("source explicit")
+        })
+        .expect("source explicit user");
+    assert_eq!(source_default_user.id(), default_outcome.id());
+    assert_eq!(
+        source_default_user.dedup_key(),
+        default_outcome.id().as_str()
+    );
+    assert_eq!(source_explicit_user.id(), explicit.id());
+    assert_eq!(source_explicit_user.dedup_key(), "explicit-key");
+
+    let fork = kernel
+        .fork_thread(source.id(), Some("dedup-fork".to_owned()), Some(128))
+        .expect("fork");
+    let fork_history = kernel
+        .thread_history(fork.thread.id())
+        .expect("fork history");
+    assert_eq!(fork_history.len(), source_history.len() + 1);
+    let copied_default = fork_history
+        .iter()
+        .find(|message| {
+            message.item_type() == Some(agos_domain::MessageItemType::User)
+                && message.content()[0].text_content() == Some("source default")
+        })
+        .expect("copied default user");
+    let copied_explicit = fork_history
+        .iter()
+        .find(|message| {
+            message.item_type() == Some(agos_domain::MessageItemType::User)
+                && message.content()[0].text_content() == Some("source explicit")
+        })
+        .expect("copied explicit user");
+    assert_ne!(copied_default.id(), source_default_user.id());
+    assert_ne!(copied_explicit.id(), source_explicit_user.id());
+    assert_eq!(copied_default.dedup_key(), copied_default.id().as_str());
+    assert_eq!(copied_explicit.dedup_key(), "explicit-key");
+
+    let copied_enqueued: Vec<_> = fork
+        .events
+        .iter()
+        .filter(|event| event.kind == EventKind::InboxEnqueued && event.copied_from.is_some())
+        .collect();
+    let copied_delivered: Vec<_> = fork
+        .events
+        .iter()
+        .filter(|event| event.kind == EventKind::InboxDelivered && event.copied_from.is_some())
+        .collect();
+    assert_eq!(copied_enqueued.len(), 2);
+    assert_eq!(copied_delivered.len(), 2);
+    for (copied_message, expected_dedup) in [
+        (copied_default, copied_default.id().to_string()),
+        (copied_explicit, "explicit-key".to_owned()),
+    ] {
+        let enqueued = copied_enqueued
+            .iter()
+            .find(|event| {
+                matches!(
+                    &event.payload,
+                    EventPayload::InboxEnqueued(payload)
+                        if payload.item.id == copied_message.id().to_string()
+                )
+            })
+            .expect("copied enqueued pair");
+        match &enqueued.payload {
+            EventPayload::InboxEnqueued(payload) => {
+                assert_eq!(
+                    payload.item.item_type,
+                    agos_domain::events::ItemTypePayload::User
+                );
+                assert_eq!(payload.item.dedup_key, expected_dedup);
+            }
+            other => panic!("expected inbox.enqueued, got {other:?}"),
+        }
+        let delivered = copied_delivered
+            .iter()
+            .find(|event| {
+                matches!(
+                    &event.payload,
+                    EventPayload::InboxDelivered(payload)
+                        if payload.inbox_id == copied_message.id().to_string()
+                )
+            })
+            .expect("copied delivered pair");
+        match &delivered.payload {
+            EventPayload::InboxDelivered(payload) => {
+                assert_eq!(
+                    payload.item_type,
+                    agos_domain::events::ItemTypePayload::User
+                );
+                assert_eq!(payload.message.id, copied_message.id().to_string());
+                assert_eq!(
+                    payload.message.item_type,
+                    Some(agos_domain::events::ItemTypePayload::User)
+                );
+                assert_eq!(payload.message.dedup_key, expected_dedup);
+            }
+            other => panic!("expected inbox.delivered, got {other:?}"),
+        }
+    }
+    // Child thread history is not copied into fork or its events.
+    assert!(fork_history.iter().all(|message| {
+        message
+            .content()
+            .iter()
+            .all(|block| block.text_content() != Some("child secret history"))
+    }));
+    assert!(fork.events.iter().all(|event| {
+        !serde_json::to_string(&event.payload)
+            .expect("payload json")
+            .contains("child secret history")
+    }));
+
+    wait_until(Duration::from_secs(3), "fork persisted", || {
+        kernel
+            .storage()
+            .thread_history(fork.thread.id())
+            .is_ok_and(|history| history.len() == fork_history.len())
+    });
+    let stored_events = kernel
+        .read_events(&EventQuery {
+            thread_id: Some(fork.thread.id().clone()),
+            ..EventQuery::default()
+        })
+        .expect("fork events");
+    assert_eq!(
+        stored_events
+            .iter()
+            .filter(|event| event.copied_from.is_some())
+            .count() as u32,
+        fork.copied_event_count
+    );
+    kernel.rebuild_projections().expect("rebuild");
+    assert_eq!(
+        kernel
+            .thread_history(fork.thread.id())
+            .expect("rebuilt history"),
+        fork_history
+    );
+}
+
+#[test]
+fn m2_fork_copies_error_context_and_isolates_source_job_notifications_and_new_jobs() {
+    // INV-THREAD-2/8, INV-PERSIST-2/4, INV-TOOL-1: copied terminal errors keep
+    // deterministic next-user error context in the fork (hint not annotated),
+    // source Job notifications stay on source, and new fork Jobs belong to fork.
+    let driver = QueueDriver::new();
+    driver.push_tools(vec![(
+        "fake_shell",
+        json!({"command": "block", "background": true}),
+    )]);
+    driver.push_text("source bg ready");
+    driver.push(error_event("model_unavailable", "upstream down", false));
+    driver.push_tools(vec![(
+        "fake_shell",
+        json!({"command": "block", "background": true}),
+    )]);
+    driver.push_text("fork bg ready");
+    driver.push_text("source notified job");
+    driver.push_text("fork notified job");
+    let (kernel, _now) = make_kernel(Storage::open_in_memory().expect("storage"), driver.clone());
+    let (_bot, source) = setup_thread(&kernel);
+    send_text(&kernel, source.id(), "start source job", true);
+    wait_until(Duration::from_secs(3), "source job ready", || {
+        kernel
+            .thread_history(source.id())
+            .expect("history")
+            .iter()
+            .any(|message| {
+                message
+                    .content()
+                    .iter()
+                    .any(|block| block.text_content() == Some("source bg ready"))
+            })
+            && kernel
+                .storage()
+                .background_jobs(&agos_storage::BackgroundJobQuery {
+                    thread_id: Some(source.id().clone()),
+                    ..Default::default()
+                })
+                .is_ok_and(|jobs| jobs.len() == 1)
+    });
+    let source_job = kernel
+        .storage()
+        .background_jobs(&agos_storage::BackgroundJobQuery {
+            thread_id: Some(source.id().clone()),
+            ..Default::default()
+        })
+        .expect("source jobs")
+        .into_iter()
+        .next()
+        .expect("source job");
+    let source_job_id = source_job.job_id.clone();
+    let source_notification_id = source_job.notification_id.clone().expect("notification id");
+    assert_eq!(source_job.status, agos_domain::JobStatus::Running);
+
+    send_text(&kernel, source.id(), "first fails", true);
+    wait_until(Duration::from_secs(3), "source terminal failure", || {
+        kernel
+            .storage()
+            .read_events(&EventQuery {
+                thread_id: Some(source.id().clone()),
+                ..EventQuery::default()
+            })
+            .is_ok_and(|events| {
+                events
+                    .iter()
+                    .any(|event| event.kind == EventKind::ModelFailed)
+            })
+    });
+
+    let fork = kernel
+        .fork_thread(source.id(), Some("fork".to_owned()), None)
+        .expect("fork");
+    let forked_payload = match &fork
+        .events
+        .iter()
+        .find(|event| event.kind == EventKind::ThreadForked)
+        .expect("thread.forked")
+        .payload
+    {
+        EventPayload::ThreadForked(payload) => payload,
+        other => panic!("expected thread.forked, got {other:?}"),
+    };
+    assert_eq!(forked_payload.referenced_background_jobs.len(), 1);
+    assert_eq!(
+        forked_payload.referenced_background_jobs[0].job_id,
+        source_job_id.to_string()
+    );
+    assert_eq!(
+        forked_payload.referenced_background_jobs[0].status,
+        "running"
+    );
+    assert!(
+        serde_json::to_value(&forked_payload.referenced_background_jobs[0])
+            .expect("snapshot json")
+            .get("output")
+            .is_none()
+    );
+
+    send_text(&kernel, fork.thread.id(), "fork user", true);
+    wait_until(Duration::from_secs(3), "fork job ready", || {
+        kernel
+            .thread_history(fork.thread.id())
+            .expect("history")
+            .iter()
+            .any(|message| {
+                message
+                    .content()
+                    .iter()
+                    .any(|block| block.text_content() == Some("fork bg ready"))
+            })
+            && kernel
+                .storage()
+                .background_jobs(&agos_storage::BackgroundJobQuery {
+                    thread_id: Some(fork.thread.id().clone()),
+                    ..Default::default()
+                })
+                .is_ok_and(|jobs| jobs.len() == 1)
+    });
+    let fork_job = kernel
+        .storage()
+        .background_jobs(&agos_storage::BackgroundJobQuery {
+            thread_id: Some(fork.thread.id().clone()),
+            ..Default::default()
+        })
+        .expect("fork jobs")
+        .into_iter()
+        .next()
+        .expect("fork job");
+    assert_ne!(fork_job.job_id, source_job_id);
+    assert_eq!(fork_job.thread_id, *fork.thread.id());
+    let source_jobs_after = kernel
+        .storage()
+        .background_jobs(&agos_storage::BackgroundJobQuery {
+            thread_id: Some(source.id().clone()),
+            ..Default::default()
+        })
+        .expect("source jobs after");
+    assert_eq!(source_jobs_after.len(), 1);
+    assert_eq!(source_jobs_after[0].job_id, source_job_id);
+
+    let fork_request = driver
+        .requests()
+        .into_iter()
+        .find(|request| {
+            request.messages().last().is_some_and(|message| {
+                message
+                    .content()
+                    .iter()
+                    .any(|block| block.text_content() == Some("fork user"))
+            })
+        })
+        .expect("fork user request");
+    let projection = fork_request.normalized_json();
+    let messages = projection["messages"].as_array().expect("messages");
+    let fork_user_message = messages
+        .iter()
+        .find(|message| {
+            message["content"].as_array().is_some_and(|blocks| {
+                blocks
+                    .iter()
+                    .any(|block| block["text"] == json!("fork user"))
+            })
+        })
+        .expect("fork user projection");
+    let fork_user_blocks = fork_user_message["content"].as_array().expect("blocks");
+    assert_eq!(fork_user_blocks.len(), 2);
+    assert_eq!(fork_user_blocks[0]["text"], json!("fork user"));
+    assert_eq!(
+        fork_user_blocks[1]["text"],
+        json!(
+            "<agos_error_context>{\"agos_code\":\"model_unavailable\",\"message\":\"upstream down\",\"retryable\":false}</agos_error_context>"
+        )
+    );
+    assert_eq!(fork_user_blocks[1]["provenance"], json!({"kind": "system"}));
+    let fork_hint_projection = messages
+        .iter()
+        .find(|message| {
+            message["content"].as_array().is_some_and(|blocks| {
+                blocks.iter().any(|block| {
+                    block["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("<agos_forked"))
+                })
+            })
+        })
+        .expect("fork hint projection");
+    let hint_blocks = fork_hint_projection["content"]
+        .as_array()
+        .expect("hint blocks");
+    assert_eq!(hint_blocks.len(), 1);
+    assert!(
+        !hint_blocks[0]["text"]
+            .as_str()
+            .expect("hint text")
+            .contains("<agos_error_context>")
+    );
+    let fork_user_history = kernel
+        .thread_history(fork.thread.id())
+        .expect("fork history")
+        .into_iter()
+        .find(|message| message.content()[0].text_content() == Some("fork user"))
+        .expect("persisted fork user");
+    assert_eq!(fork_user_history.content().len(), 1);
+
+    // Complete the source job after fork: notification belongs to source only.
+    kernel.fake_tools().release_job(source_job_id.as_str());
+    wait_until(Duration::from_secs(3), "source job completed", || {
+        kernel
+            .storage()
+            .get_background_job(&source_job_id)
+            .ok()
+            .flatten()
+            .is_some_and(|job| job.status == agos_domain::JobStatus::Completed)
+    });
+    wait_until(
+        Duration::from_secs(3),
+        "source notification delivered",
+        || {
+            kernel
+                .thread_history(source.id())
+                .expect("source history")
+                .iter()
+                .any(|message| message.id() == &source_notification_id)
+                || kernel
+                    .thread_inbox(source.id())
+                    .expect("source inbox")
+                    .iter()
+                    .any(|entry| entry.item.id == source_notification_id)
+        },
+    );
+    assert!(
+        kernel
+            .thread_history(fork.thread.id())
+            .expect("fork history")
+            .iter()
+            .all(|message| message.id() != &source_notification_id)
+    );
+    assert!(
+        kernel
+            .thread_inbox(fork.thread.id())
+            .expect("fork inbox")
+            .iter()
+            .all(|entry| entry.item.id != source_notification_id)
+    );
+    assert!(
+        kernel
+            .read_events(&EventQuery {
+                thread_id: Some(fork.thread.id().clone()),
+                ..EventQuery::default()
+            })
+            .expect("fork events")
+            .iter()
+            .all(|event| event.kind != EventKind::JobCompleted
+                || event.payload["job_id"] != json!(source_job_id.to_string()))
+    );
+
+    // Cleanup: release fork job and wait for completion.
+    kernel.fake_tools().release_job(fork_job.job_id.as_str());
+    wait_until(Duration::from_secs(3), "fork job completed", || {
+        kernel
+            .storage()
+            .get_background_job(&fork_job.job_id)
+            .ok()
+            .flatten()
+            .is_some_and(|job| job.status == agos_domain::JobStatus::Completed)
+    });
+}
+
+#[test]
+fn m2_fork_while_source_has_open_turn_closes_fork_turn_and_source_resumes() {
+    // INV-THREAD-8, INV-PERSIST-3/4: an open source model.requested is copied
+    // and closed as cancelled only in the fork tail; source remains open and is
+    // recovered/resumed, while the fork is not auto-resumed after restart.
+    let db = TempDb::new("fork-open-turn");
+    let path = db.path();
+    let (seed, _now) = make_kernel(Storage::open(&path).expect("storage"), QueueDriver::new());
+    let bot = seed.create_bot(Some("assistant".to_owned())).expect("bot");
+    let source = seed
+        .create_thread(bot.id(), Some("main".to_owned()))
+        .expect("thread");
+    wait_until(Duration::from_secs(3), "seed thread persisted", || {
+        seed.storage()
+            .list_all_threads()
+            .is_ok_and(|threads| threads.len() == 1)
+    });
+    let bot_id = bot.id().clone();
+    let source_id = source.id().clone();
+    drop(seed);
+
+    let ts = Timestamp::from_unix_millis(1_700_000_020_000);
+    let mut ids = DeterministicIdGenerator::new(1_700_000_020_100);
+    let trigger = ids.next_message_id();
+    let reply = ids.next_message_id();
+    let turn = ids.next_turn_id();
+    {
+        let storage = Storage::open(&path).expect("storage");
+        let seeded = item(trigger.clone(), "resume work", true);
+        seed_inbox_enqueued(&storage, &bot_id, &source_id, &seeded, seeded.created_at);
+        seed_inbox_delivered(&storage, &bot_id, &source_id, &seeded, ts);
+        seed_model_requested(
+            &storage,
+            &bot_id,
+            &source_id,
+            &turn,
+            &trigger,
+            &reply,
+            std::slice::from_ref(&trigger),
+            ts,
+        );
+    }
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let entered = Arc::new(Mutex::new(Some(entered_tx)));
+    let release = Arc::new(Mutex::new(Some(release_rx)));
+    let driver = FnDriver::new(move |request, _token| {
+        let text: String = request
+            .messages()
+            .iter()
+            .flat_map(|message| {
+                message
+                    .content()
+                    .iter()
+                    .filter_map(ContentBlock::text_content)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        if text.contains("resume work") {
+            if let Some(tx) = lock(&entered).take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = lock(&release).take() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+            return text_events("source resumed reply");
+        }
+        text_events("other")
+    });
+    let (clock, _now2) = ManualClock::new(1_700_000_020_500);
+    let kernel = Kernel::new(
+        KernelConfig::new(
+            Storage::open(&path).expect("storage2"),
+            driver,
+            Arc::new(clock),
+            Box::new(DeterministicIdGenerator::new(1_700_000_020_500)),
+        )
+        .with_timer_mode(TimerMode::Manual),
+    );
+    let recovered = kernel.recover_startup(10).expect("recover source");
+    assert_eq!(recovered.resumed.len(), 1);
+    entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("source model entered");
+    wait_until(
+        Duration::from_secs(3),
+        "source open resumed turn persisted",
+        || {
+            kernel
+                .read_events(&EventQuery {
+                    thread_id: Some(source_id.clone()),
+                    ..EventQuery::default()
+                })
+                .is_ok_and(|events| {
+                    events
+                        .iter()
+                        .filter(|event| event.kind == EventKind::ModelRequested)
+                        .count()
+                        >= 2
+                        && events
+                            .iter()
+                            .filter(|event| event.kind == EventKind::TurnResumed)
+                            .count()
+                            == 1
+                })
+        },
+    );
+    let source_events_before_fork = kernel
+        .read_events(&EventQuery {
+            thread_id: Some(source_id.clone()),
+            ..EventQuery::default()
+        })
+        .expect("source events");
+    let open_turn_id = source_events_before_fork
+        .iter()
+        .rev()
+        .find_map(|event| match &event.payload {
+            serde_json::Value::Object(map) if event.kind == EventKind::ModelRequested => map
+                .get("turn_id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
+            _ => None,
+        })
+        .expect("open turn id");
+    let fork = kernel
+        .fork_thread(&source_id, Some("fork".to_owned()), None)
+        .expect("fork open source");
+    let last_copied_index = fork
+        .events
+        .iter()
+        .rposition(|event| event.copied_from.is_some())
+        .expect("copied event");
+    let forked_index = fork
+        .events
+        .iter()
+        .position(|event| event.kind == EventKind::ThreadForked)
+        .expect("thread.forked");
+    let tail = &fork.events[last_copied_index + 1..forked_index];
+    assert!(tail.iter().any(|event| matches!(
+        &event.payload,
+        EventPayload::ModelFailed(payload) if payload.error.agos_code == "cancelled"
+    )));
+    assert!(
+        tail.iter()
+            .all(|event| event.kind != EventKind::ModelResponded)
+    );
+    // Source's latest model.requested remains open (no response/failure for it).
+    let source_events_after_fork = kernel
+        .read_events(&EventQuery {
+            thread_id: Some(source_id.clone()),
+            ..EventQuery::default()
+        })
+        .expect("source events after fork");
+    assert!(source_events_after_fork.iter().any(|event| {
+        event.kind == EventKind::ModelRequested && event.payload["turn_id"] == json!(open_turn_id)
+    }));
+    assert!(source_events_after_fork.iter().all(|event| {
+        event.payload["turn_id"] != json!(open_turn_id)
+            || !matches!(
+                event.kind,
+                EventKind::ModelResponded | EventKind::ModelFailed
+            )
+    }));
+
+    let _ = release_tx.send(());
+    wait_until(Duration::from_secs(3), "source resumed reply", || {
+        kernel
+            .thread_history(&source_id)
+            .expect("source history")
+            .iter()
+            .any(|message| {
+                message
+                    .content()
+                    .iter()
+                    .any(|block| block.text_content() == Some("source resumed reply"))
+            })
+    });
+    wait_until(Duration::from_secs(3), "fork events persisted", || {
+        kernel
+            .read_events(&EventQuery {
+                thread_id: Some(fork.thread.id().clone()),
+                ..EventQuery::default()
+            })
+            .is_ok_and(|events| events.len() == fork.events.len())
+    });
+    drop(kernel);
+
+    let seq_before_recovery = Storage::open(&path)
+        .expect("storage")
+        .last_seq()
+        .expect("seq");
+    let driver2 = QueueDriver::new();
+    let (clock2, _now3) = ManualClock::new(1_700_000_021_000);
+    let kernel2 = Kernel::new(
+        KernelConfig::new(
+            Storage::open(&path).expect("storage3"),
+            driver2.clone(),
+            Arc::new(clock2),
+            Box::new(DeterministicIdGenerator::new(1_700_000_021_000)),
+        )
+        .with_timer_mode(TimerMode::Manual),
+    );
+    let report = kernel2.recover_startup(10).expect("recover after fork");
+    assert!(report.events.is_empty());
+    assert!(report.resumed.is_empty());
+    assert!(report.exhausted.is_empty());
+    assert!(driver2.requests().is_empty());
+    assert_eq!(
+        kernel2.storage().last_seq().expect("seq after recovery"),
+        seq_before_recovery
+    );
+}
+
+#[test]
+fn m2_concurrent_terminal_waits_record_sorted_wait_call_ids_in_one_event() {
+    // INV-THREAD-5, INV-SCHED-4, INV-TOOL-1, INV-PERSIST-2: two concurrent wait
+    // calls consuming an already-terminal Job record both call ids sorted in one
+    // job.wait_consumed event and cancel the pending synthetic notification once.
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let entered = Arc::new(Mutex::new(Some(entered_tx)));
+    let release = Arc::new(Mutex::new(Some(release_rx)));
+    let job_holder = Arc::new(Mutex::new(None::<ToolCallId>));
+    let driver = {
+        let job_holder = Arc::clone(&job_holder);
+        FnDriver::new(move |request, _token| {
+            let last = request.messages().last();
+            let last_tool = last.and_then(|message| match message.source() {
+                MessageSource::Tool { name } => Some(name.clone()),
+                _ => None,
+            });
+            let last_text = last
+                .map(|message| {
+                    message
+                        .content()
+                        .iter()
+                        .filter_map(ContentBlock::text_content)
+                        .collect::<String>()
+                })
+                .unwrap_or_default();
+            if last_text.contains("start wait bg") {
+                return tool_events(vec![(
+                    "fake_shell",
+                    json!({"command": "block", "background": true}),
+                )]);
+            }
+            if last_tool.as_deref() == Some("fake_shell") {
+                return text_events("bg ready");
+            }
+            if last_text.contains("please wait") {
+                if let Some(tx) = lock(&entered).take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = lock(&release).take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+                let job_id = lock(&job_holder).clone().expect("job id");
+                let input = json!({"job_id": job_id.to_string()});
+                return tool_events(vec![("wait", input.clone()), ("wait", input)]);
+            }
+            if last_tool.as_deref() == Some("wait") {
+                return text_events("waits done");
+            }
+            if last_text.contains("<shell") {
+                return text_events("notification handled");
+            }
+            text_events("unused")
+        })
+    };
+    let (kernel, _now) = make_kernel(Storage::open_in_memory().expect("storage"), driver);
+    let (_bot, parent) = setup_thread(&kernel);
+    send_text(&kernel, parent.id(), "start wait bg", true);
+    wait_until(Duration::from_secs(3), "background shell ready", || {
+        kernel
+            .thread_history(parent.id())
+            .expect("history")
+            .iter()
+            .any(|message| {
+                message
+                    .content()
+                    .iter()
+                    .any(|block| block.text_content() == Some("bg ready"))
+            })
+            && kernel
+                .storage()
+                .background_jobs(&agos_storage::BackgroundJobQuery {
+                    thread_id: Some(parent.id().clone()),
+                    ..Default::default()
+                })
+                .is_ok_and(|jobs| jobs.len() == 1)
+    });
+    let job = kernel
+        .storage()
+        .background_jobs(&agos_storage::BackgroundJobQuery {
+            thread_id: Some(parent.id().clone()),
+            ..Default::default()
+        })
+        .expect("jobs")
+        .into_iter()
+        .next()
+        .expect("job");
+    let job_id = job.job_id.clone();
+    let notification_id = job.notification_id.clone().expect("notification id");
+    *lock(&job_holder) = Some(job_id.clone());
+
+    send_text(&kernel, parent.id(), "please wait", true);
+    entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("model entered");
+    kernel.fake_tools().release_job(job_id.as_str());
+    wait_until(
+        Duration::from_secs(3),
+        "job terminal before waits start",
+        || {
+            kernel
+                .storage()
+                .get_background_job(&job_id)
+                .ok()
+                .flatten()
+                .is_some_and(|job| job.status == agos_domain::JobStatus::Completed)
+                && kernel
+                    .storage()
+                    .inbox_pending(parent.id())
+                    .is_ok_and(|pending| {
+                        pending.iter().any(|entry| entry.item.id == notification_id)
+                    })
+        },
+    );
+    let _ = release_tx.send(());
+    wait_until(Duration::from_secs(3), "two waits completed", || {
+        kernel
+            .thread_history(parent.id())
+            .expect("history")
+            .iter()
+            .any(|message| {
+                message
+                    .content()
+                    .iter()
+                    .any(|block| block.text_content() == Some("waits done"))
+            })
+            && kernel
+                .storage()
+                .tool_calls_for_thread(parent.id())
+                .expect("calls")
+                .iter()
+                .filter(|call| call.tool_name == "wait")
+                .count()
+                == 2
+            && kernel
+                .storage()
+                .tool_calls_for_thread(parent.id())
+                .expect("calls")
+                .iter()
+                .filter(|call| call.tool_name == "wait")
+                .all(|call| call.status == agos_domain::ToolCallStatus::Completed)
+    });
+    let calls = kernel
+        .storage()
+        .tool_calls_for_thread(parent.id())
+        .expect("calls");
+    let mut wait_ids: Vec<String> = calls
+        .iter()
+        .filter(|call| call.tool_name == "wait")
+        .map(|call| call.call_id.to_string())
+        .collect();
+    wait_ids.sort();
+    assert_eq!(wait_ids.len(), 2);
+    for wait_call in calls.iter().filter(|call| call.tool_name == "wait") {
+        let result = wait_call.result().expect("result").expect("some");
+        assert_eq!(result["status"], json!("completed"));
+    }
+    let events = kernel
+        .read_events(&EventQuery {
+            thread_id: Some(parent.id().clone()),
+            ..EventQuery::default()
+        })
+        .expect("events");
+    let wait_consumed: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == EventKind::JobWaitConsumed)
+        .collect();
+    assert_eq!(wait_consumed.len(), 1);
+    assert_eq!(wait_consumed[0].payload["wait_call_ids"], json!(wait_ids));
+    assert_eq!(
+        wait_consumed[0].payload["job_id"],
+        json!(job_id.to_string())
+    );
+    let job = kernel
+        .storage()
+        .get_background_job(&job_id)
+        .expect("job")
+        .expect("exists");
+    assert_eq!(job.status, agos_domain::JobStatus::Completed);
+    assert_eq!(
+        job.notification_state,
+        agos_domain::NotificationState::ConsumedByWait
+    );
+    assert!(
+        kernel
+            .storage()
+            .inbox_pending(parent.id())
+            .expect("pending")
+            .iter()
+            .all(|entry| entry.item.id != notification_id)
+    );
+    assert!(events.iter().any(|event| {
+        event.kind == EventKind::InboxCancelled
+            && event.payload["inbox_id"] == json!(notification_id.to_string())
+            && event.payload["reason"] == json!("wait_consumed")
+    }));
+}
+
+#[test]
+fn m2_wait_rejects_terminated_child_job_without_wait_edge() {
+    // INV-THREAD-5, INV-SCHED-4, INV-TOOL-1: waiting on a Job whose child
+    // Thread is no longer Active returns a tool error and creates no wait edge.
+    let job_holder = Arc::new(Mutex::new(None::<ToolCallId>));
+    let driver = {
+        let job_holder = Arc::clone(&job_holder);
+        FnDriver::new(move |request, _token| {
+            let last = request.messages().last();
+            let last_tool = last.and_then(|message| match message.source() {
+                MessageSource::Tool { name } => Some(name.clone()),
+                _ => None,
+            });
+            let last_text = last
+                .map(|message| {
+                    message
+                        .content()
+                        .iter()
+                        .filter_map(ContentBlock::text_content)
+                        .collect::<String>()
+                })
+                .unwrap_or_default();
+            if last_text.contains("start bg sub") {
+                return tool_events(vec![(
+                    "fake_subagent",
+                    json!({"description": "bg", "prompt": "child gate work", "background": true}),
+                )]);
+            }
+            if last_tool.as_deref() == Some("fake_subagent") {
+                return text_events("parent idle");
+            }
+            if last_text.contains("wait stopped") {
+                let job_id = lock(&job_holder).clone().expect("job id");
+                return tool_events(vec![("wait", json!({"job_id": job_id.to_string()}))]);
+            }
+            if last_text.contains("child gate work") {
+                return tool_events(vec![(
+                    "fake_gate",
+                    json!({"gate_id": "inactive-child-gate"}),
+                )]);
+            }
+            if last_tool.as_deref() == Some("wait") {
+                return text_events("wait rejected done");
+            }
+            if last_text.contains("<subagent") {
+                return text_events("saw subagent cancel");
+            }
+            text_events("unused")
+        })
+    };
+    let (kernel, _now) = make_kernel(Storage::open_in_memory().expect("storage"), driver);
+    let (_bot, parent) = setup_thread(&kernel);
+    send_text(&kernel, parent.id(), "start bg sub", true);
+    wait_until(
+        Duration::from_secs(3),
+        "background subagent started",
+        || {
+            kernel
+                .thread_history(parent.id())
+                .expect("history")
+                .iter()
+                .any(|message| {
+                    message
+                        .content()
+                        .iter()
+                        .any(|block| block.text_content() == Some("parent idle"))
+                })
+                && kernel
+                    .storage()
+                    .background_jobs(&agos_storage::BackgroundJobQuery {
+                        thread_id: Some(parent.id().clone()),
+                        ..Default::default()
+                    })
+                    .is_ok_and(|jobs| jobs.len() == 1)
+        },
+    );
+    let job = kernel
+        .storage()
+        .background_jobs(&agos_storage::BackgroundJobQuery {
+            thread_id: Some(parent.id().clone()),
+            ..Default::default()
+        })
+        .expect("jobs")
+        .into_iter()
+        .next()
+        .expect("job");
+    let job_id = job.job_id.clone();
+    let child_id = job.child_thread_id.clone().expect("child id");
+    *lock(&job_holder) = Some(job_id.clone());
+    wait_until(Duration::from_secs(3), "child gate started", || {
+        kernel
+            .storage()
+            .tool_calls_for_thread(&child_id)
+            .expect("calls")
+            .iter()
+            .any(|call| call.tool_name == "fake_gate")
+    });
+    kernel.terminate_thread(&child_id).expect("terminate child");
+    wait_until(
+        Duration::from_secs(3),
+        "child terminated and job converged",
+        || {
+            kernel
+                .get_thread(&child_id)
+                .ok()
+                .flatten()
+                .is_some_and(|thread| thread.status() == agos_domain::ThreadStatus::Terminated)
+                && kernel
+                    .storage()
+                    .get_background_job(&job_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|job| job.status == agos_domain::JobStatus::Cancelled)
+        },
+    );
+    send_text(&kernel, parent.id(), "wait stopped", true);
+    wait_until(Duration::from_secs(3), "wait rejected", || {
+        kernel
+            .thread_history(parent.id())
+            .expect("history")
+            .iter()
+            .any(|message| {
+                message
+                    .content()
+                    .iter()
+                    .any(|block| block.text_content() == Some("wait rejected done"))
+            })
+    });
+    let wait_call = kernel
+        .storage()
+        .tool_calls_for_thread(parent.id())
+        .expect("calls")
+        .into_iter()
+        .find(|call| call.tool_name == "wait")
+        .expect("wait call");
+    assert_eq!(wait_call.status, agos_domain::ToolCallStatus::Completed);
+    assert_eq!(
+        wait_call.error().expect("error").expect("some").agos_code,
+        "wait_unavailable"
+    );
+    assert!(
+        kernel
+            .scheduler_wait_call_ids(parent.id(), &child_id)
+            .expect("edge")
+            .is_none()
+    );
+    let events = kernel
+        .read_events(&EventQuery {
+            thread_id: Some(parent.id().clone()),
+            ..EventQuery::default()
+        })
+        .expect("events");
+    assert!(
+        events
+            .iter()
+            .all(|event| !(event.kind == EventKind::JobWaitConsumed
+                && event.payload["job_id"] == json!(job_id.to_string())))
+    );
+}
+
+#[test]
+fn m2_startup_recovery_skips_completed_or_terminal_continuations() {
+    // INV-PERSIST-3/4: completed continuation (empty message_ids/consumed) and
+    // terminal failure continuations produce no restart notice/events on
+    // repeated startup recovery, including after projection rebuild.
+    let db = TempDb::new("terminal-continuation");
+    let path = db.path();
+    let (seed, _now) = make_kernel(Storage::open(&path).expect("storage"), QueueDriver::new());
+    let bot = seed.create_bot(Some("assistant".to_owned())).expect("bot");
+    let thread_one = seed
+        .create_thread(bot.id(), Some("one".to_owned()))
+        .expect("thread one");
+    let thread_two = seed
+        .create_thread(bot.id(), Some("two".to_owned()))
+        .expect("thread two");
+    wait_until(Duration::from_secs(3), "seed threads persisted", || {
+        seed.storage()
+            .list_all_threads()
+            .is_ok_and(|threads| threads.len() == 2)
+    });
+    let bot_id = bot.id().clone();
+    let thread_one_id = thread_one.id().clone();
+    let thread_two_id = thread_two.id().clone();
+    drop(seed);
+
+    let mut ids = DeterministicIdGenerator::new(1_700_000_040_100);
+    let trigger_one = ids.next_message_id();
+    let reply_one = ids.next_message_id();
+    let turn_one = ids.next_turn_id();
+    let trigger_two = ids.next_message_id();
+    let reply_two = ids.next_message_id();
+    let turn_two = ids.next_turn_id();
+    let ts = Timestamp::from_unix_millis(1_700_000_040_000);
+    {
+        let storage = Storage::open(&path).expect("storage");
+        let item_one = item(trigger_one.clone(), "resume work", true);
+        seed_inbox_enqueued(
+            &storage,
+            &bot_id,
+            &thread_one_id,
+            &item_one,
+            item_one.created_at,
+        );
+        seed_inbox_delivered(&storage, &bot_id, &thread_one_id, &item_one, ts);
+        seed_model_requested(
+            &storage,
+            &bot_id,
+            &thread_one_id,
+            &turn_one,
+            &trigger_one,
+            &reply_one,
+            &[],
+            ts,
+        );
+        let reply = Message::new(
+            reply_one.clone(),
+            thread_one_id.clone(),
+            MessageSource::Model,
+            vec![ContentBlock::text(
+                "done",
+                Provenance::Model {
+                    driver: "mock".to_owned(),
+                    model: "script".to_owned(),
+                },
+            )],
+            false,
+            "reply-10",
+            ts,
+        );
+        seed_model_responded(
+            &storage,
+            &bot_id,
+            &thread_one_id,
+            &turn_one,
+            &reply,
+            FinishReason::Stop,
+            None,
+            &[],
+            &[],
+            ts,
+        );
+
+        let item_two = item(trigger_two.clone(), "go two", true);
+        seed_inbox_enqueued(
+            &storage,
+            &bot_id,
+            &thread_two_id,
+            &item_two,
+            item_two.created_at,
+        );
+        seed_inbox_delivered(&storage, &bot_id, &thread_two_id, &item_two, ts);
+        seed_model_requested(
+            &storage,
+            &bot_id,
+            &thread_two_id,
+            &turn_two,
+            &trigger_two,
+            &reply_two,
+            &[],
+            ts,
+        );
+        seed_model_failed(
+            &storage,
+            &bot_id,
+            &thread_two_id,
+            &turn_two,
+            &trigger_two,
+            &reply_two,
+            &agos_domain::ErrorInfo::non_retryable("model_unavailable", "down"),
+            ts,
+        );
+    }
+    let seq_before = Storage::open(&path)
+        .expect("storage")
+        .last_seq()
+        .expect("seq");
+
+    let driver = QueueDriver::new();
+    let (clock, _now2) = ManualClock::new(1_700_000_040_500);
+    let kernel = Kernel::new(
+        KernelConfig::new(
+            Storage::open(&path).expect("storage2"),
+            driver.clone(),
+            Arc::new(clock),
+            Box::new(DeterministicIdGenerator::new(1_700_000_040_500)),
+        )
+        .with_timer_mode(TimerMode::Manual),
+    );
+    let report = kernel.recover_startup(10).expect("recover");
+    assert!(report.events.is_empty());
+    assert!(report.resumed.is_empty());
+    assert!(report.exhausted.is_empty());
+    assert!(driver.requests().is_empty());
+    assert_eq!(
+        kernel.storage().last_seq().expect("seq after recover"),
+        seq_before
+    );
+    let history_one = kernel.thread_history(&thread_one_id).expect("history one");
+    assert_eq!(history_one.len(), 2);
+    assert_eq!(history_one[0].id(), &trigger_one);
+    assert_eq!(history_one[1].id(), &reply_one);
+    let history_two = kernel.thread_history(&thread_two_id).expect("history two");
+    assert_eq!(history_two.len(), 1);
+    assert_eq!(history_two[0].id(), &trigger_two);
+    drop(kernel);
+
+    {
+        let storage = Storage::open(&path).expect("storage3");
+        storage.rebuild_projections().expect("rebuild");
+    }
+    let driver_two = QueueDriver::new();
+    let (clock_two, _now3) = ManualClock::new(1_700_000_041_000);
+    let kernel_two = Kernel::new(
+        KernelConfig::new(
+            Storage::open(&path).expect("storage4"),
+            driver_two.clone(),
+            Arc::new(clock_two),
+            Box::new(DeterministicIdGenerator::new(1_700_000_041_000)),
+        )
+        .with_timer_mode(TimerMode::Manual),
+    );
+    let report_after_rebuild = kernel_two
+        .recover_startup(10)
+        .expect("recover after rebuild");
+    assert!(report_after_rebuild.events.is_empty());
+    assert!(report_after_rebuild.resumed.is_empty());
+    assert!(report_after_rebuild.exhausted.is_empty());
+    assert!(driver_two.requests().is_empty());
+    assert_eq!(
+        kernel_two
+            .storage()
+            .last_seq()
+            .expect("seq after rebuild recover"),
+        seq_before
+    );
+    let events = kernel_two
+        .read_events(&EventQuery::default())
+        .expect("events");
+    assert!(
+        events
+            .iter()
+            .all(|event| event.kind != EventKind::TurnResumed)
+    );
+}

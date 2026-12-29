@@ -987,7 +987,7 @@ fn event_item_type_is_authoritative_and_error_context_injects_only_next_user_mes
 }
 
 #[test]
-fn projection_rebuild_matches_and_rolls_back_on_corrupt_event_log() {
+fn projection_rebuild_is_atomic_on_corrupt_event_log() {
     // INV-PERSIST-2: all derived views rebuild solely from the event log.
     let temp = TempDb::new("rebuild");
     let storage = Storage::open(&temp.path).expect("open");
@@ -1022,6 +1022,17 @@ fn projection_rebuild_matches_and_rolls_back_on_corrupt_event_log() {
     append_ok(&storage, enqueued(&pending_item, 1, ts(704)));
 
     let events_before = snapshot_events(&storage);
+    let first_event = storage
+        .get_event(events_before[0].seq)
+        .expect("get event")
+        .expect("exists");
+    assert_eq!(first_event, events_before[0]);
+    assert!(
+        storage
+            .get_event(storage.last_seq().expect("seq") + 1)
+            .expect("get missing event")
+            .is_none()
+    );
     let history_before = storage.thread_history(thread.id()).expect("history");
     let pending_before: Vec<InboxEntry> = storage.inbox_pending(thread.id()).expect("pending");
     let trace_before = storage.model_trace(thread.id()).expect("trace");
@@ -1121,7 +1132,7 @@ fn continuation_model_requested_can_have_empty_message_ids() {
 }
 
 #[test]
-fn strict_m2_event_payload_validation_rejects_malformed_payloads_atomically() {
+fn strict_m2_event_payload_validation_rejects_malformed_event_batches() {
     // INV-PERSIST-1/2: malformed M2 payloads are rejected and append no events
     // or projection changes.
     let storage = Storage::open_in_memory().expect("open");

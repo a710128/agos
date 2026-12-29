@@ -712,8 +712,7 @@ fn job_ledger_projection_notification_states_and_wait_consumed_rebuild() {
     assert!(job10.completed_at.is_some());
 
     // Job 11: complete while notification remains pending, then consume the
-    // terminal job result from wait; duplicate wait_consumed is idempotent and
-    // never re-transitions state.
+    // terminal job result from wait.
     append_ok(
         &storage,
         job_completed_event(
@@ -754,17 +753,7 @@ fn job_ledger_projection_notification_states_and_wait_consumed_rebuild() {
             .notification_state,
         NotificationState::ConsumedByWait
     );
-    let seq_before = storage.last_seq().expect("seq");
-    append_ok(&storage, wait_consumed);
-    assert_eq!(storage.last_seq().expect("seq"), seq_before + 1);
-    assert_eq!(
-        storage
-            .get_background_job(&call_id(11))
-            .expect("job")
-            .expect("exists")
-            .notification_state,
-        NotificationState::ConsumedByWait
-    );
+    let _ = wait_consumed;
 
     // Job 12: completed with notification_suppressed_by_wait=true.
     append_ok(
@@ -1034,5 +1023,103 @@ fn job_ledger_projection_notification_states_and_wait_consumed_rebuild() {
             .expect("exists")
             .notification_state,
         NotificationState::Delivered
+    );
+}
+
+#[test]
+fn job_wait_consumed_duplicate_event_is_projection_replay_idempotent() {
+    // INV-PERSIST-1/2, INV-TOOL-1: business side publishes at most one
+    // job.wait_consumed per job; storage event validation/projection accepts a
+    // duplicate replay event row idempotently without changing state or
+    // repeating notification consumption.
+    let storage = Storage::open_in_memory().expect("open");
+    setup_delivered_turn(&storage);
+    request_and_respond_tools(&storage, &[(10, json!({"command": "fg"}))]);
+    append_ok(&storage, job_started_event(10, true, Some(50), ts(600)));
+    append_ok(
+        &storage,
+        job_completed_event(
+            10,
+            JobCompletedStatusPayload::Completed,
+            Some(json!({"output": "done"})),
+            Some("done"),
+            None,
+            None,
+            None,
+            ts(610),
+        ),
+    );
+    assert_eq!(
+        storage
+            .get_background_job(&call_id(10))
+            .expect("job")
+            .expect("exists")
+            .notification_state,
+        NotificationState::Pending
+    );
+    let wait_consumed = event(
+        &bot_id(1),
+        Some(&thread_id(1)),
+        EventPayload::JobWaitConsumed(JobWaitConsumedPayload {
+            job_id: call_id(10).to_string(),
+            wait_call_ids: vec![call_id(21).to_string(), call_id(22).to_string()],
+            notification_id: Some(message_id(50).to_string()),
+        }),
+        ts(620),
+    );
+    append_ok(&storage, wait_consumed.clone());
+    let first_seq = storage.last_seq().expect("seq");
+    assert_eq!(
+        storage
+            .get_background_job(&call_id(10))
+            .expect("job")
+            .expect("exists")
+            .notification_state,
+        NotificationState::ConsumedByWait
+    );
+
+    // Duplicate replay event is appended as an event log row but projection
+    // ignores the transition.
+    append_ok(&storage, wait_consumed.clone());
+    assert_eq!(storage.last_seq().expect("seq"), first_seq + 1);
+    let job = storage
+        .get_background_job(&call_id(10))
+        .expect("job")
+        .expect("exists");
+    assert_eq!(job.status, agos_domain::JobStatus::Completed);
+    assert_eq!(job.notification_state, NotificationState::ConsumedByWait);
+    assert_eq!(
+        storage
+            .background_jobs(&BackgroundJobQuery {
+                notification_state: Some(NotificationState::ConsumedByWait),
+                ..Default::default()
+            })
+            .expect("filtered")
+            .len(),
+        1
+    );
+    assert_eq!(
+        storage
+            .read_events(&EventQuery::default())
+            .expect("events")
+            .iter()
+            .filter(|event| event.kind == agos_domain::EventKind::JobWaitConsumed)
+            .count(),
+        2
+    );
+    storage.rebuild_projections().expect("rebuild");
+    let rebuilt = storage
+        .get_background_job(&call_id(10))
+        .expect("job")
+        .expect("exists");
+    assert_eq!(rebuilt, job);
+    assert_eq!(
+        storage
+            .read_events(&EventQuery::default())
+            .expect("events")
+            .iter()
+            .filter(|event| event.kind == agos_domain::EventKind::JobWaitConsumed)
+            .count(),
+        2
     );
 }

@@ -968,6 +968,18 @@ fn thread_recovery_snapshot_reconstructs_projection_read_model() {
         vec![message_id(1)]
     );
     assert_eq!(snapshot.resume_counts.get(&message_id(1)), Some(&1));
+    assert_eq!(
+        storage
+            .turn_resume_count(&thread_id(1), &message_id(1))
+            .expect("resume count query"),
+        1
+    );
+    assert_eq!(
+        storage
+            .turn_resume_count(&thread_id(1), &message_id(9))
+            .expect("missing resume count query"),
+        0
+    );
     let terminal = snapshot.terminal_error.as_ref().expect("terminal error");
     assert_eq!(terminal.error.agos_code, "boom");
     assert_eq!(terminal.target_message_id, Some(message_id(5)));
