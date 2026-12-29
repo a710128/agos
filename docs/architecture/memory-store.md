@@ -12,8 +12,8 @@
 
 - 记忆子系统位于 **`agos-bot` 包内的 `memory` 模块**（`store`/`retrieval`/`maintainer`/`hooks` 等子模块）；`agos-bot` 与 `agos-thread` 平级并单向依赖 `agos-thread`，`agos-thread` 不依赖 `agos-bot`、不认识 memory 术语或存储。不存在独立 `agos-memory` crate。
 - 记忆由 `agos-bot` 通过 `ContextHook`/`ToolHook`/`LifecycleHook` 注入 Thread（记忆变更同步、事前检索注入、记忆读写/检索工具定义），Thread 只把它们当通用 hook/工具使用；kernel 只装配 Bot 与 hooks 并注入 `HookHost`。
-- **持久化直接使用普通文件**：每个 Bot 拥有一个专属记忆目录（真实路径不是公开接口），记忆是若干普通 Markdown 文本文件；`agos-bot` 的 memory 模块**直接以文件系统 API 读取/写入这些文件**，不使用 `agos-storage`/SQLite，不经过事件日志，不走与 Thread 事件同事务的持久化端口。记忆文件本身是记忆内容的事实来源；存储/事件日志只可能保留 best-effort 审计扩展事件（如 `memory.*` domain 事件），恢复不从事件日志重建记忆文件。
-- **参考实现事实（Orca，2026-12-29 本机只读调研）**：Orca 的 Bot home 为 `~/.orca/bots/<bot>/`，创建时以独占方式写入 `SOUL.md`/`MEMORY.md` 并创建 `memory/` 目录；`MEMORY.md` 是普通 Markdown 事实索引（一行一条、新事实在前、建议约 60 行，读取时约 200 行上限），细节放 `memory/<topic>.md`，移除/过期事实归档到 `memory/archive.md`，状态/进度类内容放 `memory/journal/`；`orca bot memory forget --fact` 直接改 `MEMORY.md` 并移除对应行；Orca 读取文件内容与外部变更提示注入对话上下文（检测到聊天外修改时注入当前文件文本/变更提示）；定时 tidy-up 由模型回复结构化变更，Orca 解析并校验后**由 Orca 自己写入文件**（模型不允许直接编辑文件；限制行数/变更比例/主题名，保留日期与来源标记，归档替换行）。全程没有 SQLite/事件事务参与记忆读写。Agos M3 可借鉴此文件式、直接读写、变更检测与受控整理模式，并保留 Agos 的 Bot 隔离、唯一 maintainer、修订号/变更块语义；具体目录/schema 见 Q-MEM-1。
+- **持久化直接使用普通文件**：每个 Bot 拥有一个专属记忆目录（真实路径不是公开接口），记忆是若干普通 Markdown 文本文件；`agos-bot` 的 memory 模块**直接以文件系统 API 读取/写入这些文件**，不依赖 `agos-storage`、事件日志或事务性持久化端口。记忆文件本身是记忆内容的事实来源；存储/事件日志只可能保留 best-effort 审计扩展事件（如 `memory.*` domain 事件），恢复不从事件日志重建记忆文件。
+- **参考实现事实（Orca，2026-12-29 本机只读调研）**：Orca 的 Bot home 为 `~/.orca/bots/<bot>/`，创建时以独占方式写入 `SOUL.md`/`MEMORY.md` 并创建 `memory/` 目录；`MEMORY.md` 是普通 Markdown 事实索引（一行一条、新事实在前、建议约 60 行，读取时约 200 行上限），细节放 `memory/<topic>.md`，移除/过期事实归档到 `memory/archive.md`，状态/进度类内容放 `memory/journal/`；`orca bot memory forget --fact` 直接改 `MEMORY.md` 并移除对应行；Orca 读取文件内容与外部变更提示注入对话上下文（检测到聊天外修改时注入当前文件文本/变更提示）；定时 tidy-up 由模型回复结构化变更，Orca 解析并校验后**由 Orca 自己写入文件**（模型不允许直接编辑文件；限制行数/变更比例/主题名，保留日期与来源标记，归档替换行）。全程由普通文件承载记忆读写。Agos M3 可借鉴此文件式、直接读写、变更检测与受控整理模式，并保留 Agos 的 Bot 隔离、唯一 maintainer、修订号/变更块语义；具体目录/schema 见 Q-MEM-1。
 - 文件写入的并发与崩溃一致性由 `agos-bot` memory 模块负责（单 maintainer 串行写，其他 Thread 只读）；具体原子写/重命名/元数据格式见 Q-MEM-8 与 Q-MEM-1。
 
 ## 定位与隔离
@@ -54,8 +54,8 @@
 规则：
 
 - 记忆编辑必须使用 edit 类工具/结构化操作，由 `agos-bot` memory 模块校验后直接写文件；不得绕过模块/维护者规则直接写磁盘。
-- 每次写入在 `agos-bot` memory 模块内完成并原子推进该 Bot 的**记忆修订号**（memory revision），同时保留足以计算任意两个修订号间差异的变更历史；修订号、变更历史与内容均由普通文件/元数据维护（不依赖 storage/SQLite 事件事务）；写入失败不得使修订号/差异历史与文件内容不一致（文件级一致性由 memory 模块负责，具体策略见 Q-MEM-8）。
-- 每次写入记录来源（哪个 Thread、哪个事件区间、哪次提取）到记忆模块的文件/变更历史（或 best-effort 领域审计事件），供审计与重提取；不要求与事件日志同事务。
+- 每次写入在 `agos-bot` memory 模块内完成并原子推进该 Bot 的**记忆修订号**（memory revision），同时保留足以计算任意两个修订号间差异的变更历史；修订号、变更历史与内容均由普通文件/元数据维护（不依赖 storage 或事件日志）；写入失败不得使修订号/差异历史与文件内容不一致（文件级一致性由 memory 模块负责，具体策略见 Q-MEM-8）。
+- 每次写入记录来源（哪个 Thread、哪个事件区间、哪次提取）到记忆模块的文件/变更历史（或 best-effort 领域审计事件），供审计与重提取。
 - 派生记忆与用户手工写入/置顶条目必须可区分；重提取不得覆盖或删除用户侧条目。
 - 并发写冲突由唯一 maintainer 单写者串行队列消除，不引入多写者锁协议。
 
@@ -74,7 +74,7 @@
 - 无论采用哪一档（包括失效通知），`last_memory_revision` 必须推进到当前修订号；块一旦追加即不可变。变更块与游标推进随 Thread 事件批次发布给 storage 异步尽力持久化；若该批尾部丢失，重启按旧游标重新计算并在下次唤醒追加（不重复追加已持久块）。
 - 不活跃的 Thread 不产生、也不累积逐变更通知；它只在下次被唤醒时按当前修订号做一次同步。
 
-**INV-MEM-5**：记忆写入由 `agos-bot` memory 模块完成并推进 Bot 记忆修订号、保留足以计算任意两个修订号间 diff 的变更历史；修订号与变更历史由普通文件/元数据维护，不依赖 storage/SQLite 或事件日志同事务；记忆变更同步不得为每个 Thread 逐变更入队 inbox 消息或块。
+**INV-MEM-5**：记忆写入由 `agos-bot` memory 模块完成并推进 Bot 记忆修订号、保留足以计算任意两个修订号间 diff 的变更历史；修订号与变更历史由普通文件/元数据维护，不依赖 storage 或事件日志；记忆变更同步不得为每个 Thread 逐变更入队 inbox 消息或块。
 
 **INV-MEM-6**：每个 Thread 只持久化 `last_memory_revision`；每次唤醒在事前检索 fork 前若落后，必须在该 Thread 事件批次内原子追加恰好一个 `MemoryChangeBlock` 并把游标推进到当前修订号；未落后时不产生块，不活跃 Thread 不得累积逐变更通知。
 

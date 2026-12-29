@@ -17,7 +17,7 @@ use agos_testkit::{
     THREAD_ID_2, TempDir, UNKNOWN_SUBSCRIPTION_ID, bot_create_params, bot_create_result, bot_dto,
     bot_get_params, bot_get_result, content_text, message_dto, thread_create_params,
     thread_create_result, thread_get_params, thread_get_result, thread_send_params,
-    thread_send_result, thread_subscribe_result, turn_started_params,
+    thread_send_result, thread_subscribe_result, turn_started_params, turn_text_delta_params,
 };
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -677,9 +677,16 @@ fn subscribe_delivers_live_thread_events_in_order_without_cursor_or_replay() {
         let first = turn_started_params(SUBSCRIPTION_ID, THREAD_ID)
             .into_notification()
             .expect("notification");
-        let second = turn_started_params(SUBSCRIPTION_ID, THREAD_ID)
-            .into_notification()
-            .expect("notification");
+        let second = turn_text_delta_params(
+            SUBSCRIPTION_ID,
+            THREAD_ID,
+            "turn_second",
+            MESSAGE_ID,
+            0,
+            "second event",
+        )
+        .into_notification()
+        .expect("notification");
         let mut bytes = Vec::new();
         for line in [
             encode_line(&response).expect("response line"),
@@ -714,7 +721,19 @@ fn subscribe_delivers_live_thread_events_in_order_without_cursor_or_replay() {
         .expect("second event");
     assert_eq!(second.subscription_id, SUBSCRIPTION_ID);
     assert_eq!(second.thread_id, THREAD_ID);
-    assert_eq!(second.event, first.event);
+    assert_eq!(second.event.event_type(), "turn.text.delta");
+    assert_eq!(
+        second.event,
+        turn_text_delta_params(
+            SUBSCRIPTION_ID,
+            THREAD_ID,
+            "turn_second",
+            MESSAGE_ID,
+            0,
+            "second event",
+        )
+        .event
+    );
 
     drop(subscription);
     drop(client);
@@ -839,9 +858,16 @@ fn multiple_subscriptions_route_by_subscription_id() {
         let b1 = turn_started_params(SUBSCRIPTION_ID_2, THREAD_ID_2)
             .into_notification()
             .expect("notification");
-        let a2 = turn_started_params(SUBSCRIPTION_ID, THREAD_ID)
-            .into_notification()
-            .expect("notification");
+        let a2 = turn_text_delta_params(
+            SUBSCRIPTION_ID,
+            THREAD_ID,
+            "turn_second_a",
+            MESSAGE_ID,
+            0,
+            "a second event",
+        )
+        .into_notification()
+        .expect("notification");
         let mut bytes = encode_line(&response).expect("response line");
         bytes.extend(encode_line(&a1).expect("a1 line"));
         bytes.extend(encode_line(&b1).expect("b1 line"));
@@ -864,7 +890,19 @@ fn multiple_subscriptions_route_by_subscription_id() {
         .next_event_timeout(EVENT_TIMEOUT)
         .expect("a2");
     assert_eq!(a2.thread_id, THREAD_ID);
-    assert_eq!(a2.event, a1.event);
+    assert_eq!(a2.event.event_type(), "turn.text.delta");
+    assert_eq!(
+        a2.event,
+        turn_text_delta_params(
+            SUBSCRIPTION_ID,
+            THREAD_ID,
+            "turn_second_a",
+            MESSAGE_ID,
+            0,
+            "a second event",
+        )
+        .event
+    );
     let b1 = subscription_b
         .next_event_timeout(EVENT_TIMEOUT)
         .expect("b1");

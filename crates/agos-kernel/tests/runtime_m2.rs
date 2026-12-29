@@ -2104,10 +2104,11 @@ impl ModelDriver for InterruptDriver {
 }
 
 #[test]
-fn m2_interrupt_sync_persist_async_cancel_slot_and_resume_steer() {
-    // INV-SCHED-1, INV-SCHED-3, INV-PERSIST-1, INV-PERSIST-4, INV-THREAD-5: interrupt returns after
-    // synchronous cancellation persists; slot is retained until driver returns;
-    // late output is discarded; resume=true promotes pending steer only after slot frees.
+fn m2_interrupt_publishes_cancel_async_cancel_slot_and_resume_steer() {
+    // INV-SCHED-1, INV-SCHED-3, INV-PERSIST-1, INV-PERSIST-4, INV-THREAD-5: interrupt publishes
+    // cancellation terminal events and execution.interrupted then returns immediately; storage
+    // persistence is asynchronous best-effort; slot is retained until driver returns; late output
+    // is discarded; resume=true promotes pending steer only after slot frees.
     let (entered_tx, entered_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     let driver = Arc::new(InterruptDriver {
@@ -4977,10 +4978,11 @@ fn m2_fake_subagent_fork_mode_copies_parent_history_and_runs_child() {
 }
 
 #[test]
-fn m2_streaming_events_have_monotonic_seq_block_indices_and_finish_metadata() {
-    // INV-PROTO-4/6/7, INV-MODEL-2: streaming block events are explicitly
-    // started, gapless, sequenced by model.requested, and completion carries
-    // the persisted reply plus closed finish_reason and opaque usage.
+fn m2_streaming_events_have_push_order_block_indices_and_finish_metadata() {
+    // INV-PROTO-4/6/7, INV-MODEL-2: streaming block events arrive in single-
+    // subscription push order without event-level sequence, start explicitly,
+    // have gapless block_index values, and completion carries the persisted
+    // reply plus closed finish_reason and opaque usage.
     let driver = Arc::new(MockDriver::new(
         MockScript::new(vec![MockStep::new(
             MockOutcome::response(["a", "b", "c"], FinishReason::Length)

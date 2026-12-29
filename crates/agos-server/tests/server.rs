@@ -457,16 +457,46 @@ fn multiple_turns_preserve_live_push_order() {
         assert_eq!(params.thread_id, thread_id);
         assert_eq!(params.subscription_id, subscription.subscription_id());
     }
-    for turn in [&turn1, &turn2] {
-        assert!(matches!(
-            turn.first().expect("turn start").event,
-            ThreadEventDto::TurnStarted { .. }
-        ));
-        assert!(matches!(
-            turn.last().expect("turn terminal").event,
-            ThreadEventDto::TurnCompleted { .. }
-        ));
+    let turn_id = |params: &ThreadEventParams| -> String {
+        match &params.event {
+            ThreadEventDto::TurnStarted { turn_id, .. }
+            | ThreadEventDto::TurnBlockStarted { turn_id, .. }
+            | ThreadEventDto::TurnTextDelta { turn_id, .. }
+            | ThreadEventDto::TurnCompleted { turn_id, .. }
+            | ThreadEventDto::TurnFailed { turn_id, .. } => turn_id.clone(),
+            other => panic!("expected turn event, got {other:?}"),
+        }
+    };
+    let turn1_id = turn_id(turn1.first().expect("turn1 start"));
+    let turn2_id = turn_id(turn2.first().expect("turn2 start"));
+    assert_ne!(turn1_id, turn2_id);
+    for params in [&turn1, &turn2] {
+        let expected = if params == &turn1 {
+            &turn1_id
+        } else {
+            &turn2_id
+        };
+        assert!(params.iter().all(|event| turn_id(event) == *expected));
     }
+    assert!(matches!(
+        turn1.first().expect("turn1 start").event,
+        ThreadEventDto::TurnStarted { .. }
+    ));
+    assert!(matches!(
+        turn1.last().expect("turn1 terminal").event,
+        ThreadEventDto::TurnCompleted { .. }
+    ));
+    assert!(matches!(
+        turn2.first().expect("turn2 start").event,
+        ThreadEventDto::TurnStarted { .. }
+    ));
+    assert!(matches!(
+        turn2.last().expect("turn2 terminal").event,
+        ThreadEventDto::TurnCompleted { .. }
+    ));
+    let combined_ids: Vec<String> = turn1.iter().chain(turn2.iter()).map(turn_id).collect();
+    assert!(combined_ids[..turn1.len()].iter().all(|id| id == &turn1_id));
+    assert!(combined_ids[turn1.len()..].iter().all(|id| id == &turn2_id));
 
     let history = client
         .thread_get(&ThreadGetParams {
