@@ -23,7 +23,7 @@ ADR-0017 将客户端订阅直接挂接 Thread 原始事件流并采用 `thread_
 
 ## 后果
 
-- 协议删除 cursor/after_seq/replay_complete/epoch/timeline 与 storage 历史重放接线；`v0.thread.subscribe` 只返回 `{subscription_id, thread_id}`；`thread_seq` 保留为实时定序号但重启后可重新计数/复用，客户端不得当游标。
+- 协议删除 cursor/after_seq/replay_complete/epoch/timeline 与 storage 历史重放接线；`v0.thread.subscribe` 只返回 `{subscription_id, thread_id}`；`thread_seq` 保留为实时定序号；Thread 重启恢复后从已持久最大 `thread_seq` 严格 +1 续接（仅可能复用未落盘尾部序号），客户端仍不得当跨重连/跨重启游标。
 - 客户端必须按 subscribe 并缓冲实时事件→拉取权威快照（`thread.get`/历史/`inbox`）→快照基线对账并应用缓冲事件→后续增量的流程使用；断线/重启重新 subscribe + 重新拉快照（不携带旧 cursor/after_seq），断线期间事件可能丢失，不承诺增量补齐。
 - storage 异步最佳努力持久化仅用于重启恢复/历史查询/审计，不承担客户端断线续传；慢/满订阅断开不阻塞 Thread 或其他订阅者。
 - `Q-PROTO-6` 已关闭并保留已解决编号供历史引用；ADR-0017 状态行更新为部分被本 ADR 取代，正文保持历史记录；旧 after_seq/replay/跨重启游标测试在 S2/S7 迁移清单改写。

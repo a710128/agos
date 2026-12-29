@@ -28,7 +28,7 @@
 | `architecture/scheduler.md` | 全局与模型池并发槽、线程派生运行状态、数字优先级与等待关系继承、排队顺序与准入、全局重试等待队列、SchedulerApi 与纯策略边界、宿主/定时器位置、终止/取消与调度指标 |
 | `architecture/persistence.md` | 事件类型/信封/订阅契约归属分层、最佳努力异步持久化（统一 subscribe）、事件 payload schema、inbox/工具/Job 派生 ledger、持久化节点与恢复收敛、幂等性与后台任务重启矩阵、无事务 tombstone 级联收敛 |
 | `architecture/models.md` | ModelDriver 适配器边界与投影、agos-model/agos-model-rig 划分、中性错误/取消、真实驱动与 Mock 驱动、MSRV |
-| `architecture/tools.md` | Thread 通用工具抽象与 hooks、agos-tools 扩展（工具/Job/wait/subagent/fake）、waitability 不持久化与当前注册表匹配、工具执行模型、MCP client、v0 权限边界 |
+| `architecture/tools.md` | Thread 通用工具抽象与 hooks、agos-tools 扩展（工具/Job/wait/subagent/fake）、waitability 不持久化与当前注册表匹配、工具失效注记（`<agos_tool_unavailable>` 投影尾部系统注记）、工具执行模型、MCP client、v0 权限边界 |
 | `architecture/protocol.md` | 客户端-服务端传输、RPC 表面、原始 volatile Thread 实时订阅流（thread_seq/注册/权威快照对账）、流式事件、对外 MCP 适配器 |
 | `architecture/repository.md` | 仓库目录与 Cargo workspace 结构、crate 划分与依赖方向（含 manifest 守卫要求）、WP-S1..S7 拆分阶段、测试与源码布局约定 |
 | `roadmap.md` | v0 范围、里程碑、明确推迟的内容 |
@@ -39,7 +39,7 @@
 2. **文档大小**：每份文档只负责一个领域，目标不超过约 200 行。超过时按子问题拆分，并更新上面的地图。不要把所有内容塞进一个文件。
 3. **只写当前事实**：架构规范使用现在时描述当前已接受设计，不写变更历史、不写“以前是……”。历史与理由放 ADR。规范里不要保留已废弃的方案，除非明确标为 Open Question。
 4. **ADR 不可变**：已接受的 ADR 不改正文。决策被推翻时新增一条 ADR，写明 `Supersedes: ADR-xxxx`，只改动旧 ADR 的状态行为 `Superseded by ADR-xxxx`，同时更新对应架构规范。小修订直接改规范，不需要 ADR。
-5. **待定问题就地维护**：未决问题写在其归属文档末尾，编号 `Q-<领域>-<序号>`。问题解决后，把结论写进规范正文并删除该问题；重要取舍同时补 ADR。不要建立集中的 FAQ/待定列表，避免多处过时。
+5. **待定问题就地维护**：未决问题写在其归属文档末尾，编号 `Q-<领域>-<序号>`。问题解决后，把结论写进规范正文并从「待定问题」移除；确需保留已解决编号供历史 ADR/正文引用时，仅可放入该文档的「已解决历史问题」小节（不计入待定问题）；重要取舍同时补 ADR。不要建立集中的 FAQ/待定列表，避免多处过时。
 6. **可测试的约束带编号**：架构文档中的硬约束编号为 `INV-<领域>-<序号>`。测试名称或注释必须引用对应编号，例如 `INV-SCHED-2`。修改约束时同步修改编号定义与测试。每个 `INV` 最终必须至少被一处测试引用；对应行为实现后测试必须立即引用其 `INV`，不得削弱或删除已有约束测试来让检查通过。分阶段开发期间，已定义但尚未被代码/测试引用的 `INV` 默认只产生 warning，引用未定义的 `INV` 始终是 error。默认检查始终运行；每个阶段完成时必须审阅默认检查的 warning，确保本阶段已实现行为对应的 `INV` 全部被测试引用（零未引用），worker 报告必须列出这些 `INV` 及对应测试。`scripts/check_docs.py --strict` 将所有未引用 `INV` 提升为 error，只有当全部文档约束预期均已覆盖时才运行；v0/完整发布验收必须运行 `--strict`。
 7. **文档与代码同一变更**：改变行为、接口、边界、状态机或配置语义时，必须在同一个变更中更新归属文档。只改代码不改规范视为未完成。
 8. **冲突时停止**：若代码与规范不一致，或两份文档矛盾，不要自行选择一边。先指出冲突并请求确认，再把规范改对或把代码改对。

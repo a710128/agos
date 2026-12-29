@@ -125,9 +125,12 @@ v0 至少支持三类驱动，共用同一 `ModelDriver` 接口：
 - **INV-MODEL-3**：ModelDriver 对记忆块、错误上下文注记、工具失效注记与 synthetic 输入的投影必须保留 provenance、使用显式稳定标记，且不得修改持久化原文或更早轮次；已提交前缀的投影必须字节/token 稳定，渲染确定；fork 已复制前缀的模型投影必须与源线程在 fork 时点一致（前缀保持），fork 新增内容只允许追加尾部。
 - **INV-MODEL-4**：ModelDriver 必须把供应商结束原因归一化为共享封闭枚举 `FinishReason` 的 6 个 wire 值之一；未识别值映射为 `unknown`，原始值仅可保留在内部诊断/provenance，不得作为任意 wire 字符串泄漏。
 
+## 已解决历史问题
+
+- **Q-MODEL-1**（已解决，不计入待定问题，保留编号供历史 ADR/规范引用）：多协议驱动选择 `rig-core` v0.47.2 的供应商/流式层，由唯一适配器 crate `agos-model-rig` 做类型转换/投影与错误归一化（见 [ADR-0021](../decisions/ADR-0021-model-rig-adapter-and-msrv.md)）。
+
 ## 待定问题
 
-- **Q-MODEL-1**（已解决，保留编号供历史 ADR/规范引用）：多协议驱动选择 `rig-core` v0.47.2 的供应商/流式层，由唯一适配器 crate `agos-model-rig` 做类型转换/投影与错误归一化（见 [ADR-0021](../decisions/ADR-0021-model-rig-adapter-and-msrv.md)）。
 - **Q-MODEL-2**：模型选择粒度：Bot 级默认模型还是 Thread 级可覆盖？是否按任务（提取/检索/回复）使用不同模型？
 - **Q-MODEL-3**：M2 已决议错误二分分类、可配置重试/退避参数、可重试错误与重试计划不持久化、重启恢复续接/上限与错误注入；剩余真实驱动的具体超时值、供应商错误到分类的详细映射与 Retry-After 解析随 M4 驱动实现确定。
 - **Q-MODEL-4**：推理内容/思考块的保留与投影策略。

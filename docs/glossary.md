@@ -83,7 +83,7 @@
 | Invariant（约束） | 规范中的硬性可验证规则，编号 `INV-<领域>-<序号>`。 |
 | Open Question | 归属某份规范文档的未决问题，编号 `Q-<领域>-<序号>`。 |
 | Thread lane（per-thread 串行 lane） | 每个 Thread 独立的有界命令信箱 + 单飞处理上下文，由 kernel 注入的共享线程池排空（不每 Thread 常驻 OS 线程）；同一 Thread 同一时刻只执行一个 turn/命令，Thread 之间并行，Step 内工具并行。 |
-| ThreadSeq（`thread_seq`） | Thread 本地实时事件流顺序号（每个事件一个，Thread 发布批次时按线程内发布顺序连续分配），用于统一 subscribe 原始客户端实时流连接内定序、流式块定序与调试；durable 与 ephemeral 事件都占用；不是 storage 内部全局 `seq`。不是跨重连/跨重启游标（重启后可重新计数/复用）；客户端不得拿旧 `thread_seq` 请求重放/续传，断线/重启须重新订阅并以权威快照（`thread.get`/`thread.inbox` 等）对账（见 [`architecture/protocol.md`](architecture/protocol.md) 与 `INV-PROTO-4`）。 |
+| ThreadSeq（`thread_seq`） | Thread 本地实时事件流顺序号（每个事件一个，Thread 发布批次时按线程内发布顺序连续分配），用于统一 subscribe 原始客户端实时流连接内定序、流式块定序与调试；durable 与 ephemeral 事件都占用；不是 storage 内部全局 `seq`。不是跨重连/跨重启游标（Thread 重启恢复后从已持久最大 `thread_seq` 严格 +1 续接，仅可能复用未落盘尾部序号）；客户端不得拿旧 `thread_seq` 请求重放/续传，断线/重启须重新订阅并以权威快照（`thread.get`/`thread.inbox` 等）对账（见 [`architecture/protocol.md`](architecture/protocol.md) 与 `INV-PROTO-4`）。 |
 | 统一 subscribe（Thread 订阅流） | Thread 是唯一事件源；事件 payload/信封/事件 kind/订阅契约类型全部定义在 `agos-domain`；storage/client/bot/指标/测试实现同一订阅接口；kernel 只调用 `Thread::subscribe` 连接，不做逐字段映射。 |
 | Thread hook / HookHost | Thread 的通用扩展点（`ContextHook`/`ToolHook`/`LifecycleHook` 等）与 kernel 提供的能力端口（命令路由/执行池/定时器/子线程工厂/只读 ledger 端口）；工具、memory 等扩展一律经 hook 注入，不写进 Thread 本体。 |
 | Waitability | 工具分为 `Waitable`（可后台/可等待/跨 Step 存活）与 `NonWaitable`（Step 内完成）的抽象；**不持久化**，工具能否等待只看当前注册的工具并按工具名匹配；已持久历史引用工具缺失/改名时按 [`architecture/tools.md`](architecture/tools.md) 在模型投影尾部输出 `<agos_tool_unavailable>` 注记；同名分类变化不触发注记且按当前分类用于后续快照/注入、已有 Job 不迁移/取消；恢复/fork/compact 未终态一律取消不重跑、已终态历史不改写（见 `INV-TOOL-3`）。 |

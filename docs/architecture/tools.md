@@ -39,12 +39,12 @@
   3. 需要判断活跃任务/快照/注入分类时按 `tool_name` 在当前注册表查找：命中使用当前注册表提供的 `waitability`；**匹配不到当前注册表（工具缺失/已改名）触发下方「工具失效注记」**；**同名但分类变化（Waitable↔NonWaitable）不触发失效注记**，后续快照/注入分类使用当前注册表分类，已有 Job 不迁移/不取消；
   4. 恢复后新的模型请求只暴露当前注册表的工具定义；旧工具调用对应的消息仍作为普通历史投影给模型；缺失/改名工具不进入后续活跃任务快照（`<agos_forked>`/`<agos_background_tasks>` 等），但历史与 Job ledger 事实保留、不迁移/不取消已有 Job；同名分类变化按当前分类决定后续快照/注入；不重跑、不改写旧历史、不给已终态调用补事件/终态。
 - **工具失效注记（已确认规则）**：
-  - **触发与扫描**：重启恢复、fork（含 fork-of-fork）、compact 及每次模型上下文装配时，按当前 `ToolHook::tool_specs()` 注册表确定性扫描该 Thread 自己的 canonical 已持久历史：包括全部 `tool.call.started`/`tool_calls`（活跃与已终态均扫描，不仅活跃调用）、`ContentBlock::ToolCall`/`ContentBlock::ToolResult` 等持久工具引用、`background_jobs.tool_name` Job 事实与 fork 复制历史/取消收尾；仅当前注册表按工具名不存在（缺失/改名）触发。同名工具的分类变化（Waitable↔NonWaitable）绝不触发。
-  - **只读语义**：不改写旧历史/旧前缀、不追加或修改事件/消息、不给已终态调用补事件/终态、不重跑、不迁移/取消已有 Job；历史与 Job 事实原样保留。未终态工具恢复仍按上一节一律取消不重跑。
-  - **投影形态**：只在模型投影尾部输出一次确定性系统注记，不写入 canonical history 或事件日志（不新增持久化事件/字段），不是 synthetic inbox 输入、不伪装用户原文、不改写任何用户消息。稳定标记与确定性紧凑 JSON（固定键顺序、确定转义，同 `<agos_error_context>` 规则）：`<agos_tool_unavailable>{"message":"Some tools referenced in conversation history are unavailable in the current tool registry and cannot be called.","tools":["old_a","old_b"]}</agos_tool_unavailable>`。`tools` 为当前注册表缺失工具名去重后按 UTF-8 字典序升序数组；`message` 为上述固定文本；无缺失工具时不输出。注记 `source/provenance=system`，置于 ModelInput 尾部系统说明（所有 canonical 消息投影之后，不注入系统提示顶部、不附着或改写用户消息原文）；`<agos_error_context>` 仍按 [`threads.md`](threads.md) 规则仅附着于对应下一条 user 消息投影尾部，两者独立、可同时存在；与错误上下文区别：失效注记由已持久工具引用 + 当前注册表派生、每次模型请求重算、不依赖终态错误或新用户输入。
-  - **排序/去重/幂等**：从完整已持久历史重算，不依赖上次投影或内存遗留；同一（历史, 注册表）结果逐字节确定；每个缺失工具名只列一次、每次模型请求至多一个注记；重复 restart/fork/compact/检测不追加历史或事件、不累积/重复注记；工具后来重新注册后后续请求不再输出该注记，但不追溯改写历史或更早投影。已持久历史扫描幂等，重启恢复不依赖崩溃前内存。
-  - **fork 与 compact**：fork 只扫描自己的复制历史（含 fork-of-fork 复制历史）及自身追加的取消收尾/提示，注记仅追加在已复制历史前缀之后的模型投影尾部，不写源 Thread、不破坏源与 fork 公共前缀投影一致；缺失/改名工具不进 `<agos_forked>` 活跃任务快照但 Job 事实保留，同名分类变化按当前注册表决定快照分类且不迁移 Job。compact（M3 实现）是视图操作、不删除原始记录，压缩/视图边界必须保留确定性扫描所需已持久工具引用事实或固化缺失工具名集合，并在压缩视图尾部按同一规则输出注记，不把缺失工具混入活跃任务快照、不破坏前缀保持；未实现前不伪造测试。
-- **测试要求（后续 WP 实现时引用，不伪造已存在测试）**：断言无 waitability 字段持久化、未终态工具恢复一律 `cancelled` 不重跑、已终态历史不改写、当前注册表按名匹配命中使用当前 `waitability`；缺失/改名触发扫描（覆盖已终态历史与活跃调用、fork/fork-of-fork 复制历史、compact 视图边界、重启持久记录）并注入确定性 `<agos_tool_unavailable>` 尾部注记；同名分类变化不注入且后续快照/注入按当前分类；前缀稳定/不改旧历史/不追加事件/不重跑/不迁移或取消 Job/重复检测幂等/注记排序去重与多次恢复不重复（`INV-TOOL-3`）。
+  - **触发与扫描**：重启恢复、fork（含 fork-of-fork）、compact 及每次模型上下文装配时，按当前 `ToolHook::tool_specs()` 注册表确定性扫描该 Thread 自己的 canonical 已持久历史：包括全部 `tool.call.started`/`tool_calls`（活跃与已终态均扫描，不仅活跃调用）、`ContentBlock::ToolCall`/`ContentBlock::ToolResult` 等持久工具引用、`background_jobs.tool_name` Job 事实；fork 只扫描其复制历史；仅当前注册表按工具名不存在（缺失/改名）触发。同名工具的分类变化（Waitable↔NonWaitable）绝不触发。
+  - **只读语义**：不改写 canonical history/旧前缀、不追加或修改事件/消息、不给已终态调用补事件/终态、不重跑、不迁移/取消已有 Job；历史与 Job 事实原样保留。未终态工具恢复仍按上一节一律取消不重跑。
+  - **投影形态**：只在模型投影尾部输出一次确定性系统注记（位于所有 canonical 消息投影之后），不写入 canonical history/事件/已提交前缀（不新增持久化事件/字段），不是 synthetic inbox 输入、不伪装用户原文、不改写任何用户消息。`INV-THREAD-8` 的前缀稳定性约束针对 canonical 历史/已提交历史前缀；投影尾部注记每请求按当前注册表与已持久历史重新计算，可随新消息/工具注册表变化在尾部出现、移动或消失，但绝不改写 canonical 历史前缀。稳定标记与确定性紧凑 JSON（固定键顺序、确定转义，同 `<agos_error_context>` 规则）：`<agos_tool_unavailable>{"message":"Some tools referenced in conversation history are unavailable in the current tool registry and cannot be called.","tools":["old_a","old_b"]}</agos_tool_unavailable>`。`tools` 为当前注册表缺失工具名去重后按 UTF-8 字典序升序数组；`message` 为上述固定文本；无缺失工具时不输出。注记 `source/provenance=system`，置于 ModelInput 尾部系统说明（所有 canonical 消息投影之后，不注入系统提示顶部、不附着或改写用户消息原文）；`<agos_error_context>` 仍按 [`threads.md`](threads.md) 规则仅附着于对应下一条 user 消息投影尾部，两者独立、可同时存在；与错误上下文区别：失效注记由已持久工具引用 + 当前注册表派生、每次模型请求重算、不依赖终态错误或新用户输入。
+  - **排序/去重/幂等**：从完整已持久历史重算，不依赖上次投影或内存遗留；同一（历史, 注册表）结果逐字节确定；每个缺失工具名只列一次、每次模型请求至多一个注记；重复 restart/fork/compact/检测不追加历史或事件、不累积/重复注记；工具后来重新注册后后续请求不再输出该注记（尾部注记在投影中移动/消失），但不追溯改写 canonical 历史或已提交前缀；已持久历史扫描幂等，重启恢复不依赖崩溃前内存。
+  - **fork 与 compact**：fork 只扫描自己的复制历史（含 fork-of-fork 复制历史），不把自身追加的取消收尾/fork 提示当作扫描来源；注记仅追加在已复制历史前缀之后的模型投影尾部，不写源 Thread、不破坏源与 fork 公共前缀投影一致；缺失/改名工具不进 `<agos_forked>` 活跃任务快照但 Job 事实保留，同名分类变化按当前注册表决定快照分类且不迁移 Job。compact（M3 实现）是视图操作、不删除原始记录，压缩/视图边界必须保留确定性扫描所需已持久工具引用事实或固化缺失工具名集合，并在压缩视图尾部按同一规则输出注记，不把缺失工具混入活跃任务快照、不破坏前缀保持；未实现前不伪造测试。
+- **测试要求（后续 WP 实现时引用，不伪造已存在测试）**：断言无 waitability 字段持久化、未终态工具恢复一律 `cancelled` 不重跑、已终态历史不改写、当前注册表按名匹配命中使用当前 `waitability`；缺失/改名触发扫描（覆盖已终态历史与活跃调用、fork/fork-of-fork 复制历史、compact 视图边界、重启持久记录）并注入确定性 `<agos_tool_unavailable>` 尾部注记；同名分类变化不注入且后续快照/注入按当前分类；canonical 历史/已提交前缀稳定（尾部注记可随历史/注册表变化移动/消失但不改历史前缀）/不改 canonical 历史/不追加事件/不重跑/不迁移或取消 Job/重复检测幂等/注记排序去重与多次恢复不重复（`INV-TOOL-3`）。
 
 ## M2 测试用 fake 工具契约（`agos-tools` test-support）
 
@@ -111,10 +111,13 @@ fake 工具是测试支持（`test-support` feature，不进入生产内置工�
 - **INV-TOOL-2**：内核原生记忆工具必须按调用方 Bot 强制隔离，不能跨 Bot 访问。
 - **INV-TOOL-3**：工具 waitability 不持久化（`tool.call.started`/`tool_calls` 无 waitability 字段）；工具能否等待只看当前注册的工具并按工具名匹配；恢复/fork/compact 时未终态工具一律取消不重跑，已终态历史不改写、不补事件/终态；已持久历史（含 fork-of-fork 复制历史与 Job 事实）引用但当前注册表缺失/改名的工具必须在模型投影尾部注入确定性 `<agos_tool_unavailable>` 系统注记（`source/provenance=system`，固定标记+确定性 JSON，仅投影不写历史/事件，排序去重幂等，fork 仅追加复制前缀之后、不写源 Thread，compact 视图边界保留，重启按已持久记录检测）；同名分类变化（Waitable↔NonWaitable）不触发注记，后续快照/注入使用当前注册表分类，已有 Job 不迁移/不取消，历史与 Job 事实保留；仅缺失/改名触发失效注记，不重跑、不改写旧历史/旧前缀、不迁移/取消已有 Job。
 
+## 已解决历史问题
+
+- **Q-TOOL-5**（已解决，不计入待定问题，保留编号供历史 ADR/正文引用）：已关闭；缺失/改名触发确定性 `<agos_tool_unavailable>` 投影尾部系统注记、同名分类变化不触发且按当前分类用于后续快照/注入、已有 Job 不迁移不取消，规则见本文「Waitability 不持久化与当前注册表匹配」与 [ADR-0023](../decisions/ADR-0023-tool-unavailable-notice.md)。
+
 ## 待定问题
 
 - **Q-TOOL-1**：真实工具 schema 如何在内部表达并转换为不同模型协议（M2 fake schema 已冻结）。
 - **Q-TOOL-2**：真实/M2 fake 并发工具调用的最大并行度与调度配置（M2 并发工具执行可确定性串行或并行）。
 - **Q-TOOL-3**：M4 真实工具的逐工具超时配置、取消协议与 MCP 超时语义（幂等键、`call_` ID、唯一约束、冲突语义、at-most-once 恢复与 M2 execution timeout/fake 语义已解决）。
 - **Q-TOOL-4**：MCP server 配置、启动与重连策略；v0 是否支持 list_changed 等动态能力。
-- **Q-TOOL-5**（已解决，保留编号供历史 ADR 引用）：已关闭；缺失/改名触发确定性 `<agos_tool_unavailable>` 投影尾部系统注记、同名分类变化不触发且按当前分类用于后续快照/注入、已有 Job 不迁移不取消，规则见本文「Waitability 不持久化与当前注册表匹配」与 [ADR-0023](../decisions/ADR-0023-tool-unavailable-notice.md)。
