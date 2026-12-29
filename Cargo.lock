@@ -54,6 +54,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "agos-scheduler"
+version = "0.0.0"
+dependencies = [
+ "agos-domain",
+]
+
+[[package]]
 name = "agos-server"
 version = "0.0.0"
 dependencies = [
