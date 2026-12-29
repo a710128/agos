@@ -89,7 +89,7 @@
 
 ## 流式事件
 
-`v0.thread.event` 通知外层带 `{subscription_id, thread_id, thread_seq, event}`；`thread_seq` 是 Thread 本地单调递增实时流序号（每个事件分配一个，Thread 在发布批次时按线程内发布顺序连续分配；durable 与 ephemeral 事件均占用；事件对象以 `type` 区分类型，不在事件内重复 `seq`）。`thread_seq` 只保证同一订阅/连接内按推送顺序单调定序（允许缺口），用于流式块/事件定序与调试，**不是跨重连/跨重启游标**（Thread 重启后可从起始序号重新开始，仍非跨重启游标）；storage 内部全局 `seq` 不暴露给协议，storage 也不保存/校验 `thread_seq`。
+`v0.thread.event` 通知外层带 `{subscription_id, thread_id, thread_seq, event}`；`event` 为 Thread 原始 domain 流事件（durable 与 ephemeral 同流，包含 turn、inbox、tool、job、model、lifecycle 等全部事件类型，字段同 [`persistence.md`](persistence.md) payload schema，`type` 为事件 kind；不限于 turn 事件），`thread_seq` 是 Thread 本地单调递增实时流序号（每个事件分配一个，Thread 在发布批次时按线程内发布顺序连续分配；durable 与 ephemeral 事件均占用；事件对象以 `type` 区分类型，不在事件内重复 `seq`）。`thread_seq` 只保证同一订阅/连接内按推送顺序单调定序（允许缺口），用于流式块/事件定序与调试，**不是跨重连/跨重启游标**（Thread 重启后可从起始序号重新开始，仍非跨重启游标）；storage 内部全局 `seq` 不暴露给协议，storage 也不保存/校验 `thread_seq`。
 
 - `turn.started`：`{turn_id, trigger_message_id, reply_message_id}`，一次模型请求 turn 开始。
 - `turn.block.started`：`{turn_id, reply_message_id, block_index, block_type}`，声明回复 Message 某内容块开始流式产出；`block_index` 为回复 Message `content` 的 0-based u32 下标（覆盖所有块类型），严格递增不跳号不复用；块先显式声明；`block_type` 与 ContentBlock JSON `type` 一致（当前 `text`，未来加性；Client 容忍未知类型并以 `turn.completed` 对账）。

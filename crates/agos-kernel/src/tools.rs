@@ -32,6 +32,19 @@ use serde_json::{Value, json};
 
 use crate::fake::{FakeToolController, GateWait, wait_gate};
 
+/// Extension timer kind label for computed wait timeouts.
+const TOOL_TIMER_WAIT: &str = "extension.wait.timeout";
+/// Extension timer kind label for backgroundable tool execution timeouts.
+const TOOL_TIMER_JOB: &str = "extension.job.timeout";
+
+fn tool_timer_key(thread_id: &ThreadId, call_id: &ToolCallId, kind: &str) -> ThreadTimerKey {
+    ThreadTimerKey::Tool {
+        thread_id: thread_id.clone(),
+        call_id: call_id.clone(),
+        kind: kind.to_owned(),
+    }
+}
+
 const FAKE_ECHO: &str = "fake_echo";
 const LOOKUP: &str = "lookup";
 const FAKE_GATE: &str = "fake_gate";
@@ -156,20 +169,6 @@ impl FakeToolShared {
 
     fn job_lookup(&self, job_id: &ToolCallId) -> Option<JobRecord> {
         self.lock().jobs.get(job_id).cloned()
-    }
-
-    pub(crate) fn thread_for_job(&self, job_id: &ToolCallId) -> Option<ThreadId> {
-        self.lock()
-            .jobs
-            .get(job_id)
-            .map(|job| job.thread_id.clone())
-    }
-
-    pub(crate) fn thread_for_wait(&self, call_id: &ToolCallId) -> Option<ThreadId> {
-        self.lock()
-            .wait_entries
-            .get(call_id)
-            .map(|entry| entry.thread_id.clone())
     }
 
     fn remove_token(&self, call_id: &ToolCallId) {
@@ -387,7 +386,7 @@ impl ToolHook for FakeToolHook {
             );
             plans.push(BackgroundToolPlan {
                 call_id: job.call_id.clone(),
-                job_event: EventPayload::JobBackgrounded(JobBackgroundedPayload {
+                extension_event: EventPayload::JobBackgrounded(JobBackgroundedPayload {
                     job_id: job.job_id.to_string(),
                     notification_id: notification_id.to_string(),
                 }),
@@ -474,24 +473,22 @@ impl ToolHook for FakeToolHook {
         let _ = ctx;
     }
 
-    fn on_wait_timeout(
+    fn on_timer(
         &self,
         _thread_id: &ThreadId,
-        call_id: &ToolCallId,
+        key: &ThreadTimerKey,
         tx: &mut ThreadTxn<'_>,
         host: &dyn HookHost,
     ) {
-        handle_wait_timeout_tx(&self.shared, call_id.clone(), tx, host);
-    }
-
-    fn on_job_timeout(
-        &self,
-        _thread_id: &ThreadId,
-        job_id: &ToolCallId,
-        tx: &mut ThreadTxn<'_>,
-        host: &dyn HookHost,
-    ) {
-        handle_shell_timeout_tx(&self.shared, job_id.clone(), tx, host);
+        match key {
+            ThreadTimerKey::Tool { call_id, kind, .. } if kind == TOOL_TIMER_WAIT => {
+                handle_wait_timeout_tx(&self.shared, call_id.clone(), tx, host);
+            }
+            ThreadTimerKey::Tool { call_id, kind, .. } if kind == TOOL_TIMER_JOB => {
+                handle_shell_timeout_tx(&self.shared, call_id.clone(), tx, host);
+            }
+            _ => {}
+        }
     }
 
     fn on_extension_event(
@@ -537,7 +534,7 @@ impl LifecycleHook for FakeLifecycleHook {
         if let Some(token) = state.tool_tokens.remove(&job_id) {
             token.cancel();
         }
-        let timeout_key = ThreadTimerKey::Job(job_id.clone());
+        let timeout_key = tool_timer_key(&ctx.thread_id, &job_id, TOOL_TIMER_JOB);
         host.cancel_timer(&timeout_key);
         state.shell_timeouts.remove(&job_id);
         if let Some(record) = state.jobs.get_mut(&job_id) {
@@ -730,7 +727,7 @@ fn cleanup_thread_runtime(shared: &FakeToolShared, thread_id: &ThreadId, host: &
         }
         if let Some(timeout) = state.shell_timeouts.remove(&job_id) {
             let _ = timeout;
-            host.cancel_timer(&ThreadTimerKey::Job(job_id.clone()));
+            host.cancel_timer(&tool_timer_key(thread_id, &job_id, TOOL_TIMER_JOB));
         }
     }
     let children: Vec<ThreadId> = state
@@ -765,7 +762,7 @@ fn close_remaining_jobs(
             token.cancel();
         }
         state.shell_timeouts.remove(&job.job_id);
-        host.cancel_timer(&ThreadTimerKey::Job(job.job_id.clone()));
+        host.cancel_timer(&tool_timer_key(&job.thread_id, &job.job_id, TOOL_TIMER_JOB));
         if let Some(record) = state.jobs.get_mut(&job.job_id) {
             record.status = JobStatus::Cancelled;
             record.error = Some(error.clone());
@@ -1482,7 +1479,7 @@ fn handle_wait_tool(
         }
     }
     let timeout_key = timeout_ms.map(|ms| {
-        let key = ThreadTimerKey::Wait(call.call_id.clone());
+        let key = tool_timer_key(thread.id(), &call.call_id, TOOL_TIMER_WAIT);
         host.schedule_timer(key.clone(), now_ms.saturating_add(ms));
         key
     });
@@ -2171,7 +2168,7 @@ fn handle_fake_shell(
                 .shell_timeouts
                 .insert(call.call_id.clone(), ms);
             host.schedule_timer(
-                ThreadTimerKey::Job(call.call_id.clone()),
+                tool_timer_key(thread.id(), &call.call_id, TOOL_TIMER_JOB),
                 now_ms.saturating_add(ms),
             );
         }
@@ -2214,7 +2211,7 @@ fn handle_fake_shell(
             .shell_timeouts
             .insert(call.call_id.clone(), ms);
         host.schedule_timer(
-            ThreadTimerKey::Job(call.call_id.clone()),
+            tool_timer_key(thread.id(), &call.call_id, TOOL_TIMER_JOB),
             now_ms.saturating_add(ms),
         );
     }
@@ -2301,7 +2298,11 @@ fn complete_shell_job_result(
         return;
     }
     shared.lock().shell_timeouts.remove(&descriptor.job_id);
-    host.cancel_timer(&ThreadTimerKey::Job(descriptor.job_id.clone()));
+    host.cancel_timer(&tool_timer_key(
+        thread.id(),
+        &descriptor.job_id,
+        TOOL_TIMER_JOB,
+    ));
     let (status, result_value, output, error, timeout, origin) = match completion {
         ShellCompletion::Completed {
             output,
@@ -2411,7 +2412,7 @@ fn handle_shell_timeout_tx(
     } else {
         None
     };
-    host.cancel_timer(&ThreadTimerKey::Job(job_id.clone()));
+    host.cancel_timer(&tool_timer_key(&tx.thread_id(), &job_id, TOOL_TIMER_JOB));
     complete_job_tx(
         shared,
         tx,

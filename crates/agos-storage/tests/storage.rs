@@ -484,23 +484,29 @@ fn bot_and_thread_priority_parent_and_status_validation() {
         Err(StorageError::Conflict(_))
     ));
 
-    // Bot deletion without cascading all threads is rejected at transaction end.
-    let result = storage.append_event(NewEvent::new(
-        EventKind::BotDeleted,
-        bot_id(1),
-        None,
-        json!({"reason": null}),
-        ts(600),
-    ));
-    assert!(matches!(result, Err(StorageError::Conflict(_))));
+    // Storage records the bot tombstone; cross-Thread cascade convergence is
+    // kernel/Thread orchestration, not a storage transaction invariant (partial
+    // tombstones are recoverable/rebuildable so startup convergence can run).
+    storage
+        .append_event(NewEvent::new(
+            EventKind::BotDeleted,
+            bot_id(1),
+            None,
+            json!({"reason": null}),
+            ts(600),
+        ))
+        .expect("storage records bot tombstone without cascade policy");
     assert_eq!(
         storage
             .get_bot(&bot_id(1))
             .expect("bot")
             .expect("exists")
             .status(),
-        BotStatus::Active
+        BotStatus::Deleted
     );
+    storage
+        .rebuild_projections()
+        .expect("partial tombstone rebuildable");
 }
 
 #[test]

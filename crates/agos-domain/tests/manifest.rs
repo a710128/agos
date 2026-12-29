@@ -522,6 +522,7 @@ fn inv_repo_5_all_workspace_crates_are_unpublished() {
         "agos-server",
         "agos-storage",
         "agos-testkit",
+        "agos-thread",
     ] {
         assert!(seen.contains(expected), "missing existing crate {expected}");
     }
@@ -587,20 +588,56 @@ fn inv_repo_9_thread_dependency_whitelist_and_no_concrete_tools() {
         &deps(&kernel, "dependencies"),
         &["rig-core", "tokio", "agos-model-rig"],
     );
-    let source = fs::read_to_string(workspace_root().join("crates/agos-thread/src/thread.rs"))
-        .expect("thread source");
-    for forbidden in [
-        "fake_shell",
-        "fake_subagent",
-        "fake_echo",
-        "fake_gate",
-        "fake_subagent",
-        "memory_context",
-        "MemoryChangeBlock",
-    ] {
-        assert!(
-            !source.contains(forbidden),
-            "agos-thread must not contain concrete tool/memory logic: {forbidden}"
-        );
+    let src_dir = workspace_root().join("crates/agos-thread/src");
+    let mut scanned = 0_usize;
+    for entry in fs::read_dir(&src_dir).expect("agos-thread src dir") {
+        let path = entry.expect("src entry").path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
+            continue;
+        }
+        scanned += 1;
+        let source = fs::read_to_string(&path).expect("thread source");
+        for forbidden in [
+            "fake_shell",
+            "fake_subagent",
+            "fake_echo",
+            "fake_gate",
+            "lookup",
+            "memory_context",
+            "MemoryChangeBlock",
+        ] {
+            assert!(
+                !source.contains(forbidden),
+                "agos-thread source {} must not contain concrete tool/memory logic: {forbidden}",
+                path.display()
+            );
+        }
+        for forbidden in [
+            "std::thread",
+            "thread::spawn",
+            "std::fs",
+            "std::net",
+            "std::time",
+            "SystemTime::now",
+            "Instant::now",
+            ".sleep(",
+            "std::process",
+            "TcpStream",
+            "UdpSocket",
+            "rusqlite",
+            "rig_core",
+            "rig_core::",
+            "tokio::",
+        ] {
+            assert!(
+                !source.contains(forbidden),
+                "agos-thread source {} must stay pure in-memory logic without I/O/threads/real clock: {forbidden}",
+                path.display()
+            );
+        }
     }
+    assert!(
+        scanned >= 7,
+        "agos-thread manifest guard must scan all src files (scanned {scanned})"
+    );
 }

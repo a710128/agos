@@ -5,19 +5,17 @@
 
 use agos_protocol::{
     BlockTypeDto, BotGetResult, ContentBlockDto, FinishReason, JsonRpcMessage, JsonRpcRequest,
-    JsonRpcResponse, METHOD_BOT_GET, METHOD_THREAD_EVENT, METHOD_THREAD_REPLAY_COMPLETE,
-    MessageDto, MessageSourceDto, RequestId, ThreadEventDto, ThreadEventParams,
-    ThreadReplayCompleteParams, TurnFailedErrorDto, decode_message, encode_line,
+    JsonRpcResponse, METHOD_BOT_GET, METHOD_THREAD_EVENT, MessageDto, MessageSourceDto, RequestId,
+    ThreadEventDto, ThreadEventParams, TurnFailedErrorDto, decode_message, encode_line,
 };
 use agos_testkit::{
     BOT_ID, ChildGuard, MockScript, MockStep, MockToolCallDelta, REPLY_MESSAGE_ID, SUBSCRIPTION_ID,
     THREAD_ID, THREAD_ID_2, TURN_ID, TempDir, bot_create_params, bot_create_result, bot_dto,
     bot_get_params, bot_get_result, content_text, content_text_with_provenance, message_dto,
-    mock_error_script, mock_response_script, replay_complete_params, thread_2_dto,
-    thread_create_params, thread_create_result, thread_dto, thread_get_params, thread_get_result,
-    thread_send_params, thread_send_result, thread_subscribe_result, turn_block_started_params,
-    turn_failed_params, turn_started_params, turn_text_delta_params, wait_for_socket, wait_until,
-    write_file,
+    mock_error_script, mock_response_script, thread_2_dto, thread_create_params,
+    thread_create_result, thread_dto, thread_get_params, thread_get_result, thread_send_params,
+    thread_send_result, thread_subscribe_result, turn_block_started_params, turn_failed_params,
+    turn_started_params, turn_text_delta_params, wait_for_socket, wait_until, write_file,
 };
 use serde_json::{Value, json};
 use std::fs;
@@ -362,10 +360,11 @@ fn protocol_fixtures_round_trip_through_wire_json() {
     assert_eq!(params.dedup_key.as_deref(), Some("k1"));
     assert_eq!(params.content, vec![content_text("hello")]);
     assert_eq!(thread_send_result().message, message_dto());
-    assert_eq!(
-        thread_subscribe_result(SUBSCRIPTION_ID, THREAD_ID, 10).cursor,
-        10
-    );
+    let subscribe_result = thread_subscribe_result(SUBSCRIPTION_ID, THREAD_ID);
+    assert_eq!(subscribe_result.subscription_id, SUBSCRIPTION_ID);
+    assert_eq!(subscribe_result.thread_id, THREAD_ID);
+    let subscribe_value = serde_json::to_value(&subscribe_result).expect("subscribe JSON");
+    assert!(subscribe_value.get("cursor").is_none());
 
     let started = turn_started_params(SUBSCRIPTION_ID, THREAD_ID, 5);
     let started_value = serde_json::to_value(&started).expect("event JSON");
@@ -410,15 +409,20 @@ fn protocol_fixtures_round_trip_through_wire_json() {
     );
     assert!(matches!(failed.event, ThreadEventDto::TurnFailed { .. }));
 
-    let replay = replay_complete_params(SUBSCRIPTION_ID, THREAD_ID, 10);
-    let replay_notification = replay.clone().into_notification().expect("notification");
-    assert_eq!(replay_notification.method, METHOD_THREAD_REPLAY_COMPLETE);
-    assert_eq!(
-        replay_notification
-            .params_as::<ThreadReplayCompleteParams>()
-            .expect("replay params"),
-        replay
-    );
+    let raw = ThreadEventParams {
+        subscription_id: SUBSCRIPTION_ID.to_owned(),
+        thread_id: THREAD_ID.to_owned(),
+        thread_seq: 7,
+        event: ThreadEventDto::Raw(json!({
+            "type": "inbox.delivered",
+            "inbox_id": REPLY_MESSAGE_ID,
+            "item_type": "user",
+        })),
+    };
+    let raw_round: ThreadEventParams =
+        serde_json::from_value(serde_json::to_value(&raw).expect("raw JSON")).expect("raw decode");
+    assert_eq!(raw_round, raw);
+    assert_eq!(raw_round.event.event_type(), "inbox.delivered");
 }
 
 #[test]
@@ -482,7 +486,7 @@ fn fake_uds_server_serves_responses_notifications_and_raw_lines() {
         JsonRpcMessage::Notification(notification) => {
             assert_eq!(notification.method, METHOD_THREAD_EVENT);
             let params: ThreadEventParams = notification.params_as().expect("event params");
-            assert_eq!(params.seq, 1);
+            assert_eq!(params.thread_seq, 1);
         }
         other => panic!("expected notification, got {other:?}"),
     }

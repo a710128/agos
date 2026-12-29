@@ -3,11 +3,12 @@
 //! Spec: docs/architecture/protocol.md
 
 use crate::envelope::JsonRpcNotification;
-use crate::methods::{METHOD_THREAD_EVENT, METHOD_THREAD_REPLAY_COMPLETE};
+use crate::methods::METHOD_THREAD_EVENT;
 use crate::wire::MessageDto;
 use agos_domain::FinishReason;
+use agos_domain::events::{EventKind, EventPayload};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::fmt;
 
 /// Failure details for a `turn.failed` event.
@@ -250,21 +251,21 @@ impl TurnStreamValidator {
                     Ok(())
                 }
             }
-            ThreadEventDto::Unknown => Ok(()),
+            ThreadEventDto::Raw(_) => Ok(()),
         }
     }
 }
 
-/// M1 Thread event payloads.
+/// Raw Thread stream event payload.
 ///
-/// The enum is internally tagged by `type`. Unknown future event types decode
-/// to [`ThreadEventDto::Unknown`] so clients can ignore them additively.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type")]
+/// Known turn streaming events keep typed variants for streaming validation;
+/// all other persistent/extension Thread events (inbox/tool/job/lifecycle and
+/// future additive events) are preserved as raw JSON objects carrying their
+/// domain `type` discriminator and fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ThreadEventDto {
     /// A wake turn started.
-    #[serde(rename = "turn.started")]
     TurnStarted {
         /// `turn_` identifier.
         turn_id: String,
@@ -274,7 +275,6 @@ pub enum ThreadEventDto {
         reply_message_id: String,
     },
     /// Declaration that a reply Message content block is starting to stream.
-    #[serde(rename = "turn.block.started")]
     TurnBlockStarted {
         /// `turn_` identifier.
         turn_id: String,
@@ -286,7 +286,6 @@ pub enum ThreadEventDto {
         block_type: BlockTypeDto,
     },
     /// An ephemeral text delta; not a source of truth.
-    #[serde(rename = "turn.text.delta")]
     TurnTextDelta {
         /// `turn_` identifier.
         turn_id: String,
@@ -298,7 +297,6 @@ pub enum ThreadEventDto {
         delta: String,
     },
     /// A turn completed, carrying the authoritative persisted Message.
-    #[serde(rename = "turn.completed")]
     TurnCompleted {
         /// `turn_` identifier.
         turn_id: String,
@@ -309,20 +307,315 @@ pub enum ThreadEventDto {
         /// Normalized closed finish reason.
         finish_reason: FinishReason,
         /// Optional opaque usage data.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<Value>,
     },
     /// A turn failed asynchronously.
-    #[serde(rename = "turn.failed")]
     TurnFailed {
         /// `turn_` identifier.
         turn_id: String,
         /// Failure details.
         error: TurnFailedErrorDto,
     },
-    /// An unknown future event type, ignored for additive compatibility.
+    /// Any raw Thread domain event preserved as JSON (including unknown future events).
+    Raw(Value),
+}
+
+impl ThreadEventDto {
+    /// Construct the wire event DTO from a raw domain event kind and payload.
+    pub fn from_event(kind: EventKind, payload: &EventPayload) -> Result<Self, serde_json::Error> {
+        match payload {
+            EventPayload::TurnStarted(p) => Ok(Self::TurnStarted {
+                turn_id: p.turn_id.clone(),
+                trigger_message_id: p.trigger_message_id.clone(),
+                reply_message_id: p.reply_message_id.clone(),
+            }),
+            EventPayload::TurnBlockStarted(p) => Ok(Self::TurnBlockStarted {
+                turn_id: p.turn_id.clone(),
+                reply_message_id: p.reply_message_id.clone(),
+                block_index: p.block_index,
+                block_type: BlockTypeDto::from(p.block_type.clone()),
+            }),
+            EventPayload::TurnTextDelta(p) => Ok(Self::TurnTextDelta {
+                turn_id: p.turn_id.clone(),
+                reply_message_id: p.reply_message_id.clone(),
+                block_index: p.block_index,
+                delta: p.delta.clone(),
+            }),
+            EventPayload::TurnCompleted(p) => {
+                let message: MessageDto =
+                    serde_json::from_value(serde_json::to_value(&p.message)?)?;
+                let usage = p.usage.as_ref().map(serde_json::to_value).transpose()?;
+                Ok(Self::TurnCompleted {
+                    turn_id: p.turn_id.clone(),
+                    reply_message_id: p.reply_message_id.clone(),
+                    message,
+                    finish_reason: p.finish_reason,
+                    usage,
+                })
+            }
+            EventPayload::TurnFailed(p) => Ok(Self::TurnFailed {
+                turn_id: p.turn_id.clone(),
+                error: TurnFailedErrorDto {
+                    agos_code: p.error.agos_code.clone(),
+                    message: p.error.message.clone(),
+                    retryable: p.error.retryable,
+                },
+            }),
+            other => {
+                let mut value = serde_json::to_value(other)?;
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("type".to_owned(), Value::String(kind.as_str().to_owned()));
+                }
+                Ok(Self::Raw(value))
+            }
+        }
+    }
+
+    /// Canonical event type string (the wire `type` discriminator).
+    pub fn event_type(&self) -> &str {
+        match self {
+            Self::TurnStarted { .. } => "turn.started",
+            Self::TurnBlockStarted { .. } => "turn.block.started",
+            Self::TurnTextDelta { .. } => "turn.text.delta",
+            Self::TurnCompleted { .. } => "turn.completed",
+            Self::TurnFailed { .. } => "turn.failed",
+            Self::Raw(value) => value
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown"),
+        }
+    }
+
+    fn to_json_value(&self) -> Result<Value, serde_json::Error> {
+        let mut object = Map::new();
+        match self {
+            Self::TurnStarted {
+                turn_id,
+                trigger_message_id,
+                reply_message_id,
+            } => {
+                object.insert("type".to_owned(), Value::String("turn.started".to_owned()));
+                object.insert("turn_id".to_owned(), Value::String(turn_id.clone()));
+                object.insert(
+                    "trigger_message_id".to_owned(),
+                    Value::String(trigger_message_id.clone()),
+                );
+                object.insert(
+                    "reply_message_id".to_owned(),
+                    Value::String(reply_message_id.clone()),
+                );
+            }
+            Self::TurnBlockStarted {
+                turn_id,
+                reply_message_id,
+                block_index,
+                block_type,
+            } => {
+                object.insert(
+                    "type".to_owned(),
+                    Value::String("turn.block.started".to_owned()),
+                );
+                object.insert("turn_id".to_owned(), Value::String(turn_id.clone()));
+                object.insert(
+                    "reply_message_id".to_owned(),
+                    Value::String(reply_message_id.clone()),
+                );
+                object.insert(
+                    "block_index".to_owned(),
+                    Value::Number((*block_index).into()),
+                );
+                object.insert(
+                    "block_type".to_owned(),
+                    Value::String(block_type.as_str().to_owned()),
+                );
+            }
+            Self::TurnTextDelta {
+                turn_id,
+                reply_message_id,
+                block_index,
+                delta,
+            } => {
+                object.insert(
+                    "type".to_owned(),
+                    Value::String("turn.text.delta".to_owned()),
+                );
+                object.insert("turn_id".to_owned(), Value::String(turn_id.clone()));
+                object.insert(
+                    "reply_message_id".to_owned(),
+                    Value::String(reply_message_id.clone()),
+                );
+                object.insert(
+                    "block_index".to_owned(),
+                    Value::Number((*block_index).into()),
+                );
+                object.insert("delta".to_owned(), Value::String(delta.clone()));
+            }
+            Self::TurnCompleted {
+                turn_id,
+                reply_message_id,
+                message,
+                finish_reason,
+                usage,
+            } => {
+                object.insert(
+                    "type".to_owned(),
+                    Value::String("turn.completed".to_owned()),
+                );
+                object.insert("turn_id".to_owned(), Value::String(turn_id.clone()));
+                object.insert(
+                    "reply_message_id".to_owned(),
+                    Value::String(reply_message_id.clone()),
+                );
+                object.insert("message".to_owned(), serde_json::to_value(message)?);
+                object.insert(
+                    "finish_reason".to_owned(),
+                    serde_json::to_value(finish_reason)?,
+                );
+                if let Some(usage) = usage {
+                    object.insert("usage".to_owned(), usage.clone());
+                }
+            }
+            Self::TurnFailed { turn_id, error } => {
+                object.insert("type".to_owned(), Value::String("turn.failed".to_owned()));
+                object.insert("turn_id".to_owned(), Value::String(turn_id.clone()));
+                object.insert("error".to_owned(), serde_json::to_value(error)?);
+            }
+            Self::Raw(value) => return Ok(value.clone()),
+        }
+        Ok(Value::Object(object))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type")]
+enum KnownThreadEvent {
+    #[serde(rename = "turn.started")]
+    TurnStarted {
+        turn_id: String,
+        trigger_message_id: String,
+        reply_message_id: String,
+    },
+    #[serde(rename = "turn.block.started")]
+    TurnBlockStarted {
+        turn_id: String,
+        reply_message_id: String,
+        block_index: u32,
+        block_type: BlockTypeDto,
+    },
+    #[serde(rename = "turn.text.delta")]
+    TurnTextDelta {
+        turn_id: String,
+        reply_message_id: String,
+        block_index: u32,
+        delta: String,
+    },
+    #[serde(rename = "turn.completed")]
+    TurnCompleted {
+        turn_id: String,
+        reply_message_id: String,
+        message: MessageDto,
+        finish_reason: FinishReason,
+        #[serde(default)]
+        usage: Option<Value>,
+    },
+    #[serde(rename = "turn.failed")]
+    TurnFailed {
+        turn_id: String,
+        error: TurnFailedErrorDto,
+    },
     #[serde(other)]
     Unknown,
+}
+
+impl Serialize for ThreadEventDto {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let value = self.to_json_value().map_err(serde::ser::Error::custom)?;
+        value.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ThreadEventDto {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        let Some(object) = value.as_object() else {
+            return Err(serde::de::Error::custom(
+                "Thread event must be a JSON object",
+            ));
+        };
+        let Some(event_type) = object.get("type").and_then(Value::as_str) else {
+            return Err(serde::de::Error::custom(
+                "Thread event is missing string field type",
+            ));
+        };
+        if !matches!(
+            event_type,
+            "turn.started"
+                | "turn.block.started"
+                | "turn.text.delta"
+                | "turn.completed"
+                | "turn.failed"
+        ) {
+            return Ok(Self::Raw(value));
+        }
+        let known: KnownThreadEvent =
+            serde_json::from_value(value.clone()).map_err(serde::de::Error::custom)?;
+        match known {
+            KnownThreadEvent::TurnStarted {
+                turn_id,
+                trigger_message_id,
+                reply_message_id,
+            } => Ok(Self::TurnStarted {
+                turn_id,
+                trigger_message_id,
+                reply_message_id,
+            }),
+            KnownThreadEvent::TurnBlockStarted {
+                turn_id,
+                reply_message_id,
+                block_index,
+                block_type,
+            } => Ok(Self::TurnBlockStarted {
+                turn_id,
+                reply_message_id,
+                block_index,
+                block_type,
+            }),
+            KnownThreadEvent::TurnTextDelta {
+                turn_id,
+                reply_message_id,
+                block_index,
+                delta,
+            } => Ok(Self::TurnTextDelta {
+                turn_id,
+                reply_message_id,
+                block_index,
+                delta,
+            }),
+            KnownThreadEvent::TurnCompleted {
+                turn_id,
+                reply_message_id,
+                message,
+                finish_reason,
+                usage,
+            } => Ok(Self::TurnCompleted {
+                turn_id,
+                reply_message_id,
+                message,
+                finish_reason,
+                usage,
+            }),
+            KnownThreadEvent::TurnFailed { turn_id, error } => {
+                Ok(Self::TurnFailed { turn_id, error })
+            }
+            KnownThreadEvent::Unknown => Ok(Self::Raw(value)),
+        }
+    }
 }
 
 /// Parameters of a `v0.thread.event` notification.
@@ -332,9 +625,9 @@ pub struct ThreadEventParams {
     pub subscription_id: String,
     /// Thread whose subscription produced this event.
     pub thread_id: String,
-    /// Global monotonically increasing event sequence number.
-    pub seq: u64,
-    /// Event payload.
+    /// Thread-local real-time event sequence (`thread_seq`).
+    pub thread_seq: u64,
+    /// Raw Thread event payload.
     pub event: ThreadEventDto,
 }
 
@@ -342,27 +635,5 @@ impl ThreadEventParams {
     /// Build the JSON-RPC notification envelope carrying these params.
     pub fn into_notification(self) -> Result<JsonRpcNotification, serde_json::Error> {
         JsonRpcNotification::with_params(METHOD_THREAD_EVENT, &self)
-    }
-}
-
-/// Parameters of a `v0.thread.replay_complete` control notification.
-///
-/// This notification marks the end of replay for a subscription. It is a
-/// control marker with no `seq` field and must not be treated as a business
-/// `v0.thread.event`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ThreadReplayCompleteParams {
-    /// Connection-level `subscription_` identifier whose replay completed.
-    pub subscription_id: String,
-    /// Thread whose subscription replay completed.
-    pub thread_id: String,
-    /// Global `seq` snapshot cursor captured when the subscription was registered.
-    pub cursor: u64,
-}
-
-impl ThreadReplayCompleteParams {
-    /// Build the JSON-RPC notification envelope carrying these params.
-    pub fn into_notification(self) -> Result<JsonRpcNotification, serde_json::Error> {
-        JsonRpcNotification::with_params(METHOD_THREAD_REPLAY_COMPLETE, &self)
     }
 }

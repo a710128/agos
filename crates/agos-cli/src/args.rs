@@ -41,7 +41,6 @@ pub(crate) enum Command {
     },
     ThreadSubscribe {
         thread_id: String,
-        after_seq: Option<u64>,
         follow: bool,
     },
 }
@@ -357,7 +356,6 @@ impl Parser {
 
     fn parse_thread_subscribe(&mut self) -> Result<Parsed, String> {
         let mut thread_id = None;
-        let mut after_seq = None;
         let mut follow = false;
         loop {
             match self.consume_global()? {
@@ -372,10 +370,6 @@ impl Parser {
                 return Err("argument must be valid UTF-8".to_owned());
             };
             match word {
-                "--after-seq" => {
-                    let raw = self.take_string_value("--after-seq")?;
-                    after_seq = Some(parse_u64("--after-seq", &raw)?);
-                }
                 "--follow" => follow = true,
                 other if other.starts_with('-') => {
                     return Err(format!("unknown option '{other}' for thread subscribe"));
@@ -392,22 +386,8 @@ impl Parser {
         }
         let thread_id =
             thread_id.ok_or_else(|| "thread subscribe requires THREAD_ID".to_owned())?;
-        Ok(self.finish(Command::ThreadSubscribe {
-            thread_id,
-            after_seq,
-            follow,
-        }))
+        Ok(self.finish(Command::ThreadSubscribe { thread_id, follow }))
     }
-}
-
-fn parse_u64(flag: &str, raw: &str) -> Result<u64, String> {
-    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(format!(
-            "invalid value '{raw}' for {flag}: expected a non-negative integer"
-        ));
-    }
-    raw.parse::<u64>()
-        .map_err(|_| format!("invalid value '{raw}' for {flag}: value is out of range"))
 }
 
 /// Parse process arguments (without the binary name).

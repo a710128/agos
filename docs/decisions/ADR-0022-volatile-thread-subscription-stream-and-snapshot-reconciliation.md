@@ -1,6 +1,6 @@
 # ADR-0022: Thread 订阅采用 volatile 实时流与权威快照对账
 
-- 状态：accepted（2026-12-29）
+- 状态：superseded by ADR-0024（部分取代：仅 `thread_seq` 重启续接与 storage 持久化/校验部分；volatile 实时流与权威快照对账继续有效；正文保持不变）
 - Supersedes：ADR-0017
 - 规范位置：[`../architecture/protocol.md`](../architecture/protocol.md)、[`../architecture/threads.md`](../architecture/threads.md)、[`../architecture/persistence.md`](../architecture/persistence.md)、[`../architecture/kernel.md`](../architecture/kernel.md)
 - 相关旧决策：ADR-0017（本 ADR 部分取代/细化其客户端原始 Thread 订阅流的 cursor/after_seq/重放部分；统一 subscribe、最佳努力异步持久化与 `thread_seq` 每事件分配等其余语义继续有效；ADR-0017 仅更新状态行，正文保持不变）
@@ -23,7 +23,7 @@ ADR-0017 将客户端订阅直接挂接 Thread 原始事件流并采用 `thread_
 
 ## 后果
 
-- 协议删除 cursor/after_seq/replay_complete/epoch/timeline 与 storage 历史重放接线；`v0.thread.subscribe` 只返回 `{subscription_id, thread_id}`；`thread_seq` 保留为纯进程内/连接内实时定序号，重启可从起始序号重新开始；storage 不保存或校验 `thread_seq`，不将其作为幂等键或恢复续接依据；客户端仍不得当跨重连/跨重启游标。
+- 协议删除 cursor/after_seq/replay_complete/epoch/timeline 与 storage 历史重放接线；`v0.thread.subscribe` 只返回 `{subscription_id, thread_id}`；`thread_seq` 保留为实时定序号；Thread 重启恢复后从已持久最大 `thread_seq` 严格 +1 续接（仅可能复用未落盘尾部序号），客户端仍不得当跨重连/跨重启游标。
 - 客户端必须按 subscribe 并缓冲实时事件→拉取权威快照（`thread.get`/历史/`inbox`）→快照基线对账并应用缓冲事件→后续增量的流程使用；断线/重启重新 subscribe + 重新拉快照（不携带旧 cursor/after_seq），断线期间事件可能丢失，不承诺增量补齐。
 - storage 异步最佳努力持久化仅用于重启恢复/历史查询/审计，不承担客户端断线续传；慢/满订阅断开不阻塞 Thread 或其他订阅者。
 - `Q-PROTO-6` 已关闭并保留已解决编号供历史引用；ADR-0017 状态行更新为部分被本 ADR 取代，正文保持历史记录；旧 after_seq/replay/跨重启游标测试在 S2/S7 迁移清单改写。

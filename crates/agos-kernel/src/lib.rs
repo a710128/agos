@@ -9,7 +9,6 @@
 
 pub mod clock;
 pub mod error;
-pub mod event;
 mod executor;
 mod fake;
 pub mod kernel;
@@ -24,11 +23,11 @@ pub use agos_scheduler::{
 };
 pub use clock::{Clock, SystemClock};
 pub use error::KernelError;
-pub use event::{ThreadTurnEvent, TurnBlockType, TurnEvent, TurnEventListener, TurnFailure};
 pub use fake::FakeToolController;
 pub use kernel::{
-    DeferredSendOutcome, Kernel, KernelConfig, LifecycleOutcome, SendMessageOutcome,
-    SendMessageRequest, ThreadSnapshot, WakeOutcome,
+    DeferredSendOutcome, ForkThreadOutcome, Kernel, KernelConfig, LifecycleOutcome, RecoveryEvent,
+    RestartRecoveryReport, ResumeExhaustedReport, ResumeReport, SendMessageOutcome,
+    SendMessageRequest, ThreadSnapshot,
 };
 pub use port::{
     NoopPreRetrieval, PreRetrievalHook, PreRetrievalSnapshot, ToolIdempotencyGuard, ToolInvocation,

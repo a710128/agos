@@ -10,9 +10,7 @@ use crate::id::{SharedIdGenerator, SystemIdGenerator};
 use crate::logging::Logger;
 use crate::outbound::{WriterMessage, WriterSender};
 use agos_domain::{BotId, IdGenerator, MessageId, MessageSource, Provenance, ThreadId, Timestamp};
-use agos_kernel::{
-    Clock, Kernel, KernelConfig, SendMessageRequest, SystemClock, TurnEventListener,
-};
+use agos_kernel::{Clock, Kernel, KernelConfig, SendMessageRequest, SystemClock};
 use agos_model::MockDriver;
 use agos_protocol::{
     BotCreateParams, BotCreateResult, BotDto, BotGetParams, BotGetResult, CodecError,
@@ -211,10 +209,7 @@ impl Server {
 
         let driver = Arc::new(MockDriver::new(config.mock_script.clone()));
         let shared_ids = Arc::new(Mutex::new(id_generator));
-        let hub = Arc::new(EventHub::with_parts(
-            logger,
-            Box::new(SharedIdGenerator::new(Arc::clone(&shared_ids))),
-        ));
+        let hub = Arc::new(EventHub::with_logger(logger));
         let kernel = Arc::new(Kernel::new(
             KernelConfig::new(
                 storage,
@@ -224,7 +219,6 @@ impl Server {
             )
             .with_scheduler_config(config.scheduler.clone()),
         ));
-        kernel.add_turn_listener(Arc::clone(&hub) as Arc<dyn TurnEventListener>);
         kernel
             .recover_startup(config.recovery_max_restart_resume_attempts)
             .map_err(|error| {
@@ -776,7 +770,7 @@ fn dispatch(
         }
         METHOD_THREAD_SUBSCRIBE => {
             let params: ThreadSubscribeParams = parse_params(params)?;
-            let (thread_id, after_seq) = params
+            let thread_id = params
                 .into_domain()
                 .map_err(|error| invalid_params(format!("invalid params: {error}")))?;
             let exists = shared
@@ -790,12 +784,11 @@ fn dispatch(
                 ));
             }
             match shared.hub.subscribe(
-                shared.kernel.as_ref(),
+                &shared.kernel,
                 connection_id,
                 tx.clone(),
                 request_id.clone(),
                 thread_id,
-                after_seq,
             ) {
                 Ok(()) => Ok(DispatchOutcome::Handled),
                 Err(SubscribeError::Rpc(error)) => Err(error),

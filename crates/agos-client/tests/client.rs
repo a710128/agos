@@ -15,9 +15,9 @@ use agos_client::{
 use agos_testkit::{
     BOT_ID, FakePeer, FakeUdsServer, MESSAGE_ID, SUBSCRIPTION_ID, SUBSCRIPTION_ID_2, THREAD_ID,
     THREAD_ID_2, TempDir, UNKNOWN_SUBSCRIPTION_ID, bot_create_params, bot_create_result, bot_dto,
-    bot_get_params, bot_get_result, content_text, message_dto, replay_complete_params,
-    thread_create_params, thread_create_result, thread_get_params, thread_get_result,
-    thread_send_params, thread_send_result, thread_subscribe_result, turn_started_params,
+    bot_get_params, bot_get_result, content_text, message_dto, thread_create_params,
+    thread_create_result, thread_get_params, thread_get_result, thread_send_params,
+    thread_send_result, thread_subscribe_result, turn_started_params,
 };
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -658,37 +658,33 @@ fn unknown_notifications_are_ignored_additively() {
 }
 
 #[test]
-fn subscribe_delivers_replay_then_replay_complete_then_live_in_order() {
-    // INV-PROTO-4: the client preserves server push order for replayed events,
-    // the replay_complete control marker, and live events without duplication.
+fn subscribe_delivers_live_thread_events_in_order_without_cursor_or_replay() {
+    // INV-PROTO-4: subscribe params are only thread_id, result has no cursor,
+    // and the client preserves live raw v0.thread.event order without any
+    // replay marker or storage replay.
     let server = start_server(|mut peer| {
         let request = peer.read_request();
         assert_eq!(request.method, METHOD_THREAD_SUBSCRIBE);
         let params: ThreadSubscribeParams = request.params_as().expect("subscribe params");
         assert_eq!(params.thread_id, THREAD_ID);
-        assert_eq!(params.after_seq, Some(4));
-        let result = thread_subscribe_result(SUBSCRIPTION_ID, THREAD_ID, 10);
+        let request_line = String::from_utf8(encode_line(&request).expect("request line"))
+            .expect("request line utf8");
+        assert!(!request_line.contains("after_seq"));
+        assert!(!request_line.contains("cursor"));
+        let result = thread_subscribe_result(SUBSCRIPTION_ID, THREAD_ID);
         let response =
             JsonRpcResponse::success_typed(request.id.clone(), &result).expect("response");
-        let replay_1 = turn_started_params(SUBSCRIPTION_ID, THREAD_ID, 5)
+        let first = turn_started_params(SUBSCRIPTION_ID, THREAD_ID, 5)
             .into_notification()
             .expect("notification");
-        let replay_2 = turn_started_params(SUBSCRIPTION_ID, THREAD_ID, 8)
-            .into_notification()
-            .expect("notification");
-        let complete = replay_complete_params(SUBSCRIPTION_ID, THREAD_ID, 10)
-            .into_notification()
-            .expect("notification");
-        let live = turn_started_params(SUBSCRIPTION_ID, THREAD_ID, 11)
+        let second = turn_started_params(SUBSCRIPTION_ID, THREAD_ID, 8)
             .into_notification()
             .expect("notification");
         let mut bytes = Vec::new();
         for line in [
             encode_line(&response).expect("response line"),
-            encode_line(&replay_1).expect("replay line"),
-            encode_line(&replay_2).expect("replay line"),
-            encode_line(&complete).expect("complete line"),
-            encode_line(&live).expect("live line"),
+            encode_line(&first).expect("event line"),
+            encode_line(&second).expect("event line"),
         ] {
             bytes.extend(line);
         }
@@ -697,45 +693,28 @@ fn subscribe_delivers_replay_then_replay_complete_then_live_in_order() {
     });
 
     let client = Client::connect(server.path()).expect("connect");
-    let subscription = client
-        .subscribe(THREAD_ID, Some(4))
-        .expect("subscribe succeeds");
+    let subscription = client.subscribe(THREAD_ID).expect("subscribe succeeds");
     assert_eq!(subscription.subscription_id(), SUBSCRIPTION_ID);
     assert_eq!(subscription.thread_id(), THREAD_ID);
-    assert_eq!(subscription.cursor(), 10);
-    assert_eq!(subscription.result().cursor, 10);
+    let result_line = String::from_utf8(encode_line(subscription.result()).expect("result line"))
+        .expect("result line utf8");
+    assert!(!result_line.contains("cursor"));
+    assert!(result_line.contains(SUBSCRIPTION_ID));
+    assert!(result_line.contains(THREAD_ID));
 
     let first = subscription
         .next_event_timeout(EVENT_TIMEOUT)
-        .expect("replay 1");
-    let first_params = first.as_event().expect("business event");
-    assert_eq!(first_params.seq, 5);
-    assert_eq!(first_params.subscription_id, SUBSCRIPTION_ID);
-    assert!(!first.is_replay_complete());
+        .expect("first event");
+    assert_eq!(first.subscription_id, SUBSCRIPTION_ID);
+    assert_eq!(first.thread_id, THREAD_ID);
+    assert_eq!(first.thread_seq, 5);
+    assert_eq!(first.event.event_type(), "turn.started");
 
     let second = subscription
         .next_event_timeout(EVENT_TIMEOUT)
-        .expect("replay 2");
-    assert_eq!(second.as_event().expect("business event").seq, 8);
-
-    let marker = subscription
-        .next_event_timeout(EVENT_TIMEOUT)
-        .expect("replay complete");
-    assert!(marker.is_replay_complete());
-    assert!(marker.as_event().is_none());
-    let marker_params = marker.as_replay_complete().expect("control marker");
-    assert_eq!(marker_params.subscription_id, SUBSCRIPTION_ID);
-    assert_eq!(marker_params.thread_id, THREAD_ID);
-    assert_eq!(marker_params.cursor, 10);
-
-    let live = subscription
-        .next_event_timeout(EVENT_TIMEOUT)
-        .expect("live event");
-    assert_eq!(live.as_event().expect("business event").seq, 11);
-    assert_eq!(
-        live.as_event().expect("business event").event,
-        first_params.event
-    );
+        .expect("second event");
+    assert_eq!(second.thread_seq, 8);
+    assert_eq!(second.event, first.event);
 
     drop(subscription);
     drop(client);
@@ -743,38 +722,42 @@ fn subscribe_delivers_replay_then_replay_complete_then_live_in_order() {
 }
 
 #[test]
-fn subscribe_without_after_seq_still_receives_replay_complete() {
-    let server = start_server(|mut peer| {
+fn subscribe_without_events_has_no_replay_marker_and_receives_later_live_event() {
+    let (event_tx, event_rx): (Sender<()>, Receiver<()>) = mpsc::channel();
+    let server = start_server(move |mut peer| {
         let request = peer.read_request();
         let params: ThreadSubscribeParams = request.params_as().expect("subscribe params");
         assert_eq!(params.thread_id, THREAD_ID);
-        assert_eq!(params.after_seq, None);
-        let result = thread_subscribe_result(SUBSCRIPTION_ID, THREAD_ID, 0);
+        let result = thread_subscribe_result(SUBSCRIPTION_ID, THREAD_ID);
         let response =
             JsonRpcResponse::success_typed(request.id.clone(), &result).expect("response");
-        let complete = replay_complete_params(SUBSCRIPTION_ID, THREAD_ID, 0)
+        peer.write_response(&response);
+        event_rx
+            .recv_timeout(EVENT_TIMEOUT)
+            .expect("wait live event signal");
+        let live = turn_started_params(SUBSCRIPTION_ID, THREAD_ID, 1)
             .into_notification()
             .expect("notification");
-        let mut bytes = encode_line(&response).expect("response line");
-        bytes.extend(encode_line(&complete).expect("complete line"));
-        peer.write_raw(&bytes).expect("write replay complete");
+        peer.write_raw(&encode_line(&live).expect("event line"))
+            .expect("write live event");
         peer.wait_for_eof();
     });
 
     let client = Client::connect(server.path()).expect("connect");
-    let subscription = client.subscribe(THREAD_ID, None).expect("subscribe");
-    assert_eq!(subscription.cursor(), 0);
-    let marker = subscription
-        .next_event_timeout(EVENT_TIMEOUT)
-        .expect("empty replay still completes");
-    assert_eq!(
-        marker.as_replay_complete(),
-        Some(&replay_complete_params(SUBSCRIPTION_ID, THREAD_ID, 0))
-    );
+    let subscription = client.subscribe(THREAD_ID).expect("subscribe");
     assert_eq!(
         subscription.try_next_event().expect("no queued event"),
         None
     );
+    event_tx.send(()).expect("tell server to send live event");
+    let live = subscription
+        .next_event_timeout(EVENT_TIMEOUT)
+        .expect("live event");
+    assert_eq!(live.thread_seq, 1);
+    assert_eq!(live.event.event_type(), "turn.started");
+    let result_line = String::from_utf8(encode_line(subscription.result()).expect("result line"))
+        .expect("result line utf8");
+    assert!(!result_line.contains("cursor"));
 
     drop(subscription);
     drop(client);
@@ -786,15 +769,10 @@ fn subscription_notifications_interleave_with_other_requests() {
     let server = start_server(|mut peer| {
         let subscribe = peer.read_request();
         assert_eq!(subscribe.method, METHOD_THREAD_SUBSCRIBE);
-        let result = thread_subscribe_result(SUBSCRIPTION_ID, THREAD_ID, 3);
+        let result = thread_subscribe_result(SUBSCRIPTION_ID, THREAD_ID);
         let response =
             JsonRpcResponse::success_typed(subscribe.id.clone(), &result).expect("response");
-        let complete = replay_complete_params(SUBSCRIPTION_ID, THREAD_ID, 3)
-            .into_notification()
-            .expect("notification");
-        let mut bytes = encode_line(&response).expect("response line");
-        bytes.extend(encode_line(&complete).expect("complete line"));
-        peer.write_raw(&bytes).expect("write subscribe response");
+        peer.write_response(&response);
 
         let get_bot = peer.read_request();
         assert_eq!(get_bot.method, METHOD_BOT_GET);
@@ -810,11 +788,7 @@ fn subscription_notifications_interleave_with_other_requests() {
     });
 
     let client = Client::connect(server.path()).expect("connect");
-    let subscription = client.subscribe(THREAD_ID, None).expect("subscribe");
-    let marker = subscription
-        .next_event_timeout(EVENT_TIMEOUT)
-        .expect("replay complete");
-    assert!(marker.is_replay_complete());
+    let subscription = client.subscribe(THREAD_ID).expect("subscribe");
 
     let bot = client
         .bot_get(&bot_get_params())
@@ -824,7 +798,7 @@ fn subscription_notifications_interleave_with_other_requests() {
     let live = subscription
         .next_event_timeout(EVENT_TIMEOUT)
         .expect("live event alongside response");
-    assert_eq!(live.as_event().expect("event").seq, 4);
+    assert_eq!(live.thread_seq, 4);
 
     drop(subscription);
     drop(client);
@@ -842,7 +816,7 @@ fn multiple_subscriptions_route_by_subscription_id() {
                 .thread_id,
             THREAD_ID
         );
-        let first_result = thread_subscribe_result(SUBSCRIPTION_ID, THREAD_ID, 1);
+        let first_result = thread_subscribe_result(SUBSCRIPTION_ID, THREAD_ID);
         peer.write_response(
             &JsonRpcResponse::success_typed(first.id.clone(), &first_result).expect("response"),
         );
@@ -855,7 +829,7 @@ fn multiple_subscriptions_route_by_subscription_id() {
                 .thread_id,
             THREAD_ID_2
         );
-        let second_result = thread_subscribe_result(SUBSCRIPTION_ID_2, THREAD_ID_2, 1);
+        let second_result = thread_subscribe_result(SUBSCRIPTION_ID_2, THREAD_ID_2);
         let response =
             JsonRpcResponse::success_typed(second.id.clone(), &second_result).expect("response");
         let a1 = turn_started_params(SUBSCRIPTION_ID, THREAD_ID, 2)
@@ -877,22 +851,22 @@ fn multiple_subscriptions_route_by_subscription_id() {
     });
 
     let client = Client::connect(server.path()).expect("connect");
-    let subscription_a = client.subscribe(THREAD_ID, None).expect("subscribe a");
-    let subscription_b = client.subscribe(THREAD_ID_2, None).expect("subscribe b");
+    let subscription_a = client.subscribe(THREAD_ID).expect("subscribe a");
+    let subscription_b = client.subscribe(THREAD_ID_2).expect("subscribe b");
 
     let a1 = subscription_a
         .next_event_timeout(EVENT_TIMEOUT)
         .expect("a1");
-    assert_eq!(a1.as_event().expect("a1 event").seq, 2);
+    assert_eq!(a1.thread_seq, 2);
     let a2 = subscription_a
         .next_event_timeout(EVENT_TIMEOUT)
         .expect("a2");
-    assert_eq!(a2.as_event().expect("a2 event").seq, 4);
+    assert_eq!(a2.thread_seq, 4);
     let b1 = subscription_b
         .next_event_timeout(EVENT_TIMEOUT)
         .expect("b1");
-    assert_eq!(b1.as_event().expect("b1 event").seq, 3);
-    assert_eq!(b1.as_event().expect("b1 event").thread_id, THREAD_ID_2);
+    assert_eq!(b1.thread_seq, 3);
+    assert_eq!(b1.thread_id, THREAD_ID_2);
 
     drop(subscription_a);
     drop(subscription_b);
@@ -904,15 +878,10 @@ fn multiple_subscriptions_route_by_subscription_id() {
 fn unsubscribe_closes_subscription_and_unknown_returns_application_error() {
     let server = start_server(|mut peer| {
         let subscribe = peer.read_request();
-        let result = thread_subscribe_result(SUBSCRIPTION_ID, THREAD_ID, 0);
+        let result = thread_subscribe_result(SUBSCRIPTION_ID, THREAD_ID);
         let response =
             JsonRpcResponse::success_typed(subscribe.id.clone(), &result).expect("response");
-        let complete = replay_complete_params(SUBSCRIPTION_ID, THREAD_ID, 0)
-            .into_notification()
-            .expect("notification");
-        let mut bytes = encode_line(&response).expect("response line");
-        bytes.extend(encode_line(&complete).expect("complete line"));
-        peer.write_raw(&bytes).expect("write subscribe reply");
+        peer.write_response(&response);
 
         let unsubscribe = peer.read_request();
         assert_eq!(unsubscribe.method, METHOD_THREAD_UNSUBSCRIBE);
@@ -943,12 +912,10 @@ fn unsubscribe_closes_subscription_and_unknown_returns_application_error() {
     });
 
     let client = Client::connect(server.path()).expect("connect");
-    let subscription = client.subscribe(THREAD_ID, None).expect("subscribe");
-    assert!(
-        subscription
-            .next_event_timeout(EVENT_TIMEOUT)
-            .expect("replay complete")
-            .is_replay_complete()
+    let subscription = client.subscribe(THREAD_ID).expect("subscribe");
+    assert_eq!(
+        subscription.try_next_event().expect("no queued event"),
+        None
     );
 
     let unsubscribed = subscription.unsubscribe().expect("unsubscribe succeeds");
@@ -1045,15 +1012,10 @@ fn connection_close_fails_active_subscriptions_and_late_unsubscribe() {
     let (close_tx, close_rx): (Sender<()>, Receiver<()>) = mpsc::channel();
     let server = start_server(move |mut peer| {
         let subscribe = peer.read_request();
-        let result = thread_subscribe_result(SUBSCRIPTION_ID, THREAD_ID, 0);
+        let result = thread_subscribe_result(SUBSCRIPTION_ID, THREAD_ID);
         let response =
             JsonRpcResponse::success_typed(subscribe.id.clone(), &result).expect("response");
-        let complete = replay_complete_params(SUBSCRIPTION_ID, THREAD_ID, 0)
-            .into_notification()
-            .expect("notification");
-        let mut bytes = encode_line(&response).expect("response line");
-        bytes.extend(encode_line(&complete).expect("complete line"));
-        peer.write_raw(&bytes).expect("write subscribe reply");
+        peer.write_response(&response);
         close_rx
             .recv_timeout(EVENT_TIMEOUT)
             .expect("wait close signal");
@@ -1061,13 +1023,7 @@ fn connection_close_fails_active_subscriptions_and_late_unsubscribe() {
     });
 
     let client = Client::connect(server.path()).expect("connect");
-    let subscription = client.subscribe(THREAD_ID, None).expect("subscribe");
-    assert!(
-        subscription
-            .next_event_timeout(EVENT_TIMEOUT)
-            .expect("replay complete")
-            .is_replay_complete()
-    );
+    let subscription = client.subscribe(THREAD_ID).expect("subscribe");
     close_tx.send(()).expect("tell server to close");
 
     let closed = subscription
@@ -1117,30 +1073,19 @@ fn subscription_drop_cleans_local_state_without_closing_connection() {
         assert_eq!(first.method, METHOD_THREAD_SUBSCRIBE);
         let first_params: ThreadSubscribeParams = first.params_as().expect("params");
         assert_eq!(first_params.thread_id, THREAD_ID);
-        let first_result = thread_subscribe_result(SUBSCRIPTION_ID, THREAD_ID, 0);
+        let first_result = thread_subscribe_result(SUBSCRIPTION_ID, THREAD_ID);
         let first_response =
             JsonRpcResponse::success_typed(first.id.clone(), &first_result).expect("response");
-        let first_complete = replay_complete_params(SUBSCRIPTION_ID, THREAD_ID, 0)
-            .into_notification()
-            .expect("notification");
-        let mut bytes = encode_line(&first_response).expect("response line");
-        bytes.extend(encode_line(&first_complete).expect("complete line"));
-        peer.write_raw(&bytes).expect("write first subscribe reply");
+        peer.write_response(&first_response);
 
         let second = peer.read_request();
         assert_eq!(second.method, METHOD_THREAD_SUBSCRIBE);
         let second_params: ThreadSubscribeParams = second.params_as().expect("params");
         assert_eq!(second_params.thread_id, THREAD_ID_2);
-        let second_result = thread_subscribe_result(SUBSCRIPTION_ID_2, THREAD_ID_2, 0);
+        let second_result = thread_subscribe_result(SUBSCRIPTION_ID_2, THREAD_ID_2);
         let second_response =
             JsonRpcResponse::success_typed(second.id.clone(), &second_result).expect("response");
-        let second_complete = replay_complete_params(SUBSCRIPTION_ID_2, THREAD_ID_2, 0)
-            .into_notification()
-            .expect("notification");
-        let mut bytes = encode_line(&second_response).expect("response line");
-        bytes.extend(encode_line(&second_complete).expect("complete line"));
-        peer.write_raw(&bytes)
-            .expect("write second subscribe reply");
+        peer.write_response(&second_response);
 
         let get_bot = peer.read_request();
         assert_eq!(get_bot.method, METHOD_BOT_GET);
@@ -1152,19 +1097,11 @@ fn subscription_drop_cleans_local_state_without_closing_connection() {
     });
 
     let client = Client::connect(server.path()).expect("connect");
-    let first = client.subscribe(THREAD_ID, None).expect("first subscribe");
+    let first = client.subscribe(THREAD_ID).expect("first subscribe");
     assert_eq!(first.subscription_id(), SUBSCRIPTION_ID);
     drop(first);
-    let second = client
-        .subscribe(THREAD_ID_2, None)
-        .expect("second subscribe");
+    let second = client.subscribe(THREAD_ID_2).expect("second subscribe");
     assert_eq!(second.subscription_id(), SUBSCRIPTION_ID_2);
-    assert!(
-        second
-            .next_event_timeout(EVENT_TIMEOUT)
-            .expect("second replay complete")
-            .is_replay_complete()
-    );
     let result = client
         .bot_get(&bot_get_params())
         .expect("connection stays usable");

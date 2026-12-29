@@ -1,29 +1,25 @@
-//! Thread event hub: atomic subscribe/replay registration and live dispatch.
+//! Thread event hub: direct domain subscription wiring and volatile live dispatch.
 //!
 //! Spec: docs/architecture/protocol.md, docs/architecture/persistence.md
 
 use crate::config::LogLevel;
-use crate::errors::{internal_error, map_storage_error};
-use crate::id::SystemIdGenerator;
+use crate::errors::{internal_error, not_found};
 use crate::logging::Logger;
 use crate::outbound::{WriterMessage, WriterSender};
-use agos_domain::{EventKind, FinishReason, IdGenerator, Message, MessageId, ThreadId, TurnId};
-use agos_kernel::{Kernel, ThreadTurnEvent, TurnBlockType, TurnEvent, TurnEventListener};
+use agos_domain::{SubscriptionId, ThreadEventDelivery, ThreadId, ThreadSubscriber};
+use agos_kernel::Kernel;
 use agos_protocol::{
-    BlockTypeDto, CodecError, ContentBlockDto, JsonRpcResponse, RequestId, RpcError,
-    ThreadEventDto, ThreadEventParams, ThreadReplayCompleteParams, ThreadSubscribeResult,
-    TurnFailedErrorDto, encode_line,
+    CodecError, JsonRpcResponse, RequestId, RpcError, ThreadEventDto, ThreadEventParams,
+    ThreadSubscribeResult, encode_line,
 };
-use agos_storage::EventQuery;
-use serde::Deserialize;
-use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 struct SubscriptionEntry {
     thread_id: ThreadId,
     connection_id: u64,
     sender: WriterSender,
+    kernel: Weak<Kernel>,
 }
 
 #[derive(Default)]
@@ -40,11 +36,10 @@ pub enum SubscribeError {
     Closed,
 }
 
-/// Shared event hub coordinating atomic subscription registration with the
-/// kernel turn event listener.
+/// Shared event hub coordinating atomic volatile subscription registration with
+/// direct domain `ThreadSubscriber` delivery.
 pub struct EventHub {
-    state: Mutex<HubState>,
-    ids: Mutex<Box<dyn IdGenerator + Send>>,
+    state: Arc<Mutex<HubState>>,
     logger: Logger,
 }
 
@@ -57,61 +52,68 @@ impl Default for EventHub {
 impl EventHub {
     /// Construct an empty event hub with production defaults.
     pub fn new() -> Self {
-        Self::with_parts(
-            Logger::new(LogLevel::Info),
-            Box::new(SystemIdGenerator::new()),
-        )
+        Self::with_logger(Logger::new(LogLevel::Info))
     }
 
-    /// Construct an empty event hub with injected logger and ID generator.
-    pub fn with_parts(logger: Logger, ids: Box<dyn IdGenerator + Send>) -> Self {
+    /// Construct an empty event hub with an injected logger.
+    pub fn with_logger(logger: Logger) -> Self {
         Self {
-            state: Mutex::new(HubState::default()),
-            ids: Mutex::new(ids),
+            state: Arc::new(Mutex::new(HubState::default())),
             logger,
         }
     }
 
-    /// Atomically capture the cursor, build replay, queue the subscribe
-    /// response/replay/replay_complete notifications, and register the
-    /// subscription while holding the hub lock.
+    /// Register a volatile Thread subscription:
+    /// attach the hub subscriber directly to the Thread's domain event stream,
+    /// queue the subscribe success response first, then activate live delivery.
     #[allow(clippy::too_many_arguments)]
     pub fn subscribe(
         &self,
-        kernel: &Kernel,
+        kernel: &Arc<Kernel>,
         connection_id: u64,
         sender: WriterSender,
         request_id: RequestId,
         thread_id: ThreadId,
-        after_seq: Option<u64>,
     ) -> Result<(), SubscribeError> {
         let mut state = lock_state(&self.state);
-        let cursor = kernel
-            .storage()
-            .last_seq()
-            .map_err(|error| SubscribeError::Rpc(map_storage_error(error)))?;
-        let replay = match after_seq {
-            Some(after_seq) => {
-                synthesize_replay(kernel, &thread_id, after_seq, cursor).map_err(|detail| {
-                    SubscribeError::Rpc(internal_error(format!(
-                        "failed to replay thread events: {detail}"
-                    )))
-                })?
-            }
-            None => Vec::new(),
-        };
-        let subscription_id = lock_ids(&self.ids).next_subscription_id().to_string();
+        let subscriber = Arc::new(HubSubscriber {
+            state: Arc::clone(&self.state),
+            slot: Arc::new(Mutex::new(None)),
+            logger: self.logger,
+            connection_id,
+        });
+        let handle = kernel
+            .subscribe_thread(
+                &thread_id,
+                agos_domain::SubscribeOptions {
+                    queue_capacity: Some(1024),
+                },
+                subscriber.clone(),
+            )
+            .map_err(|error| {
+                SubscribeError::Rpc(internal_error(format!(
+                    "failed to subscribe thread {thread_id}: {error}"
+                )))
+            })?
+            .ok_or_else(|| {
+                SubscribeError::Rpc(not_found(
+                    "thread_not_found",
+                    format!("thread not found: {thread_id}"),
+                ))
+            })?;
+        let subscription_id = handle.id().to_string();
         let result = ThreadSubscribeResult {
             subscription_id: subscription_id.clone(),
             thread_id: thread_id.to_string(),
-            cursor,
         };
         let response = JsonRpcResponse::success_typed(request_id, &result).map_err(|error| {
+            let _ = kernel.unsubscribe_thread(&thread_id, handle.id());
             SubscribeError::Rpc(internal_error(format!(
                 "failed to encode subscribe result: {error}"
             )))
         })?;
         let response_line = encode_line(&response).map_err(|error| {
+            let _ = kernel.unsubscribe_thread(&thread_id, handle.id());
             SubscribeError::Rpc(match &error {
                 CodecError::LineTooLong { .. } => {
                     internal_error("response exceeds 1 MiB line limit")
@@ -119,60 +121,23 @@ impl EventHub {
                 _ => internal_error(format!("failed to encode response: {error}")),
             })
         })?;
-        let mut lines = Vec::with_capacity(replay.len() + 2);
-        lines.push(response_line);
-        for (seq, event) in replay {
-            let params = ThreadEventParams {
-                subscription_id: subscription_id.clone(),
-                thread_id: thread_id.to_string(),
-                seq,
-                event,
-            };
-            let notification = params.into_notification().map_err(|error| {
-                self.close_for_notification_error(
-                    &sender,
-                    format!("failed to encode v0.thread.event notification: {error}"),
-                )
-            })?;
-            let line = encode_line(&notification).map_err(|error| {
-                self.close_for_notification_error(
-                    &sender,
-                    notification_line_limit_message("v0.thread.event", &thread_id, &error),
-                )
-            })?;
-            lines.push(line);
+        // Response is queued on the same writer before activation so the
+        // registration response always precedes that subscription's events.
+        if sender.send(WriterMessage::Line(response_line)).is_err() {
+            let _ = kernel.unsubscribe_thread(&thread_id, handle.id());
+            return Err(SubscribeError::Closed);
         }
-        let complete = ThreadReplayCompleteParams {
-            subscription_id: subscription_id.clone(),
-            thread_id: thread_id.to_string(),
-            cursor,
-        }
-        .into_notification()
-        .map_err(|error| {
-            self.close_for_notification_error(
-                &sender,
-                format!("failed to encode v0.thread.replay_complete: {error}"),
-            )
-        })?;
-        let complete_line = encode_line(&complete).map_err(|error| {
-            self.close_for_notification_error(
-                &sender,
-                notification_line_limit_message("v0.thread.replay_complete", &thread_id, &error),
-            )
-        })?;
-        lines.push(complete_line);
-
-        for line in lines {
-            if sender.send(WriterMessage::Line(line)).is_err() {
-                return Err(SubscribeError::Closed);
-            }
-        }
+        *subscriber
+            .slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(subscription_id.clone());
         state.subscriptions.insert(
             subscription_id,
             SubscriptionEntry {
                 thread_id,
                 connection_id,
                 sender,
+                kernel: Arc::downgrade(kernel),
             },
         );
         Ok(())
@@ -180,410 +145,158 @@ impl EventHub {
 
     /// Cancel a subscription only when it belongs to `connection_id`.
     pub fn unsubscribe(&self, connection_id: u64, subscription_id: &str) -> bool {
-        let mut state = lock_state(&self.state);
-        match state.subscriptions.get(subscription_id) {
-            Some(entry) if entry.connection_id == connection_id => {
-                state.subscriptions.remove(subscription_id);
-                true
+        let removed = {
+            let mut state = lock_state(&self.state);
+            match state.subscriptions.get(subscription_id) {
+                Some(entry) if entry.connection_id == connection_id => {
+                    state.subscriptions.remove(subscription_id)
+                }
+                _ => None,
             }
-            _ => false,
+        };
+        let Some(entry) = removed else {
+            return false;
+        };
+        if let (Ok(id), Some(kernel)) = (
+            SubscriptionId::parse(subscription_id),
+            entry.kernel.upgrade(),
+        ) {
+            let _ = kernel.unsubscribe_thread(&entry.thread_id, &id);
         }
+        true
     }
 
     /// Remove all subscriptions owned by a disconnected connection.
     pub fn cleanup_connection(&self, connection_id: u64) {
-        let mut state = lock_state(&self.state);
-        state
-            .subscriptions
-            .retain(|_, entry| entry.connection_id != connection_id);
+        let removed: Vec<(String, SubscriptionEntry)> = {
+            let mut state = lock_state(&self.state);
+            let ids: Vec<String> = state
+                .subscriptions
+                .iter()
+                .filter(|(_, entry)| entry.connection_id == connection_id)
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| state.subscriptions.remove(&id).map(|entry| (id, entry)))
+                .collect()
+        };
+        for (subscription_id, entry) in removed {
+            if let (Ok(id), Some(kernel)) = (
+                SubscriptionId::parse(&subscription_id),
+                entry.kernel.upgrade(),
+            ) {
+                let _ = kernel.unsubscribe_thread(&entry.thread_id, &id);
+            }
+        }
     }
 
     /// Number of currently active subscriptions across all connections.
     pub fn active_subscription_count(&self) -> usize {
         lock_state(&self.state).subscriptions.len()
     }
-
-    fn close_for_notification_error(
-        &self,
-        sender: &WriterSender,
-        detail: String,
-    ) -> SubscribeError {
-        self.logger.error(detail);
-        let _ = sender.send(WriterMessage::Close);
-        SubscribeError::Closed
-    }
 }
 
-impl TurnEventListener for EventHub {
-    fn on_turn_event(&self, event: &ThreadTurnEvent) {
-        let Some(dto) = turn_event_to_dto(&event.event) else {
+struct HubSubscriber {
+    state: Arc<Mutex<HubState>>,
+    slot: Arc<Mutex<Option<String>>>,
+    logger: Logger,
+    connection_id: u64,
+}
+
+impl ThreadSubscriber for HubSubscriber {
+    fn on_delivery(&self, delivery: &ThreadEventDelivery) {
+        // Lock hub state first so registration can finish writing the response
+        // and slot before any event for this subscription is sent.
+        let mut state = lock_state(&self.state);
+        let subscription_id = self
+            .slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let Some(subscription_id) = subscription_id else {
             return;
         };
-        let mut state = lock_state(&self.state);
-        if state.subscriptions.is_empty() {
+        let Some(entry) = state.subscriptions.get(&subscription_id) else {
             return;
-        }
-        let mut failed_connections = Vec::new();
-        for (subscription_id, entry) in &state.subscriptions {
-            if entry.thread_id != event.thread_id {
-                continue;
-            }
+        };
+        let sender = entry.sender.clone();
+        let thread_id = entry.thread_id.clone();
+        let mut close_connection = false;
+        for envelope in &delivery.batch.events {
+            let event = match ThreadEventDto::from_event(envelope.kind, &envelope.payload) {
+                Ok(event) => event,
+                Err(error) => {
+                    self.logger.error(format!(
+                        "failed to convert {} for thread {thread_id}: {error}; closing connection {}",
+                        envelope.kind, self.connection_id
+                    ));
+                    close_connection = true;
+                    break;
+                }
+            };
             let params = ThreadEventParams {
                 subscription_id: subscription_id.clone(),
-                thread_id: entry.thread_id.to_string(),
-                seq: event.event_seq,
-                event: dto.clone(),
+                thread_id: thread_id.to_string(),
+                thread_seq: envelope.thread_seq,
+                event,
             };
             let notification = match params.into_notification() {
                 Ok(notification) => notification,
                 Err(error) => {
-                    if !failed_connections.contains(&entry.connection_id) {
-                        self.logger.error(format!(
-                            "failed to encode v0.thread.event notification for thread {} on connection {}: {error}; closing connection",
-                            entry.thread_id, entry.connection_id
-                        ));
-                        let _ = entry.sender.send(WriterMessage::Close);
-                        failed_connections.push(entry.connection_id);
-                    }
-                    continue;
+                    self.logger.error(format!(
+                        "failed to encode v0.thread.event notification for thread {thread_id} on connection {}: {error}; closing connection",
+                        self.connection_id
+                    ));
+                    close_connection = true;
+                    break;
                 }
             };
             let line = match encode_line(&notification) {
                 Ok(line) => line,
                 Err(error) => {
-                    if !failed_connections.contains(&entry.connection_id) {
-                        self.logger
-                            .error(notification_line_limit_message_with_connection(
-                                "v0.thread.event",
-                                &entry.thread_id,
-                                entry.connection_id,
-                                &error,
-                            ));
-                        let _ = entry.sender.send(WriterMessage::Close);
-                        failed_connections.push(entry.connection_id);
-                    }
-                    continue;
+                    let detail = match &error {
+                        CodecError::LineTooLong { .. } => format!(
+                            "{} notification exceeds 1 MiB line limit for thread {thread_id} on connection {}; closing connection",
+                            notification.method, self.connection_id
+                        ),
+                        _ => format!(
+                            "failed to encode {} notification for thread {thread_id} on connection {}: {error}; closing connection",
+                            notification.method, self.connection_id
+                        ),
+                    };
+                    self.logger.error(detail);
+                    close_connection = true;
+                    break;
                 }
             };
-            if entry.sender.send(WriterMessage::Line(line)).is_err() {
-                failed_connections.push(entry.connection_id);
+            if sender.send(WriterMessage::Line(line)).is_err() {
+                close_connection = true;
+                break;
             }
         }
-        if !failed_connections.is_empty() {
+        if close_connection {
+            let _ = sender.send(WriterMessage::Close);
             state
                 .subscriptions
-                .retain(|_, entry| !failed_connections.contains(&entry.connection_id));
+                .retain(|_, entry| entry.connection_id != self.connection_id);
         }
     }
-}
 
-fn notification_line_limit_message(
-    method: &str,
-    thread_id: &ThreadId,
-    error: &CodecError,
-) -> String {
-    match error {
-        CodecError::LineTooLong { .. } => format!(
-            "{method} notification exceeds 1 MiB line limit for thread {thread_id}; closing connection"
-        ),
-        _ => format!(
-            "failed to encode {method} notification for thread {thread_id}: {error}; closing connection"
-        ),
-    }
-}
-
-fn notification_line_limit_message_with_connection(
-    method: &str,
-    thread_id: &ThreadId,
-    connection_id: u64,
-    error: &CodecError,
-) -> String {
-    match error {
-        CodecError::LineTooLong { .. } => format!(
-            "{method} notification exceeds 1 MiB line limit for thread {thread_id} on connection {connection_id}; closing connection"
-        ),
-        _ => format!(
-            "failed to encode {method} notification for thread {thread_id} on connection {connection_id}: {error}; closing connection"
-        ),
+    fn on_disconnected(&self, subscription_id: &SubscriptionId) {
+        let id = subscription_id.to_string();
+        let mut state = lock_state(&self.state);
+        if let Some(entry) = state.subscriptions.remove(&id) {
+            self.logger.warn(format!(
+                "subscription {id} for thread {} on connection {} disconnected (slow/full/panic/shutdown); closing connection",
+                entry.thread_id, entry.connection_id
+            ));
+            let _ = entry.sender.send(WriterMessage::Close);
+        }
     }
 }
 
 fn lock_state(state: &Mutex<HubState>) -> MutexGuard<'_, HubState> {
     state.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn lock_ids(
-    ids: &Mutex<Box<dyn IdGenerator + Send>>,
-) -> MutexGuard<'_, Box<dyn IdGenerator + Send>> {
-    ids.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn turn_event_to_dto(event: &TurnEvent) -> Option<ThreadEventDto> {
-    match event {
-        TurnEvent::Started {
-            turn_id,
-            trigger_message_id,
-            reply_message_id,
-        } => Some(ThreadEventDto::TurnStarted {
-            turn_id: turn_id.to_string(),
-            trigger_message_id: trigger_message_id.to_string(),
-            reply_message_id: reply_message_id.to_string(),
-        }),
-        TurnEvent::BlockStarted {
-            turn_id,
-            reply_message_id,
-            block_index,
-            block_type,
-        } => Some(ThreadEventDto::TurnBlockStarted {
-            turn_id: turn_id.to_string(),
-            reply_message_id: reply_message_id.to_string(),
-            block_index: *block_index,
-            block_type: block_type_dto(*block_type),
-        }),
-        TurnEvent::TextDelta {
-            turn_id,
-            reply_message_id,
-            block_index,
-            delta,
-        } => Some(ThreadEventDto::TurnTextDelta {
-            turn_id: turn_id.to_string(),
-            reply_message_id: reply_message_id.to_string(),
-            block_index: *block_index,
-            delta: delta.clone(),
-        }),
-        TurnEvent::Completed {
-            turn_id,
-            reply_message_id,
-            message,
-            finish_reason,
-            usage,
-        } => Some(ThreadEventDto::TurnCompleted {
-            turn_id: turn_id.to_string(),
-            reply_message_id: reply_message_id.to_string(),
-            message: message.into(),
-            finish_reason: *finish_reason,
-            usage: usage.clone(),
-        }),
-        TurnEvent::Failed { turn_id, error } => Some(ThreadEventDto::TurnFailed {
-            turn_id: turn_id.to_string(),
-            error: TurnFailedErrorDto {
-                agos_code: error.agos_code.clone(),
-                message: error.message.clone(),
-                retryable: error.retryable,
-            },
-        }),
-        _ => None,
-    }
-}
-
-fn block_type_dto(block_type: TurnBlockType) -> BlockTypeDto {
-    match block_type {
-        TurnBlockType::Text => BlockTypeDto::Text,
-        _ => BlockTypeDto::Other(block_type.as_str().to_owned()),
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct ModelRequestedPayload {
-    turn_id: String,
-    trigger_message_id: String,
-    reply_message_id: String,
-    #[serde(rename = "message_ids")]
-    _message_ids: Vec<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ModelFailedPayload {
-    turn_id: String,
-    trigger_message_id: String,
-    reply_message_id: String,
-    error: ModelFailedErrorPayload,
-}
-
-#[derive(Debug, Deserialize)]
-struct ModelFailedErrorPayload {
-    agos_code: String,
-    message: String,
-    retryable: bool,
-}
-
-#[derive(Debug, Deserialize)]
-struct ModelRespondedPayload {
-    turn_id: String,
-    reply_message_id: String,
-    #[serde(rename = "content")]
-    _content: Vec<ContentBlockDto>,
-    finish_reason: FinishReason,
-    #[serde(default)]
-    usage: Option<Value>,
-}
-
-fn synthesize_replay(
-    kernel: &Kernel,
-    thread_id: &ThreadId,
-    after_seq: u64,
-    cursor: u64,
-) -> Result<Vec<(u64, ThreadEventDto)>, String> {
-    if after_seq >= cursor {
-        return Ok(Vec::new());
-    }
-    let envelopes = kernel
-        .read_events(&EventQuery {
-            thread_id: Some(thread_id.clone()),
-            after_seq: Some(after_seq),
-            ..EventQuery::default()
-        })
-        .map_err(|error| format!("failed to read event log: {error}"))?;
-    let envelopes = envelopes
-        .into_iter()
-        .filter(|event| event.seq <= cursor)
-        .collect::<Vec<_>>();
-
-    let mut appended = Vec::new();
-    for event in &envelopes {
-        if event.kind != EventKind::MessageAppended {
-            continue;
-        }
-        let dto: agos_protocol::MessageDto = serde_json::from_value(event.payload.clone())
-            .map_err(|error| format!("corrupt message.appended at seq {}: {error}", event.seq))?;
-        if dto.id.is_empty() || MessageId::parse(&dto.id).is_err() {
-            return Err(format!(
-                "corrupt message.appended at seq {}: invalid message id",
-                event.seq
-            ));
-        }
-        Message::try_from(dto.clone())
-            .map_err(|error| format!("corrupt message.appended at seq {}: {error}", event.seq))?;
-        if dto.thread_id != thread_id.as_str() {
-            return Err(format!(
-                "corrupt message.appended at seq {}: thread_id does not match",
-                event.seq
-            ));
-        }
-        appended.push((event.seq, dto));
-    }
-
-    let mut events = Vec::new();
-    for event in envelopes {
-        match event.kind {
-            EventKind::ModelRequested => {
-                let payload: ModelRequestedPayload = serde_json::from_value(event.payload.clone())
-                    .map_err(|error| {
-                        format!("corrupt model.requested at seq {}: {error}", event.seq)
-                    })?;
-                TurnId::parse(&payload.turn_id).map_err(|error| {
-                    format!(
-                        "corrupt model.requested at seq {}: invalid turn_id: {error}",
-                        event.seq
-                    )
-                })?;
-                MessageId::parse(&payload.trigger_message_id).map_err(|error| {
-                    format!(
-                        "corrupt model.requested at seq {}: invalid trigger_message_id: {error}",
-                        event.seq
-                    )
-                })?;
-                MessageId::parse(&payload.reply_message_id).map_err(|error| {
-                    format!(
-                        "corrupt model.requested at seq {}: invalid reply_message_id: {error}",
-                        event.seq
-                    )
-                })?;
-                events.push((
-                    event.seq,
-                    ThreadEventDto::TurnStarted {
-                        turn_id: payload.turn_id,
-                        trigger_message_id: payload.trigger_message_id,
-                        reply_message_id: payload.reply_message_id,
-                    },
-                ));
-            }
-            EventKind::ModelFailed => {
-                let payload: ModelFailedPayload = serde_json::from_value(event.payload.clone())
-                    .map_err(|error| {
-                        format!("corrupt model.failed at seq {}: {error}", event.seq)
-                    })?;
-                TurnId::parse(&payload.turn_id).map_err(|error| {
-                    format!(
-                        "corrupt model.failed at seq {}: invalid turn_id: {error}",
-                        event.seq
-                    )
-                })?;
-                MessageId::parse(&payload.trigger_message_id).map_err(|error| {
-                    format!(
-                        "corrupt model.failed at seq {}: invalid trigger_message_id: {error}",
-                        event.seq
-                    )
-                })?;
-                MessageId::parse(&payload.reply_message_id).map_err(|error| {
-                    format!(
-                        "corrupt model.failed at seq {}: invalid reply_message_id: {error}",
-                        event.seq
-                    )
-                })?;
-                events.push((
-                    event.seq,
-                    ThreadEventDto::TurnFailed {
-                        turn_id: payload.turn_id,
-                        error: TurnFailedErrorDto {
-                            agos_code: payload.error.agos_code,
-                            message: payload.error.message,
-                            retryable: payload.error.retryable,
-                        },
-                    },
-                ));
-            }
-            EventKind::ModelResponded => {
-                let payload: ModelRespondedPayload = serde_json::from_value(event.payload.clone())
-                    .map_err(|error| {
-                        format!("corrupt model.responded at seq {}: {error}", event.seq)
-                    })?;
-                TurnId::parse(&payload.turn_id).map_err(|error| {
-                    format!(
-                        "corrupt model.responded at seq {}: invalid turn_id: {error}",
-                        event.seq
-                    )
-                })?;
-                MessageId::parse(&payload.reply_message_id).map_err(|error| {
-                    format!(
-                        "corrupt model.responded at seq {}: invalid reply_message_id: {error}",
-                        event.seq
-                    )
-                })?;
-                let mut matching: Option<&agos_protocol::MessageDto> = None;
-                for (seq, dto) in &appended {
-                    if *seq > event.seq && dto.id == payload.reply_message_id {
-                        if matching.is_some() {
-                            return Err(format!(
-                                "corrupt event log: multiple reply message.appended events pair with model.responded at seq {}",
-                                event.seq
-                            ));
-                        }
-                        matching = Some(dto);
-                    }
-                }
-                let message = matching.cloned().ok_or_else(|| {
-                    format!(
-                        "corrupt event log: model.responded at seq {} has no matching reply message.appended after it for reply_message_id {}",
-                        event.seq, payload.reply_message_id
-                    )
-                })?;
-                events.push((
-                    event.seq,
-                    ThreadEventDto::TurnCompleted {
-                        turn_id: payload.turn_id,
-                        reply_message_id: payload.reply_message_id,
-                        message,
-                        finish_reason: payload.finish_reason,
-                        usage: payload.usage,
-                    },
-                ));
-            }
-            _ => {}
-        }
-    }
-    events.sort_by_key(|(seq, _)| *seq);
-    Ok(events)
 }
 
 #[cfg(test)]
@@ -595,7 +308,7 @@ mod tests {
         FinishReason, ModelDriver, ModelError, ModelEvent, ModelRequest, ModelStream,
     };
     use agos_storage::Storage;
-    use std::sync::Arc;
+    use serde_json::Value;
     use std::sync::mpsc::{self, Receiver};
     use std::time::Duration;
 
@@ -671,11 +384,10 @@ mod tests {
     }
 
     #[test]
-    fn subscribe_replay_live_boundary_filters_seq_equal_cursor_ephemeral_events() {
-        // INV-PROTO-4: atomic cursor snapshot and replay selection while a live
-        // turn is in flight; ephemeral block/delta events at seq == cursor are
-        // not replayed or pushed live, and live events after cursor follow
-        // replay_complete in order.
+    fn inv_proto_4_subscribe_is_volatile_raw_live_stream_without_cursor_or_replay() {
+        // INV-PROTO-4: subscribe attaches directly to raw Thread events,
+        // response has no cursor, no replay_complete is emitted, and live
+        // turn/inbox events arrive in thread_seq order with response first.
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let driver = Arc::new(GateDriver {
@@ -690,11 +402,7 @@ mod tests {
         )));
         let bot = kernel.create_bot(None).expect("bot");
         let thread = kernel.create_thread(bot.id(), None).expect("thread");
-        let hub = Arc::new(EventHub::with_parts(
-            Logger::new(LogLevel::Error),
-            Box::new(DeterministicIdGenerator::new(1_700_000_000_000)),
-        ));
-        kernel.add_turn_listener(Arc::clone(&hub) as Arc<dyn TurnEventListener>);
+        let hub = Arc::new(EventHub::with_logger(Logger::new(LogLevel::Error)));
         let message = MessageSource::Client {
             client_id: "cli".to_owned(),
         };
@@ -732,63 +440,68 @@ mod tests {
         }
 
         let (tx, rx) = mpsc::channel();
-        hub.subscribe(
-            kernel.as_ref(),
-            1,
-            tx,
-            RequestId::from("sub"),
-            thread.id().clone(),
-            Some(0),
-        )
-        .expect("subscribe during in-flight turn");
-        let cursor = kernel.storage().last_seq().expect("cursor");
+        hub.subscribe(&kernel, 1, tx, RequestId::from("sub"), thread.id().clone())
+            .expect("subscribe during in-flight turn");
         assert_eq!(hub.active_subscription_count(), 1);
         release_tx.send(()).expect("release driver");
         let mut messages = Vec::new();
-        while messages.len() < 6 {
+        loop {
             match rx.recv_timeout(Duration::from_secs(2)) {
                 Ok(message) => {
+                    let is_completed = matches!(
+                        &message,
+                        WriterMessage::Line(line) if {
+                            let body = line.strip_suffix(b"\n").unwrap_or(line);
+                            let value: Value = serde_json::from_slice(body).expect("line JSON");
+                            value["params"]["event"]["type"] == "turn.completed"
+                        }
+                    );
                     values_push_message(&mut messages, message);
+                    if is_completed {
+                        break;
+                    }
                 }
                 Err(error) => {
                     panic!("timed out waiting for hub messages: {error}; got {messages:?}")
                 }
             }
         }
-        assert_eq!(messages.len(), 6, "unexpected messages: {messages:?}");
         assert_eq!(messages[0]["id"], Value::from("sub"));
-        assert_eq!(messages[0]["result"]["cursor"], Value::from(cursor));
+        let result = &messages[0]["result"];
+        assert!(result.get("subscription_id").is_some());
+        assert_eq!(result["thread_id"], Value::from(thread.id().to_string()));
+        assert!(result.get("cursor").is_none());
+        assert!(messages.len() >= 5, "unexpected messages: {messages:?}");
         assert_eq!(messages[1]["method"], Value::from("v0.thread.event"));
-        assert_eq!(
-            messages[1]["params"]["event"]["type"],
-            Value::from("turn.started")
-        );
-        assert_eq!(
-            messages[2]["method"],
-            Value::from("v0.thread.replay_complete")
-        );
-        assert_eq!(messages[2]["params"]["cursor"], Value::from(cursor));
-        assert_eq!(messages[3]["method"], Value::from("v0.thread.event"));
-        assert_eq!(
-            messages[3]["params"]["event"]["type"],
-            Value::from("turn.block.started")
-        );
-        assert_eq!(messages[4]["method"], Value::from("v0.thread.event"));
-        assert_eq!(
-            messages[4]["params"]["event"]["type"],
-            Value::from("turn.text.delta")
-        );
-        assert_eq!(messages[5]["method"], Value::from("v0.thread.event"));
-        assert_eq!(
-            messages[5]["params"]["event"]["type"],
-            Value::from("turn.completed")
-        );
-        assert!(
-            messages[3..].iter().all(|value| value["params"]["seq"]
-                .as_u64()
-                .is_some_and(|seq| seq > cursor)),
-            "live thread_seq events advance after subscription: {messages:?}"
-        );
+        assert!(messages[1]["params"]["thread_seq"].as_u64().is_some());
+        let event_types: Vec<String> = messages[1..]
+            .iter()
+            .map(|value| {
+                value["params"]["event"]["type"]
+                    .as_str()
+                    .expect("event type")
+                    .to_owned()
+            })
+            .collect();
+        for expected in [
+            "turn.block.started",
+            "turn.text.delta",
+            "model.responded",
+            "turn.completed",
+        ] {
+            assert!(
+                event_types.iter().any(|event| event == expected),
+                "missing live raw event {expected}: {event_types:?}"
+            );
+        }
+        assert!(messages[1..].iter().all(|value| {
+            value["method"] == "v0.thread.event" && value["params"].get("seq").is_none()
+        }));
+        let seqs: Vec<u64> = messages[1..]
+            .iter()
+            .map(|value| value["params"]["thread_seq"].as_u64().expect("thread_seq"))
+            .collect();
+        assert!(seqs.windows(2).all(|pair| pair[0] < pair[1]));
 
         hub.cleanup_connection(1);
         assert_eq!(hub.active_subscription_count(), 0);

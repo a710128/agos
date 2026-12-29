@@ -33,7 +33,7 @@ pub use hooks::{
 pub use payload::message_from_payload as decode_message_payload;
 pub use subscribe::DEFAULT_SUBSCRIPTION_QUEUE_CAPACITY;
 pub use thread::{
-    BackgroundOutcome, CloseOperation, CloseOutcome, EnqueueOutcome, ForkSnapshot,
+    BackgroundOutcome, CloseOperation, CloseOutcome, EnqueueOutcome, ForkOutcome, ForkSnapshot,
     RecoveryExhausted, RecoveryInput, RecoveryOutcome, RecoveryResume, RestoredCheckpoint,
     RestoredTerminalError, RestoredTurn, SendInput, SharedHookRegistry, Thread, ThreadDeps,
     ThreadRestoreInput, ThreadTxn, ThreadView, ToolOutcomeInput, TxInboxOutcome,

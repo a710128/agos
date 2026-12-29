@@ -517,8 +517,20 @@ fn event_params_from_notification(
     assert_eq!(typed.thread_id, expected_thread_id);
     assert_eq!(params["subscription_id"], json!(expected_subscription_id));
     assert_eq!(params["thread_id"], json!(expected_thread_id));
-    assert_eq!(params["seq"], json!(typed.seq));
+    assert_eq!(params["thread_seq"], json!(typed.thread_seq));
+    assert!(params.get("seq").is_none());
     typed
+}
+
+fn assert_no_replay_complete(stdout: &str) {
+    assert!(
+        !stdout.contains("replay_complete"),
+        "replay_complete must never appear: {stdout}"
+    );
+    assert!(
+        !stdout.contains("\"cursor\""),
+        "cursor must never appear: {stdout}"
+    );
 }
 
 fn request_messages_subset(texts: &[&str]) -> Value {
@@ -616,12 +628,13 @@ fn example_mock_echo_script_matches_mock_contract() {
 }
 
 #[test]
-fn real_binary_cli_surface_turn_and_subscribe_replay_with_example_script() {
+fn real_binary_cli_surface_turn_and_volatile_subscribe_with_example_script() {
     // INV-KERNEL-2, INV-PROTO-1: bot/thread state changes and subscriptions
     // enter the real agos-server only through the agos CLI over UDS.
     // INV-THREAD-7: authoritative history keeps message source and block provenance.
-    // INV-PROTO-4: subscribe prints the pure result first, then replayable turn
-    // events in ascending seq bounded by cursor, and never prints replay_complete.
+    // INV-PROTO-4: subscribe returns only {subscription_id, thread_id} and
+    // --follow streams live raw Thread events (with thread_seq, no cursor or
+    // replay_complete) until connection EOF.
     let harness = Harness::new("e2e-surface");
     let temp_path = harness.temp.path().to_path_buf();
     let script = harness.write_script("mock-echo.json", EXAMPLE_MOCK_ECHO);
@@ -630,6 +643,40 @@ fn real_binary_cli_surface_turn_and_subscribe_replay_with_example_script() {
 
     let (_bot, thread, _bot_id, thread_id) = create_bot_and_thread(&harness, "assistant", "main");
     assert_eq!(thread["title"].as_str(), Some("main"));
+
+    let mut follow = harness.spawn_cli(&[
+        "--home",
+        home,
+        "thread",
+        "subscribe",
+        &thread_id,
+        "--follow",
+    ]);
+    wait_until(TIMEOUT, "follow CLI printed subscribe result", || {
+        if let Some(status) = follow.try_wait() {
+            panic!(
+                "follow CLI exited before subscribe result: {status}; stderr: {}",
+                follow.stderr_snapshot()
+            );
+        }
+        !follow.complete_json_lines().is_empty()
+    });
+    let initial = follow.complete_json_lines();
+    assert_eq!(initial.len(), 1, "unexpected initial lines: {initial:?}");
+    let subscribe_result = &initial[0];
+    assert_plain_result(subscribe_result, "thread.subscribe result");
+    let subscription_id =
+        str_value(&subscribe_result["subscription_id"], "subscription_id").to_owned();
+    assert!(subscription_id.starts_with("subscription_"));
+    assert!(!subscription_id.starts_with("sub_"));
+    assert_eq!(
+        subscribe_result["thread_id"].as_str(),
+        Some(thread_id.as_str())
+    );
+    assert!(
+        subscribe_result.get("cursor").is_none(),
+        "volatile subscribe must have no cursor: {subscribe_result}"
+    );
 
     let send = harness.cli_ok_single(&[
         "--home", home, "thread", "send", &thread_id, "--text", "hello",
@@ -694,41 +741,71 @@ fn real_binary_cli_surface_turn_and_subscribe_replay_with_example_script() {
         "reply must not predate its trigger"
     );
 
-    let replay_output = harness.cli_success_output(&[
-        "--home",
-        home,
-        "thread",
-        "subscribe",
-        &thread_id,
-        "--after-seq",
-        "0",
-    ]);
-    assert!(
-        !replay_output.stdout.contains("replay_complete"),
-        "replay_complete must not be printed: {}",
-        replay_output.stdout
-    );
-    let lines = parse_json_lines(&replay_output.stdout);
-    assert_eq!(
-        lines.len(),
-        3,
-        "expected subscribe result + turn.started + turn.completed, got {lines:?}"
-    );
-    let subscribe_result = &lines[0];
-    assert_plain_result(subscribe_result, "thread.subscribe result");
-    let subscription_id =
-        str_value(&subscribe_result["subscription_id"], "subscription_id").to_owned();
-    assert!(subscription_id.starts_with("subscription_"));
-    assert!(!subscription_id.starts_with("sub_"));
-    assert_eq!(
-        subscribe_result["thread_id"].as_str(),
-        Some(thread_id.as_str())
-    );
-    let cursor = u64_value(&subscribe_result["cursor"], "subscribe.cursor");
-
-    let started = event_params_from_notification(&lines[1], &subscription_id, &thread_id);
-    let completed = event_params_from_notification(&lines[2], &subscription_id, &thread_id);
-    let started_turn_id = match &started.event {
+    wait_until(TIMEOUT, "follow CLI printed turn.completed", || {
+        let lines = follow.complete_json_lines();
+        let completed = lines.iter().skip(1).any(|line| {
+            line["method"] == json!("v0.thread.event")
+                && line["params"]["event"]["type"] == json!("turn.completed")
+        });
+        if completed {
+            return true;
+        }
+        if let Some(status) = follow.try_wait() {
+            panic!(
+                "follow CLI exited before turn.completed: {status}; stderr: {}",
+                follow.stderr_snapshot()
+            );
+        }
+        false
+    });
+    let live_lines = follow.complete_json_lines();
+    assert_no_replay_complete(&follow.stdout_snapshot());
+    let notification_lines = &live_lines[1..];
+    let typed_events = notification_lines
+        .iter()
+        .map(|line| event_params_from_notification(line, &subscription_id, &thread_id))
+        .collect::<Vec<_>>();
+    let mut previous_seq = 0_u64;
+    for event in &typed_events {
+        assert!(
+            event.thread_seq > previous_seq,
+            "thread_seq moved backwards: {} <= {previous_seq}",
+            event.thread_seq
+        );
+        previous_seq = event.thread_seq;
+        assert!(event.thread_seq > 0);
+    }
+    let raw_types: Vec<&str> = notification_lines
+        .iter()
+        .map(|line| {
+            line["params"]["event"]["type"]
+                .as_str()
+                .expect("event type string")
+        })
+        .collect();
+    for expected in [
+        "inbox.enqueued",
+        "inbox.delivered",
+        "model.requested",
+        "turn.started",
+        "turn.block.started",
+        "turn.text.delta",
+        "model.responded",
+        "turn.completed",
+    ] {
+        assert!(
+            raw_types.contains(&expected),
+            "missing raw live event {expected}: {raw_types:?}"
+        );
+    }
+    let turn_events: Vec<ThreadEventParams> = typed_events
+        .iter()
+        .filter(|event| !matches!(event.event, ThreadEventDto::Raw(_)))
+        .cloned()
+        .collect();
+    let started = turn_events.first().expect("turn.started live event");
+    let completed = turn_events.last().expect("turn.completed live event");
+    let (started_turn_id, reply_id_from_event) = match &started.event {
         ThreadEventDto::TurnStarted {
             turn_id,
             trigger_message_id,
@@ -737,11 +814,11 @@ fn real_binary_cli_surface_turn_and_subscribe_replay_with_example_script() {
             assert!(turn_id.starts_with("turn_"));
             assert_eq!(trigger_message_id, &sent_id);
             assert_eq!(reply_message_id, &reply_id);
-            turn_id.clone()
+            (turn_id.clone(), reply_message_id.clone())
         }
         other => panic!("expected turn.started, got {other:?}"),
     };
-    assert!(started.seq > 0);
+    assert_eq!(reply_id_from_event, reply_id);
     match &completed.event {
         ThreadEventDto::TurnCompleted {
             turn_id,
@@ -761,15 +838,22 @@ fn real_binary_cli_surface_turn_and_subscribe_replay_with_example_script() {
         other => panic!("expected turn.completed, got {other:?}"),
     }
     assert!(
-        completed.seq > started.seq,
-        "turn.completed must follow turn.started in global seq"
-    );
-    assert!(
-        started.seq <= cursor && completed.seq <= cursor,
-        "replayed events must be bounded by the subscribe cursor {cursor}"
+        completed.thread_seq > started.thread_seq,
+        "turn.completed must follow turn.started in thread_seq"
     );
 
     server.kill_hard();
+    let follow_output = follow.finish(TIMEOUT, "follow CLI exits cleanly on server EOF");
+    assert_eq!(
+        follow_output.status.code(),
+        Some(0),
+        "follow clean EOF must exit 0; stderr: {}",
+        follow_output.stderr
+    );
+    assert_eq!(follow_output.stderr, "");
+    assert_no_replay_complete(&follow_output.stdout);
+    let final_lines = parse_json_lines(&follow_output.stdout);
+    assert_eq!(final_lines, live_lines, "clean EOF must not alter output");
     assert!(
         server.stdout().is_empty(),
         "agos-server stdout must stay clean: {:?}",
@@ -798,7 +882,7 @@ fn real_binary_cli_wake_false_and_dedup_key_semantics() {
     // INV-THREAD-3: --no-wake enters the durable inbox without triggering a model turn.
     // INV-PROTO-5: a duplicate (thread_id, dedup_key) send returns the original
     // Message with deduplicated=true and appends no event or history entry.
-    // INV-PROTO-4: turn replay stays ordered and contains no events from dedup.
+    // INV-PROTO-4/5: duplicate send appends no event; snapshot history stays stable.
     let harness = Harness::new("e2e-wake");
     let script_text = json!({
         "name": "e2e-wake-dedup",
@@ -866,21 +950,6 @@ fn real_binary_cli_wake_false_and_dedup_key_semantics() {
         history_after_no_wake["messages"], history["messages"],
         "a no-wake message must not trigger a model reply"
     );
-    let replay_with_pending = harness.cli_ok(&[
-        "--home",
-        home,
-        "thread",
-        "subscribe",
-        &thread_id,
-        "--after-seq",
-        "0",
-    ]);
-    assert_eq!(
-        replay_with_pending.len(),
-        3,
-        "only the first turn is replayable before the queued message wakes"
-    );
-
     let wake_send = harness.cli_ok_single(&[
         "--home", home, "thread", "send", &thread_id, "--text", "wake",
     ]);
@@ -909,22 +978,6 @@ fn real_binary_cli_wake_false_and_dedup_key_semantics() {
     assert_eq!(messages[4]["content"][0]["text"], json!("second-reply"));
     assert_eq!(messages[4]["source"], json!({"kind": "model"}));
 
-    let subscribe_before_dedup = harness.cli_ok(&[
-        "--home",
-        home,
-        "thread",
-        "subscribe",
-        &thread_id,
-        "--after-seq",
-        "0",
-    ]);
-    assert_eq!(
-        subscribe_before_dedup.len(),
-        5,
-        "two turns replay as two started/completed pairs"
-    );
-    let cursor_before_dedup = u64_value(&subscribe_before_dedup[0]["cursor"], "cursor");
-
     let dedup_first = harness.cli_ok_single(&[
         "--home",
         home,
@@ -945,24 +998,27 @@ fn real_binary_cli_wake_false_and_dedup_key_semantics() {
         json!("duplicate")
     );
     let dedup_id = str_value(&dedup_first["message"]["id"], "dedup.id").to_owned();
-    let subscribe_after_enqueue = harness.cli_ok(&[
-        "--home",
-        home,
-        "thread",
-        "subscribe",
-        &thread_id,
-        "--after-seq",
-        "0",
-    ]);
-    assert_eq!(subscribe_after_enqueue.len(), 5);
-    let cursor_after_enqueue = u64_value(
-        &subscribe_after_enqueue[0]["cursor"],
-        "cursor after enqueue",
+    let db_path = harness.home.join("data/agos.db");
+    wait_until(
+        TIMEOUT,
+        "dedup enqueue event persisted before duplicate check",
+        || {
+            let Ok(storage) = Storage::open(&db_path) else {
+                return false;
+            };
+            let events = storage
+                .read_events(&EventQuery::default())
+                .unwrap_or_default();
+            events.iter().any(|event| {
+                event.kind == EventKind::InboxEnqueued
+                    && event.payload["item"]["id"].as_str() == Some(dedup_id.as_str())
+            })
+        },
     );
-    assert!(
-        cursor_after_enqueue > cursor_before_dedup,
-        "first dedup send appends one enqueue event"
-    );
+    let last_seq_before_duplicate = Storage::open(&db_path)
+        .expect("storage before duplicate")
+        .last_seq()
+        .expect("last seq before duplicate");
 
     let dedup_duplicate = harness.cli_ok_single(&[
         "--home",
@@ -980,30 +1036,14 @@ fn real_binary_cli_wake_false_and_dedup_key_semantics() {
         dedup_duplicate["message"], dedup_first["message"],
         "duplicate send returns the original Message"
     );
-    let subscribe_after_duplicate = harness.cli_ok(&[
-        "--home",
-        home,
-        "thread",
-        "subscribe",
-        &thread_id,
-        "--after-seq",
-        "0",
-    ]);
     assert_eq!(
-        subscribe_after_duplicate[0]["cursor"], subscribe_after_enqueue[0]["cursor"],
+        Storage::open(&db_path)
+            .expect("storage after duplicate")
+            .last_seq()
+            .expect("last seq after duplicate"),
+        last_seq_before_duplicate,
         "deduplicated send must not append any event"
     );
-    assert_eq!(
-        subscribe_after_duplicate.len(),
-        subscribe_after_enqueue.len()
-    );
-    for (before, after) in subscribe_after_enqueue[1..]
-        .iter()
-        .zip(&subscribe_after_duplicate[1..])
-    {
-        assert_eq!(before["params"]["seq"], after["params"]["seq"]);
-        assert_eq!(before["params"]["event"], after["params"]["event"]);
-    }
     let history_after_duplicate =
         harness.cli_ok_single(&["--home", home, "thread", "get", &thread_id]);
     assert_eq!(
@@ -1043,36 +1083,39 @@ fn real_binary_cli_wake_false_and_dedup_key_semantics() {
         json!({"kind": "model", "driver": "mock", "model": "e2e-wake-dedup"})
     );
 
-    let final_replay = harness.cli_ok(&[
-        "--home",
-        home,
-        "thread",
-        "subscribe",
-        &thread_id,
-        "--after-seq",
-        "0",
-    ]);
-    assert_eq!(
-        final_replay.len(),
-        7,
-        "three turns replay as three started/completed pairs"
-    );
-    let final_cursor = u64_value(&final_replay[0]["cursor"], "final cursor");
-    let mut previous_seq = 0_u64;
-    let mut expected_types = ["turn.started", "turn.completed"].into_iter().cycle();
-    for line in &final_replay[1..] {
-        let params = &line["params"];
-        assert_eq!(line["method"], json!("v0.thread.event"));
-        assert_eq!(params["thread_id"].as_str(), Some(thread_id.as_str()));
-        let seq = u64_value(&params["seq"], "event seq");
-        assert!(seq >= previous_seq, "seq must be non-decreasing");
-        assert!(seq <= final_cursor);
-        previous_seq = seq;
-        assert_eq!(
-            params["event"]["type"],
-            json!(expected_types.next().expect("expected event type"))
-        );
-    }
+    wait_until(TIMEOUT, "three turns persisted in event log", || {
+        let Ok(storage) = Storage::open(&db_path) else {
+            return false;
+        };
+        let events = storage
+            .read_events(&EventQuery::default())
+            .unwrap_or_default();
+        events
+            .iter()
+            .filter(|event| event.kind == EventKind::ModelRequested)
+            .count()
+            == 3
+            && events
+                .iter()
+                .filter(|event| event.kind == EventKind::StepCheckpointed)
+                .count()
+                == 3
+    });
+    let final_events = Storage::open(&db_path)
+        .expect("storage final")
+        .read_events(&EventQuery::default())
+        .expect("events final");
+    let delivered_duplicate = final_events
+        .iter()
+        .filter(|event| {
+            event.kind == EventKind::InboxDelivered
+                && event.payload["inbox_id"].as_str() == Some(dedup_id.as_str())
+        })
+        .count();
+    assert_eq!(delivered_duplicate, 1, "dedup message delivered once");
+    assert!(final_events.iter().all(|event| {
+        event.payload["item"]["content"][0]["text"].as_str() != Some("different-body")
+    }));
 
     server.kill_hard();
     assert!(server.stdout().is_empty());
@@ -1080,9 +1123,9 @@ fn real_binary_cli_wake_false_and_dedup_key_semantics() {
 
 #[test]
 fn real_binary_cli_follow_streams_live_turn_events_and_exits_cleanly_on_eof() {
-    // INV-PROTO-4: a live subscription streams events after its cursor in
-    // non-decreasing seq order, never prints replay_complete, stays alive after
-    // replay_complete, and treats clean EOF after replay_complete as success.
+    // INV-PROTO-4: a live subscription streams raw Thread events in
+    // thread_seq order, never prints replay_complete/cursor, stays alive until
+    // connection EOF, and treats clean EOF as success.
     // INV-PROTO-6: block.started and delta events form a valid per-turn stream.
     // INV-PROTO-7: turn.completed carries a closed finish_reason enum value.
     let harness = Harness::new("e2e-follow");
@@ -1132,11 +1175,13 @@ fn real_binary_cli_follow_streams_live_turn_events_and_exits_cleanly_on_eof() {
         subscribe_result["thread_id"].as_str(),
         Some(thread_id.as_str())
     );
-    let initial_cursor = u64_value(&subscribe_result["cursor"], "subscribe.cursor");
-    assert!(initial_cursor >= 2);
+    assert!(
+        subscribe_result.get("cursor").is_none(),
+        "subscribe result must not carry a cursor: {subscribe_result}"
+    );
     assert!(
         follow.try_wait().is_none(),
-        "follow must keep waiting after replay_complete"
+        "follow must keep waiting until connection EOF"
     );
 
     let send = harness.cli_ok_single(&[
@@ -1165,40 +1210,65 @@ fn real_binary_cli_follow_streams_live_turn_events_and_exits_cleanly_on_eof() {
         follow.try_wait().is_none(),
         "follow must stay alive after turn.completed until connection EOF"
     );
-    assert!(
-        !follow.stdout_snapshot().contains("replay_complete"),
-        "replay_complete must never be printed"
-    );
+    assert_no_replay_complete(&follow.stdout_snapshot());
     let lines = follow.complete_json_lines();
-    assert_eq!(
-        lines.len(),
-        6,
-        "expected subscribe result + started/block/2 deltas/completed, got {lines:?}"
-    );
+    assert!(lines.len() >= 6, "unexpected follow lines: {lines:?}");
+    let raw_types: Vec<&str> = lines[1..]
+        .iter()
+        .map(|line| {
+            line["params"]["event"]["type"]
+                .as_str()
+                .expect("event type string")
+        })
+        .collect();
+    for expected in [
+        "inbox.enqueued",
+        "inbox.delivered",
+        "model.requested",
+        "turn.started",
+        "turn.block.started",
+        "turn.text.delta",
+        "model.responded",
+        "turn.completed",
+    ] {
+        assert!(
+            raw_types.contains(&expected),
+            "missing raw live event {expected}: {raw_types:?}"
+        );
+    }
 
     let typed_events = lines[1..]
         .iter()
         .map(|line| event_params_from_notification(line, &subscription_id, &thread_id))
         .collect::<Vec<_>>();
-    let mut previous_seq = initial_cursor;
+    let mut previous_seq = 0_u64;
     for event in &typed_events {
         assert!(
-            event.seq >= previous_seq,
-            "event seq {} is below previous {previous_seq}",
-            event.seq
+            event.thread_seq > previous_seq,
+            "event thread_seq {} is not after previous {previous_seq}",
+            event.thread_seq
         );
-        assert!(event.seq > initial_cursor);
-        previous_seq = event.seq;
+        previous_seq = event.thread_seq;
     }
+    let turn_events: Vec<ThreadEventParams> = typed_events
+        .iter()
+        .filter(|event| !matches!(event.event, ThreadEventDto::Raw(_)))
+        .cloned()
+        .collect();
+    assert_eq!(
+        turn_events.len(),
+        5,
+        "expected started/block/2 deltas/completed turn events: {turn_events:?}"
+    );
     let mut validator = TurnStreamValidator::new();
-    for event in &typed_events {
+    for event in &turn_events {
         validator
             .observe(&event.event)
             .expect("server emitted a valid turn stream");
     }
     assert!(validator.is_finished(), "turn.completed closes the stream");
 
-    let started = &typed_events[0];
+    let started = &turn_events[0];
     let (turn_id, reply_id) = match &started.event {
         ThreadEventDto::TurnStarted {
             turn_id,
@@ -1214,7 +1284,7 @@ fn real_binary_cli_follow_streams_live_turn_events_and_exits_cleanly_on_eof() {
     };
     let mut streamed_text = String::new();
     let mut saw_block_started = false;
-    for event in &typed_events {
+    for event in &turn_events {
         match &event.event {
             ThreadEventDto::TurnStarted { .. } => {}
             ThreadEventDto::TurnBlockStarted {
@@ -1251,7 +1321,7 @@ fn real_binary_cli_follow_streams_live_turn_events_and_exits_cleanly_on_eof() {
     );
     assert_eq!(streamed_text, "hello from agos");
 
-    let completed = typed_events.last().expect("turn.completed event");
+    let completed = turn_events.last().expect("turn.completed event");
     let authoritative_message = match &completed.event {
         ThreadEventDto::TurnCompleted {
             turn_id: completed_turn,
@@ -1302,7 +1372,7 @@ fn real_binary_cli_follow_streams_live_turn_events_and_exits_cleanly_on_eof() {
     assert_eq!(output.stderr, "");
     let final_lines = parse_json_lines(&output.stdout);
     assert_eq!(final_lines, lines, "clean EOF must not add or alter output");
-    assert!(!output.stdout.contains("replay_complete"));
+    assert_no_replay_complete(&output.stdout);
     assert!(server.stdout().is_empty());
 }
 
@@ -1384,10 +1454,10 @@ fn real_binary_cli_errors_and_server_config_resolution() {
             "subscribe",
             THREAD_ID,
             "--after-seq",
-            "nope",
+            "0",
         ],
         2,
-        &["usage error", "invalid value"],
+        &["usage error", "unknown option '--after-seq'"],
     );
     harness.assert_cli_error(&["frobnicate"], 2, &["usage error", "unknown command"]);
 
@@ -1522,7 +1592,7 @@ fn real_binary_cli_and_server_derive_socket_from_agos_home() {
 #[test]
 fn real_binary_restart_rebuilds_views_and_preserves_inbox_history_checkpoints() {
     // INV-PERSIST-2: after SIGKILL, restarting the real server binary rebuilds
-    // derived views from the event log (history and replayable events match).
+    // derived views from the event log (history snapshot and storage log match).
     // INV-PERSIST-3: a pre-crash wake=false inbox message is durable and is
     // consumed by the next wake turn after restart without loss.
     // INV-PERSIST-1: the completed step checkpoint is persisted with its events.
@@ -1567,20 +1637,6 @@ fn real_binary_restart_rebuilds_views_and_preserves_inbox_history_checkpoints() 
                 .is_some_and(|messages| messages.len() == 2)
         });
     let reply_id = str_value(&history_before["messages"][1]["id"], "reply.id").to_owned();
-    let replay_before = harness.cli_ok(&[
-        "--home",
-        home,
-        "thread",
-        "subscribe",
-        &thread_id,
-        "--after-seq",
-        "0",
-    ]);
-    assert_eq!(replay_before.len(), 3);
-    let before_events = replay_before[1..]
-        .iter()
-        .map(|line| line["params"]["event"].clone())
-        .collect::<Vec<_>>();
 
     let queued_send = harness.cli_ok_single(&[
         "--home",
@@ -1600,21 +1656,6 @@ fn real_binary_restart_rebuilds_views_and_preserves_inbox_history_checkpoints() 
         history_after_queue["messages"], history_before["messages"],
         "pending inbox message must not be committed before its wake turn"
     );
-    let replay_with_pending = harness.cli_ok(&[
-        "--home",
-        home,
-        "thread",
-        "subscribe",
-        &thread_id,
-        "--after-seq",
-        "0",
-    ]);
-    assert_eq!(
-        replay_with_pending.len(),
-        3,
-        "pending enqueue adds no replayable turn event"
-    );
-    let cursor_before_crash = u64_value(&replay_with_pending[0]["cursor"], "cursor before crash");
 
     // SIGKILL simulates a crash: no cleanup runs, socket and WAL files remain.
     server_one.kill_hard();
@@ -1683,6 +1724,10 @@ fn real_binary_restart_rebuilds_views_and_preserves_inbox_history_checkpoints() 
             .count();
         assert_eq!(queued_enqueue_events, 1);
     }
+    let persisted_before_restart = Storage::open(harness.home.join("data/agos.db"))
+        .expect("open storage snapshot before restart")
+        .read_events(&EventQuery::default())
+        .expect("persisted events before restart");
 
     // Restart the real binary on the same home with a fresh Mock script.
     let script_two = json!({
@@ -1702,29 +1747,24 @@ fn real_binary_restart_rebuilds_views_and_preserves_inbox_history_checkpoints() 
         history_after_restart["messages"], history_before["messages"],
         "committed history must be rebuilt from the event log after restart"
     );
-    let replay_after_restart = harness.cli_ok(&[
-        "--home",
-        home,
-        "thread",
-        "subscribe",
-        &thread_id,
-        "--after-seq",
-        "0",
-    ]);
-    assert_eq!(replay_after_restart.len(), 3);
-    let cursor_after_restart =
-        u64_value(&replay_after_restart[0]["cursor"], "cursor after restart");
+    let persisted_after_restart = Storage::open(harness.home.join("data/agos.db"))
+        .expect("open storage snapshot after restart")
+        .read_events(&EventQuery::default())
+        .expect("persisted events after restart");
     assert_eq!(
-        cursor_after_restart, cursor_before_crash,
-        "restart must not append new events"
+        persisted_after_restart, persisted_before_restart,
+        "restart must rebuild views without appending events"
     );
-    let after_restart_events = replay_after_restart[1..]
+    let persisted_kinds: Vec<EventKind> = persisted_after_restart
         .iter()
-        .map(|line| line["params"]["event"].clone())
-        .collect::<Vec<_>>();
+        .map(|event| event.kind)
+        .collect();
     assert_eq!(
-        after_restart_events, before_events,
-        "replayable turn events must be synthesized from the persisted log"
+        persisted_kinds
+            .iter()
+            .filter(|kind| **kind == EventKind::ModelResponded)
+            .count(),
+        1
     );
 
     let trigger_send = harness.cli_ok_single(&[
@@ -1758,22 +1798,24 @@ fn real_binary_restart_rebuilds_views_and_preserves_inbox_history_checkpoints() 
     );
     let recovered_reply_id = str_value(&messages[4]["id"], "recovered reply id").to_owned();
 
-    let replay_final = harness.cli_ok(&[
-        "--home",
-        home,
-        "thread",
-        "subscribe",
-        &thread_id,
-        "--after-seq",
-        "0",
-    ]);
-    assert_eq!(replay_final.len(), 5, "two turns replay after restart");
-    let mut previous_seq = 0_u64;
-    for line in &replay_final[1..] {
-        let seq = u64_value(&line["params"]["seq"], "replay seq");
-        assert!(seq >= previous_seq);
-        previous_seq = seq;
-    }
+    wait_until(TIMEOUT, "post-restart turn persisted", || {
+        let Ok(storage) = Storage::open(harness.home.join("data/agos.db")) else {
+            return false;
+        };
+        let events = storage
+            .read_events(&EventQuery::default())
+            .unwrap_or_default();
+        events
+            .iter()
+            .filter(|event| event.kind == EventKind::ModelRequested)
+            .count()
+            == 2
+            && events
+                .iter()
+                .filter(|event| event.kind == EventKind::ModelResponded)
+                .count()
+                == 2
+    });
 
     server_two.kill_hard();
     assert!(server_two.stdout().is_empty());

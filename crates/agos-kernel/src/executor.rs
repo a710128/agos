@@ -101,10 +101,13 @@ impl TaskExecutor for SharedExecutor {
             state.queue.push_back(Job { _name: name, task });
             if state.idle > 0 {
                 self.shared.cv.notify_one();
-                false
-            } else {
-                true
             }
+            // One idle worker can only pick one queued job at a time. Reserve
+            // an existing idle worker per job and spawn an extra worker when
+            // the queue has more jobs than currently idle workers (otherwise
+            // rapid concurrent spawns while idle>0 can leave FIFO backlog jobs
+            // without workers when workers block on further tasks).
+            state.queue.len() > state.idle
         };
         if should_spawn {
             self.spawn_worker();

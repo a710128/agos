@@ -909,6 +909,9 @@ pub struct ThreadRecoverySnapshot {
     pub thread: Thread,
     /// Canonical messages in order.
     pub messages: Vec<Message>,
+    /// Durable history events in order, re-indexed with fresh process-local
+    /// `thread_seq` values (storage does not persist `thread_seq`).
+    pub events: Vec<agos_domain::EventEnvelope>,
     /// Internal storage first_seq per restored message.
     pub message_first_seqs: std::collections::BTreeMap<MessageId, u64>,
     /// Pending inbox items in enqueue order.

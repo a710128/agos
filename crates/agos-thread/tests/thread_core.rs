@@ -10,7 +10,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use agos_domain::events::{EventPayload, ToolCallStartedPayload};
+use agos_domain::events::{
+    EventKind, EventPayload, ThreadForkedPayload, TombstoneCauseKindPayload, TombstoneCausePayload,
+    ToolCallStartedPayload,
+};
 use agos_domain::{
     ContentBlock, DeterministicIdGenerator, FinishReason, IdGenerator, Message, MessageId,
     MessageSource, Provenance, SubscribeOptions, ThreadEventDelivery, ThreadId, ThreadStatus,
@@ -31,9 +34,9 @@ use agos_scheduler::{
     WaitChangeOutcome, WaitRegistration,
 };
 use agos_thread::{
-    Clock, ContextContribution, ContextHook, HookHost, HookRegistry, IdSource, SendInput,
-    SharedHookRegistry, TaskExecutor, Thread, ThreadDeps, ToolCallRecord, ToolHook, ToolSpec,
-    ToolWaitability, WakeContext,
+    Clock, CloseOperation, ContextContribution, ContextHook, HookHost, HookRegistry, IdSource,
+    SendInput, SharedHookRegistry, TaskExecutor, Thread, ThreadDeps, ThreadError, ThreadTimerKey,
+    ToolCallRecord, ToolHook, ToolSpec, ToolWaitability, WakeContext,
 };
 use serde_json::json;
 
@@ -988,6 +991,7 @@ fn inv_tool_3_missing_tool_notice_is_projection_only_and_classification_change_i
                 Timestamp::from_unix_millis(1),
             ),
             messages: history.clone(),
+            events: Vec::new(),
             message_first_seqs: BTreeMap::new(),
             pending_inbox: Vec::new(),
             tool_calls: vec![record.clone()],
@@ -1044,4 +1048,604 @@ fn inv_tool_3_missing_tool_notice_is_projection_only_and_classification_change_i
             })
         }));
     }
+}
+
+struct ReentrantDisconnectSubscriber {
+    thread: Arc<Thread>,
+    delivery_entered_tx: Mutex<Option<Sender<()>>>,
+    delivery_release_rx: Mutex<Option<Receiver<()>>>,
+    disconnect_entered_tx: Mutex<Option<Sender<()>>>,
+    disconnect_release_rx: Mutex<Option<Receiver<()>>>,
+    observed_status: Mutex<Option<ThreadStatus>>,
+    disconnected: AtomicUsize,
+}
+
+impl ThreadSubscriber for ReentrantDisconnectSubscriber {
+    fn on_delivery(&self, _delivery: &ThreadEventDelivery) {
+        if let Some(tx) = self
+            .delivery_entered_tx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            let _ = tx.send(());
+        }
+        if let Some(rx) = self
+            .delivery_release_rx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            let _ = rx.recv_timeout(Duration::from_secs(3));
+        }
+    }
+
+    fn on_disconnected(&self, _subscription_id: &agos_domain::SubscriptionId) {
+        self.disconnected.fetch_add(1, Ordering::SeqCst);
+        if let Some(tx) = self
+            .disconnect_entered_tx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            let _ = tx.send(());
+        }
+        if let Some(rx) = self
+            .disconnect_release_rx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            let _ = rx.recv_timeout(Duration::from_secs(3));
+        }
+        // Re-enter the Thread API from the subscriber callback: this must not
+        // deadlock even though the disconnect originated from a publish/lane.
+        *self
+            .observed_status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(self.thread.status());
+    }
+}
+
+#[test]
+fn inv_thread_10_disconnect_callbacks_are_async_isolated_and_reentrant() {
+    // INV-THREAD-10, INV-PROTO-4: full-queue disconnect notifications run
+    // asynchronously on the injected executor, never under a Thread/registry
+    // lock; blocking or re-entering Thread APIs in on_disconnected cannot block
+    // publish, shutdown, or other subscribers.
+    let harness = build_thread(ScriptedDriver::new(Vec::new()));
+    let collector = Arc::new(CollectorSubscriber {
+        batches: Mutex::new(Vec::new()),
+    });
+    harness
+        .thread
+        .subscribe(
+            SubscribeOptions {
+                queue_capacity: Some(64),
+            },
+            collector.clone(),
+        )
+        .expect("collector subscribe");
+    let (delivery_entered_tx, delivery_entered_rx) = mpsc::channel();
+    let (delivery_release_tx, delivery_release_rx) = mpsc::channel();
+    let (disconnect_entered_tx, disconnect_entered_rx) = mpsc::channel();
+    let (disconnect_release_tx, disconnect_release_rx) = mpsc::channel();
+    let subscriber = Arc::new(ReentrantDisconnectSubscriber {
+        thread: harness.thread.clone(),
+        delivery_entered_tx: Mutex::new(Some(delivery_entered_tx)),
+        delivery_release_rx: Mutex::new(Some(delivery_release_rx)),
+        disconnect_entered_tx: Mutex::new(Some(disconnect_entered_tx)),
+        disconnect_release_rx: Mutex::new(Some(disconnect_release_rx)),
+        observed_status: Mutex::new(None),
+        disconnected: AtomicUsize::new(0),
+    });
+    harness
+        .thread
+        .subscribe(
+            SubscribeOptions {
+                queue_capacity: Some(1),
+            },
+            subscriber.clone(),
+        )
+        .expect("slow subscriber subscribe");
+    emit_delta(&harness.thread, "one");
+    delivery_entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("first delivery entered slow subscriber");
+    emit_delta(&harness.thread, "two");
+    let start = Instant::now();
+    emit_delta(&harness.thread, "three");
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "queue overflow publish must not block on on_disconnected"
+    );
+    disconnect_entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("disconnect callback entered asynchronously");
+    // Callback is blocked; another publish and collector delivery still complete.
+    emit_delta(&harness.thread, "four");
+    wait_until(Duration::from_secs(2), "collector unaffected", || {
+        collector
+            .batches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+            == 4
+    });
+    assert_eq!(subscriber.disconnected.load(Ordering::SeqCst), 1);
+    let _ = delivery_release_tx.send(());
+    let _ = disconnect_release_tx.send(());
+    wait_until(
+        Duration::from_secs(2),
+        "disconnect reentrant status",
+        || {
+            subscriber
+                .observed_status
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some()
+        },
+    );
+    assert_eq!(
+        *subscriber
+            .observed_status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner),
+        Some(ThreadStatus::Active)
+    );
+
+    // shutdown/disconnect_all also schedules callbacks asynchronously.
+    let (shutdown_entered_tx, shutdown_entered_rx) = mpsc::channel();
+    let (shutdown_release_tx, shutdown_release_rx) = mpsc::channel();
+    let shutdown_sub = Arc::new(ReentrantDisconnectSubscriber {
+        thread: harness.thread.clone(),
+        delivery_entered_tx: Mutex::new(None),
+        delivery_release_rx: Mutex::new(None),
+        disconnect_entered_tx: Mutex::new(Some(shutdown_entered_tx)),
+        disconnect_release_rx: Mutex::new(Some(shutdown_release_rx)),
+        observed_status: Mutex::new(None),
+        disconnected: AtomicUsize::new(0),
+    });
+    harness
+        .thread
+        .subscribe(SubscribeOptions::default(), shutdown_sub.clone())
+        .expect("shutdown subscriber");
+    let start = Instant::now();
+    harness.thread.shutdown();
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "shutdown must not synchronously wait on on_disconnected"
+    );
+    shutdown_entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("shutdown callback entered");
+    let _ = shutdown_release_tx.send(());
+    wait_until(Duration::from_secs(2), "shutdown callback done", || {
+        shutdown_sub.disconnected.load(Ordering::SeqCst) == 1
+            && shutdown_sub
+                .observed_status
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some()
+    });
+}
+
+struct ContributionHook;
+
+impl ContextHook for ContributionHook {
+    fn on_wake_sync(&self, ctx: &WakeContext, _host: &dyn HookHost) -> Vec<ContextContribution> {
+        let id = MessageId::parse("msg_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a71").expect("id");
+        vec![ContextContribution {
+            message: Message::from_parts(
+                id,
+                ctx.thread_id.clone(),
+                None,
+                MessageSource::Memory,
+                vec![ContentBlock::text(
+                    "synchronized memory delta",
+                    Provenance::Memory,
+                )],
+                false,
+                "memory-sync",
+                None,
+                Timestamp::from_unix_millis(10),
+            ),
+        }]
+    }
+
+    fn inject_context(&self, ctx: &WakeContext, _host: &dyn HookHost) -> Vec<ContextContribution> {
+        let id = MessageId::parse("msg_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a72").expect("id");
+        vec![ContextContribution {
+            message: Message::from_parts(
+                id,
+                ctx.thread_id.clone(),
+                None,
+                MessageSource::Memory,
+                vec![ContentBlock::text(
+                    "injected memory context",
+                    Provenance::Memory,
+                )],
+                false,
+                "memory-context",
+                None,
+                Timestamp::from_unix_millis(11),
+            ),
+        }]
+    }
+}
+
+struct PanicContextHook;
+
+impl ContextHook for PanicContextHook {
+    fn on_wake_sync(&self, _ctx: &WakeContext, _host: &dyn HookHost) -> Vec<ContextContribution> {
+        panic!("context hook panic must degrade");
+    }
+}
+
+#[test]
+fn inv_thread_10_context_hook_contributions_and_panic_degrade_are_isolated() {
+    // INV-THREAD-10: context hook contributions append to model projection
+    // tail in wake order; hook panics degrade with diagnostics and never poison
+    // the Thread lane.
+    let driver = ScriptedDriver::new(vec![text_events("reply")]);
+    let mut registry = HookRegistry::new();
+    registry.push_context(Arc::new(ContributionHook));
+    registry.push_context(Arc::new(PanicContextHook));
+    let harness = build_thread_with_hooks(
+        Arc::clone(&driver) as Arc<dyn ModelDriver>,
+        Arc::new(std::sync::RwLock::new(registry)),
+        SchedulerConfig::default(),
+    );
+    send_text(&harness.thread, "hello");
+    harness
+        .scheduler
+        .pump(std::slice::from_ref(&harness.thread), 1);
+    wait_until(Duration::from_secs(2), "model request captured", || {
+        !driver
+            .requests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+    });
+    {
+        let requests = driver
+            .requests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let request = requests.first().expect("request");
+        let texts: Vec<String> = request
+            .messages()
+            .iter()
+            .flat_map(|message| {
+                message
+                    .content()
+                    .iter()
+                    .filter_map(ContentBlock::text_content)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let sync_pos = texts
+            .iter()
+            .position(|text| text == "synchronized memory delta")
+            .expect("on_wake_sync contribution in projection");
+        let ctx_pos = texts
+            .iter()
+            .position(|text| text == "injected memory context")
+            .expect("inject_context contribution in projection");
+        assert!(
+            sync_pos < ctx_pos,
+            "wake contribution precedes injected context"
+        );
+        let last_two: Vec<&Message> = request
+            .messages()
+            .iter()
+            .rev()
+            .take(2)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        assert_eq!(last_two[0].source(), &MessageSource::Memory);
+        assert_eq!(last_two[1].source(), &MessageSource::Memory);
+        assert_eq!(last_two[0].content()[0].provenance(), &Provenance::Memory);
+        assert_eq!(last_two[1].content()[0].provenance(), &Provenance::Memory);
+    }
+    wait_until(Duration::from_secs(2), "model reply", || {
+        harness
+            .thread
+            .history()
+            .expect("history")
+            .iter()
+            .any(|message| message.source() == &MessageSource::Model)
+    });
+    let diagnostics = harness.thread.hook_diagnostics().expect("diagnostics");
+    assert!(
+        diagnostics
+            .iter()
+            .any(|entry| entry.contains("context.on_wake_sync panicked")),
+        "diagnostics: {diagnostics:?}"
+    );
+    // Projection-only contributions do not rewrite canonical history.
+    let history = harness.thread.history().expect("history");
+    assert!(
+        history
+            .iter()
+            .all(|message| { message.source() != &MessageSource::Memory })
+    );
+}
+
+#[test]
+fn inv_thread_8_and_inv_persist_2_fork_snapshot_copies_events_with_local_source_seq() {
+    // INV-THREAD-8, INV-PERSIST-2, INV-THREAD-4: fork copies determined
+    // history events with copied_from.source_seq equal to source Thread's
+    // process-local thread_seq, preserves prefix/order, excludes thread.forked,
+    // and fork-of-fork copies the prior fork's copied history + hint.
+    let driver = ScriptedDriver::new(vec![text_events("source reply")]);
+    let harness = build_thread(Arc::clone(&driver) as Arc<dyn ModelDriver>);
+    let source_events = Arc::new(CollectorSubscriber {
+        batches: Mutex::new(Vec::new()),
+    });
+    harness
+        .thread
+        .subscribe(
+            SubscribeOptions {
+                queue_capacity: Some(64),
+            },
+            source_events.clone(),
+        )
+        .expect("source subscribe");
+    send_text(&harness.thread, "source hello");
+    harness
+        .scheduler
+        .pump(std::slice::from_ref(&harness.thread), 1);
+    wait_until(Duration::from_secs(2), "source reply", || {
+        harness
+            .thread
+            .history()
+            .expect("history")
+            .iter()
+            .any(|message| message.source() == &MessageSource::Model)
+    });
+    let source_seq_by_kind_event: Vec<(EventKind, u64)> = source_events
+        .batches
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .flat_map(|delivery| delivery.batch.events.iter())
+        .map(|event| (event.kind, event.thread_seq))
+        .collect();
+    let source_snapshot = harness.thread.fork_snapshot().expect("fork snapshot");
+    assert_eq!(source_snapshot.bot_id, *harness.thread.bot_id());
+    assert!(source_snapshot.boundary_seq > 0);
+    assert_eq!(
+        source_snapshot.boundary_seq,
+        source_snapshot
+            .events
+            .iter()
+            .filter(|event| {
+                !matches!(
+                    event.kind,
+                    EventKind::ThreadCreated
+                        | EventKind::ThreadForked
+                        | EventKind::ThreadTerminated
+                        | EventKind::ThreadDeleted
+                        | EventKind::BotDeleted
+                )
+            })
+            .map(|event| event.thread_seq)
+            .max()
+            .expect("copyable source event")
+    );
+
+    let fork_entity = agos_domain::Thread::from_parts(
+        harness.deps.ids.next_thread_id(),
+        source_snapshot.bot_id.clone(),
+        Some("fork".to_owned()),
+        Some(harness.thread.id().clone()),
+        128,
+        ThreadStatus::Active,
+        Timestamp::from_unix_millis(1_700_000_000_500),
+    );
+    let fork = Thread::new(fork_entity.clone(), harness.deps.clone());
+    let fork_outcome = fork
+        .populate_from_snapshot(source_snapshot.clone())
+        .expect("populate fork");
+    assert_eq!(
+        fork_outcome.events.first().expect("created").kind,
+        EventKind::ThreadCreated
+    );
+    assert_eq!(
+        fork_outcome.events.first().expect("created").payload.kind(),
+        EventKind::ThreadCreated
+    );
+    let copied: Vec<_> = fork_outcome
+        .events
+        .iter()
+        .filter(|event| event.copied_from.is_some())
+        .collect();
+    assert_eq!(copied.len(), fork_outcome.copied_event_count as usize);
+    assert!(copied.len() >= 4);
+    for event in &copied {
+        let copied_from = event.copied_from.as_ref().expect("copied_from");
+        assert_eq!(&copied_from.source_thread_id, harness.thread.id());
+        assert!(
+            source_seq_by_kind_event.contains(&(event.kind, copied_from.source_seq))
+                || source_snapshot
+                    .events
+                    .iter()
+                    .any(|source| source.thread_seq == copied_from.source_seq),
+            "copied source_seq {} must be a source Thread-local thread_seq",
+            copied_from.source_seq
+        );
+    }
+    let copied_seqs: Vec<u64> = copied
+        .iter()
+        .map(|event| event.copied_from.as_ref().expect("copied").source_seq)
+        .collect();
+    assert!(copied_seqs.windows(2).all(|pair| pair[0] < pair[1]));
+    assert_eq!(
+        copied_seqs.last().copied(),
+        Some(fork_outcome.boundary_source_seq)
+    );
+    let forked_event = fork_outcome
+        .events
+        .iter()
+        .find(|event| event.kind == EventKind::ThreadForked)
+        .expect("thread.forked");
+    match &forked_event.payload {
+        EventPayload::ThreadForked(ThreadForkedPayload {
+            source_thread_id,
+            boundary,
+            copied: copied_summary,
+            ..
+        }) => {
+            assert_eq!(source_thread_id, &harness.thread.id().to_string());
+            assert_eq!(boundary.source_seq, fork_outcome.boundary_source_seq);
+            let summary = copied_summary.as_ref().expect("copied summary");
+            assert_eq!(summary.event_count, fork_outcome.copied_event_count);
+            assert_eq!(summary.first_source_seq, copied_seqs.first().copied());
+            assert_eq!(summary.last_source_seq, copied_seqs.last().copied());
+        }
+        other => panic!("expected thread.forked, got {other:?}"),
+    }
+    let fork_hint_id = fork_outcome.fork_hint_message_id.expect("hint id");
+    let fork_history = fork.history().expect("fork history");
+    let hint = fork_history.last().expect("hint");
+    assert_eq!(hint.id(), &fork_hint_id);
+    assert!(
+        hint.content()[0]
+            .text_content()
+            .is_some_and(|text| text.contains("<agos_forked"))
+    );
+    let fork_hint_content = hint.content().to_vec();
+    let source_history = harness.thread.history().expect("source history");
+    for (source, copied) in source_history
+        .iter()
+        .zip(&fork_history[..source_history.len()])
+    {
+        assert_eq!(copied.item_type(), source.item_type());
+        assert_eq!(copied.source(), source.source());
+        assert_eq!(copied.content(), source.content());
+        assert_eq!(copied.wake(), source.wake());
+        assert_eq!(copied.thread_id(), fork.id());
+    }
+    assert!(fork.inbox().expect("fork inbox").is_empty());
+    assert!(fork.tool_calls().expect("fork tools").is_empty());
+
+    // Fork-of-fork copies the first fork's history (including its hint) and
+    // never copies thread.forked wrappers.
+    let fork2_entity = agos_domain::Thread::from_parts(
+        harness.deps.ids.next_thread_id(),
+        source_snapshot.bot_id.clone(),
+        Some("fork2".to_owned()),
+        Some(fork.id().clone()),
+        128,
+        ThreadStatus::Active,
+        Timestamp::from_unix_millis(1_700_000_000_600),
+    );
+    let fork2 = Thread::new(fork2_entity.clone(), harness.deps.clone());
+    let fork2_outcome = fork2
+        .populate_from_snapshot(fork.fork_snapshot().expect("fork snapshot"))
+        .expect("fork of fork");
+    assert!(fork2_outcome.events.iter().all(|event| {
+        event.kind != EventKind::ThreadForked || event.thread_id.as_ref() == Some(fork2.id())
+    }));
+    let fork2_copied: Vec<_> = fork2_outcome
+        .events
+        .iter()
+        .filter(|event| event.copied_from.is_some())
+        .collect();
+    assert!(fork2_copied.iter().all(|event| {
+        event
+            .copied_from
+            .as_ref()
+            .is_some_and(|copied| &copied.source_thread_id == fork.id())
+    }));
+    let fork2_history = fork2.history().expect("fork2 history");
+    let copied_hint = fork2_history
+        .iter()
+        .find(|message| message.content() == fork_hint_content.as_slice())
+        .expect("fork2 copies prior fork hint");
+    assert_eq!(copied_hint.thread_id(), fork2.id());
+    assert_eq!(fork2_history.len(), fork_history.len() + 1);
+}
+
+#[test]
+fn inv_thread_9_tombstone_rejects_late_extension_and_timer_writes() {
+    // INV-THREAD-9: after a tombstone, extension events/timer/late commits must
+    // not append any event or message; terminated -> deleted upgrade remains legal.
+    let harness = build_thread(ScriptedDriver::new(Vec::new()));
+    let collector = Arc::new(CollectorSubscriber {
+        batches: Mutex::new(Vec::new()),
+    });
+    harness
+        .thread
+        .subscribe(SubscribeOptions::default(), collector.clone())
+        .expect("subscribe");
+    let cause = TombstoneCausePayload {
+        kind: TombstoneCauseKindPayload::ThreadDelete,
+        root_thread_id: Some(harness.thread.id().to_string()),
+        bot_id: None,
+    };
+    let deleted = harness
+        .thread
+        .close(CloseOperation::Delete, cause, None)
+        .expect("delete");
+    assert!(deleted.affected);
+    assert_eq!(
+        deleted.events.last().expect("tombstone").kind,
+        EventKind::ThreadDeleted
+    );
+    wait_until(Duration::from_secs(2), "tombstone delivered", || {
+        collector
+            .batches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .flat_map(|delivery| delivery.batch.events.iter())
+            .any(|event| event.kind == EventKind::ThreadDeleted)
+    });
+    let batches_before = collector
+        .batches
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .len();
+    let err = harness
+        .thread
+        .commit(|tx| {
+            tx.emit_event(EventPayload::ExecutionInterrupted(
+                agos_domain::events::ExecutionInterruptedPayload {
+                    reason: "late".to_owned(),
+                },
+            ));
+            Ok(())
+        })
+        .expect_err("late commit after tombstone must fail");
+    assert!(matches!(err, ThreadError::Conflict(_)));
+    harness
+        .thread
+        .on_extension_event(EventPayload::ExecutionInterrupted(
+            agos_domain::events::ExecutionInterruptedPayload {
+                reason: "late-extension".to_owned(),
+            },
+        ));
+    harness.thread.on_extension_timer(ThreadTimerKey::Custom {
+        thread_id: harness.thread.id().clone(),
+        key: "late-timer".to_owned(),
+    });
+    // Barrier: a conflict commit is processed after the async extension events.
+    assert!(matches!(
+        harness.thread.commit(|_| Ok(())),
+        Err(ThreadError::Conflict(_))
+    ));
+    let batches_after = collector
+        .batches
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .len();
+    assert_eq!(
+        batches_after, batches_before,
+        "no events may be published after tombstone"
+    );
 }

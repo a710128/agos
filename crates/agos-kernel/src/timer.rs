@@ -2,11 +2,14 @@
 //!
 //! Spec: docs/architecture/kernel.md, docs/architecture/scheduler.md
 
-use agos_domain::ToolCallId;
 use std::collections::BTreeMap;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+
+use agos_domain::{ThreadId, TurnId};
+use agos_scheduler::RequestId;
+use agos_thread::ThreadTimerKey;
 
 use crate::clock::Clock;
 
@@ -19,29 +22,38 @@ pub enum TimerMode {
     Manual,
 }
 
-/// Deterministic timer slot key.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum TimerKey {
-    Wait(ToolCallId),
-    ShellTimeout(ToolCallId),
-    Custom(String),
-}
-
 /// Events delivered from the global time trigger thread to the kernel coordinator.
 pub(crate) enum CoordinatorEvent {
-    WaitTimeout { call_id: ToolCallId },
-    ShellTimeout { job_id: ToolCallId },
-    CustomTimeout,
-    RetryDue { now_ms: u64 },
+    TimerFired {
+        key: ThreadTimerKey,
+        token: u64,
+    },
+    RetryDue {
+        now_ms: u64,
+    },
+    DispatchModel {
+        thread_id: ThreadId,
+        request_id: RequestId,
+        turn_id: TurnId,
+    },
     Shutdown,
 }
 
 /// Commands accepted by the timer thread.
 pub(crate) enum TimerCommand {
     SetRetryDeadline(Option<u64>),
-    Add { key: TimerKey, deadline_ms: u64 },
-    Cancel { key: TimerKey },
-    Advance { now_ms: u64, reply: Sender<()> },
+    Add {
+        key: ThreadTimerKey,
+        token: u64,
+        deadline_ms: u64,
+    },
+    Cancel {
+        key: ThreadTimerKey,
+    },
+    Advance {
+        now_ms: u64,
+        reply: Sender<()>,
+    },
     Shutdown,
 }
 
@@ -56,11 +68,15 @@ impl TimerHandle {
         Self { tx }
     }
 
-    pub(crate) fn add(&self, key: TimerKey, deadline_ms: u64) {
-        let _ = self.tx.send(TimerCommand::Add { key, deadline_ms });
+    pub(crate) fn add(&self, key: ThreadTimerKey, token: u64, deadline_ms: u64) {
+        let _ = self.tx.send(TimerCommand::Add {
+            key,
+            token,
+            deadline_ms,
+        });
     }
 
-    pub(crate) fn cancel(&self, key: TimerKey) {
+    pub(crate) fn cancel(&self, key: ThreadTimerKey) {
         let _ = self.tx.send(TimerCommand::Cancel { key });
     }
 
@@ -84,15 +100,15 @@ impl TimerHandle {
 
 struct TimerState {
     manual: bool,
-    waits: BTreeMap<TimerKey, u64>,
+    timers: BTreeMap<ThreadTimerKey, (u64, u64)>,
     retry_deadline: Option<u64>,
     manual_now: Option<u64>,
 }
 
 impl TimerState {
     fn next_deadline(&self) -> Option<u64> {
-        let wait_min = self.waits.values().copied().min();
-        match (wait_min, self.retry_deadline) {
+        let timer_min = self.timers.values().map(|(deadline, _)| *deadline).min();
+        match (timer_min, self.retry_deadline) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) => Some(a),
             (None, Some(b)) => Some(b),
@@ -101,25 +117,15 @@ impl TimerState {
     }
 
     fn fire_due(&mut self, now_ms: u64, coordinator_tx: &Sender<CoordinatorEvent>) {
-        let due: Vec<(TimerKey, u64)> = self
-            .waits
+        let due: Vec<(ThreadTimerKey, u64, u64)> = self
+            .timers
             .iter()
-            .filter(|(_, deadline)| **deadline <= now_ms)
-            .map(|(key, deadline)| (key.clone(), *deadline))
+            .filter(|(_, (deadline, _))| *deadline <= now_ms)
+            .map(|(key, (deadline, token))| (key.clone(), *deadline, *token))
             .collect();
-        for (key, _) in due {
-            self.waits.remove(&key);
-            match key {
-                TimerKey::Wait(call_id) => {
-                    let _ = coordinator_tx.send(CoordinatorEvent::WaitTimeout { call_id });
-                }
-                TimerKey::ShellTimeout(job_id) => {
-                    let _ = coordinator_tx.send(CoordinatorEvent::ShellTimeout { job_id });
-                }
-                TimerKey::Custom(_) => {
-                    let _ = coordinator_tx.send(CoordinatorEvent::CustomTimeout);
-                }
-            }
+        for (key, _, token) in due {
+            self.timers.remove(&key);
+            let _ = coordinator_tx.send(CoordinatorEvent::TimerFired { key, token });
         }
         if let Some(deadline) = self.retry_deadline
             && deadline <= now_ms
@@ -139,11 +145,15 @@ impl TimerState {
             TimerCommand::SetRetryDeadline(deadline) => {
                 self.retry_deadline = deadline;
             }
-            TimerCommand::Add { key, deadline_ms } => {
-                self.waits.insert(key, deadline_ms);
+            TimerCommand::Add {
+                key,
+                token,
+                deadline_ms,
+            } => {
+                self.timers.insert(key, (deadline_ms, token));
             }
             TimerCommand::Cancel { key } => {
-                self.waits.remove(&key);
+                self.timers.remove(&key);
             }
             TimerCommand::Advance { now_ms, reply } => {
                 if self.manual {
@@ -174,7 +184,7 @@ pub(crate) fn spawn_timer_thread(
         .spawn(move || {
             let mut state = TimerState {
                 manual: matches!(mode, TimerMode::Manual),
-                waits: BTreeMap::new(),
+                timers: BTreeMap::new(),
                 retry_deadline: None,
                 manual_now: None,
             };

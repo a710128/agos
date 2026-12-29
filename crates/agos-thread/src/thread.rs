@@ -10,7 +10,8 @@
 //! `SchedulerApi`, and all blocking/extension work is delegated to the injected
 //! shared executor and HookHost.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
@@ -18,11 +19,14 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use agos_domain::events::{
     EventPayload, ExecutionInterruptedPayload, InboxCancelReasonPayload, InboxCancelledPayload,
     InboxDeliveredPayload, InboxDeliveryChangedPayload, InboxEnqueuedPayload, ItemTypePayload,
-    ModelFailedPayload, ModelRequestPayload, ModelResponsePayload, StepCheckpointPayload,
-    ThreadCreatedPayload, ThreadTombstonePayload, TombstoneCausePayload, TombstoneOperationPayload,
-    ToolCallCompletedPayload, ToolCallFailedPayload, ToolCallStartedPayload,
-    ToolCompletedStatusPayload, TurnBlockStartedPayload, TurnCompletedPayload, TurnFailedPayload,
-    TurnResumedPayload, TurnStartedPayload, TurnTextDeltaPayload,
+    JobCompletedStatusPayload, JobTypePayload, MessagePayload, ModelFailedPayload,
+    ModelRequestPayload, ModelResponsePayload, ReferencedBackgroundJobPayload,
+    StepCheckpointPayload, ThreadCreatedPayload, ThreadForkedBoundaryPayload,
+    ThreadForkedCopiedPayload, ThreadForkedPayload, ThreadTombstonePayload, TombstoneCausePayload,
+    TombstoneOperationPayload, ToolCallCompletedPayload, ToolCallFailedPayload,
+    ToolCallStartedPayload, ToolCompletedStatusPayload, TurnBlockStartedPayload,
+    TurnCompletedPayload, TurnFailedPayload, TurnResumedPayload, TurnStartedPayload,
+    TurnTextDeltaPayload,
 };
 use agos_domain::{
     BotId, ContentBlock, CopiedFrom, DeliveryMode, ErrorInfo, EventEnvelope, FinishReason,
@@ -48,8 +52,8 @@ use crate::executor::TaskExecutor;
 use crate::hooks::{
     BackgroundPlanContext, ChildTurnFinishedContext, ChildTurnOutcome, CloseRemainingContext,
     CloseToolContext, HookHost, HookRegistry, LifecycleEventContext, RecoverNotificationsContext,
-    RecoverRemainingContext, RecoverStaleToolContext, ToolCallRecord, ToolStartContext,
-    ToolStartRequest, WakeContext,
+    RecoverRemainingContext, RecoverStaleToolContext, ThreadTimerKey, ToolCallRecord,
+    ToolStartContext, ToolStartRequest, WakeContext,
 };
 use crate::payload::{
     content_to_payload, error_to_payload, inbox_item_to_payload, message_to_payload, value_to_json,
@@ -191,6 +195,9 @@ pub struct ThreadRestoreInput {
     pub thread: agos_domain::Thread,
     /// Canonical history messages in order.
     pub messages: Vec<Message>,
+    /// Restored durable history events in stored order (re-indexed with fresh
+    /// process-local `thread_seq` values by storage snapshot conversion).
+    pub events: Vec<EventEnvelope>,
     /// Global storage first_seq per restored message (recovery-only fact).
     pub message_first_seqs: BTreeMap<MessageId, u64>,
     /// Pending inbox items in enqueue order.
@@ -282,8 +289,8 @@ pub struct CloseOutcome {
 /// Result of one Thread background conversion.
 #[derive(Debug, Clone, Default)]
 pub struct BackgroundOutcome {
-    /// Converted job ids in start order.
-    pub backgrounded_job_ids: Vec<ToolCallId>,
+    /// Converted tool call ids in start order.
+    pub backgrounded_tool_call_ids: Vec<ToolCallId>,
     /// Published conversion batch.
     pub events: Vec<EventEnvelope>,
 }
@@ -305,6 +312,7 @@ struct TurnMeta {
     prepared: bool,
     model_requested: bool,
     block_started: bool,
+    context_contributions: Vec<Message>,
 }
 
 struct StepState {
@@ -346,6 +354,8 @@ struct ThreadState {
     recovery_fixed_trigger: Option<MessageId>,
     restore_turns: Vec<RestoredTurn>,
     restore_checkpoints: Vec<RestoredCheckpoint>,
+    history_events: Vec<EventEnvelope>,
+    hook_diagnostics: Vec<String>,
     created_published: bool,
     recovery_ran: bool,
 }
@@ -376,6 +386,8 @@ impl ThreadState {
             recovery_fixed_trigger: None,
             restore_turns: Vec::new(),
             restore_checkpoints: Vec::new(),
+            history_events: Vec::new(),
+            hook_diagnostics: Vec::new(),
             created_published: false,
             recovery_ran: false,
         }
@@ -1095,10 +1107,32 @@ impl ThreadInner {
     where
         F: FnOnce(&mut ThreadTxn<'_>) -> Result<R, ThreadError>,
     {
+        self.commit_tracked_inner(f, false)
+    }
+
+    fn commit_tracked_inner<R, F>(
+        self: &Arc<Self>,
+        f: F,
+        allow_terminal_upgrade: bool,
+    ) -> Result<(R, Vec<EventEnvelope>), ThreadError>
+    where
+        F: FnOnce(&mut ThreadTxn<'_>) -> Result<R, ThreadError>,
+    {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let state = &mut *guard;
+        let initial_status = state.status;
         let mut txn = ThreadTxn::new(self, state);
         let result = f(&mut txn)?;
+        if initial_status != ThreadStatus::Active
+            && !allow_terminal_upgrade
+            && !txn.events.is_empty()
+        {
+            return Err(ThreadError::Conflict(format!(
+                "thread {} is {}",
+                self.id,
+                initial_status.as_str()
+            )));
+        }
         let events = txn
             .events
             .drain(..)
@@ -1112,6 +1146,11 @@ impl ThreadInner {
                 copied_from,
             })
             .collect::<Vec<_>>();
+        for event in &events {
+            if event.kind.is_durable() {
+                txn.state.history_events.push(event.clone());
+            }
+        }
         let post_actions = std::mem::take(&mut txn.post_actions);
         drop(guard);
         if !events.is_empty() {
@@ -1122,7 +1161,9 @@ impl ThreadInner {
             self.subscribers.publish(&batch);
         }
         for action in post_actions {
-            action();
+            if catch_unwind(AssertUnwindSafe(action)).is_err() {
+                // Post-publish extension hooks are isolated from the lane.
+            }
         }
         Ok((result, events))
     }
@@ -1186,6 +1227,7 @@ impl ThreadInner {
                 prepared: false,
                 model_requested: false,
                 block_started: false,
+                context_contributions: Vec::new(),
             };
             let now_ms = tx.now.as_unix_millis();
             let request = TurnRequest {
@@ -1245,6 +1287,13 @@ impl Thread {
         let executor = deps.executor.clone();
         let mut state = ThreadState::new(bot_id.clone(), input.thread);
         state.messages = input.messages;
+        state.history_events = input.events;
+        state.next_thread_seq = state
+            .history_events
+            .iter()
+            .map(|event| event.thread_seq)
+            .max()
+            .unwrap_or(0);
         state.message_first_seqs = input.message_first_seqs;
         state.pending_inbox = input.pending_inbox;
         for item in &mut state.pending_inbox {
@@ -1414,9 +1463,26 @@ impl Thread {
         self.inner.subscribers.disconnect_all();
     }
 
+    /// Cancel one subscription and schedule its disconnect notification.
+    pub fn unsubscribe(&self, subscription_id: &agos_domain::SubscriptionId) -> bool {
+        self.inner.subscribers.unsubscribe(subscription_id)
+    }
+
     /// Number of active subscribers (diagnostics/tests).
     pub fn active_subscription_count(&self) -> usize {
         self.inner.subscribers.active_count()
+    }
+
+    /// Degraded hook diagnostics recorded by this Thread (tests/diagnostics).
+    pub fn hook_diagnostics(&self) -> Result<Vec<String>, ThreadError> {
+        self.call(|inner| {
+            inner
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .hook_diagnostics
+                .clone()
+        })
     }
 
     /// Publish the initial `thread.created` event once.
@@ -1444,7 +1510,21 @@ impl Thread {
         F: FnOnce(&mut ThreadTxn<'_>) -> Result<R, ThreadError> + Send + 'static,
         R: Send + 'static,
     {
-        self.call(move |inner| inner.commit(f))?
+        self.call(move |inner| {
+            let status = inner
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .status;
+            if status != ThreadStatus::Active {
+                return Err(ThreadError::Conflict(format!(
+                    "thread {} is {}",
+                    inner.id,
+                    status.as_str()
+                )));
+            }
+            inner.commit(f)
+        })?
     }
 
     /// Send a user Message into the durable inbox, optionally deferring wake scheduling.
@@ -1867,7 +1947,11 @@ impl Thread {
                         .read()
                         .unwrap_or_else(PoisonError::into_inner);
                     for hook in hooks.lifecycle_hooks() {
-                        if hook.has_active_extension_work(&id, tx.inner.deps.host.as_ref()) {
+                        if catch_unwind(AssertUnwindSafe(|| {
+                            hook.has_active_extension_work(&id, tx.inner.deps.host.as_ref())
+                        }))
+                        .unwrap_or(false)
+                        {
                             has_work = true;
                             break;
                         }
@@ -1905,7 +1989,15 @@ impl Thread {
                     affected: true,
                 };
                 for hook in hooks.lifecycle_hooks() {
-                    hook.on_interrupt(&ctx, tx.inner.deps.host.as_ref());
+                    if catch_unwind(AssertUnwindSafe(|| {
+                        hook.on_interrupt(&ctx, tx.inner.deps.host.as_ref())
+                    }))
+                    .is_err()
+                    {
+                        tx.state
+                            .hook_diagnostics
+                            .push("lifecycle.on_interrupt panicked; ignored".to_owned());
+                    }
                 }
                 Ok(true)
             })?;
@@ -1942,14 +2034,16 @@ impl Thread {
                 .clone();
             let mut plans = Vec::new();
             for hook in hooks.tool_hooks() {
-                plans.extend(hook.plan_background(
-                    &BackgroundPlanContext {
-                        bot_id: inner.bot_id.clone(),
-                        thread_id: id.clone(),
-                        started_calls: started_calls.clone(),
-                    },
-                    inner.deps.host.as_ref(),
-                ));
+                let context = BackgroundPlanContext {
+                    bot_id: inner.bot_id.clone(),
+                    thread_id: id.clone(),
+                    started_calls: started_calls.clone(),
+                };
+                if let Ok(mut returned) = catch_unwind(AssertUnwindSafe(|| {
+                    hook.plan_background(&context, inner.deps.host.as_ref())
+                })) {
+                    plans.append(&mut returned);
+                }
             }
             if plans.is_empty() {
                 return Ok(BackgroundOutcome::default());
@@ -1959,7 +2053,7 @@ impl Thread {
             let (outcome, events) = inner.commit_tracked(|tx| {
                 let mut ids = Vec::new();
                 for plan in plans {
-                    tx.emit_event(plan.job_event);
+                    tx.emit_event(plan.extension_event);
                     let record = tx.state.tool_calls.get(&plan.call_id).cloned();
                     let duration_ms = record.as_ref().map_or(0, |record| {
                         now_ms.saturating_sub(record.started_at.as_unix_millis())
@@ -2000,7 +2094,7 @@ impl Thread {
             let _ = call_ids;
             inner.maybe_activate();
             Ok(BackgroundOutcome {
-                backgrounded_job_ids: outcome,
+                backgrounded_tool_call_ids: outcome,
                 events,
             })
         })?
@@ -2016,92 +2110,106 @@ impl Thread {
         let id = self.inner.id.clone();
         self.call(move |inner| {
             let now_ms = inner.deps.clock.now().as_unix_millis();
-            let (result, events) = inner.commit_tracked(|tx| {
-                let mut affected = false;
-                match operation {
-                    CloseOperation::Terminate => {
-                        if tx.state.status == ThreadStatus::Active {
-                            affected = true;
-                            close_thread_work(tx, false)?;
-                            let mut cancelled = collect_cancelled_open_turn_ids(tx);
-                            cancelled.sort();
-                            cancelled.dedup();
-                            tx.state.status = ThreadStatus::Terminated;
-                            tx.state.entity = tx
-                                .state
-                                .entity
-                                .clone()
-                                .with_status(ThreadStatus::Terminated);
-                            let payload = EventPayload::ThreadTerminated(ThreadTombstonePayload {
-                                operation: TombstoneOperationPayload::Terminate,
-                                caused_by: cause.clone(),
-                                reason: reason.clone(),
-                                cancelled_open_turns: cancelled,
-                            });
-                            tx.emit_event(payload);
-                        }
-                    }
-                    CloseOperation::Delete => {
-                        if tx.state.status != ThreadStatus::Deleted {
-                            affected = true;
-                            if tx.state.status == ThreadStatus::Active {
-                                close_thread_work(tx, false)?;
-                            }
-                            let mut cancelled = collect_cancelled_open_turn_ids(tx);
-                            cancelled.sort();
-                            cancelled.dedup();
-                            tx.state.status = ThreadStatus::Deleted;
-                            tx.state.entity =
-                                tx.state.entity.clone().with_status(ThreadStatus::Deleted);
-                            let payload = EventPayload::ThreadDeleted(ThreadTombstonePayload {
-                                operation: TombstoneOperationPayload::Delete,
-                                caused_by: cause.clone(),
-                                reason: reason.clone(),
-                                cancelled_open_turns: cancelled,
-                            });
-                            tx.emit_event(payload);
-                        }
-                    }
-                }
-                if affected {
-                    let scheduler_op = match operation {
-                        CloseOperation::Terminate => LifecycleOperation::Terminate,
-                        CloseOperation::Delete => LifecycleOperation::Delete,
-                    };
-                    let _ = tx
-                        .inner
-                        .deps
-                        .scheduler
-                        .apply_lifecycle(ApplyLifecycleCommand {
-                            thread_id: id.clone(),
-                            operation: scheduler_op,
-                        });
-                    tx.state.turns.clear();
-                    tx.state.step = None;
-                }
-                let hooks = tx
-                    .inner
-                    .deps
-                    .hooks
-                    .read()
-                    .unwrap_or_else(PoisonError::into_inner);
-                let ctx = LifecycleEventContext {
-                    bot_id: tx.inner.bot_id.clone(),
-                    thread_id: id.clone(),
-                    affected,
-                };
-                for hook in hooks.lifecycle_hooks() {
+            let (result, events) = inner.commit_tracked_inner(
+                |tx| {
+                    let mut affected = false;
                     match operation {
                         CloseOperation::Terminate => {
-                            hook.on_terminate(&ctx, tx.inner.deps.host.as_ref());
+                            if tx.state.status == ThreadStatus::Active {
+                                affected = true;
+                                close_thread_work(tx, false)?;
+                                let mut cancelled = collect_cancelled_open_turn_ids(tx);
+                                cancelled.sort();
+                                cancelled.dedup();
+                                tx.state.status = ThreadStatus::Terminated;
+                                tx.state.entity = tx
+                                    .state
+                                    .entity
+                                    .clone()
+                                    .with_status(ThreadStatus::Terminated);
+                                let payload =
+                                    EventPayload::ThreadTerminated(ThreadTombstonePayload {
+                                        operation: TombstoneOperationPayload::Terminate,
+                                        caused_by: cause.clone(),
+                                        reason: reason.clone(),
+                                        cancelled_open_turns: cancelled,
+                                    });
+                                tx.emit_event(payload);
+                            }
                         }
                         CloseOperation::Delete => {
-                            hook.on_delete(&ctx, tx.inner.deps.host.as_ref());
+                            if tx.state.status != ThreadStatus::Deleted {
+                                affected = true;
+                                if tx.state.status == ThreadStatus::Active {
+                                    close_thread_work(tx, false)?;
+                                }
+                                let mut cancelled = collect_cancelled_open_turn_ids(tx);
+                                cancelled.sort();
+                                cancelled.dedup();
+                                tx.state.status = ThreadStatus::Deleted;
+                                tx.state.entity =
+                                    tx.state.entity.clone().with_status(ThreadStatus::Deleted);
+                                let payload = EventPayload::ThreadDeleted(ThreadTombstonePayload {
+                                    operation: TombstoneOperationPayload::Delete,
+                                    caused_by: cause.clone(),
+                                    reason: reason.clone(),
+                                    cancelled_open_turns: cancelled,
+                                });
+                                tx.emit_event(payload);
+                            }
                         }
                     }
-                }
-                Ok(affected)
-            })?;
+                    if affected {
+                        let scheduler_op = match operation {
+                            CloseOperation::Terminate => LifecycleOperation::Terminate,
+                            CloseOperation::Delete => LifecycleOperation::Delete,
+                        };
+                        let _ = tx
+                            .inner
+                            .deps
+                            .scheduler
+                            .apply_lifecycle(ApplyLifecycleCommand {
+                                thread_id: id.clone(),
+                                operation: scheduler_op,
+                            });
+                        tx.state.turns.clear();
+                        tx.state.step = None;
+                    }
+                    let hooks = tx
+                        .inner
+                        .deps
+                        .hooks
+                        .read()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let ctx = LifecycleEventContext {
+                        bot_id: tx.inner.bot_id.clone(),
+                        thread_id: id.clone(),
+                        affected,
+                    };
+                    for hook in hooks.lifecycle_hooks() {
+                        let name = match operation {
+                            CloseOperation::Terminate => "lifecycle.on_terminate",
+                            CloseOperation::Delete => "lifecycle.on_delete",
+                        };
+                        if catch_unwind(AssertUnwindSafe(|| match operation {
+                            CloseOperation::Terminate => {
+                                hook.on_terminate(&ctx, tx.inner.deps.host.as_ref());
+                            }
+                            CloseOperation::Delete => {
+                                hook.on_delete(&ctx, tx.inner.deps.host.as_ref());
+                            }
+                        }))
+                        .is_err()
+                        {
+                            tx.state
+                                .hook_diagnostics
+                                .push(format!("{name} panicked; ignored"));
+                        }
+                    }
+                    Ok(affected)
+                },
+                true,
+            )?;
             let _ = now_ms;
             Ok(CloseOutcome {
                 affected: result,
@@ -2112,23 +2220,284 @@ impl Thread {
 
     /// Run restart recovery, publishing cleanup/resume events and returning runnable intent.
     pub fn recover(&self, input: RecoveryInput) -> Result<RecoveryOutcome, ThreadError> {
-        self.call(move |inner| inner.recover_thread(input))?
+        self.call(move |inner| {
+            let status = inner
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .status;
+            if status != ThreadStatus::Active {
+                return Ok(RecoveryOutcome::default());
+            }
+            inner.recover_thread(input)
+        })?
     }
 
     /// Build a fork snapshot from this Thread's current determined state.
     pub fn fork_snapshot(&self) -> Result<ForkSnapshot, ThreadError> {
         self.call(|inner| {
             let state = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let copyable = fork_copyable_events(&state.history_events);
+            let boundary_seq = copyable.last().map(|event| event.thread_seq).unwrap_or(0);
+            let referenced_background_jobs = referenced_jobs_from_events(&copyable);
             Ok(ForkSnapshot {
                 bot_id: state.bot_id.clone(),
                 entity: state.entity.clone(),
-                boundary_seq: state.next_thread_seq,
+                boundary_seq,
+                events: state.history_events.clone(),
                 messages: state.messages.clone(),
                 tool_calls: state
                     .tool_start_order
                     .iter()
                     .filter_map(|id| state.tool_calls.get(id).cloned())
                     .collect(),
+                referenced_background_jobs,
+            })
+        })?
+    }
+
+    /// Populate a freshly created fork Thread from a source snapshot.
+    ///
+    /// Emits the complete deterministic fork sequence in one batch:
+    /// `thread.created` -> copied source history events with `copied_from`
+    /// -> tail cancellation/closure events -> `thread.forked` -> synthetic fork
+    /// hint (`inbox.enqueued` + `inbox.delivered`). The source Thread is never
+    /// mutated and copied history never enters this Thread's active tool/Job
+    /// ledgers.
+    pub fn populate_from_snapshot(
+        &self,
+        snapshot: ForkSnapshot,
+    ) -> Result<ForkOutcome, ThreadError> {
+        let fork_id = self.inner.id.clone();
+        let source_id = snapshot.entity.id().clone();
+        self.call(move |inner| {
+            let (base, events) = inner.commit_tracked_inner(
+                |tx| {
+                    if tx.state.created_published {
+                        return Err(ThreadError::Conflict(format!(
+                            "thread {} was already initialized",
+                            tx.inner.id
+                        )));
+                    }
+                    tx.state.created_published = true;
+                    let created = EventPayload::ThreadCreated(ThreadCreatedPayload {
+                        title: tx.state.entity.title().map(str::to_owned),
+                        parent_thread_id: Some(source_id.to_string()),
+                        priority: tx.state.entity.priority(),
+                    });
+                    tx.emit_event(created);
+
+                    let mut map = ForkIdMap::default();
+                    let ids = tx.ids();
+                    let copyable = fork_copyable_events(&snapshot.events);
+                    let mut open_tool_calls: Vec<(u64, String, String)> = Vec::new();
+                    let mut terminal_tool_calls: HashSet<String> = HashSet::new();
+                    let mut requested_turns: Vec<ForkRequestedTurn> = Vec::new();
+                    let mut responded_turns: HashSet<String> = HashSet::new();
+                    let mut failed_turns: HashSet<String> = HashSet::new();
+                    let mut checkpointed_turns: HashSet<String> = HashSet::new();
+                    let mut copied_count = 0_u32;
+                    let mut first_source_seq = None;
+                    let mut last_source_seq = None;
+                    for event in copyable {
+                        let event_seq = event.thread_seq;
+                        match &event.payload {
+                            EventPayload::ToolCallStarted(p) => {
+                                open_tool_calls.push((
+                                    event_seq,
+                                    p.call_id.clone(),
+                                    p.tool_name.clone(),
+                                ));
+                            }
+                            EventPayload::ToolCallCompleted(p) => {
+                                terminal_tool_calls.insert(p.call_id.clone());
+                            }
+                            EventPayload::ToolCallFailed(p) => {
+                                terminal_tool_calls.insert(p.call_id.clone());
+                            }
+                            EventPayload::ModelResponded(p) => {
+                                responded_turns.insert(p.turn_id.clone());
+                            }
+                            EventPayload::ModelFailed(p) => {
+                                failed_turns.insert(p.turn_id.clone());
+                            }
+                            EventPayload::StepCheckpointed(p) => {
+                                checkpointed_turns.insert(p.turn_id.clone());
+                            }
+                            _ => {}
+                        }
+                        let source_turn_id = match &event.payload {
+                            EventPayload::ModelRequested(p) => Some(p.turn_id.clone()),
+                            _ => None,
+                        };
+                        let transformed = transform_fork_payload(&event.payload, &fork_id, &mut map, &ids)?;
+                        if let EventPayload::ModelRequested(p) = &transformed {
+                            requested_turns.push(ForkRequestedTurn {
+                                seq: event_seq,
+                                source_turn_id: source_turn_id.unwrap_or_default(),
+                                mapped_turn_id: p.turn_id.clone(),
+                                mapped_trigger_id: p.trigger_message_id.clone(),
+                                mapped_reply_id: p.reply_message_id.clone(),
+                                mapped_message_ids: p.message_ids.clone(),
+                            });
+                        }
+                        if let EventPayload::ModelFailed(p) = &transformed {
+                            tx.state.terminal_error = Some(TerminalErrorState {
+                                error: ErrorInfo::non_retryable(
+                                    p.error.agos_code.clone(),
+                                    p.error.message.clone(),
+                                ),
+                                target_message_id: None,
+                            });
+                        }
+                        let message_to_append = fork_event_message(&transformed)?;
+                        let seq = tx.emit_event_with_copied(
+                            transformed,
+                            Some(CopiedFrom {
+                                source_thread_id: source_id.clone(),
+                                source_seq: event_seq,
+                            }),
+                        );
+                        if let Some(message) = message_to_append {
+                            apply_restored_event_state(tx, message, seq);
+                        }
+                        copied_count = copied_count.saturating_add(1);
+                        first_source_seq.get_or_insert(event_seq);
+                        last_source_seq = Some(event_seq);
+                    }
+
+                    // Tail cancellation of copied open tools in source order.
+                    let mut open_tools: Vec<(u64, String, String)> = open_tool_calls
+                        .into_iter()
+                        .filter(|(_, call_id, _)| !terminal_tool_calls.contains(call_id))
+                        .collect();
+                    open_tools.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                    for (_, call_id, tool_name) in open_tools {
+                        let error = ErrorInfo::non_retryable(
+                            "cancelled",
+                            "Tool call cancelled during fork",
+                        );
+                        tx.emit_event(EventPayload::ToolCallFailed(ToolCallFailedPayload {
+                            call_id: call_id.clone(),
+                            error: error_to_payload(&error),
+                        }));
+                        let message_id = tx.next_message_id();
+                        let parsed_call = ToolCallId::parse(&call_id)
+                            .map_err(|error| ThreadError::InvalidInput(error.to_string()))?;
+                        let result_message = tool_result_message(
+                            message_id,
+                            &fork_id,
+                            &tool_name,
+                            &parsed_call,
+                            "Tool call cancelled",
+                            true,
+                            tx.now,
+                        );
+                        let payload =
+                            EventPayload::MessageAppended(message_to_payload(&result_message)?);
+                        let seq = tx.emit_event(payload);
+                        apply_restored_event_state(tx, result_message, seq);
+                    }
+
+                    // Close unresponded copied model requests.
+                    let mut unresponded: Vec<&ForkRequestedTurn> = requested_turns
+                        .iter()
+                        .filter(|turn| {
+                            !responded_turns.contains(&turn.source_turn_id)
+                                && !failed_turns.contains(&turn.source_turn_id)
+                        })
+                        .collect();
+                    unresponded.sort_by_key(|turn| turn.seq);
+                    for turn in unresponded {
+                        let error = ErrorInfo::non_retryable(
+                            "cancelled",
+                            "Model request cancelled during fork",
+                        );
+                        tx.emit_event(EventPayload::ModelFailed(ModelFailedPayload {
+                            turn_id: turn.mapped_turn_id.clone(),
+                            trigger_message_id: turn.mapped_trigger_id.clone(),
+                            reply_message_id: turn.mapped_reply_id.clone(),
+                            error: error_to_payload(&error),
+                        }));
+                        tx.state.terminal_error = Some(TerminalErrorState {
+                            error,
+                            target_message_id: None,
+                        });
+                    }
+
+                    // Checkpoint responded tool phases that never checkpointed.
+                    let mut incomplete_responded: Vec<&ForkRequestedTurn> = requested_turns
+                        .iter()
+                        .filter(|turn| {
+                            responded_turns.contains(&turn.source_turn_id)
+                                && !failed_turns.contains(&turn.source_turn_id)
+                                && !checkpointed_turns.contains(&turn.source_turn_id)
+                        })
+                        .collect();
+                    incomplete_responded.sort_by_key(|turn| turn.seq);
+                    for turn in incomplete_responded {
+                        let consumed = fork_consumed_message_ids(tx, &turn.mapped_message_ids);
+                        tx.emit_event(EventPayload::StepCheckpointed(StepCheckpointPayload {
+                            turn_id: turn.mapped_turn_id.clone(),
+                            reply_message_id: turn.mapped_reply_id.clone(),
+                            consumed_message_ids: consumed,
+                        }));
+                    }
+
+                    let boundary_source_seq = last_source_seq.unwrap_or(0);
+                    let referenced_jobs = snapshot.referenced_background_jobs.clone();
+                    tx.emit_event(EventPayload::ThreadForked(ThreadForkedPayload {
+                        source_thread_id: source_id.to_string(),
+                        boundary: ThreadForkedBoundaryPayload {
+                            source_seq: boundary_source_seq,
+                        },
+                        referenced_background_jobs: referenced_jobs.clone(),
+                        copied: Some(ThreadForkedCopiedPayload {
+                            event_count: copied_count,
+                            first_source_seq,
+                            last_source_seq,
+                        }),
+                    }));
+
+                    let hint_message_id = tx.next_message_id();
+                    let snapshot_json = fork_jobs_snapshot_json(&referenced_jobs);
+                    let hint_text = format!(
+                        "<agos_forked source_thread_id=\"{}\" source_seq=\"{}\">\nThis thread was forked from {} at source sequence {}. The copied history is read-only context. Background tasks referenced in the copied history belong to the source thread and are not copied or run in this thread; their completion notifications will not be delivered here. Check the source thread or start new work to obtain their results.\n\nReferenced source background jobs: {}\n</agos_forked>",
+                        source_id, boundary_source_seq, source_id, boundary_source_seq, snapshot_json
+                    );
+                    let metadata = json!({
+                        "kind": "agos_forked",
+                        "source_thread_id": source_id.to_string(),
+                        "source_seq": boundary_source_seq,
+                        "referenced_background_jobs": fork_jobs_metadata_json(&referenced_jobs),
+                    })
+                    .to_string();
+                    let item = InboxItem::new(
+                        hint_message_id.clone(),
+                        InboxItemType::Synthetic,
+                        DeliveryMode::Steer,
+                        false,
+                        MessageSource::System,
+                        vec![ContentBlock::text(&hint_text, Provenance::System)],
+                        hint_message_id.to_string(),
+                        Some(metadata),
+                        tx.now,
+                    );
+                    tx.enqueue_inbox(item)?;
+                    tx.deliver_pending(std::slice::from_ref(&hint_message_id))?;
+                    Ok(ForkOutcomeBase {
+                        boundary_source_seq,
+                        copied_event_count: copied_count,
+                        fork_hint_message_id: hint_message_id,
+                    })
+                },
+                false,
+            )?;
+            Ok(ForkOutcome {
+                boundary_source_seq: base.boundary_source_seq,
+                copied_event_count: base.copied_event_count,
+                fork_hint_message_id: Some(base.fork_hint_message_id),
+                events,
             })
         })?
     }
@@ -2137,6 +2506,14 @@ impl Thread {
     pub fn on_extension_event(&self, event: EventPayload) {
         let id = self.inner.id.clone();
         self.submit_async(move |inner| {
+            let status = inner
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .status;
+            if status != ThreadStatus::Active {
+                return;
+            }
             let _ = inner.commit(|tx| {
                 let hooks = tx
                     .inner
@@ -2146,7 +2523,15 @@ impl Thread {
                     .unwrap_or_else(PoisonError::into_inner)
                     .clone();
                 for hook in hooks.tool_hooks() {
-                    hook.on_extension_event(&id, &event, tx, tx.inner.deps.host.as_ref());
+                    if catch_unwind(AssertUnwindSafe(|| {
+                        hook.on_extension_event(&id, &event, tx, tx.inner.deps.host.as_ref())
+                    }))
+                    .is_err()
+                    {
+                        tx.state
+                            .hook_diagnostics
+                            .push("tool.on_extension_event panicked; ignored".to_owned());
+                    }
                 }
                 tx.emit_event(event.clone());
                 Ok(())
@@ -2154,32 +2539,25 @@ impl Thread {
         });
     }
 
-    /// Route a wait-timeout timer into the Thread lane.
-    pub fn on_wait_timeout(&self, call_id: ToolCallId) {
+    /// Route a generic extension timer into the owning Thread lane.
+    ///
+    /// Timer events are non-blocking lane commands; timers arriving after a
+    /// tombstone are dropped by the tombstone write guard.
+    pub fn on_extension_timer(&self, key: ThreadTimerKey) {
         let id = self.inner.id.clone();
         self.submit_async(move |inner| {
+            let status = inner
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .status;
+            if status != ThreadStatus::Active {
+                return;
+            }
             let _ = inner.commit(|tx| {
-                let hooks = tx
-                    .inner
-                    .deps
-                    .hooks
-                    .read()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clone();
-                for hook in hooks.tool_hooks() {
-                    hook.on_wait_timeout(&id, &call_id, tx, tx.inner.deps.host.as_ref());
+                if !tx.inner.deps.host.timer_active(&key) {
+                    return Ok(());
                 }
-                Ok(())
-            });
-            inner.maybe_activate();
-        });
-    }
-
-    /// Route a Job-timeout timer into the Thread lane.
-    pub fn on_job_timeout(&self, job_id: ToolCallId) {
-        let id = self.inner.id.clone();
-        self.submit_async(move |inner| {
-            let _ = inner.commit(|tx| {
                 let hooks = tx
                     .inner
                     .deps
@@ -2188,7 +2566,15 @@ impl Thread {
                     .unwrap_or_else(PoisonError::into_inner)
                     .clone();
                 for hook in hooks.tool_hooks() {
-                    hook.on_job_timeout(&id, &job_id, tx, tx.inner.deps.host.as_ref());
+                    if catch_unwind(AssertUnwindSafe(|| {
+                        hook.on_timer(&id, &key, tx, tx.inner.deps.host.as_ref())
+                    }))
+                    .is_err()
+                    {
+                        tx.state
+                            .hook_diagnostics
+                            .push("tool.on_timer panicked; ignored".to_owned());
+                    }
                 }
                 Ok(())
             });
@@ -2204,12 +2590,324 @@ pub struct ForkSnapshot {
     pub bot_id: BotId,
     /// Source Thread entity.
     pub entity: agos_domain::Thread,
-    /// Source Thread-local stream sequence boundary.
+    /// Last copied source Thread-local stream sequence (0 for empty source).
     pub boundary_seq: u64,
+    /// Complete determined durable source history events in order.
+    pub events: Vec<EventEnvelope>,
     /// Copied canonical history candidate.
     pub messages: Vec<Message>,
     /// Generic tool call records in start order.
     pub tool_calls: Vec<ToolCallRecord>,
+    /// Referenced source background Job facts (no output), in first-reference order.
+    pub referenced_background_jobs: Vec<ReferencedBackgroundJobPayload>,
+}
+
+/// Outcome of populating a fork Thread from a [`ForkSnapshot`].
+#[derive(Debug, Clone, Default)]
+pub struct ForkOutcome {
+    /// Last copied source Thread-local event sequence (0 when source empty).
+    pub boundary_source_seq: u64,
+    /// Number of copied source events.
+    pub copied_event_count: u32,
+    /// Deterministic synthetic fork hint message identifier.
+    pub fork_hint_message_id: Option<MessageId>,
+    /// Published fork event batch (thread.created + copied + tail + thread.forked + hint).
+    pub events: Vec<EventEnvelope>,
+}
+
+struct ForkOutcomeBase {
+    boundary_source_seq: u64,
+    copied_event_count: u32,
+    fork_hint_message_id: MessageId,
+}
+
+struct ForkRequestedTurn {
+    seq: u64,
+    source_turn_id: String,
+    mapped_turn_id: String,
+    mapped_trigger_id: String,
+    mapped_reply_id: String,
+    mapped_message_ids: Vec<String>,
+}
+
+struct ForkJobSnapshot {
+    tool_name: String,
+    job_type: JobTypePayload,
+    status: String,
+    child_thread_id: Option<String>,
+    description: Option<String>,
+}
+
+#[derive(Default)]
+struct ForkIdMap {
+    messages: BTreeMap<MessageId, MessageId>,
+    turns: BTreeMap<TurnId, TurnId>,
+}
+
+impl ForkIdMap {
+    fn map_message(&mut self, source: &str, ids: &IdSource) -> Result<MessageId, ThreadError> {
+        let source = MessageId::parse(source)
+            .map_err(|error| ThreadError::InvalidInput(error.to_string()))?;
+        if let Some(mapped) = self.messages.get(&source) {
+            return Ok(mapped.clone());
+        }
+        let mapped = ids.next_message_id();
+        self.messages.insert(source, mapped.clone());
+        Ok(mapped)
+    }
+
+    fn map_turn(&mut self, source: &str, ids: &IdSource) -> Result<TurnId, ThreadError> {
+        let source =
+            TurnId::parse(source).map_err(|error| ThreadError::InvalidInput(error.to_string()))?;
+        if let Some(mapped) = self.turns.get(&source) {
+            return Ok(mapped.clone());
+        }
+        let mapped = ids.next_turn_id();
+        self.turns.insert(source, mapped.clone());
+        Ok(mapped)
+    }
+}
+
+fn fork_copyable_events(events: &[EventEnvelope]) -> Vec<&EventEnvelope> {
+    let delivered: HashSet<String> = events
+        .iter()
+        .filter_map(|event| match &event.payload {
+            EventPayload::InboxDelivered(p) => Some(p.inbox_id.clone()),
+            _ => None,
+        })
+        .collect();
+    events
+        .iter()
+        .filter(|event| match &event.payload {
+            EventPayload::ThreadCreated(_)
+            | EventPayload::ThreadForked(_)
+            | EventPayload::ThreadTerminated(_)
+            | EventPayload::ThreadDeleted(_)
+            | EventPayload::BotDeleted(_)
+            | EventPayload::InboxCancelled(_)
+            | EventPayload::InboxDeliveryChanged(_) => false,
+            EventPayload::InboxEnqueued(p) => delivered.contains(&p.item.id),
+            EventPayload::InboxDelivered(p) => delivered.contains(&p.inbox_id),
+            _ => event.kind.is_durable(),
+        })
+        .collect()
+}
+
+fn referenced_jobs_from_events(events: &[&EventEnvelope]) -> Vec<ReferencedBackgroundJobPayload> {
+    let mut order: Vec<String> = Vec::new();
+    let mut snapshots: BTreeMap<String, ForkJobSnapshot> = BTreeMap::new();
+    for event in events {
+        match &event.payload {
+            EventPayload::JobStarted(p) => {
+                if !order.contains(&p.job_id) {
+                    order.push(p.job_id.clone());
+                }
+                snapshots.insert(
+                    p.job_id.clone(),
+                    ForkJobSnapshot {
+                        tool_name: p.tool_name.clone(),
+                        job_type: p.job_type,
+                        status: "running".to_owned(),
+                        child_thread_id: p.child_thread_id.clone(),
+                        description: p.description.clone(),
+                    },
+                );
+            }
+            EventPayload::JobCompleted(p) => {
+                if let Some(snapshot) = snapshots.get_mut(&p.job_id) {
+                    snapshot.status = match p.status {
+                        JobCompletedStatusPayload::Completed => "completed",
+                        JobCompletedStatusPayload::Error => "error",
+                        JobCompletedStatusPayload::Cancelled => "cancelled",
+                    }
+                    .to_owned();
+                }
+            }
+            _ => {}
+        }
+    }
+    order
+        .into_iter()
+        .filter_map(|job_id| {
+            snapshots
+                .get(&job_id)
+                .map(|snapshot| ReferencedBackgroundJobPayload {
+                    job_id: job_id.clone(),
+                    call_id: job_id,
+                    tool_name: snapshot.tool_name.clone(),
+                    job_type: snapshot.job_type,
+                    status: snapshot.status.clone(),
+                    child_thread_id: snapshot.child_thread_id.clone(),
+                    description: snapshot.description.clone(),
+                })
+        })
+        .collect()
+}
+
+fn transform_fork_message(
+    message: &mut MessagePayload,
+    fork_id: &ThreadId,
+    map: &mut ForkIdMap,
+    ids: &IdSource,
+) -> Result<(), ThreadError> {
+    let source_id = message.id.clone();
+    let mapped = map.map_message(&source_id, ids)?;
+    if message.dedup_key == source_id {
+        message.dedup_key = mapped.to_string();
+    }
+    message.id = mapped.to_string();
+    message.thread_id = fork_id.to_string();
+    Ok(())
+}
+
+fn transform_fork_payload(
+    payload: &EventPayload,
+    fork_id: &ThreadId,
+    map: &mut ForkIdMap,
+    ids: &IdSource,
+) -> Result<EventPayload, ThreadError> {
+    let mut payload = payload.clone();
+    match &mut payload {
+        EventPayload::InboxEnqueued(p) => {
+            let source_id = p.item.id.clone();
+            let mapped = map.map_message(&source_id, ids)?;
+            if p.item.dedup_key == source_id {
+                p.item.dedup_key = mapped.to_string();
+            }
+            p.item.id = mapped.to_string();
+        }
+        EventPayload::InboxDelivered(p) => {
+            let source_id = p.inbox_id.clone();
+            let mapped = map.map_message(&source_id, ids)?;
+            p.inbox_id = mapped.to_string();
+            transform_fork_message(&mut p.message, fork_id, map, ids)?;
+        }
+        EventPayload::MessageAppended(p) => {
+            transform_fork_message(p, fork_id, map, ids)?;
+        }
+        EventPayload::ModelRequested(p) => {
+            p.turn_id = map.map_turn(&p.turn_id, ids)?.to_string();
+            p.trigger_message_id = map.map_message(&p.trigger_message_id, ids)?.to_string();
+            p.reply_message_id = map.map_message(&p.reply_message_id, ids)?.to_string();
+            let mut mapped = Vec::with_capacity(p.message_ids.len());
+            for id in &p.message_ids {
+                mapped.push(map.map_message(id, ids)?.to_string());
+            }
+            p.message_ids = mapped;
+        }
+        EventPayload::ModelResponded(p) => {
+            p.turn_id = map.map_turn(&p.turn_id, ids)?.to_string();
+            p.reply_message_id = map.map_message(&p.reply_message_id, ids)?.to_string();
+        }
+        EventPayload::ModelFailed(p) => {
+            p.turn_id = map.map_turn(&p.turn_id, ids)?.to_string();
+            p.trigger_message_id = map.map_message(&p.trigger_message_id, ids)?.to_string();
+            p.reply_message_id = map.map_message(&p.reply_message_id, ids)?.to_string();
+        }
+        EventPayload::StepCheckpointed(p) => {
+            p.turn_id = map.map_turn(&p.turn_id, ids)?.to_string();
+            p.reply_message_id = map.map_message(&p.reply_message_id, ids)?.to_string();
+            let mut mapped = Vec::with_capacity(p.consumed_message_ids.len());
+            for id in &p.consumed_message_ids {
+                mapped.push(map.map_message(id, ids)?.to_string());
+            }
+            p.consumed_message_ids = mapped;
+        }
+        EventPayload::TurnResumed(p) => {
+            p.trigger_message_id = map.map_message(&p.trigger_message_id, ids)?.to_string();
+        }
+        EventPayload::ToolCallStarted(p) => {
+            p.turn_id = map.map_turn(&p.turn_id, ids)?.to_string();
+            p.reply_message_id = map.map_message(&p.reply_message_id, ids)?.to_string();
+        }
+        EventPayload::JobStarted(p) => {
+            p.turn_id = map.map_turn(&p.turn_id, ids)?.to_string();
+            p.reply_message_id = map.map_message(&p.reply_message_id, ids)?.to_string();
+            if let Some(notification_id) = &p.notification_id {
+                p.notification_id = Some(map.map_message(notification_id, ids)?.to_string());
+            }
+        }
+        EventPayload::JobBackgrounded(p) => {
+            p.notification_id = map.map_message(&p.notification_id, ids)?.to_string();
+        }
+        EventPayload::JobWaitConsumed(p) => {
+            if let Some(notification_id) = &p.notification_id {
+                p.notification_id = Some(map.map_message(notification_id, ids)?.to_string());
+            }
+        }
+        _ => {}
+    }
+    Ok(payload)
+}
+
+fn fork_event_message(payload: &EventPayload) -> Result<Option<Message>, ThreadError> {
+    match payload {
+        EventPayload::InboxDelivered(p) => Ok(Some(message_from_payload(p.message.clone())?)),
+        EventPayload::MessageAppended(p) => Ok(Some(message_from_payload(p.clone())?)),
+        _ => Ok(None),
+    }
+}
+
+fn apply_restored_event_state(tx: &mut ThreadTxn<'_>, message: Message, seq: u64) {
+    if message.item_type() == Some(MessageItemType::User)
+        && let Some(error) = tx.state.terminal_error.as_mut()
+        && error.target_message_id.is_none()
+    {
+        error.target_message_id = Some(message.id().clone());
+    }
+    tx.state
+        .message_first_seqs
+        .insert(message.id().clone(), seq);
+    tx.state.messages.push(message);
+}
+
+fn fork_consumed_message_ids(tx: &ThreadTxn<'_>, message_ids: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for id in message_ids {
+        let Ok(parsed) = MessageId::parse(id) else {
+            continue;
+        };
+        let Some(message) = tx
+            .state
+            .messages
+            .iter()
+            .find(|message| message.id() == &parsed)
+        else {
+            continue;
+        };
+        if message.item_type().is_some() && !out.contains(id) {
+            out.push(id.clone());
+        }
+    }
+    out
+}
+
+fn fork_jobs_metadata_json(jobs: &[ReferencedBackgroundJobPayload]) -> Value {
+    Value::Array(
+        jobs.iter()
+            .map(|job| {
+                json!({
+                    "job_id": job.job_id,
+                    "call_id": job.call_id,
+                    "tool_name": job.tool_name,
+                    "job_type": serde_json::to_value(job.job_type)
+                        .unwrap_or(Value::Null),
+                    "status": job.status,
+                    "child_thread_id": job.child_thread_id,
+                    "description": job.description,
+                })
+            })
+            .collect(),
+    )
+}
+
+fn fork_jobs_snapshot_json(jobs: &[ReferencedBackgroundJobPayload]) -> String {
+    serde_json::to_string(&fork_jobs_metadata_json(jobs))
+        .expect("serializing fork job snapshot cannot fail")
+}
+
+fn message_from_payload(payload: MessagePayload) -> Result<Message, ThreadError> {
+    crate::payload::message_from_payload(payload)
 }
 
 fn drain_lane(inner: Arc<ThreadInner>) {
@@ -2331,6 +3029,13 @@ impl ThreadInner {
     ) -> Result<(), ThreadError> {
         // Phase 1: prepare delivery/context in lane and publish delivery events.
         let prepared = self.commit(|tx| {
+            if tx.state.status != ThreadStatus::Active {
+                let _ = self
+                    .deps
+                    .scheduler
+                    .release_model_slot(agos_scheduler::ReleaseModelSlotCommand { request_id });
+                return Ok(None);
+            }
             let Some(meta) = tx.state.turns.get(turn_id).cloned() else {
                 let _ = self
                     .deps
@@ -2400,14 +3105,6 @@ impl ThreadInner {
                 tx.state.turns.insert(turn_id.clone(), meta.clone());
             }
             let first_request = !meta.model_requested;
-            let context = build_projection(tx)?;
-            let wake_ctx = WakeContext {
-                bot_id: self.bot_id.clone(),
-                thread_id: self.id.clone(),
-                turn_id: turn_id.clone(),
-                trigger_message_id: meta.trigger_message_id.clone(),
-                messages: tx.state.messages.clone(),
-            };
             if first_request {
                 let hooks = self
                     .deps
@@ -2416,18 +3113,68 @@ impl ThreadInner {
                     .unwrap_or_else(PoisonError::into_inner)
                     .clone();
                 let host = self.deps.host.as_ref();
-                for hook in hooks.context_hooks() {
-                    hook.on_wake_sync(&wake_ctx, host);
-                }
-                for hook in hooks.context_hooks() {
-                    hook.pre_retrieval(&wake_ctx, host);
-                }
+                let mut hook_messages = tx.state.messages.clone();
                 let mut contributions = Vec::new();
                 for hook in hooks.context_hooks() {
-                    contributions.extend(hook.inject_context(&wake_ctx, host));
+                    match catch_unwind(AssertUnwindSafe(|| {
+                        hook.on_wake_sync(
+                            &WakeContext {
+                                bot_id: self.bot_id.clone(),
+                                thread_id: self.id.clone(),
+                                turn_id: turn_id.clone(),
+                                trigger_message_id: meta.trigger_message_id.clone(),
+                                messages: hook_messages.clone(),
+                            },
+                            host,
+                        )
+                    })) {
+                        Ok(returned) => {
+                            for contribution in returned {
+                                hook_messages.push(contribution.message.clone());
+                                contributions.push(contribution.message);
+                            }
+                        }
+                        Err(_) => tx
+                            .state
+                            .hook_diagnostics
+                            .push("context.on_wake_sync panicked; degraded".to_owned()),
+                    }
                 }
-                let _ = contributions;
+                let wake_ctx = WakeContext {
+                    bot_id: self.bot_id.clone(),
+                    thread_id: self.id.clone(),
+                    turn_id: turn_id.clone(),
+                    trigger_message_id: meta.trigger_message_id.clone(),
+                    messages: hook_messages,
+                };
+                for hook in hooks.context_hooks() {
+                    if catch_unwind(AssertUnwindSafe(|| hook.pre_retrieval(&wake_ctx, host)))
+                        .is_err()
+                    {
+                        tx.state
+                            .hook_diagnostics
+                            .push("context.pre_retrieval panicked; degraded".to_owned());
+                    }
+                }
+                for hook in hooks.context_hooks() {
+                    match catch_unwind(AssertUnwindSafe(|| hook.inject_context(&wake_ctx, host))) {
+                        Ok(returned) => contributions.extend(
+                            returned
+                                .into_iter()
+                                .map(|contribution| contribution.message),
+                        ),
+                        Err(_) => tx
+                            .state
+                            .hook_diagnostics
+                            .push("context.inject_context panicked; degraded".to_owned()),
+                    }
+                }
+                meta.context_contributions = contributions;
+                if let Some(state_meta) = tx.state.turns.get_mut(turn_id) {
+                    state_meta.context_contributions = meta.context_contributions.clone();
+                }
             }
+            let context = build_projection(tx, &meta.context_contributions)?;
             let turn_started = TurnStartedPayload {
                 turn_id: turn_id.to_string(),
                 trigger_message_id: meta.trigger_message_id.to_string(),
@@ -2687,6 +3434,7 @@ impl ThreadInner {
                                 prepared: false,
                                 model_requested: false,
                                 block_started: false,
+                                context_contributions: Vec::new(),
                             },
                         );
                         tx.state.step = Some(StepState {
@@ -2722,7 +3470,11 @@ impl ThreadInner {
                             let hooks =
                                 hooks.read().unwrap_or_else(PoisonError::into_inner).clone();
                             for hook in hooks.tool_hooks() {
-                                hook.start_tool_calls(start_ctx.clone(), Arc::clone(&host));
+                                let ctx = start_ctx.clone();
+                                let host = Arc::clone(&host);
+                                let _ = catch_unwind(AssertUnwindSafe(|| {
+                                    hook.start_tool_calls(ctx, host);
+                                }));
                             }
                         }));
                         Ok(Some(false))
@@ -2901,7 +3653,17 @@ impl ThreadInner {
             outcome,
         };
         for hook in hooks.tool_hooks() {
-            hook.on_child_turn_finished(&ctx, self.deps.host.as_ref());
+            if catch_unwind(AssertUnwindSafe(|| {
+                hook.on_child_turn_finished(&ctx, self.deps.host.as_ref())
+            }))
+            .is_err()
+            {
+                self.state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .hook_diagnostics
+                    .push("tool.on_child_turn_finished panicked; ignored".to_owned());
+            }
         }
     }
 
@@ -2942,7 +3704,15 @@ impl ThreadInner {
                     tool_call: tool.clone(),
                 };
                 for hook in hooks.lifecycle_hooks() {
-                    hook.on_recover_stale_tool(&ctx, tx, tx.inner.deps.host.as_ref());
+                    if catch_unwind(AssertUnwindSafe(|| {
+                        hook.on_recover_stale_tool(&ctx, tx, tx.inner.deps.host.as_ref())
+                    }))
+                    .is_err()
+                    {
+                        tx.state
+                            .hook_diagnostics
+                            .push("lifecycle.on_recover_stale_tool panicked; ignored".to_owned());
+                    }
                 }
                 tx.append_tool_result_message(
                     &tool.call_id,
@@ -2983,7 +3753,15 @@ impl ThreadInner {
                 closed_calls: closed,
             };
             for hook in hooks.lifecycle_hooks() {
-                hook.on_recover_remaining(&ctx, tx, tx.inner.deps.host.as_ref());
+                if catch_unwind(AssertUnwindSafe(|| {
+                    hook.on_recover_remaining(&ctx, tx, tx.inner.deps.host.as_ref())
+                }))
+                .is_err()
+                {
+                    tx.state
+                        .hook_diagnostics
+                        .push("lifecycle.on_recover_remaining panicked; ignored".to_owned());
+                }
             }
             // 4. Close open model attempts.
             for turn in &turns {
@@ -3013,7 +3791,15 @@ impl ThreadInner {
                 thread_id: tx.inner.id.clone(),
             };
             for hook in hooks.lifecycle_hooks() {
-                hook.on_recover_notifications(&ctx, tx, tx.inner.deps.host.as_ref());
+                if catch_unwind(AssertUnwindSafe(|| {
+                    hook.on_recover_notifications(&ctx, tx, tx.inner.deps.host.as_ref())
+                }))
+                .is_err()
+                {
+                    tx.state
+                        .hook_diagnostics
+                        .push("lifecycle.on_recover_notifications panicked; ignored".to_owned());
+                }
             }
             // 6. Top-level auto-resume logic.
             if is_root && !tx.state.interrupted_suspended {
@@ -3146,7 +3932,15 @@ fn close_thread_work(tx: &mut ThreadTxn<'_>, _interrupt: bool) -> Result<(), Thr
             tool_call: tool.clone(),
         };
         for hook in hooks.lifecycle_hooks() {
-            hook.on_close_tool(&ctx, tx, tx.inner.deps.host.as_ref());
+            if catch_unwind(AssertUnwindSafe(|| {
+                hook.on_close_tool(&ctx, tx, tx.inner.deps.host.as_ref())
+            }))
+            .is_err()
+            {
+                tx.state
+                    .hook_diagnostics
+                    .push("lifecycle.on_close_tool panicked; ignored".to_owned());
+            }
         }
         let message_id = tx.next_message_id();
         let message = tool_result_message(
@@ -3167,7 +3961,15 @@ fn close_thread_work(tx: &mut ThreadTxn<'_>, _interrupt: bool) -> Result<(), Thr
         closed_calls,
     };
     for hook in hooks.lifecycle_hooks() {
-        hook.on_close_remaining(&ctx, tx, tx.inner.deps.host.as_ref());
+        if catch_unwind(AssertUnwindSafe(|| {
+            hook.on_close_remaining(&ctx, tx, tx.inner.deps.host.as_ref())
+        }))
+        .is_err()
+        {
+            tx.state
+                .hook_diagnostics
+                .push("lifecycle.on_close_remaining panicked; ignored".to_owned());
+        }
     }
     // Cancel active model tokens and close open model turns.
     for lease in tx.state.model_leases.values() {
@@ -3369,7 +4171,10 @@ fn find_unconsumed_delivered_trigger(
     None
 }
 
-fn build_projection(tx: &ThreadTxn<'_>) -> Result<Vec<Message>, ThreadError> {
+fn build_projection(
+    tx: &ThreadTxn<'_>,
+    context_contributions: &[Message],
+) -> Result<Vec<Message>, ThreadError> {
     let mut projected = tx.state.messages.clone();
     if let Some(terminal) = &tx.state.terminal_error
         && let Some(target) = &terminal.target_message_id
@@ -3396,6 +4201,7 @@ fn build_projection(tx: &ThreadTxn<'_>) -> Result<Vec<Message>, ThreadError> {
         }
         *message = cloned;
     }
+    projected.extend(context_contributions.iter().cloned());
     let hooks = tx
         .inner
         .deps
@@ -3415,8 +4221,12 @@ fn build_projection(tx: &ThreadTxn<'_>) -> Result<Vec<Message>, ThreadError> {
         referenced.insert(record.tool_name.clone());
     }
     for hook in hooks.tool_hooks() {
-        for name in hook.historical_tool_names(&tx.inner.id) {
-            referenced.insert(name);
+        if let Ok(names) = catch_unwind(AssertUnwindSafe(|| {
+            hook.historical_tool_names(&tx.inner.id)
+        })) {
+            for name in names {
+                referenced.insert(name);
+            }
         }
     }
     let missing: Vec<String> = referenced

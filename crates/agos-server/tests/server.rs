@@ -7,9 +7,9 @@ mod common;
 
 use agos_client::{
     APP_NOT_FOUND, BotCreateParams, BotGetParams, Client, ClientError, ContentBlockDto,
-    MessageSourceDto, ProvenanceDto, RpcErrorDetails, Subscription, SubscriptionEvent,
-    ThreadCreateParams, ThreadEventDto, ThreadEventParams, ThreadGetParams, ThreadSendResult,
-    ThreadSubscribeParams, ThreadUnsubscribeParams, ThreadUnsubscribeResult,
+    MessageSourceDto, ProvenanceDto, RpcErrorDetails, Subscription, ThreadCreateParams,
+    ThreadEventDto, ThreadEventParams, ThreadGetParams, ThreadSendResult, ThreadSubscribeParams,
+    ThreadUnsubscribeParams, ThreadUnsubscribeResult,
 };
 use agos_domain::{
     Bot, BotId, ContentBlock, DeterministicIdGenerator, EventKind, FinishReason, MessageId,
@@ -68,35 +68,31 @@ fn send_text(
 }
 
 fn subscribe_live(client: &Client, thread_id: &str) -> Subscription {
-    let subscription = client.subscribe(thread_id, None).expect("subscribe");
-    let item = subscription
-        .next_event_timeout(TIMEOUT)
-        .expect("replay_complete");
-    assert!(
-        item.is_replay_complete(),
-        "expected replay_complete, got {item:?}"
-    );
-    let complete = item.as_replay_complete().expect("marker params");
-    assert_eq!(complete.subscription_id, subscription.subscription_id());
-    assert_eq!(complete.thread_id, thread_id);
-    assert_eq!(complete.cursor, subscription.cursor());
+    let subscription = client.subscribe(thread_id).expect("subscribe");
+    assert_eq!(subscription.thread_id(), thread_id);
+    assert!(subscription.subscription_id().starts_with("subscription_"));
+    let result_line =
+        String::from_utf8(agos_client::encode_line(subscription.result()).expect("encode result"))
+            .expect("valid utf8");
+    assert!(!result_line.contains("cursor"));
     subscription
 }
 
-fn next_sub_event(subscription: &Subscription) -> SubscriptionEvent {
+fn next_event_params(subscription: &Subscription) -> ThreadEventParams {
     subscription
         .next_event_timeout(TIMEOUT)
         .expect("subscription event")
 }
 
-fn next_event_params(subscription: &Subscription) -> ThreadEventParams {
-    let item = next_sub_event(subscription);
-    *match item {
-        SubscriptionEvent::Event(params) => params,
-        SubscriptionEvent::ReplayComplete(params) => {
-            panic!("unexpected replay_complete {params:?}")
-        }
-    }
+fn is_turn_event(event: &ThreadEventDto) -> bool {
+    matches!(
+        event,
+        ThreadEventDto::TurnStarted { .. }
+            | ThreadEventDto::TurnBlockStarted { .. }
+            | ThreadEventDto::TurnTextDelta { .. }
+            | ThreadEventDto::TurnCompleted { .. }
+            | ThreadEventDto::TurnFailed { .. }
+    )
 }
 
 fn collect_turn_events(subscription: &Subscription) -> Vec<ThreadEventParams> {
@@ -107,23 +103,26 @@ fn collect_turn_events(subscription: &Subscription) -> Vec<ThreadEventParams> {
             params.event,
             ThreadEventDto::TurnCompleted { .. } | ThreadEventDto::TurnFailed { .. }
         );
-        events.push(params);
+        if is_turn_event(&params.event) {
+            events.push(params);
+        }
         if terminal {
             return events;
         }
     }
 }
 
-fn collect_replay(subscription: &Subscription) -> (Vec<ThreadEventParams>, u64) {
+fn collect_turn_raw_events(subscription: &Subscription) -> Vec<ThreadEventParams> {
     let mut events = Vec::new();
     loop {
-        match next_sub_event(subscription) {
-            SubscriptionEvent::Event(params) => events.push(*params),
-            SubscriptionEvent::ReplayComplete(params) => {
-                assert_eq!(params.subscription_id, subscription.subscription_id());
-                assert_eq!(params.cursor, subscription.cursor());
-                return (events, params.cursor);
-            }
+        let params = next_event_params(subscription);
+        let terminal = matches!(
+            params.event,
+            ThreadEventDto::TurnCompleted { .. } | ThreadEventDto::TurnFailed { .. }
+        );
+        events.push(params);
+        if terminal {
+            return events;
         }
     }
 }
@@ -205,8 +204,6 @@ fn end_to_end_turn_stream_and_authoritative_history() {
     assert!(initial.messages.is_empty());
 
     let subscription = subscribe_live(&client, &thread.id);
-    assert!(subscription.subscription_id().starts_with("subscription_"));
-    assert_eq!(subscription.cursor(), 2);
 
     let sent = send_text(&client, &thread.id, "hello", Some(true), Some("k1"));
     assert!(!sent.deduplicated);
@@ -247,9 +244,9 @@ fn end_to_end_turn_stream_and_authoritative_history() {
         }
         other => panic!("expected turn.started, got {other:?}"),
     };
-    let started_seq = events[0].seq;
-    assert!(started_seq > subscription.cursor());
-    assert!(events[1].seq > started_seq);
+    let started_seq = events[0].thread_seq;
+    assert!(started_seq > 0);
+    assert!(events[1].thread_seq > started_seq);
     assert_eq!(
         events[1].event,
         ThreadEventDto::TurnBlockStarted {
@@ -259,7 +256,7 @@ fn end_to_end_turn_stream_and_authoritative_history() {
             block_type: agos_protocol::BlockTypeDto::Text,
         }
     );
-    assert!(events[2].seq > events[1].seq);
+    assert!(events[2].thread_seq > events[1].thread_seq);
     assert_eq!(
         events[2].event,
         ThreadEventDto::TurnTextDelta {
@@ -269,7 +266,7 @@ fn end_to_end_turn_stream_and_authoritative_history() {
             delta: "hello".to_owned(),
         }
     );
-    assert!(events[3].seq > events[2].seq);
+    assert!(events[3].thread_seq > events[2].thread_seq);
     assert_eq!(
         events[3].event,
         ThreadEventDto::TurnTextDelta {
@@ -280,7 +277,7 @@ fn end_to_end_turn_stream_and_authoritative_history() {
         }
     );
     let completed = &events[4];
-    assert!(completed.seq > events[3].seq);
+    assert!(completed.thread_seq > events[3].thread_seq);
     let (reply_id, reply_message) = match &completed.event {
         ThreadEventDto::TurnCompleted {
             turn_id,
@@ -437,7 +434,7 @@ fn wake_false_does_not_wake_and_dedup_returns_original_without_events() {
 
 #[test]
 fn multiple_turns_preserve_order_and_non_decreasing_seq() {
-    // INV-PROTO-4: live events on a subscription are non-decreasing by global seq.
+    // INV-PROTO-4: live events on a subscription are ordered by process-local thread_seq.
     let temp = TempDir::with_prefix("multi-turn");
     let home = temp.join("home");
     let script = r#"{
@@ -461,11 +458,14 @@ fn multiple_turns_preserve_order_and_non_decreasing_seq() {
     let all = turn1.iter().chain(turn2.iter());
     let mut previous_seq = 0;
     for params in all {
-        assert!(params.seq >= previous_seq, "seq moved backwards");
-        previous_seq = params.seq;
+        assert!(
+            params.thread_seq > previous_seq,
+            "thread_seq moved backwards"
+        );
+        previous_seq = params.thread_seq;
         assert_eq!(params.thread_id, thread_id);
     }
-    assert!(turn2[0].seq > turn1.last().expect("turn1 terminal").seq);
+    assert!(turn2[0].thread_seq > turn1.last().expect("turn1 terminal").thread_seq);
 
     let history = client
         .thread_get(&ThreadGetParams {
@@ -502,13 +502,14 @@ fn multiple_turns_preserve_order_and_non_decreasing_seq() {
 }
 
 #[test]
-fn subscribe_after_seq_replays_ordered_replayable_events_and_empty_replay_marker() {
-    // INV-PROTO-4: replay is ordered by global seq, bounded by cursor, followed
-    // by replay_complete before live events; ephemeral events are not replayed.
-    let temp = TempDir::with_prefix("replay");
+fn subscribe_streams_raw_live_events_and_reconnect_uses_snapshot_reconciliation() {
+    // INV-PROTO-4: subscribe is a volatile raw Thread stream with no cursor or
+    // replay: reconnect never receives historical events; clients reconcile via
+    // authoritative snapshots (thread.get/inbox) and then consume live events.
+    let temp = TempDir::with_prefix("volatile-sub");
     let home = temp.join("home");
     let script = r#"{
-        "name": "replay-script",
+        "name": "volatile-script",
         "steps": [
             {"text_chunks": ["one"], "finish_reason": "stop"},
             {"text_chunks": ["two"], "finish_reason": "length"}
@@ -520,151 +521,104 @@ fn subscribe_after_seq_replays_ordered_replayable_events_and_empty_replay_marker
     let live = subscribe_live(&client, &thread_id);
 
     send_text(&client, &thread_id, "a", None, None);
-    let turn1 = collect_turn_events(&live);
-    let turn1_completed_seq = turn1.last().expect("terminal").seq;
-    send_text(&client, &thread_id, "b", None, None);
-    let turn2 = collect_turn_events(&live);
-    let turn2_started_seq = turn2[0].seq;
-    let turn2_completed_seq = turn2.last().expect("terminal").seq;
-
-    let db_path = home.join("data/agos.db");
-    wait_until(Duration::from_secs(3), "replayable turns persisted", || {
-        let Ok(storage) = Storage::open(&db_path) else {
-            return false;
-        };
-        storage
-            .read_events(&EventQuery::default())
-            .unwrap_or_default()
-            .iter()
-            .filter(|event| event.kind == EventKind::ModelResponded)
-            .count()
-            >= 2
-    });
-    let replay_client = connect(&server);
-    let sub_all = replay_client
-        .thread_subscribe(&ThreadSubscribeParams {
-            thread_id: thread_id.clone(),
-            after_seq: Some(0),
-        })
-        .expect("subscribe after 0");
-    let (events, cursor) = collect_replay(&sub_all);
-    assert_eq!(
-        events.len(),
-        4,
-        "only replayable started/completed events: {events:?}"
-    );
-    assert!(
-        events
-            .iter()
-            .all(|params| params.subscription_id == sub_all.subscription_id())
-    );
-    assert!(events.iter().all(|params| params.thread_id == thread_id));
-    let seqs = events.iter().map(|params| params.seq).collect::<Vec<_>>();
-    assert!(seqs.windows(2).all(|pair| pair[0] <= pair[1]));
-    assert!(seqs.iter().all(|seq| *seq <= cursor));
-    assert_eq!(seqs.len(), 4);
-    let _ = (
-        turn1[0].seq,
-        turn1_completed_seq,
-        turn2_started_seq,
-        turn2_completed_seq,
-    );
+    let raw_turn1 = collect_turn_raw_events(&live);
+    let turn_events1: Vec<&ThreadEventParams> = raw_turn1
+        .iter()
+        .filter(|params| is_turn_event(&params.event))
+        .collect();
+    assert_eq!(turn_events1.len(), 4);
     assert!(matches!(
-        events[0].event,
+        turn_events1[0].event,
         ThreadEventDto::TurnStarted { .. }
     ));
     assert!(matches!(
-        &events[1].event,
+        turn_events1.last().expect("terminal").event,
         ThreadEventDto::TurnCompleted {
             finish_reason: FinishReason::Stop,
             ..
         }
     ));
     assert!(matches!(
-        events[2].event,
-        ThreadEventDto::TurnStarted { .. }
+        raw_turn1.last().expect("terminal").event,
+        ThreadEventDto::TurnCompleted { .. }
     ));
+    // Raw stream also contains non-turn Thread domain events (inbox/model/etc).
+    let kinds: Vec<&str> = raw_turn1
+        .iter()
+        .map(|params| params.event.event_type())
+        .collect();
+    assert!(kinds.contains(&"inbox.enqueued"), "raw kinds: {kinds:?}");
+    assert!(kinds.contains(&"inbox.delivered"), "raw kinds: {kinds:?}");
+    assert!(kinds.contains(&"model.requested"), "raw kinds: {kinds:?}");
+    assert!(kinds.contains(&"model.responded"), "raw kinds: {kinds:?}");
+    assert!(raw_turn1.iter().all(|params| params.thread_id == thread_id));
+    let seqs: Vec<u64> = raw_turn1.iter().map(|params| params.thread_seq).collect();
+    assert!(
+        seqs.windows(2).all(|pair| pair[0] < pair[1]),
+        "thread_seq order: {seqs:?}"
+    );
+
+    // Reconnect with a fresh subscription: no historical replay is sent.
+    let reconnect = connect(&server);
+    let fresh_sub = reconnect
+        .thread_subscribe(&ThreadSubscribeParams {
+            thread_id: thread_id.clone(),
+        })
+        .expect("fresh subscribe");
+    let result_line =
+        String::from_utf8(agos_client::encode_line(fresh_sub.result()).expect("result line"))
+            .expect("utf8");
+    assert!(!result_line.contains("cursor"));
+    assert_eq!(
+        fresh_sub
+            .next_event_timeout(Duration::from_millis(200))
+            .expect_err("no replay"),
+        ClientError::Timeout {
+            method: "subscription.next_event".to_owned(),
+            timeout: Duration::from_millis(200),
+        }
+    );
+    // Authoritative snapshot reconciliation sees the complete history/inbox.
+    let snapshot = reconnect
+        .thread_get(&ThreadGetParams {
+            thread_id: thread_id.clone(),
+        })
+        .expect("thread.get snapshot");
+    assert_eq!(snapshot.messages.len(), 2);
+
+    // New live events after reconnect stream in thread_seq order from the new
+    // subscription, independent of the old subscription's sequence history.
+    send_text(&reconnect, &thread_id, "b", None, None);
+    let raw_turn2 = collect_turn_raw_events(&fresh_sub);
+    let turn_events2: Vec<&ThreadEventParams> = raw_turn2
+        .iter()
+        .filter(|params| is_turn_event(&params.event))
+        .collect();
+    assert_eq!(turn_events2.len(), 4);
     assert!(matches!(
-        &events[3].event,
+        turn_events2.last().expect("terminal").event,
         ThreadEventDto::TurnCompleted {
             finish_reason: FinishReason::Length,
             ..
         }
     ));
-    drop(sub_all);
+    assert!(raw_turn2.iter().all(|params| params.thread_id == thread_id));
+    let seqs2: Vec<u64> = raw_turn2.iter().map(|params| params.thread_seq).collect();
+    assert!(seqs2.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(seqs2[0] > 0, "thread_seq is process-local live ordering");
 
-    // after_seq filters strictly greater than the supplied sequence.
-    let sub_filtered = replay_client
-        .thread_subscribe(&ThreadSubscribeParams {
-            thread_id: thread_id.clone(),
-            after_seq: Some(events[1].seq),
-        })
-        .expect("subscribe filtered");
-    let (filtered, _) = collect_replay(&sub_filtered);
-    assert_eq!(
-        filtered.iter().map(|params| params.seq).collect::<Vec<_>>(),
-        vec![events[2].seq, events[3].seq]
-    );
-    drop(sub_filtered);
-
-    // Empty replay (after_seq beyond cursor) and omitted after_seq both still
-    // send replay_complete before live events.
-    for after_seq in [events[3].seq, u64::MAX] {
-        let sub_empty = replay_client
-            .thread_subscribe(&ThreadSubscribeParams {
-                thread_id: thread_id.clone(),
-                after_seq: Some(after_seq),
-            })
-            .expect("subscribe empty replay");
-        let (empty_events, _) = collect_replay(&sub_empty);
-        assert!(empty_events.is_empty());
-        assert_eq!(sub_empty.cursor(), cursor);
-        drop(sub_empty);
-    }
-    let sub_default = replay_client
-        .thread_subscribe(&ThreadSubscribeParams {
-            thread_id: thread_id.clone(),
-            after_seq: None,
-        })
-        .expect("subscribe no replay");
-    let (default_events, _) = collect_replay(&sub_default);
-    assert!(default_events.is_empty());
-
-    // A live event after cursor arrives after replay_complete on a live sub.
-    let mut live_events = 0_usize;
-    let sub_live = replay_client
-        .thread_subscribe(&ThreadSubscribeParams {
-            thread_id: thread_id.clone(),
-            after_seq: Some(0),
-        })
-        .expect("subscribe replay then live");
-    let (replayed, live_cursor) = collect_replay(&sub_live);
-    assert_eq!(replayed.len(), 4);
-    assert_eq!(live_cursor, cursor);
-    send_text(&replay_client, &thread_id, "c", None, None);
-    let live_events_for_sub = collect_turn_events(&sub_live);
-    let _ = live_cursor;
-    assert!(
-        live_events_for_sub
-            .windows(2)
-            .all(|pair| pair[0].seq < pair[1].seq)
-    );
-    live_events += live_events_for_sub.len();
-    assert!(live_events > 0);
-
+    drop(fresh_sub);
+    drop(reconnect);
     drop(live);
-    drop(live_events_for_sub);
-    drop(sub_live);
-    drop(sub_default);
-    drop(replay_client);
     drop(client);
 }
 
 #[test]
-fn failed_turn_live_and_replay_and_pending_inbox() {
-    // INV-PERSIST-3: failed turns leave trigger messages pending in durable inbox.
-    // INV-PERSIST-2: failed turn events replay from the event log.
-    let temp = TempDir::with_prefix("failed-replay");
+fn failed_turn_live_raw_stream_and_authoritative_snapshot() {
+    // INV-PERSIST-3: failed turns leave trigger messages pending in durable inbox
+    // history; INV-PROTO-4: a reconnect gets volatile live events only and uses
+    // thread.get as the authoritative snapshot.
+    let temp = TempDir::with_prefix("failed-snapshot");
     let home = temp.join("home");
     let script = mock_error_script("model_unavailable", "boom", false);
     let (_script_guard, server) = start_server(&home, &script);
@@ -673,7 +627,11 @@ fn failed_turn_live_and_replay_and_pending_inbox() {
     let live = subscribe_live(&client, &thread_id);
 
     send_text(&client, &thread_id, "will fail", None, None);
-    let events = collect_turn_events(&live);
+    let raw = collect_turn_raw_events(&live);
+    let events: Vec<&ThreadEventParams> = raw
+        .iter()
+        .filter(|params| is_turn_event(&params.event))
+        .collect();
     assert_eq!(
         events.len(),
         2,
@@ -693,6 +651,14 @@ fn failed_turn_live_and_replay_and_pending_inbox() {
                 retryable: false,
             },
         }
+    );
+    assert!(
+        raw.iter()
+            .any(|params| params.event.event_type() == "model.failed")
+    );
+    assert!(
+        raw.iter()
+            .any(|params| params.event.event_type() == "inbox.delivered")
     );
     // M2 node 1 delivers the input before model.requested, so the failed turn's
     // input is already committed history while the pending inbox is empty.
@@ -726,13 +692,24 @@ fn failed_turn_live_and_replay_and_pending_inbox() {
     let replay_sub = replay_client
         .thread_subscribe(&ThreadSubscribeParams {
             thread_id: thread_id.clone(),
-            after_seq: Some(0),
         })
-        .expect("subscribe replay failed");
-    let (replayed, cursor) = collect_replay(&replay_sub);
-    assert_eq!(replayed.len(), 2, "replayed: {replayed:?}");
-    assert_eq!(replayed[1].event, events[1].event);
-    assert_eq!(cursor, replay_sub.cursor());
+        .expect("reconnect subscribe");
+    // No storage replay is synthesized for the disconnected/reconnected client.
+    assert_eq!(
+        replay_sub
+            .next_event_timeout(Duration::from_millis(200))
+            .expect_err("no replay_complete or replay"),
+        ClientError::Timeout {
+            method: "subscription.next_event".to_owned(),
+            timeout: Duration::from_millis(200),
+        }
+    );
+    let snapshot = replay_client
+        .thread_get(&ThreadGetParams {
+            thread_id: thread_id.clone(),
+        })
+        .expect("authoritative snapshot");
+    assert_eq!(snapshot.messages.len(), 1);
 
     drop(replay_sub);
     drop(replay_client);
@@ -1010,26 +987,36 @@ fn protocol_errors_request_ids_and_notifications() {
     );
     assert_eq!(raw_error_code(&raw_read_value(&mut stream)), -32602);
 
-    // subscribe after_seq invalid types (negative, float, string, bool) -> -32602.
-    for invalid_after_seq in [json!(-1), json!(1.5), json!("0"), json!(true)] {
-        raw_send_line(
-            &mut stream,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": "bad-after",
-                "method": "v0.thread.subscribe",
-                "params": {"thread_id": thread_id, "after_seq": invalid_after_seq}
-            })
-            .to_string(),
-        );
-        let response = raw_read_value(&mut stream);
-        assert_eq!(
-            raw_error_code(&response),
-            -32602,
-            "after_seq {invalid_after_seq}: {response}"
-        );
-        assert_eq!(response.get("id"), Some(&json!("bad-after")));
-    }
+    // Unknown additive subscribe fields are ignored; result has no cursor.
+    raw_send_line(
+        &mut stream,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "legacy-after-field",
+            "method": "v0.thread.subscribe",
+            "params": {"thread_id": thread_id, "after_seq": 7}
+        })
+        .to_string(),
+    );
+    let response = raw_read_value(&mut stream);
+    assert_eq!(response.get("id"), Some(&json!("legacy-after-field")));
+    let result = response.get("result").expect("subscribe result");
+    assert!(result.get("subscription_id").is_some());
+    assert_eq!(result.get("thread_id"), Some(&json!(thread_id)));
+    assert!(result.get("cursor").is_none());
+    raw_send_line(
+        &mut stream,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "unsub-after",
+            "method": "v0.thread.unsubscribe",
+            "params": {"subscription_id": result["subscription_id"]}
+        })
+        .to_string(),
+    );
+    let response = raw_read_value(&mut stream);
+    assert_eq!(response.get("id"), Some(&json!("unsub-after")));
+    assert!(response.get("result").is_some());
 
     // Client text block carrying provenance is forbidden -> -32602.
     raw_send_line(
@@ -1698,8 +1685,6 @@ fn abrupt_disconnect_cleans_up_subscriptions() {
         .as_str()
         .expect("subscription id");
     assert!(subscription_id.starts_with("subscription_"));
-    let marker = raw_read_value(&mut stream);
-    assert_eq!(marker["method"], json!("v0.thread.replay_complete"));
     assert_eq!(server.active_subscription_count(), 1);
 
     // Abruptly close without unsubscribe or orderly client shutdown.
@@ -1790,10 +1775,7 @@ fn oversized_live_notification_closes_connection_and_cleans_subscription() {
     let mut closed_error = None;
     for _ in 0..16 {
         match subscription.next_event_timeout(TIMEOUT) {
-            Ok(SubscriptionEvent::Event(_)) => {}
-            Ok(SubscriptionEvent::ReplayComplete(_)) => {
-                panic!("unexpected second replay_complete")
-            }
+            Ok(_) => {}
             Err(error) => {
                 closed_error = Some(error);
                 break;
@@ -1990,17 +1972,12 @@ fn injected_clock_and_id_generator_are_deterministic() {
         .thread;
     assert_eq!(thread.created_at, fixed);
     assert_eq!(thread.id, "thr_018bcfe5-6800-7000-8000-000000000001");
-    let subscription = client.subscribe(&thread.id, None).expect("subscribe");
+    let subscription = client.subscribe(&thread.id).expect("subscribe");
     assert_eq!(
         subscription.subscription_id(),
-        "subscription_018bcfe5-6800-7000-8000-000000000004"
+        "subscription_018bcfe5-6800-7000-8000-000000000003"
     );
-    assert!(
-        subscription
-            .next_event_timeout(TIMEOUT)
-            .expect("replay_complete")
-            .is_replay_complete()
-    );
+    assert!(subscription.subscription_id().starts_with("subscription_"));
     drop(subscription);
     drop(client);
 }
@@ -2054,10 +2031,7 @@ fn binary_logs_oversized_notification_and_closes_connection() {
     let mut closed = false;
     for _ in 0..16 {
         match subscription.next_event_timeout(TIMEOUT) {
-            Ok(SubscriptionEvent::Event(_)) => {}
-            Ok(SubscriptionEvent::ReplayComplete(_)) => {
-                panic!("unexpected second replay_complete")
-            }
+            Ok(_) => {}
             Err(_) => {
                 closed = true;
                 break;

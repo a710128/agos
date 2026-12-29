@@ -37,12 +37,18 @@ struct SubscriptionEntry {
 }
 
 impl SubscriptionEntry {
-    fn disconnect(&self) {
-        if !self.disconnected.swap(true, Ordering::SeqCst) {
-            let _ = catch_unwind(AssertUnwindSafe(|| {
-                self.subscriber.on_disconnected(&self.id);
-            }));
-        }
+    /// Mark this subscription disconnected. Returns true only for the first caller.
+    fn start_disconnect(&self) -> bool {
+        !self.disconnected.swap(true, Ordering::SeqCst)
+    }
+
+    /// Asynchronous, panic-isolated disconnect notification. Never called while a
+    /// Thread lane/state lock is held so subscriber callbacks can block or re-enter
+    /// Thread APIs without blocking publishing or deadlocking the lane.
+    fn notify_disconnected(&self) {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            self.subscriber.on_disconnected(&self.id);
+        }));
     }
 }
 
@@ -99,6 +105,7 @@ impl SubscriberRegistry {
             if entry.disconnected.load(Ordering::SeqCst) {
                 continue;
             }
+            let mut overflow = false;
             let schedule = {
                 let mut state = entry.state.lock().unwrap_or_else(PoisonError::into_inner);
                 if state.closed {
@@ -106,7 +113,7 @@ impl SubscriberRegistry {
                 } else if state.batches.len() >= entry.capacity {
                     state.closed = true;
                     state.batches.clear();
-                    entry.disconnect();
+                    overflow = true;
                     false
                 } else {
                     state.batches.push_back(batch.clone());
@@ -118,6 +125,10 @@ impl SubscriberRegistry {
                     }
                 }
             };
+            if overflow {
+                self.schedule_disconnect(entry);
+                continue;
+            }
             if schedule {
                 self.schedule_drain(Arc::clone(&entry));
             }
@@ -136,6 +147,16 @@ impl SubscriberRegistry {
         );
     }
 
+    fn schedule_disconnect(&self, entry: Arc<SubscriptionEntry>) {
+        if !entry.start_disconnect() {
+            return;
+        }
+        self.executor.spawn(
+            format!("agos-subscription-disconnect-{}", entry.id),
+            Box::new(move || entry.notify_disconnected()),
+        );
+    }
+
     pub(crate) fn disconnect_all(&self) {
         let entries = std::mem::take(&mut *self.lock_entries());
         for entry in entries {
@@ -144,8 +165,29 @@ impl SubscriberRegistry {
             state.batches.clear();
             state.draining = false;
             drop(state);
-            entry.disconnect();
+            self.schedule_disconnect(entry);
         }
+    }
+
+    pub(crate) fn unsubscribe(&self, subscription_id: &SubscriptionId) -> bool {
+        let removed = {
+            let mut entries = self.lock_entries();
+            let Some(index) = entries
+                .iter()
+                .position(|entry| &entry.id == subscription_id)
+            else {
+                return false;
+            };
+            entries.remove(index)
+        };
+        {
+            let mut state = removed.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.closed = true;
+            state.batches.clear();
+            state.draining = false;
+        }
+        self.schedule_disconnect(removed);
+        true
     }
 
     pub(crate) fn active_count(&self) -> usize {
@@ -185,7 +227,13 @@ fn drain_entry(entry: Arc<SubscriptionEntry>, executor: Arc<dyn TaskExecutor>) {
             state.batches.clear();
             state.draining = false;
             drop(state);
-            entry.disconnect();
+            if entry.start_disconnect() {
+                let disconnected = Arc::clone(&entry);
+                executor.spawn(
+                    format!("agos-subscription-disconnect-{}", disconnected.id),
+                    Box::new(move || disconnected.notify_disconnected()),
+                );
+            }
             break;
         }
     }

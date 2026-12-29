@@ -21,7 +21,7 @@ use agos_domain::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 type TurnStateRow = (Option<i64>, Option<i64>, Option<i64>, String);
 type TurnCheckpointRow = (Option<i64>, Option<i64>, Option<i64>, Option<i64>, String);
@@ -501,37 +501,24 @@ fn validate_copied_event(
         }
         _ => {}
     }
-    let source_seq = u64_to_i64(copied_from.source_seq)?;
-    let row: Option<(String, String, Option<String>)> = conn
+    // `copied_from.source_seq` is the source Thread's process-local `thread_seq`
+    // (see ADR-0024), not storage's internal global event_log.seq. Storage only
+    // validates fork structure/ordering and never maps it back to global rows.
+    let existing_source: Option<String> = conn
         .query_row(
-            "SELECT kind, bot_id, thread_id FROM event_log WHERE seq = ?1",
-            params![source_seq],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            "SELECT source_thread_id FROM fork_state WHERE thread_id = ?1",
+            params![thread_id.as_str()],
+            |row| row.get(0),
         )
         .optional()?;
-    let (source_kind, source_bot, source_thread) = row.ok_or_else(|| {
-        StorageError::InvalidEvent(format!(
-            "copied_from source seq {} does not exist",
-            copied_from.source_seq
-        ))
-    })?;
-    if source_kind != kind.as_str() {
-        return Err(StorageError::InvalidEvent(format!(
-            "copied event kind {} does not match source kind {source_kind} at seq {}",
-            kind.as_str(),
-            copied_from.source_seq
-        )));
-    }
-    if source_bot != bot_id.as_str() {
+    if let Some(existing_source) = existing_source
+        && existing_source != copied_from.source_thread_id.as_str()
+    {
         return Err(StorageError::InvalidEvent(
-            "copied event bot does not match source bot".to_owned(),
+            "copied event source thread does not match fork source".to_owned(),
         ));
     }
-    if source_thread.as_deref() != Some(copied_from.source_thread_id.as_str()) {
-        return Err(StorageError::InvalidEvent(
-            "copied event source thread does not match source event thread".to_owned(),
-        ));
-    }
+    let _ = (bot_id, kind, copied_from.source_seq);
     Ok(())
 }
 
@@ -2109,9 +2096,7 @@ pub(crate) fn validate_transaction_invariants(
     conn: &Connection,
     previous_last_seq: u64,
 ) -> Result<(), StorageError> {
-    validate_ownership_invariants(conn)?;
-    validate_response_pairing(conn, Some(previous_last_seq))?;
-    Ok(())
+    validate_response_pairing(conn, Some(previous_last_seq))
 }
 
 pub(crate) fn validate_stream_batch_invariants(
@@ -2123,96 +2108,10 @@ pub(crate) fn validate_stream_batch_invariants(
 }
 
 pub(crate) fn validate_global_invariants(conn: &Connection) -> Result<(), StorageError> {
-    validate_ownership_invariants(conn)?;
-    validate_response_pairing(conn, None)?;
-    Ok(())
-}
-
-fn validate_ownership_invariants(conn: &Connection) -> Result<(), StorageError> {
-    let mut stmt = conn.prepare(
-        "SELECT t.id, t.parent_thread_id, t.status, b.status
-         FROM threads t JOIN bots b ON b.id = t.bot_id",
-    )?;
-    let rows = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, Option<String>>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-        ))
-    })?;
-    let raw = rows.collect::<Result<Vec<_>, _>>()?;
-    drop(stmt);
-    let mut threads: HashMap<String, (Option<String>, ThreadStatus)> = HashMap::new();
-    for (id, parent, status, bot_status) in raw {
-        let status = ThreadStatus::parse(&status).map_err(StorageError::InvalidEvent)?;
-        if bot_status == "deleted" && status != ThreadStatus::Deleted {
-            return Err(StorageError::Conflict(format!(
-                "thread {id} is still {} under a deleted bot",
-                status.as_str()
-            )));
-        }
-        threads.insert(id, (parent, status));
-    }
-    for (id, (parent, status)) in &threads {
-        let Some(parent_id) = parent else {
-            continue;
-        };
-        let Some((_, parent_status)) = threads.get(parent_id) else {
-            return Err(StorageError::InvalidEvent(format!(
-                "thread {id} references missing parent {parent_id}"
-            )));
-        };
-        match parent_status {
-            ThreadStatus::Active => {}
-            ThreadStatus::Terminated => {
-                if *status == ThreadStatus::Active {
-                    return Err(StorageError::Conflict(format!(
-                        "thread {id} is active under terminated parent {parent_id}"
-                    )));
-                }
-            }
-            ThreadStatus::Deleted => {
-                if *status != ThreadStatus::Deleted {
-                    return Err(StorageError::Conflict(format!(
-                        "thread {id} is not deleted under deleted parent {parent_id}"
-                    )));
-                }
-            }
-        }
-    }
-    // Walk full ancestry to enforce cascading monotonicity.
-    for id in threads.keys() {
-        let mut current = threads.get(id).and_then(|(p, _)| p.clone());
-        let mut guard = 0;
-        while let Some(parent_id) = current {
-            guard += 1;
-            if guard > 100_000 {
-                return Err(StorageError::InvalidEvent(
-                    "thread parent chain cycle detected".to_owned(),
-                ));
-            }
-            let Some((_, parent_status)) = threads.get(&parent_id) else {
-                break;
-            };
-            let self_status = threads
-                .get(id)
-                .map(|(_, s)| *s)
-                .unwrap_or(ThreadStatus::Active);
-            if *parent_status == ThreadStatus::Deleted && self_status != ThreadStatus::Deleted {
-                return Err(StorageError::Conflict(format!(
-                    "thread {id} is not deleted under deleted ancestor {parent_id}"
-                )));
-            }
-            if *parent_status == ThreadStatus::Terminated && self_status == ThreadStatus::Active {
-                return Err(StorageError::Conflict(format!(
-                    "thread {id} is active under terminated ancestor {parent_id}"
-                )));
-            }
-            current = threads.get(&parent_id).and_then(|(p, _)| p.clone());
-        }
-    }
-    Ok(())
+    // Storage validates event/response pairing only; cross-Thread ownership
+    // cascade/restart convergence is kernel/Thread orchestration, not storage
+    // business policy, so partial tombstone states are persistable/rebuildable.
+    validate_response_pairing(conn, None)
 }
 
 fn validate_response_pairing(

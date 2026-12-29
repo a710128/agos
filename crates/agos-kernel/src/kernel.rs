@@ -5,21 +5,20 @@
 //! docs/architecture/persistence.md, docs/architecture/scheduler.md
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
 use std::thread::{self, JoinHandle};
 
 use agos_domain::events::{
-    BotCreatedPayload, BotDeletedPayload, EventKind, EventPayload, ThreadForkedBoundaryPayload,
-    ThreadForkedCopiedPayload, ThreadForkedPayload, TombstoneCauseKindPayload,
+    BotCreatedPayload, BotDeletedPayload, EventKind, TombstoneCauseKindPayload,
     TombstoneCausePayload,
 };
 use agos_domain::{
-    Bot, BotId, BotStatus, ContentBlock, DeliveryMode, EventEnvelope, FinishReason, InboxItem,
-    InboxItemType, Message, MessageId, MessageSource, Provenance, SubscribeOptions,
-    Thread as DomainThread, ThreadEventDelivery, ThreadId, ThreadStatus, ThreadSubscriber,
-    Timestamp, ToolCallId, TurnId,
+    Bot, BotId, BotStatus, ContentBlock, CopiedFrom, DeliveryMode, EventEnvelope, InboxItem,
+    InboxItemType, Message, MessageId, MessageSource, SubscribeOptions, SubscriptionHandle,
+    Thread as DomainThread, ThreadId, ThreadStatus, ThreadSubscriber, Timestamp, ToolCallId,
+    TurnId,
 };
 use agos_model::ModelDriver;
 use agos_scheduler::{
@@ -27,10 +26,7 @@ use agos_scheduler::{
     RegisterSubthreadCommand, Scheduler, SchedulerApi, SchedulerConfig, SchedulerError,
     SchedulerMetrics, TickCommand,
 };
-use agos_storage::{
-    EventQuery, ForkThreadOutcome, NewEvent, RebuildReport, RestartRecoveryReport,
-    ResumeExhaustedReport, ResumeReport, Storage, StorageSubscriber, StoredEvent,
-};
+use agos_storage::{EventQuery, NewEvent, RebuildReport, Storage, StorageSubscriber, StoredEvent};
 use agos_thread::{
     CloseOperation, HookHost, HookRegistry, IdSource, RecoveryInput, RestoredCheckpoint,
     RestoredTerminalError, RestoredTurn, SendInput, SharedHookRegistry, TaskExecutor, Thread,
@@ -40,14 +36,13 @@ use serde_json::{Value, json};
 
 use crate::clock::Clock;
 use crate::error::KernelError;
-use crate::event::{ThreadTurnEvent, TurnBlockType, TurnEvent, TurnEventListener, TurnFailure};
 use crate::executor::SharedExecutor;
 use crate::fake::FakeToolController;
 use crate::port::{NoopPreRetrieval, PreRetrievalHook, PreRetrievalSnapshot};
 use crate::scheduler_host::{
     SchedulerHost, scheduler_channel, set_dispatch_sink, spawn_scheduler_thread,
 };
-use crate::timer::{CoordinatorEvent, TimerHandle, TimerKey, TimerMode, spawn_timer_thread};
+use crate::timer::{CoordinatorEvent, TimerHandle, TimerMode, spawn_timer_thread};
 use crate::tools::{FakeLifecycleHook, FakeToolHook, FakeToolShared};
 
 const MAX_SUBSCRIBER_QUEUE: usize = 4096;
@@ -193,35 +188,81 @@ pub struct LifecycleOutcome {
     pub affected_thread_ids: Vec<ThreadId>,
 }
 
-/// Result of one synchronous wake execution attempt (compatibility helper).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WakeOutcome {
-    /// No pending waking message existed; no model request was made.
-    Idle,
-    /// A turn completed and its authoritative Step was committed.
-    Completed {
-        /// Turn identifier.
-        turn_id: TurnId,
-        /// Message that triggered this wake turn.
-        trigger_message_id: MessageId,
-        /// Reply Message identifier.
-        reply_message_id: MessageId,
-        /// Persisted authoritative reply Message.
-        message: Message,
-        /// Normalized closed finish reason.
-        finish_reason: FinishReason,
-        /// Optional opaque usage data.
-        usage: Option<Value>,
-    },
-    /// A model call failed without producing a valid completion response.
-    Failed {
-        /// Turn identifier.
-        turn_id: TurnId,
-        /// Message that triggered this wake turn.
-        trigger_message_id: MessageId,
-        /// Normalized failure details.
-        error: TurnFailure,
-    },
+/// Result of a kernel-internal or test fork operation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForkThreadOutcome {
+    /// Newly created fork Thread entity.
+    pub thread: DomainThread,
+    /// Last copied source Thread-local event sequence (0 for empty source).
+    pub boundary_source_seq: u64,
+    /// Number of copied source events.
+    pub copied_event_count: u32,
+    /// Deterministic synthetic fork hint message identifier.
+    pub fork_hint_message_id: MessageId,
+    /// Domain fork event batch in publication order.
+    pub events: Vec<EventEnvelope>,
+}
+
+/// Recovery report event DTO using Thread-local `thread_seq`, never storage global seq.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecoveryEvent {
+    /// Process-local Thread event sequence assigned on recovery publication.
+    pub thread_seq: u64,
+    /// Event kind.
+    pub kind: EventKind,
+    /// Owning Bot.
+    pub bot_id: BotId,
+    /// Owning Thread.
+    pub thread_id: Option<ThreadId>,
+    /// Domain payload serialized as JSON for report inspection.
+    pub payload: Value,
+    /// Event timestamp.
+    pub created_at: Timestamp,
+    /// Fork source marker, if copied.
+    pub copied_from: Option<CopiedFrom>,
+}
+
+/// Summary of one automatic restart resume attempt.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResumeReport {
+    /// Top-level Thread resumed.
+    pub thread_id: ThreadId,
+    /// Trigger message of the resumed cycle.
+    pub trigger_message_id: MessageId,
+    /// Attempt number (1-based).
+    pub attempt: u32,
+    /// Restart continuation synthetic notice message id.
+    pub notice_message_id: MessageId,
+    /// Recovery events emitted for this resume.
+    pub events: Vec<RecoveryEvent>,
+}
+
+/// Summary of one exhausted automatic resume budget.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResumeExhaustedReport {
+    /// Top-level Thread whose budget was exhausted.
+    pub thread_id: ThreadId,
+    /// Trigger message of the cycle.
+    pub trigger_message_id: MessageId,
+    /// Turn identifier of the terminal model.failed.
+    pub turn_id: TurnId,
+    /// Reply message identifier of the terminal model.failed.
+    pub reply_message_id: MessageId,
+    /// Terminal model.failed recovery event.
+    pub event: RecoveryEvent,
+}
+
+/// Summary of kernel startup recovery.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RestartRecoveryReport {
+    /// All recovery events published in deterministic recovery order.
+    pub events: Vec<RecoveryEvent>,
+    /// Successful automatic resume attempts.
+    pub resumed: Vec<ResumeReport>,
+    /// Cycles whose resume budget was exhausted.
+    pub exhausted: Vec<ResumeExhaustedReport>,
+    /// Top-level active Threads with runnable work after recovery.
+    pub runnable_thread_ids: Vec<ThreadId>,
 }
 
 #[derive(Default)]
@@ -243,10 +284,12 @@ pub(crate) struct KernelInner {
     hooks: SharedHookRegistry,
     hook_host: OnceLock<Arc<dyn HookHost>>,
     timer: TimerHandle,
+    timer_tokens: Mutex<BTreeMap<ThreadTimerKey, u64>>,
+    next_timer_token: AtomicU64,
     coordinator_tx: Sender<CoordinatorEvent>,
-    listeners: Arc<Mutex<Vec<Arc<dyn TurnEventListener>>>>,
     registry: Mutex<Registry>,
     storage_subscriber: Arc<StorageSubscriber>,
+    persistence_diagnostics: Arc<Mutex<Vec<String>>>,
     recovery_done: AtomicBool,
     shutdown: AtomicBool,
 }
@@ -319,24 +362,20 @@ impl HookHost for KernelHookHost {
 
     fn schedule_timer(&self, key: ThreadTimerKey, deadline_ms: u64) {
         if let Some(inner) = self.inner.upgrade() {
-            let key = match key {
-                ThreadTimerKey::Wait(call_id) => TimerKey::Wait(call_id),
-                ThreadTimerKey::Job(job_id) => TimerKey::ShellTimeout(job_id),
-                ThreadTimerKey::Custom(key) => TimerKey::Custom(key),
-            };
-            inner.timer.add(key, deadline_ms);
+            inner.schedule_timer(key, deadline_ms);
         }
     }
 
     fn cancel_timer(&self, key: &ThreadTimerKey) {
         if let Some(inner) = self.inner.upgrade() {
-            let key = match key {
-                ThreadTimerKey::Wait(call_id) => TimerKey::Wait(call_id.clone()),
-                ThreadTimerKey::Job(job_id) => TimerKey::ShellTimeout(job_id.clone()),
-                ThreadTimerKey::Custom(key) => TimerKey::Custom(key.clone()),
-            };
-            inner.timer.cancel(key);
+            inner.cancel_timer(key);
         }
+    }
+
+    fn timer_active(&self, key: &ThreadTimerKey) -> bool {
+        self.inner
+            .upgrade()
+            .is_some_and(|inner| inner.timer_active(key))
     }
 
     fn now(&self) -> Timestamp {
@@ -383,82 +422,6 @@ impl agos_thread::ContextHook for KernelContextHook {
     }
 }
 
-struct TurnEventBridge {
-    listeners: Arc<Mutex<Vec<Arc<dyn TurnEventListener>>>>,
-}
-
-impl ThreadSubscriber for TurnEventBridge {
-    fn on_delivery(&self, delivery: &ThreadEventDelivery) {
-        for envelope in &delivery.batch.events {
-            let Some(event) = turn_event_from_envelope(envelope) else {
-                continue;
-            };
-            let listeners = self
-                .listeners
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone();
-            let payload = ThreadTurnEvent {
-                thread_id: delivery.batch.thread_id.clone(),
-                event_seq: envelope.thread_seq,
-                event,
-            };
-            for listener in listeners {
-                listener.on_turn_event(&payload);
-            }
-        }
-    }
-}
-
-fn turn_event_from_envelope(envelope: &EventEnvelope) -> Option<TurnEvent> {
-    match &envelope.payload {
-        EventPayload::TurnStarted(payload) => Some(TurnEvent::Started {
-            turn_id: TurnId::parse(&payload.turn_id).ok()?,
-            trigger_message_id: MessageId::parse(&payload.trigger_message_id).ok()?,
-            reply_message_id: MessageId::parse(&payload.reply_message_id).ok()?,
-        }),
-        EventPayload::TurnBlockStarted(payload) => {
-            if payload.block_type != "text" {
-                return None;
-            }
-            Some(TurnEvent::BlockStarted {
-                turn_id: TurnId::parse(&payload.turn_id).ok()?,
-                reply_message_id: MessageId::parse(&payload.reply_message_id).ok()?,
-                block_index: payload.block_index,
-                block_type: TurnBlockType::Text,
-            })
-        }
-        EventPayload::TurnTextDelta(payload) => Some(TurnEvent::TextDelta {
-            turn_id: TurnId::parse(&payload.turn_id).ok()?,
-            reply_message_id: MessageId::parse(&payload.reply_message_id).ok()?,
-            block_index: payload.block_index,
-            delta: payload.delta.clone(),
-        }),
-        EventPayload::TurnCompleted(payload) => {
-            let message = agos_thread::decode_message_payload(payload.message.clone()).ok()?;
-            Some(TurnEvent::Completed {
-                turn_id: TurnId::parse(&payload.turn_id).ok()?,
-                reply_message_id: MessageId::parse(&payload.reply_message_id).ok()?,
-                message,
-                finish_reason: payload.finish_reason,
-                usage: payload
-                    .usage
-                    .as_ref()
-                    .and_then(|usage| serde_json::to_value(usage).ok()),
-            })
-        }
-        EventPayload::TurnFailed(payload) => Some(TurnEvent::Failed {
-            turn_id: TurnId::parse(&payload.turn_id).ok()?,
-            error: TurnFailure {
-                agos_code: payload.error.agos_code.clone(),
-                message: payload.error.message.clone(),
-                retryable: false,
-            },
-        }),
-        _ => None,
-    }
-}
-
 impl KernelInner {
     fn thread_handle(&self, thread_id: &ThreadId) -> Option<Arc<Thread>> {
         self.registry
@@ -497,16 +460,57 @@ impl KernelInner {
             },
             storage_subscriber,
         )?;
-        let bridge = Arc::new(TurnEventBridge {
-            listeners: Arc::clone(&self.listeners),
-        });
-        thread.subscribe(
-            SubscribeOptions {
-                queue_capacity: Some(1024),
-            },
-            bridge,
-        )?;
         Ok(())
+    }
+
+    fn schedule_timer(&self, key: ThreadTimerKey, deadline_ms: u64) {
+        let token = self.next_timer_token.fetch_add(1, Ordering::SeqCst) + 1;
+        self.timer_tokens
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.clone(), token);
+        self.timer.add(key, token, deadline_ms);
+    }
+
+    fn cancel_timer(&self, key: &ThreadTimerKey) {
+        self.timer_tokens
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(key);
+        self.timer.cancel(key.clone());
+    }
+
+    fn timer_active(&self, key: &ThreadTimerKey) -> bool {
+        self.timer_tokens
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(key)
+    }
+
+    fn consume_timer_token(&self, key: &ThreadTimerKey, token: u64) -> bool {
+        let tokens = self
+            .timer_tokens
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        tokens.get(key).copied() == Some(token)
+    }
+
+    fn persist_global_event_async(&self, event: NewEvent) {
+        let storage = Arc::clone(&self.storage);
+        let diagnostics = Arc::clone(&self.persistence_diagnostics);
+        self.executor.spawn(
+            "agos-global-event".to_owned(),
+            Box::new(move || {
+                if let Err(error) = storage.append_best_effort_event(event) {
+                    let mut diagnostics =
+                        diagnostics.lock().unwrap_or_else(PoisonError::into_inner);
+                    if diagnostics.len() >= 64 {
+                        diagnostics.remove(0);
+                    }
+                    diagnostics.push(format!("global event persist failed: {error}"));
+                }
+            }),
+        );
     }
 
     fn create_thread_inner(
@@ -651,7 +655,7 @@ impl KernelInner {
         }
         let resolved = DomainThread::resolve_child_priority(source_entity.priority(), priority)
             .map_err(KernelError::InvalidInput)?;
-        let now = self.clock.now();
+        let snapshot = source.fork_snapshot()?;
         let fork_entity = DomainThread::from_parts(
             self.ids.next_thread_id(),
             source_entity.bot_id().clone(),
@@ -659,9 +663,8 @@ impl KernelInner {
             Some(source_thread_id.clone()),
             resolved,
             ThreadStatus::Active,
-            now,
+            self.clock.now(),
         );
-        let snapshot = source.fork_snapshot()?;
         let fork_thread = Thread::new(fork_entity.clone(), self.thread_deps());
         self.scheduler
             .register_subthread(RegisterSubthreadCommand {
@@ -671,107 +674,23 @@ impl KernelInner {
             })
             .map_err(map_scheduler_error)?;
         self.subscribe_thread(&fork_thread)?;
-        fork_thread.publish_created()?;
-        let hint_message_id = self.ids.next_message_id();
-        let fork_id = fork_entity.id().clone();
-        let source_id = source_thread_id.clone();
-        let hint_id = hint_message_id.clone();
-        let source_messages = snapshot.messages.clone();
-        let created_at = now;
-        fork_thread.commit(move |tx| {
-            let mut copied_count = 0_u32;
-            for source_message in source_messages {
-                let new_id = tx.next_message_id();
-                if source_message.item_type().is_some() {
-                    let item_type = match source_message.item_type() {
-                        Some(agos_domain::MessageItemType::User) => InboxItemType::User,
-                        _ => InboxItemType::Synthetic,
-                    };
-                    let delivery = DeliveryMode::Steer;
-                    let dedup = if source_message.dedup_key().is_empty() {
-                        new_id.to_string()
-                    } else {
-                        source_message.dedup_key().to_owned()
-                    };
-                    let item = InboxItem::new(
-                        new_id.clone(),
-                        item_type,
-                        delivery,
-                        source_message.wake(),
-                        source_message.source().clone(),
-                        source_message.content().to_vec(),
-                        dedup,
-                        source_message.metadata().map(str::to_owned),
-                        source_message.created_at(),
-                    );
-                    tx.enqueue_inbox(item)?;
-                    tx.deliver_pending(&[new_id])?;
-                } else {
-                    let message = Message::from_parts(
-                        new_id,
-                        fork_id.clone(),
-                        None,
-                        source_message.source().clone(),
-                        source_message.content().to_vec(),
-                        source_message.wake(),
-                        source_message.dedup_key().to_owned(),
-                        source_message.metadata().map(str::to_owned),
-                        source_message.created_at(),
-                    );
-                    tx.append_message(message)?;
-                }
-                copied_count += 1;
-            }
-            let _ = copied_count;
-            let payload = EventPayload::ThreadForked(ThreadForkedPayload {
-                source_thread_id: source_id.to_string(),
-                boundary: ThreadForkedBoundaryPayload { source_seq: 0 },
-                referenced_background_jobs: Vec::new(),
-                copied: Some(ThreadForkedCopiedPayload {
-                    event_count: 0,
-                    first_source_seq: None,
-                    last_source_seq: None,
-                }),
-            });
-            tx.emit_event(payload);
-            let hint_text = format!(
-                "<agos_forked source_thread_id=\"{source_id}\" source_seq=\"0\">\nThis thread was forked from {source_id} at source sequence 0. The copied history is read-only context. Background tasks referenced in the copied history belong to the source thread and are not copied or run in this thread; their completion notifications will not be delivered here. Check the source thread or start new work to obtain their results.\n\nReferenced source background jobs: []\n</agos_forked>"
-            );
-            let metadata = json!({
-                "kind": "agos_forked",
-                "source_thread_id": source_id.to_string(),
-                "source_seq": 0,
-                "referenced_background_jobs": [],
-            })
-            .to_string();
-            let item = InboxItem::new(
-                hint_id.clone(),
-                InboxItemType::Synthetic,
-                DeliveryMode::Steer,
-                false,
-                MessageSource::System,
-                vec![ContentBlock::text(hint_text, Provenance::System)],
-                hint_id.to_string(),
-                Some(metadata),
-                created_at,
-            );
-            tx.enqueue_inbox(item)?;
-            tx.deliver_pending(std::slice::from_ref(&hint_id))?;
-            Ok(())
-        })?;
+        let outcome = fork_thread.populate_from_snapshot(snapshot)?;
         self.registry
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .threads
             .insert(fork_entity.id().clone(), Arc::clone(&fork_thread));
+        let fork_hint_message_id = outcome
+            .fork_hint_message_id
+            .ok_or_else(|| KernelError::Unavailable("fork hint id missing".to_owned()))?;
         Ok((
             fork_thread,
             ForkThreadOutcome {
                 thread: fork_entity,
-                boundary_source_seq: 0,
-                copied_event_count: 0,
-                fork_hint_message_id: hint_message_id,
-                events: Vec::new(),
+                boundary_source_seq: outcome.boundary_source_seq,
+                copied_event_count: outcome.copied_event_count,
+                fork_hint_message_id,
+                events: outcome.events,
             },
         ))
     }
@@ -833,7 +752,7 @@ impl Kernel {
         let fake_tools = Arc::new(FakeToolController::new());
         let tool_shared = FakeToolShared::new(Arc::clone(&fake_tools));
         let hooks: SharedHookRegistry = Arc::new(RwLock::new(HookRegistry::new()));
-        let listeners = Arc::new(Mutex::new(Vec::<Arc<dyn TurnEventListener>>::new()));
+        let persistence_diagnostics = Arc::new(Mutex::new(Vec::<String>::new()));
         let clock_for_scheduler = Arc::clone(&clock);
         let (scheduler, sched_rx, sink) =
             scheduler_channel(Arc::new(move || clock_for_scheduler.now().as_unix_millis()));
@@ -857,10 +776,12 @@ impl Kernel {
             hooks: Arc::clone(&hooks),
             hook_host: OnceLock::new(),
             timer,
+            timer_tokens: Mutex::new(BTreeMap::new()),
+            next_timer_token: AtomicU64::new(0),
             coordinator_tx: coord_tx.clone(),
-            listeners,
             registry: Mutex::new(Registry::default()),
             storage_subscriber,
+            persistence_diagnostics,
             recovery_done: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
         });
@@ -876,15 +797,17 @@ impl Kernel {
             registry.push_tool(Arc::new(FakeToolHook::new(tool_shared.clone())));
             registry.push_lifecycle(Arc::new(FakeLifecycleHook::new(tool_shared)));
         }
-        let dispatch_inner = Arc::downgrade(&inner);
+        let dispatch_tx = coord_tx.clone();
         set_dispatch_sink(
             &sink,
             Arc::new(move |dispatch: agos_scheduler::DispatchRequest| {
-                if let Some(inner) = dispatch_inner.upgrade()
-                    && let Some(thread) = inner.thread_handle(&dispatch.thread_id)
-                {
-                    thread.on_model_dispatched(dispatch.request_id, dispatch.turn_id);
-                }
+                // Non-blocking command handoff: scheduler host never calls Thread
+                // APIs or holds kernel/scheduler locks while forwarding dispatch.
+                let _ = dispatch_tx.send(CoordinatorEvent::DispatchModel {
+                    thread_id: dispatch.thread_id,
+                    request_id: dispatch.request_id,
+                    turn_id: dispatch.turn_id,
+                });
             }),
         );
         let scheduler_thread = spawn_scheduler_thread(scheduler_policy, sched_rx, sink, timer_tx);
@@ -914,13 +837,50 @@ impl Kernel {
         Arc::clone(&self.inner.fake_tools)
     }
 
-    /// Register a turn event listener invoked asynchronously in emission order.
-    pub fn add_turn_listener(&self, listener: Arc<dyn TurnEventListener>) {
+    /// Attach a domain ThreadSubscriber directly to the Thread's volatile stream.
+    ///
+    /// The kernel performs no field mapping: callers receive raw domain event
+    /// batches with `thread_seq` in publication order.
+    pub fn subscribe_thread(
+        &self,
+        thread_id: &ThreadId,
+        options: SubscribeOptions,
+        subscriber: Arc<dyn ThreadSubscriber>,
+    ) -> Result<Option<SubscriptionHandle>, KernelError> {
+        let Some(thread) = self.inner.thread_handle(thread_id) else {
+            return Ok(None);
+        };
+        Ok(Some(thread.subscribe(options, subscriber)?))
+    }
+
+    /// Cancel a protocol/client subscription previously attached to a Thread.
+    pub fn unsubscribe_thread(
+        &self,
+        thread_id: &ThreadId,
+        subscription_id: &agos_domain::SubscriptionId,
+    ) -> bool {
         self.inner
-            .listeners
+            .thread_handle(thread_id)
+            .is_some_and(|thread| thread.unsubscribe(subscription_id))
+    }
+
+    /// Hidden test/temporary injection point for extra domain ToolHooks.
+    #[doc(hidden)]
+    pub fn add_tool_hook(&self, hook: Arc<dyn agos_thread::ToolHook>) {
+        self.inner
+            .hooks
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_tool(hook);
+    }
+
+    /// Best-effort persistence diagnostics collected asynchronously by kernel glue.
+    pub fn persistence_diagnostics(&self) -> Vec<String> {
+        self.inner
+            .persistence_diagnostics
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(listener);
+            .clone()
     }
 
     /// Hidden test helper returning a live Thread handle.
@@ -967,9 +927,7 @@ impl Kernel {
             payload,
             bot.created_at(),
         );
-        if let Err(error) = self.inner.storage.append_best_effort_event(event) {
-            return Err(KernelError::from(error));
-        }
+        self.inner.persist_global_event_async(event);
         self.inner
             .scheduler
             .register_bot(RegisterBotCommand {
@@ -1029,7 +987,7 @@ impl Kernel {
         let payload = serde_json::to_value(BotDeletedPayload { reason: None })
             .map_err(|error| KernelError::InvalidInput(error.to_string()))?;
         let bot_event = NewEvent::new(EventKind::BotDeleted, bot_id.clone(), None, payload, now);
-        let _ = self.inner.storage.append_best_effort_event(bot_event);
+        self.inner.persist_global_event_async(bot_event);
         let root_ids = self.bot_forest_preorder(bot_id);
         let cause = TombstoneCausePayload {
             kind: TombstoneCauseKindPayload::BotDelete,
@@ -1358,7 +1316,7 @@ impl Kernel {
         let Some(thread) = self.inner.thread_handle(thread_id) else {
             return Ok(Vec::new());
         };
-        Ok(thread.background()?.backgrounded_job_ids)
+        Ok(thread.background()?.backgrounded_tool_call_ids)
     }
 
     /// Terminate a Thread and its active descendants.
@@ -1573,7 +1531,7 @@ impl Kernel {
         &self,
         max_restart_resume_attempts: u32,
     ) -> Result<RestartRecoveryReport, KernelError> {
-        if self.inner.recovery_done.swap(true, Ordering::SeqCst) {
+        if self.inner.recovery_done.load(Ordering::SeqCst) {
             return Ok(RestartRecoveryReport::default());
         }
         self.inner.storage.rebuild_projections()?;
@@ -1607,10 +1565,7 @@ impl Kernel {
         let mut registered: HashSet<ThreadId> = HashSet::new();
         let mut restored: Vec<(Arc<Thread>, DomainThread)> = Vec::new();
         for entity in ordered {
-            let snapshot = match self.inner.storage.thread_recovery_snapshot(entity.id()) {
-                Ok(snapshot) => snapshot,
-                Err(_) => continue,
-            };
+            let snapshot = self.inner.storage.thread_recovery_snapshot(entity.id())?;
             self.inner.tools.restore_jobs(snapshot.jobs.clone());
             let input = restore_input_from_snapshot(&snapshot);
             let thread = Thread::restore(input, self.inner.thread_deps())?;
@@ -1652,20 +1607,28 @@ impl Kernel {
             }
             restored.push((thread, entity));
         }
+        // Converge active orphans under persisted tombstones before recovery so
+        // doomed descendants never receive recovery/resume events first.
+        let convergence_plan = self.tombstone_convergence_plan();
+        let converge_ids: HashSet<ThreadId> = convergence_plan
+            .iter()
+            .map(|(id, _, _)| id.clone())
+            .collect();
+        self.converge_plan(convergence_plan);
         let mut report = RestartRecoveryReport::default();
         let mut runnable_ids = Vec::new();
         for (thread, entity) in &restored {
-            if entity.status() != ThreadStatus::Active {
+            if entity.status() != ThreadStatus::Active || converge_ids.contains(entity.id()) {
                 continue;
             }
             let outcome = thread.recover(RecoveryInput {
                 now,
                 max_restart_resume_attempts,
             })?;
-            let thread_events: Vec<StoredEvent> = outcome
+            let thread_events: Vec<RecoveryEvent> = outcome
                 .events
                 .iter()
-                .map(stored_event_from_envelope)
+                .map(recovery_event_from_envelope)
                 .collect();
             report.events.extend(thread_events.clone());
             if let Some(resume) = outcome.resumed {
@@ -1706,8 +1669,6 @@ impl Kernel {
                 runnable_ids.push(entity.id().clone());
             }
         }
-        // Converge active orphans under persisted tombstones.
-        self.converge_tombstone_descendants();
         report.runnable_thread_ids = runnable_ids.clone();
         // Schedule recovered runnable roots after convergence, while dispatch is paused.
         for id in runnable_ids {
@@ -1721,6 +1682,7 @@ impl Kernel {
             .scheduler
             .resume_dispatch(self.inner.now_ms())
             .map_err(KernelError::Unavailable)?;
+        self.inner.recovery_done.store(true, Ordering::SeqCst);
         Ok(report)
     }
 
@@ -1732,7 +1694,7 @@ impl Kernel {
         self.recover_startup(max_restart_resume_attempts)
     }
 
-    fn converge_tombstone_descendants(&self) {
+    fn tombstone_convergence_plan(&self) -> Vec<(ThreadId, CloseOperation, TombstoneCausePayload)> {
         let registry_snapshot: Vec<(ThreadId, DomainThread)> = {
             let registry = self
                 .inner
@@ -1809,7 +1771,50 @@ impl Kernel {
                 required.push((entity.id().clone(), operation, cause));
             }
         }
-        for (id, operation, cause) in required {
+        // Deterministic forest preorder: roots sorted by thread_id, then children
+        // sorted by thread_id, parents before children.
+        let mut children: HashMap<ThreadId, Vec<ThreadId>> = HashMap::new();
+        let mut roots = Vec::new();
+        for (id, entity) in &registry_snapshot {
+            if let Some(parent) = entity.parent_thread_id()
+                && by_id.contains_key(parent)
+            {
+                children.entry(parent.clone()).or_default().push(id.clone());
+            } else {
+                roots.push(id.clone());
+            }
+        }
+        roots.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        for list in children.values_mut() {
+            list.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        }
+        let mut order = Vec::new();
+        fn visit(
+            id: &ThreadId,
+            children: &HashMap<ThreadId, Vec<ThreadId>>,
+            order: &mut Vec<ThreadId>,
+        ) {
+            order.push(id.clone());
+            if let Some(kids) = children.get(id) {
+                for kid in kids {
+                    visit(kid, children, order);
+                }
+            }
+        }
+        for root in roots {
+            visit(&root, &children, &mut order);
+        }
+        let position: HashMap<ThreadId, usize> = order
+            .into_iter()
+            .enumerate()
+            .map(|(index, id)| (id, index))
+            .collect();
+        required.sort_by_key(|(id, _, _)| position.get(id).copied().unwrap_or(usize::MAX));
+        required
+    }
+
+    fn converge_plan(&self, plan: Vec<(ThreadId, CloseOperation, TombstoneCausePayload)>) {
+        for (id, operation, cause) in plan {
             let _ = self.close_subtree(&id, operation, cause, None);
         }
     }
@@ -1860,6 +1865,7 @@ fn restore_input_from_snapshot(
     ThreadRestoreInput {
         thread: snapshot.thread.clone(),
         messages,
+        events: snapshot.events.clone(),
         message_first_seqs,
         pending_inbox,
         tool_calls,
@@ -1921,9 +1927,9 @@ fn order_threads_parent_first(threads: &[DomainThread]) -> Vec<DomainThread> {
     ordered
 }
 
-fn stored_event_from_envelope(event: &EventEnvelope) -> StoredEvent {
-    StoredEvent {
-        seq: event.thread_seq,
+fn recovery_event_from_envelope(event: &EventEnvelope) -> RecoveryEvent {
+    RecoveryEvent {
+        thread_seq: event.thread_seq,
         kind: event.kind,
         bot_id: event.bot_id.clone(),
         thread_id: event.thread_id.clone(),
@@ -1949,25 +1955,30 @@ fn coordinator_loop(inner: Weak<KernelInner>, rx: Receiver<CoordinatorEvent>) {
             CoordinatorEvent::RetryDue { now_ms } => {
                 let _ = inner.scheduler.tick(TickCommand { now_ms });
             }
-            CoordinatorEvent::WaitTimeout { call_id } => {
-                if let Some(thread_id) = inner.tools.thread_for_wait(&call_id)
-                    && let Some(thread) = inner.thread_handle(&thread_id)
-                {
-                    thread.on_wait_timeout(call_id);
+            CoordinatorEvent::TimerFired { key, token } => {
+                if !inner.consume_timer_token(&key, token) {
+                    continue;
+                }
+                // Non-blocking lane command enqueue: coordinator holds no kernel
+                // or Thread state lock and never blocks on Thread work.
+                if let Some(thread) = inner.thread_handle(key.thread_id()) {
+                    thread.on_extension_timer(key);
                 }
             }
-            CoordinatorEvent::ShellTimeout { job_id } => {
-                if let Some(thread_id) = inner.tools.thread_for_job(&job_id)
-                    && let Some(thread) = inner.thread_handle(&thread_id)
-                {
-                    thread.on_job_timeout(job_id);
+            CoordinatorEvent::DispatchModel {
+                thread_id,
+                request_id,
+                turn_id,
+            } => {
+                // Non-blocking lane command enqueue; scheduler host already
+                // released its command slot before reaching this coordinator.
+                if let Some(thread) = inner.thread_handle(&thread_id) {
+                    thread.on_model_dispatched(request_id, turn_id);
                 }
             }
-            CoordinatorEvent::CustomTimeout => {}
         }
     }
 }
-
 impl Drop for Kernel {
     fn drop(&mut self) {
         self.inner.shutdown.store(true, Ordering::SeqCst);

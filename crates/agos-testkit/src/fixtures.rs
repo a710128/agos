@@ -6,8 +6,7 @@ use agos_protocol::{
     BlockTypeDto, BotCreateParams, BotCreateResult, BotDto, BotGetParams, BotGetResult,
     ContentBlockDto, MessageDto, MessageSourceDto, ProvenanceDto, ThreadCreateParams,
     ThreadCreateResult, ThreadDto, ThreadEventDto, ThreadEventParams, ThreadGetParams,
-    ThreadGetResult, ThreadReplayCompleteParams, ThreadSendParams, ThreadSendResult,
-    ThreadSubscribeResult, TurnFailedErrorDto,
+    ThreadGetResult, ThreadSendParams, ThreadSendResult, ThreadSubscribeResult, TurnFailedErrorDto,
 };
 
 /// Deterministic valid `bot_` UUIDv7 identifier.
@@ -170,16 +169,11 @@ pub fn thread_send_result() -> ThreadSendResult {
     }
 }
 
-/// Construct `v0.thread.subscribe` result params.
-pub fn thread_subscribe_result(
-    subscription_id: &str,
-    thread_id: &str,
-    cursor: u64,
-) -> ThreadSubscribeResult {
+/// Construct `v0.thread.subscribe` result params (no cursor).
+pub fn thread_subscribe_result(subscription_id: &str, thread_id: &str) -> ThreadSubscribeResult {
     ThreadSubscribeResult {
         subscription_id: subscription_id.to_owned(),
         thread_id: thread_id.to_owned(),
-        cursor,
     }
 }
 
@@ -188,7 +182,7 @@ pub fn turn_started_params(subscription_id: &str, thread_id: &str, seq: u64) -> 
     ThreadEventParams {
         subscription_id: subscription_id.to_owned(),
         thread_id: thread_id.to_owned(),
-        seq,
+        thread_seq: seq,
         event: ThreadEventDto::TurnStarted {
             turn_id: TURN_ID.to_owned(),
             trigger_message_id: MESSAGE_ID.to_owned(),
@@ -209,7 +203,7 @@ pub fn turn_block_started_params(
     ThreadEventParams {
         subscription_id: subscription_id.to_owned(),
         thread_id: thread_id.to_owned(),
-        seq,
+        thread_seq: seq,
         event: ThreadEventDto::TurnBlockStarted {
             turn_id: turn_id.to_owned(),
             reply_message_id: reply_message_id.to_owned(),
@@ -232,7 +226,7 @@ pub fn turn_text_delta_params(
     ThreadEventParams {
         subscription_id: subscription_id.to_owned(),
         thread_id: thread_id.to_owned(),
-        seq,
+        thread_seq: seq,
         event: ThreadEventDto::TurnTextDelta {
             turn_id: turn_id.to_owned(),
             reply_message_id: reply_message_id.to_owned(),
@@ -253,23 +247,10 @@ pub fn turn_failed_params(
     ThreadEventParams {
         subscription_id: subscription_id.to_owned(),
         thread_id: thread_id.to_owned(),
-        seq,
+        thread_seq: seq,
         event: ThreadEventDto::TurnFailed {
             turn_id: turn_id.to_owned(),
             error,
         },
-    }
-}
-
-/// Construct `v0.thread.replay_complete` notification params.
-pub fn replay_complete_params(
-    subscription_id: &str,
-    thread_id: &str,
-    cursor: u64,
-) -> ThreadReplayCompleteParams {
-    ThreadReplayCompleteParams {
-        subscription_id: subscription_id.to_owned(),
-        thread_id: thread_id.to_owned(),
-        cursor,
     }
 }

@@ -7,6 +7,7 @@
 //! later by the dedicated extension crates.
 
 use std::collections::BTreeMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use agos_domain::events::EventPayload;
@@ -146,7 +147,7 @@ pub struct BackgroundToolPlan {
     /// Tool call being converted.
     pub call_id: ToolCallId,
     /// Extension event emitted before the running tool completion.
-    pub job_event: EventPayload,
+    pub extension_event: EventPayload,
     /// Running result JSON returned as the tool result.
     pub result: Value,
     /// Running result text appended as the tool result message.
@@ -285,15 +286,38 @@ pub struct ContextContribution {
     pub message: Message,
 }
 
-/// Timer key submitted through [`HookHost`].
+/// Generic timer key submitted through [`HookHost`].
+///
+/// The key carries the owning Thread so extension timers can be routed back to
+/// the correct Thread lane without kernel-side business interpretation.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ThreadTimerKey {
-    /// Wait-tool timeout identified by the wait call id.
-    Wait(ToolCallId),
-    /// Job execution timeout identified by the job/call id.
-    Job(ToolCallId),
-    /// Opaque extension timer.
-    Custom(String),
+    /// Extension timer associated with a generic tool call and an extension
+    /// supplied timer kind label (opaque to `agos-thread`).
+    Tool {
+        /// Owning Thread.
+        thread_id: ThreadId,
+        /// Tool call the timer is associated with.
+        call_id: ToolCallId,
+        /// Extension-owned timer kind label.
+        kind: String,
+    },
+    /// Opaque custom extension timer scoped to one Thread.
+    Custom {
+        /// Owning Thread.
+        thread_id: ThreadId,
+        /// Extension-owned timer key.
+        key: String,
+    },
+}
+
+impl ThreadTimerKey {
+    /// Owning Thread for routing timer events back to its lane.
+    pub fn thread_id(&self) -> &ThreadId {
+        match self {
+            Self::Tool { thread_id, .. } | Self::Custom { thread_id, .. } => thread_id,
+        }
+    }
 }
 
 /// HookHost capability port implemented by the kernel.
@@ -329,6 +353,12 @@ pub trait HookHost: Send + Sync {
 
     /// Cancel a timer so it can no longer fire.
     fn cancel_timer(&self, key: &ThreadTimerKey);
+
+    /// Whether a timer token is still active for the owning Thread (lane-side
+    /// cancellation re-check for already queued timer commands).
+    fn timer_active(&self, _key: &ThreadTimerKey) -> bool {
+        true
+    }
 
     /// Injected current timestamp.
     fn now(&self) -> Timestamp;
@@ -396,21 +426,14 @@ pub trait ToolHook: Send + Sync {
     /// Called after a child Thread's turn reaches a terminal state.
     fn on_child_turn_finished(&self, _ctx: &ChildTurnFinishedContext, _host: &dyn HookHost) {}
 
-    /// Called when a timer associated with a wait call fires in the Thread lane.
-    fn on_wait_timeout(
+    /// Called when a generic extension timer fires in the owning Thread lane.
+    ///
+    /// The extension interprets [`ThreadTimerKey`] kinds; `agos-thread` does not
+    /// assign concrete tool or background-work semantics.
+    fn on_timer(
         &self,
         _thread_id: &ThreadId,
-        _call_id: &ToolCallId,
-        _tx: &mut ThreadTxn<'_>,
-        _host: &dyn HookHost,
-    ) {
-    }
-
-    /// Called when a Job timeout timer fires in the Thread lane.
-    fn on_job_timeout(
-        &self,
-        _thread_id: &ThreadId,
-        _job_id: &ToolCallId,
+        _key: &ThreadTimerKey,
         _tx: &mut ThreadTxn<'_>,
         _host: &dyn HookHost,
     ) {
@@ -537,8 +560,10 @@ impl HookRegistry {
     pub fn tool_specs(&self, thread_id: &ThreadId) -> BTreeMap<String, ToolSpec> {
         let mut specs = BTreeMap::new();
         for hook in &self.tool {
-            for spec in hook.tool_specs(thread_id) {
-                specs.insert(spec.name.clone(), spec);
+            if let Ok(returned) = catch_unwind(AssertUnwindSafe(|| hook.tool_specs(thread_id))) {
+                for spec in returned {
+                    specs.insert(spec.name.clone(), spec);
+                }
             }
         }
         specs
