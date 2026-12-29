@@ -625,8 +625,6 @@ pub struct ThreadEventParams {
     pub subscription_id: String,
     /// Thread whose subscription produced this event.
     pub thread_id: String,
-    /// Thread-local real-time event sequence (`thread_seq`).
-    pub thread_seq: u64,
     /// Raw Thread event payload.
     pub event: ThreadEventDto,
 }

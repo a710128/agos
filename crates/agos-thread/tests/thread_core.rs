@@ -723,8 +723,8 @@ fn inv_thread_10_and_inv_proto_4_subscriptions_have_independent_bounded_queues_a
  {
     // INV-THREAD-10, INV-PROTO-4: every subscription has its own bounded queue
     // and single-flight delivery; slow/full/panicking subscribers are
-    // disconnected without blocking Thread or other subscribers; thread_seq is
-    // allocated per event and handles carry no cursor.
+    // disconnected without blocking Thread or other subscribers; events are
+    // delivered in publication push order and handles carry no cursor.
     let driver = ScriptedDriver::new(Vec::new());
     let harness = build_thread(driver);
     let collector = Arc::new(CollectorSubscriber {
@@ -802,14 +802,15 @@ fn inv_thread_10_and_inv_proto_4_subscriptions_have_independent_bounded_queues_a
         .batches
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let mut seqs = Vec::new();
-    for delivery in deliveries.iter() {
-        for event in &delivery.batch.events {
-            seqs.push(event.thread_seq);
-        }
-    }
-    assert_eq!(seqs.len(), 3);
-    assert!(seqs.windows(2).all(|pair| pair[1] == pair[0] + 1));
+    let deltas: Vec<String> = deliveries
+        .iter()
+        .flat_map(|delivery| delivery.batch.events.iter())
+        .map(|event| match &event.payload {
+            EventPayload::TurnTextDelta(payload) => payload.delta.clone(),
+            other => panic!("expected turn.text.delta, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(deltas, vec!["one", "two", "three"]);
 }
 
 struct OrderContextHook {
@@ -992,14 +993,11 @@ fn inv_tool_3_missing_tool_notice_is_projection_only_and_classification_change_i
             ),
             messages: history.clone(),
             events: Vec::new(),
-            message_first_seqs: BTreeMap::new(),
             pending_inbox: Vec::new(),
             tool_calls: vec![record.clone()],
             turns: Vec::new(),
             checkpoints: Vec::new(),
             resume_counts: BTreeMap::new(),
-            resume_max_seqs: BTreeMap::new(),
-            latest_interrupt_seq: None,
             terminal_error: None,
             interrupted_suspended: false,
             steer_changed_inbox_ids: Vec::new(),
@@ -1092,14 +1090,11 @@ fn restore_with_history_events_does_not_republish_thread_created() {
         thread: harness.thread.entity().expect("entity"),
         messages: Vec::new(),
         events: vec![created],
-        message_first_seqs: BTreeMap::new(),
         pending_inbox: Vec::new(),
         tool_calls: Vec::new(),
         turns: Vec::new(),
         checkpoints: Vec::new(),
         resume_counts: BTreeMap::new(),
-        resume_max_seqs: BTreeMap::new(),
-        latest_interrupt_seq: None,
         terminal_error: None,
         interrupted_suspended: false,
         steer_changed_inbox_ids: Vec::new(),
@@ -1469,11 +1464,11 @@ fn inv_thread_10_context_hook_contributions_and_panic_degrade_are_isolated() {
 }
 
 #[test]
-fn inv_thread_8_and_inv_persist_2_fork_snapshot_copies_events_with_local_source_seq() {
+fn inv_thread_8_and_inv_persist_2_fork_snapshot_copies_events_with_source_marker() {
     // INV-THREAD-8, INV-PERSIST-2, INV-THREAD-4: fork copies determined
-    // history events with copied_from.source_seq equal to source Thread's
-    // process-local thread_seq, preserves prefix/order, excludes thread.forked,
-    // and fork-of-fork copies the prior fork's copied history + hint.
+    // history events with copied_from carrying only the source Thread marker,
+    // preserves prefix/order, excludes thread.forked, and fork-of-fork copies
+    // the prior fork's copied history + hint.
     let driver = ScriptedDriver::new(vec![text_events("source reply")]);
     let harness = build_thread(Arc::clone(&driver) as Arc<dyn ModelDriver>);
     let source_events = Arc::new(CollectorSubscriber {
@@ -1500,36 +1495,41 @@ fn inv_thread_8_and_inv_persist_2_fork_snapshot_copies_events_with_local_source_
             .iter()
             .any(|message| message.source() == &MessageSource::Model)
     });
-    let source_seq_by_kind_event: Vec<(EventKind, u64)> = source_events
+    let source_kinds: Vec<EventKind> = source_events
         .batches
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .iter()
         .flat_map(|delivery| delivery.batch.events.iter())
-        .map(|event| (event.kind, event.thread_seq))
+        .map(|event| event.kind)
         .collect();
+    assert!(
+        source_kinds
+            .iter()
+            .position(|kind| *kind == EventKind::InboxEnqueued)
+            .is_some_and(|enqueued| source_kinds
+                .iter()
+                .position(|kind| *kind == EventKind::InboxDelivered)
+                .is_some_and(|delivered| enqueued < delivered))
+    );
     let source_snapshot = harness.thread.fork_snapshot().expect("fork snapshot");
     assert_eq!(source_snapshot.bot_id, *harness.thread.bot_id());
-    assert!(source_snapshot.boundary_seq > 0);
-    assert_eq!(
-        source_snapshot.boundary_seq,
-        source_snapshot
-            .events
-            .iter()
-            .filter(|event| {
-                !matches!(
-                    event.kind,
-                    EventKind::ThreadCreated
-                        | EventKind::ThreadForked
-                        | EventKind::ThreadTerminated
-                        | EventKind::ThreadDeleted
-                        | EventKind::BotDeleted
-                )
-            })
-            .map(|event| event.thread_seq)
-            .max()
-            .expect("copyable source event")
-    );
+    let expected_copied_kinds: Vec<EventKind> = source_snapshot
+        .events
+        .iter()
+        .filter(|event| {
+            !matches!(
+                event.kind,
+                EventKind::ThreadCreated
+                    | EventKind::ThreadForked
+                    | EventKind::ThreadTerminated
+                    | EventKind::ThreadDeleted
+                    | EventKind::BotDeleted
+            )
+        })
+        .map(|event| event.kind)
+        .collect();
+    assert!(!expected_copied_kinds.is_empty());
 
     let fork_entity = agos_domain::Thread::from_parts(
         harness.deps.ids.next_thread_id(),
@@ -1562,25 +1562,9 @@ fn inv_thread_8_and_inv_persist_2_fork_snapshot_copies_events_with_local_source_
     for event in &copied {
         let copied_from = event.copied_from.as_ref().expect("copied_from");
         assert_eq!(&copied_from.source_thread_id, harness.thread.id());
-        assert!(
-            source_seq_by_kind_event.contains(&(event.kind, copied_from.source_seq))
-                || source_snapshot
-                    .events
-                    .iter()
-                    .any(|source| source.thread_seq == copied_from.source_seq),
-            "copied source_seq {} must be a source Thread-local thread_seq",
-            copied_from.source_seq
-        );
     }
-    let copied_seqs: Vec<u64> = copied
-        .iter()
-        .map(|event| event.copied_from.as_ref().expect("copied").source_seq)
-        .collect();
-    assert!(copied_seqs.windows(2).all(|pair| pair[0] < pair[1]));
-    assert_eq!(
-        copied_seqs.last().copied(),
-        Some(fork_outcome.boundary_source_seq)
-    );
+    let copied_kinds: Vec<EventKind> = copied.iter().map(|event| event.kind).collect();
+    assert_eq!(copied_kinds, expected_copied_kinds);
     let forked_event = fork_outcome
         .events
         .iter()
@@ -1589,16 +1573,12 @@ fn inv_thread_8_and_inv_persist_2_fork_snapshot_copies_events_with_local_source_
     match &forked_event.payload {
         EventPayload::ThreadForked(ThreadForkedPayload {
             source_thread_id,
-            boundary,
             copied: copied_summary,
             ..
         }) => {
             assert_eq!(source_thread_id, &harness.thread.id().to_string());
-            assert_eq!(boundary.source_seq, fork_outcome.boundary_source_seq);
             let summary = copied_summary.as_ref().expect("copied summary");
             assert_eq!(summary.event_count, fork_outcome.copied_event_count);
-            assert_eq!(summary.first_source_seq, copied_seqs.first().copied());
-            assert_eq!(summary.last_source_seq, copied_seqs.last().copied());
         }
         other => panic!("expected thread.forked, got {other:?}"),
     }
@@ -1606,11 +1586,19 @@ fn inv_thread_8_and_inv_persist_2_fork_snapshot_copies_events_with_local_source_
     let fork_history = fork.history().expect("fork history");
     let hint = fork_history.last().expect("hint");
     assert_eq!(hint.id(), &fork_hint_id);
-    assert!(
-        hint.content()[0]
-            .text_content()
-            .is_some_and(|text| text.contains("<agos_forked"))
+    let hint_text = hint.content()[0].text_content().expect("hint text");
+    assert!(hint_text.contains(&format!(
+        "<agos_forked source_thread_id=\"{}\">",
+        harness.thread.id()
+    )));
+    assert!(!hint_text.contains("source_seq"));
+    let hint_metadata: serde_json::Value =
+        serde_json::from_str(hint.metadata().expect("hint metadata")).expect("hint metadata JSON");
+    assert_eq!(
+        hint_metadata["source_thread_id"],
+        harness.thread.id().to_string()
     );
+    assert!(hint_metadata.get("source_seq").is_none());
     let fork_hint_content = hint.content().to_vec();
     let source_history = harness.thread.history().expect("source history");
     for (source, copied) in source_history

@@ -62,4 +62,5 @@ ADR 记录关键架构决策的背景、理由与被考虑过的替代方案。�
 | [ADR-0021](ADR-0021-model-rig-adapter-and-msrv.md) | ModelDriver rig 适配器、中性错误/取消与 MSRV | accepted |
 | [ADR-0022](ADR-0022-volatile-thread-subscription-stream-and-snapshot-reconciliation.md) | Thread 订阅采用 volatile 实时流与权威快照对账 | superseded by ADR-0024（部分取代：仅 `thread_seq` 重启续接与 storage 持久化/校验部分） |
 | [ADR-0023](ADR-0023-tool-unavailable-notice.md) | 缺失或改名工具的确定性失效注记 | accepted |
-| [ADR-0024](ADR-0024-process-local-thread-seq-and-storage-global-seq.md) | Thread 事件序号进程内定序与 storage 内部全局序号隔离 | accepted |
+| [ADR-0024](ADR-0024-process-local-thread-seq-and-storage-global-seq.md) | Thread 事件序号进程内定序与 storage 内部全局序号隔离 | superseded by ADR-0025 |
+| [ADR-0025](ADR-0025-remove-thread-seq-and-fork-source-seq.md) | 彻底删除 thread_seq 与 fork source_seq | accepted |

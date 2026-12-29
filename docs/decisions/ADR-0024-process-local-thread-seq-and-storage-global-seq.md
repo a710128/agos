@@ -1,6 +1,6 @@
 # ADR-0024: Thread 事件序号进程内定序与 storage 内部全局序号隔离
 
-- 状态：accepted（2026-12-29）
+- 状态：superseded by ADR-0025
 - Supersedes：ADR-0022（仅取代其 `thread_seq` 重启严格续接与 storage 持久化/校验部分；volatile 实时流、权威快照对账与无 cursor/after_seq/replay_complete 等其余决策继续有效）
 - 规范位置：[`../architecture/persistence.md`](../architecture/persistence.md)、[`../architecture/protocol.md`](../architecture/protocol.md)、[`../architecture/threads.md`](../architecture/threads.md)、[`../architecture/kernel.md`](../architecture/kernel.md)
 - 相关旧决策：ADR-0017、ADR-0022（正文保持不变）

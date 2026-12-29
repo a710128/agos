@@ -256,7 +256,6 @@ impl ThreadSubscriber for HubSubscriber {
             let params = ThreadEventParams {
                 subscription_id: subscription_id.clone(),
                 thread_id: thread_id.to_string(),
-                thread_seq: envelope.thread_seq,
                 event,
             };
             let notification = match params.into_notification() {
@@ -433,7 +432,7 @@ mod tests {
     fn inv_proto_4_subscribe_is_volatile_raw_live_stream_without_cursor_or_replay() {
         // INV-PROTO-4: subscribe attaches directly to raw Thread events,
         // response has no cursor, no replay_complete is emitted, and live
-        // turn/inbox events arrive in thread_seq order with response first.
+        // turn/inbox events arrive in subscription push order with response first.
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let driver = Arc::new(GateDriver {
@@ -519,7 +518,8 @@ mod tests {
         assert!(result.get("cursor").is_none());
         assert!(messages.len() >= 5, "unexpected messages: {messages:?}");
         assert_eq!(messages[1]["method"], Value::from("v0.thread.event"));
-        assert!(messages[1]["params"]["thread_seq"].as_u64().is_some());
+        assert!(messages[1]["params"].get("thread_seq").is_none());
+        assert!(messages[1]["params"].get("seq").is_none());
         let event_types: Vec<String> = messages[1..]
             .iter()
             .map(|value| {
@@ -541,13 +541,24 @@ mod tests {
             );
         }
         assert!(messages[1..].iter().all(|value| {
-            value["method"] == "v0.thread.event" && value["params"].get("seq").is_none()
+            value["method"] == "v0.thread.event"
+                && value["params"].get("thread_seq").is_none()
+                && value["params"].get("seq").is_none()
         }));
-        let seqs: Vec<u64> = messages[1..]
+        let block_started = event_types
             .iter()
-            .map(|value| value["params"]["thread_seq"].as_u64().expect("thread_seq"))
-            .collect();
-        assert!(seqs.windows(2).all(|pair| pair[0] < pair[1]));
+            .position(|event| event == "turn.block.started")
+            .expect("block started");
+        let first_delta = event_types
+            .iter()
+            .position(|event| event == "turn.text.delta")
+            .expect("text delta");
+        let completed = event_types
+            .iter()
+            .position(|event| event == "turn.completed")
+            .expect("turn completed");
+        assert!(block_started < first_delta);
+        assert!(first_delta < completed);
 
         hub.cleanup_connection(1);
         assert_eq!(hub.active_subscription_count(), 0);

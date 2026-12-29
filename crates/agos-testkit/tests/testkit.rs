@@ -366,7 +366,7 @@ fn protocol_fixtures_round_trip_through_wire_json() {
     let subscribe_value = serde_json::to_value(&subscribe_result).expect("subscribe JSON");
     assert!(subscribe_value.get("cursor").is_none());
 
-    let started = turn_started_params(SUBSCRIPTION_ID, THREAD_ID, 5);
+    let started = turn_started_params(SUBSCRIPTION_ID, THREAD_ID);
     let started_value = serde_json::to_value(&started).expect("event JSON");
     assert_eq!(started_value["event"]["type"], json!("turn.started"));
     let started_round: ThreadEventParams =
@@ -375,8 +375,7 @@ fn protocol_fixtures_round_trip_through_wire_json() {
     let notification = started.clone().into_notification().expect("notification");
     assert_eq!(notification.method, METHOD_THREAD_EVENT);
 
-    let block =
-        turn_block_started_params(SUBSCRIPTION_ID, THREAD_ID, 5, TURN_ID, REPLY_MESSAGE_ID, 0);
+    let block = turn_block_started_params(SUBSCRIPTION_ID, THREAD_ID, TURN_ID, REPLY_MESSAGE_ID, 0);
     assert_eq!(
         block.event,
         ThreadEventDto::TurnBlockStarted {
@@ -389,7 +388,6 @@ fn protocol_fixtures_round_trip_through_wire_json() {
     let delta = turn_text_delta_params(
         SUBSCRIPTION_ID,
         THREAD_ID,
-        5,
         TURN_ID,
         REPLY_MESSAGE_ID,
         0,
@@ -399,7 +397,6 @@ fn protocol_fixtures_round_trip_through_wire_json() {
     let failed = turn_failed_params(
         SUBSCRIPTION_ID,
         THREAD_ID,
-        6,
         TURN_ID,
         TurnFailedErrorDto {
             agos_code: "model_unavailable".to_owned(),
@@ -412,7 +409,6 @@ fn protocol_fixtures_round_trip_through_wire_json() {
     let raw = ThreadEventParams {
         subscription_id: SUBSCRIPTION_ID.to_owned(),
         thread_id: THREAD_ID.to_owned(),
-        thread_seq: 7,
         event: ThreadEventDto::Raw(json!({
             "type": "inbox.delivered",
             "inbox_id": REPLY_MESSAGE_ID,
@@ -439,7 +435,7 @@ fn fake_uds_server_serves_responses_notifications_and_raw_lines() {
         let response =
             JsonRpcResponse::success_typed(request.id.clone(), &result).expect("response");
         peer.write_response(&response);
-        let notification = turn_started_params(SUBSCRIPTION_ID, THREAD_ID, 1)
+        let notification = turn_started_params(SUBSCRIPTION_ID, THREAD_ID)
             .into_notification()
             .expect("notification");
         peer.write_notification(&notification);
@@ -486,7 +482,8 @@ fn fake_uds_server_serves_responses_notifications_and_raw_lines() {
         JsonRpcMessage::Notification(notification) => {
             assert_eq!(notification.method, METHOD_THREAD_EVENT);
             let params: ThreadEventParams = notification.params_as().expect("event params");
-            assert_eq!(params.thread_seq, 1);
+            assert_eq!(params.subscription_id, SUBSCRIPTION_ID);
+            assert_eq!(params.thread_id, THREAD_ID);
         }
         other => panic!("expected notification, got {other:?}"),
     }

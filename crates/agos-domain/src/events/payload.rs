@@ -570,14 +570,6 @@ pub struct ThreadTombstonePayload {
     pub cancelled_open_turns: Vec<String>,
 }
 
-/// Fork boundary in `thread.forked`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ThreadForkedBoundaryPayload {
-    /// Source boundary sequence; `0` is the empty-source sentinel.
-    pub source_seq: u64,
-}
-
 /// Referenced source background Job snapshot in `thread.forked`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -604,12 +596,8 @@ pub struct ReferencedBackgroundJobPayload {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ThreadForkedCopiedPayload {
-    /// Number of copied events.
+    /// Number of copied events (the real fork boundary summary).
     pub event_count: u32,
-    /// First copied source sequence, if any.
-    pub first_source_seq: Option<u64>,
-    /// Last copied source sequence, if any.
-    pub last_source_seq: Option<u64>,
 }
 
 /// `thread.forked` payload.
@@ -618,8 +606,6 @@ pub struct ThreadForkedCopiedPayload {
 pub struct ThreadForkedPayload {
     /// Source Thread identifier string.
     pub source_thread_id: String,
-    /// Fork boundary.
-    pub boundary: ThreadForkedBoundaryPayload,
     /// Referenced source background Jobs without output.
     pub referenced_background_jobs: Vec<ReferencedBackgroundJobPayload>,
     /// Optional copied-history summary.

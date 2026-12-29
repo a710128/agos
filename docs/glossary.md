@@ -32,7 +32,7 @@
 | Memory context block（`memory_context`） | 注入到 Thread 尾部、标明来源为记忆子系统的记忆空间索引内容块，不是用户消息。 |
 | Error context（错误上下文注记） | 投影到 ModelDriver 时以确定性 `<agos_error_context>` 标记仅追加到对应用户消息模型投影尾部的系统注记；只取最近一条持久终态错误、不改写更早历史或持久化原文，与工具失效注记独立并存，见 [`architecture/threads.md`](architecture/threads.md)。 |
 | Tool unavailable notice（工具失效注记） | 模型投影尾部确定性系统注记：当前注册表按名匹配不到已持久历史引用的工具（缺失/改名）时输出稳定标记 `<agos_tool_unavailable>` 与确定性 JSON（`source/provenance=system`），仅投影不写历史/事件；同名分类变化不触发、已有 Job 不迁移/取消、不重跑/不改旧历史/不补终态；fork 仅追加复制前缀之后，见 [`architecture/tools.md`](architecture/tools.md) 与 `INV-TOOL-3`。 |
-| Volatile 订阅流 / 权威快照对账 | Thread 原始实时事件流只保证连接期间按序推送；断连/慢消费者/队列满断开订阅/连接、断线期间事件可能丢失，不提供 cursor/after_seq/replay_complete/epoch/历史重放。客户端先 subscribe 并缓冲实时事件，再拉权威快照（`thread.get`/历史/`inbox`）作为基线对账并应用缓冲事件，之后应用实时增量；断线/重启重新 subscribe+重新拉快照（不携带旧 cursor/after_seq），见 [`architecture/protocol.md`](architecture/protocol.md) 与 `INV-PROTO-4`。 |
+| Volatile 订阅流 / 权威快照对账 | Thread 原始实时事件流只保证同一订阅/连接内按推送顺序（FIFO 单飞 + NDJSON 保序）与事件语义推送，无事件级/线程级序号；断连/慢消费者/队列满断开订阅/连接、断线期间事件可能丢失，不提供 cursor/after_seq/replay_complete/epoch/历史重放。客户端先 subscribe 并缓冲实时事件，再拉权威快照（`thread.get`/历史/`inbox`）作为基线对账并应用缓冲事件，之后应用实时增量；断线/重启重新 subscribe+重新拉快照（不携带旧 cursor/after_seq），见 [`architecture/protocol.md`](architecture/protocol.md) 与 `INV-PROTO-4`。 |
 | Canonical thread store（内部 thread 金标准格式） | Agos 自己定义的消息与内容块存储格式，与任何模型供应商协议无关；`canonical` 指该金标准格式。 |
 | Source / Provenance（来源 / 来源标记） | Message 的 `source` 与内容块的 `provenance` 字段，标明写入者与来源类型（user/client/model/tool/subthread/system 等）。 |
 | Payload（载荷） | 事件 `payload` 字段内的结构化数据；不重复信封字段。 |
@@ -83,9 +83,8 @@
 | Invariant（约束） | 规范中的硬性可验证规则，编号 `INV-<领域>-<序号>`。 |
 | Open Question | 归属某份规范文档的未决问题，编号 `Q-<领域>-<序号>`。 |
 | Thread lane（per-thread 串行 lane） | 每个 Thread 独立的有界命令信箱 + 单飞处理上下文，由 kernel 注入的共享线程池排空（不每 Thread 常驻 OS 线程）；同一 Thread 同一时刻只执行一个 turn/命令，Thread 之间并行，Step 内工具并行。 |
-| ThreadSeq（`thread_seq`） | Thread 本地实时事件流顺序号（每个事件一个，Thread 发布批次时按线程内发布顺序连续分配），用于统一 subscribe 原始客户端实时流连接内定序、流式块定序与调试；durable 与 ephemeral 事件都占用；不是 storage 内部全局 `seq`，storage 不保存/不校验/不作为幂等或恢复续接依据。不是跨重连/跨重启游标；Thread 重启后可从起始序号重新开始；客户端不得拿旧 `thread_seq` 请求重放/续传，断线/重启须重新订阅并以权威快照（`thread.get`/`thread.inbox` 等）对账（见 [`architecture/protocol.md`](architecture/protocol.md) 与 `INV-PROTO-4`）。 |
 | 统一 subscribe（Thread 订阅流） | Thread 是唯一事件源；事件 payload/信封/事件 kind/订阅契约类型全部定义在 `agos-domain`；storage/client/bot/指标/测试实现同一订阅接口；kernel 只调用 `Thread::subscribe` 连接，不做逐字段映射。 |
 | Thread hook / HookHost | Thread 的通用扩展点（`ContextHook`/`ToolHook`/`LifecycleHook` 等）与 kernel 提供的能力端口（命令路由/执行池/定时器/子线程工厂/只读 ledger 端口）；工具、memory 等扩展一律经 hook 注入，不写进 Thread 本体。 |
 | Waitability | 工具分为 `Waitable`（可后台/可等待/跨 Step 存活）与 `NonWaitable`（Step 内完成）的抽象；**不持久化**，工具能否等待只看当前注册的工具并按工具名匹配；已持久历史引用工具缺失/改名时按 [`architecture/tools.md`](architecture/tools.md) 在模型投影尾部输出 `<agos_tool_unavailable>` 注记；同名分类变化不触发注记且按当前分类用于后续快照/注入、已有 Job 不迁移/取消；恢复/fork/compact 未终态一律取消不重跑、已终态历史不改写（见 `INV-TOOL-3`）。 |
-| 最佳努力持久化（Best-effort persistence） | Thread 状态更新/事件发布后立即返回，不等待 storage 确认；storage 作为单订阅者单飞有序的普通订阅者异步按批次尽力落盘、不重试/不重交付、不依赖 `thread_seq` 幂等键；不做 storage ack 水位、不等待提交响应、不做事务失败回滚/失败重载/跨 Thread 单事务；意外重启丢失未落盘尾部事件可接受，恢复仅基于已持久内容。 |
+| 最佳努力持久化（Best-effort persistence） | Thread 状态更新/事件发布后立即返回，不等待 storage 确认；storage 作为单订阅者单飞有序的普通订阅者异步按批次尽力落盘、不重试/不重交付、不依赖事件级/线程级序号幂等键；不做 storage ack 水位、不等待提交响应、不做事务失败回滚/失败重载/跨 Thread 单事务；意外重启丢失未落盘尾部事件可接受，恢复仅基于已持久内容。 |
 | 无错终止收敛 | `terminate`/`delete`/`bot.delete` 由 kernel 调用受影响 Thread，合法参数下无错误返回（不存在/已终态幂等空列表）、并发安全、总能收敛到终态；确定性级联顺序、异步持久化、重启对已持久 tombstone 拥有者下存活后代继续收敛。 |

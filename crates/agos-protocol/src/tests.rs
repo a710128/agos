@@ -496,7 +496,6 @@ fn turn_event_payloads_round_trip_and_tolerate_unknown_events() {
     let params = ThreadEventParams {
         subscription_id: SUBSCRIPTION_ID.to_owned(),
         thread_id: THREAD_ID.to_owned(),
-        thread_seq: 9,
         event: delta.clone(),
     };
     let notification = params.clone().into_notification().expect("notification");
@@ -510,7 +509,6 @@ fn turn_event_payloads_round_trip_and_tolerate_unknown_events() {
             "params": {
                 "subscription_id": "subscription_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a60",
                 "thread_id": "thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c",
-                "thread_seq": 9,
                 "event": {
                     "type": "turn.text.delta",
                     "turn_id": "turn_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e",
@@ -522,6 +520,7 @@ fn turn_event_payloads_round_trip_and_tolerate_unknown_events() {
         }"#
         )
     );
+    assert!(to_json(&notification)["params"].get("thread_seq").is_none());
 
     let unknown_value = serde_json::json!({
         "type": "future.event",
@@ -534,13 +533,11 @@ fn turn_event_payloads_round_trip_and_tolerate_unknown_events() {
         r#"{
         "subscription_id": "subscription_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a60",
         "thread_id": "thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c",
-        "thread_seq": 10,
         "event": {"type": "future.event", "payload": true},
         "future_field": 1
     }"#,
     ));
     assert_eq!(params_with_unknown_event.subscription_id, SUBSCRIPTION_ID);
-    assert_eq!(params_with_unknown_event.thread_seq, 10);
     assert_eq!(
         params_with_unknown_event.event,
         ThreadEventDto::Raw(serde_json::json!({"type": "future.event", "payload": true}))
@@ -559,9 +556,9 @@ fn turn_event_payloads_round_trip_and_tolerate_unknown_events() {
 }
 
 #[test]
-fn raw_thread_events_round_trip_and_event_params_require_thread_seq() {
+fn raw_thread_events_round_trip_and_event_params_carry_no_event_seq() {
     // INV-PROTO-4: raw Thread domain events (inbox/tool/job/lifecycle) travel
-    // through v0.thread.event with thread_seq and no cursor/replay_complete.
+    // through v0.thread.event without event-level sequence and no cursor/replay_complete.
     let raw = ThreadEventDto::from_event(
         agos_domain::EventKind::InboxDelivered,
         &agos_domain::events::EventPayload::InboxDelivered(
@@ -593,16 +590,12 @@ fn raw_thread_events_round_trip_and_event_params_require_thread_seq() {
     let params = ThreadEventParams {
         subscription_id: SUBSCRIPTION_ID.to_owned(),
         thread_id: THREAD_ID.to_owned(),
-        thread_seq: 8,
         event: raw,
     };
     let notification = params.clone().into_notification().expect("notification");
     let notification_json = to_json(&notification);
     assert_eq!(notification.method, METHOD_THREAD_EVENT);
-    assert_eq!(
-        notification_json["params"]["thread_seq"],
-        serde_json::json!(8)
-    );
+    assert!(notification_json["params"].get("thread_seq").is_none());
     assert!(notification_json["params"].get("seq").is_none());
     let decoded_notification: JsonRpcNotification = from_json(notification_json);
     let decoded_params: ThreadEventParams = decoded_notification.params_as().expect("typed params");
@@ -617,20 +610,21 @@ fn raw_thread_events_round_trip_and_event_params_require_thread_seq() {
         "params": {
             "subscription_id": "subscription_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a60",
             "thread_id": "thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c",
-            "thread_seq": 8,
             "event": {"type": "turn.started", "turn_id": "turn_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e", "trigger_message_id": "msg_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d", "reply_message_id": "msg_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5f", "future_field": true}
         }
     }"#,
     ));
     let event_params: ThreadEventParams =
         envelope_with_extra.params_as().expect("typed event params");
-    assert_eq!(event_params.thread_seq, 8);
+    assert_eq!(event_params.subscription_id, SUBSCRIPTION_ID);
+    assert_eq!(event_params.thread_id, THREAD_ID);
 
-    // Required fields are mandatory: thread_seq cannot be omitted or replaced by seq.
+    // Required outer fields remain mandatory; sequence fields are neither
+    // required nor emitted.
     for invalid in [
-        r#"{"subscription_id":"subscription_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a60","thread_id":"thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c","event":{"type":"future.event"}}"#,
-        r#"{"subscription_id":"subscription_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a60","thread_id":"thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c","seq":8,"event":{"type":"future.event"}}"#,
-        r#"{"subscription_id":"subscription_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a60","thread_id":"thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c","thread_seq":null,"event":{"type":"future.event"}}"#,
+        r#"{"subscription_id":"subscription_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a60","thread_id":"thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"}"#,
+        r#"{"thread_id":"thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c","event":{"type":"future.event"}}"#,
+        r#"{"subscription_id":"subscription_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a60","event":{"type":"future.event"}}"#,
     ] {
         assert!(
             from_str::<ThreadEventParams>(invalid).is_err(),
@@ -660,13 +654,13 @@ fn typed_envelope_helpers_decode_params_and_results() {
         &ThreadEventParams {
             subscription_id: SUBSCRIPTION_ID.to_owned(),
             thread_id: THREAD_ID.to_owned(),
-            thread_seq: 9,
             event: ThreadEventDto::Raw(serde_json::json!({"type": "thread.deleted"})),
         },
     )
     .expect("notification");
     let event: ThreadEventParams = notification.params_as().expect("event params");
-    assert_eq!(event.thread_seq, 9);
+    assert_eq!(event.subscription_id, SUBSCRIPTION_ID);
+    assert_eq!(event.thread_id, THREAD_ID);
     assert!(
         JsonRpcNotification::new(METHOD_THREAD_EVENT, None)
             .params_as::<ThreadEventParams>()
@@ -1051,7 +1045,7 @@ fn documented_wire_shapes_reject_old_discriminators_and_missing_fields() {
     )
     .is_err());
     assert!(from_str::<ThreadEventParams>(
-        r#"{"thread_id":"thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c","thread_seq":1,"event":{"type":"future.event"}}"#
+        r#"{"thread_id":"thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c","event":{"type":"future.event"}}"#
     )
     .is_err());
     assert!(from_str::<ThreadEventDto>(

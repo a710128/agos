@@ -427,30 +427,12 @@ fn refresh_fork_state_from_copied(
     thread_id: &ThreadId,
     copied_from: &CopiedFrom,
 ) -> Result<(), StorageError> {
-    let source_seq = u64_to_i64(copied_from.source_seq)?;
-    let exists: Option<i64> = conn
-        .query_row(
-            "SELECT 1 FROM fork_state WHERE thread_id = ?1",
-            params![thread_id.as_str()],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if exists.is_some() {
-        conn.execute(
-            "UPDATE fork_state SET source_seq = MAX(COALESCE(source_seq, 0), ?1) WHERE thread_id = ?2",
-            params![source_seq, thread_id.as_str()],
-        )?;
-    } else {
-        conn.execute(
-            "INSERT INTO fork_state (thread_id, source_thread_id, source_seq, finalized)
-             VALUES (?1, ?2, ?3, 0)",
-            params![
-                thread_id.as_str(),
-                copied_from.source_thread_id.as_str(),
-                source_seq
-            ],
-        )?;
-    }
+    conn.execute(
+        "INSERT INTO fork_state (thread_id, source_thread_id, finalized)
+         VALUES (?1, ?2, 0)
+         ON CONFLICT(thread_id) DO NOTHING",
+        params![thread_id.as_str(), copied_from.source_thread_id.as_str()],
+    )?;
     Ok(())
 }
 
@@ -479,7 +461,7 @@ fn is_read_only_fork_event(
 fn validate_copied_event(
     conn: &Connection,
     thread_id: &ThreadId,
-    bot_id: &BotId,
+    _bot_id: &BotId,
     kind: EventKind,
     copied_from: &CopiedFrom,
 ) -> Result<(), StorageError> {
@@ -501,9 +483,8 @@ fn validate_copied_event(
         }
         _ => {}
     }
-    // `copied_from.source_seq` is the source Thread's process-local `thread_seq`
-    // (see ADR-0024), not storage's internal global event_log.seq. Storage only
-    // validates fork structure/ordering and never maps it back to global rows.
+    // Copied events carry only the read-only source Thread marker; uniqueness
+    // and idempotency rely on event order and existing business ID constraints.
     let existing_source: Option<String> = conn
         .query_row(
             "SELECT source_thread_id FROM fork_state WHERE thread_id = ?1",
@@ -518,7 +499,6 @@ fn validate_copied_event(
             "copied event source thread does not match fork source".to_owned(),
         ));
     }
-    let _ = (bot_id, kind, copied_from.source_seq);
     Ok(())
 }
 
@@ -1860,45 +1840,19 @@ fn validate_thread_forked(
             "thread.forked thread.parent_thread_id must equal source_thread_id".to_owned(),
         ));
     }
-    let max_copied: Option<i64> = conn.query_row(
-        "SELECT MAX(copied_from_source_seq) FROM event_log
-         WHERE thread_id = ?1 AND copied_from_source_thread_id IS NOT NULL",
-        params![thread_id.as_str()],
-        |row| row.get(0),
-    )?;
     let copied_count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM event_log
          WHERE thread_id = ?1 AND copied_from_source_thread_id IS NOT NULL",
         params![thread_id.as_str()],
         |row| row.get(0),
     )?;
-    let expected_boundary = max_copied.unwrap_or(0);
-    if u64_to_i64(payload.boundary.source_seq)? != expected_boundary {
+    if let Some(copied) = &payload.copied
+        && i64::from(copied.event_count) != copied_count
+    {
         return Err(StorageError::InvalidEvent(format!(
-            "thread.forked boundary.source_seq {} must equal last copied source seq {}",
-            payload.boundary.source_seq, expected_boundary
+            "thread.forked copied.event_count {} does not match copied events {}",
+            copied.event_count, copied_count
         )));
-    }
-    if let Some(copied) = &payload.copied {
-        if i64::from(copied.event_count) != copied_count {
-            return Err(StorageError::InvalidEvent(format!(
-                "thread.forked copied.event_count {} does not match copied events {}",
-                copied.event_count, copied_count
-            )));
-        }
-        let first: Option<i64> = conn.query_row(
-            "SELECT MIN(copied_from_source_seq) FROM event_log
-             WHERE thread_id = ?1 AND copied_from_source_thread_id IS NOT NULL",
-            params![thread_id.as_str()],
-            |row| row.get(0),
-        )?;
-        let first = first.map(u64_from_i64).transpose()?;
-        let last = max_copied.map(u64_from_i64).transpose()?;
-        if copied.first_source_seq != first || copied.last_source_seq != last {
-            return Err(StorageError::InvalidEvent(
-                "thread.forked copied first/last source seq do not match copied events".to_owned(),
-            ));
-        }
     }
     for job in &payload.referenced_background_jobs {
         let _ = payload::parse_tool_call_id(&job.job_id)?;
@@ -1915,25 +1869,20 @@ fn validate_thread_forked(
     let payload_json = serde_json::to_string(&payload)?;
     conn.execute(
         "INSERT INTO fork_records
-         (thread_id, source_thread_id, source_seq, payload_json, created_seq)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+         (thread_id, source_thread_id, payload_json, created_seq)
+         VALUES (?1, ?2, ?3, ?4)",
         params![
             thread_id.as_str(),
             source_thread_id.as_str(),
-            u64_to_i64(payload.boundary.source_seq)?,
             payload_json,
             seq_i64
         ],
     )?;
     conn.execute(
-        "INSERT INTO fork_state (thread_id, source_thread_id, source_seq, finalized)
-         VALUES (?1, ?2, ?3, 1)
+        "INSERT INTO fork_state (thread_id, source_thread_id, finalized)
+         VALUES (?1, ?2, 1)
          ON CONFLICT(thread_id) DO UPDATE SET finalized = 1",
-        params![
-            thread_id.as_str(),
-            source_thread_id.as_str(),
-            u64_to_i64(payload.boundary.source_seq)?
-        ],
+        params![thread_id.as_str(), source_thread_id.as_str()],
     )?;
     let _ = created_i64;
     Ok(())

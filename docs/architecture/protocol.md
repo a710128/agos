@@ -4,7 +4,7 @@
 
 ## 范围
 
-负责：客户端-服务端传输、v0 协议 schema（方法、线格式、事件、错误、版本化）、Thread 原始实时订阅流（volatile 语义、`thread_seq`、订阅注册与权威快照对账）、生命周期/中断/后台/inbox 控制与调度指标的协议表面、对外 MCP 适配器的定位。
+负责：客户端-服务端传输、v0 协议 schema（方法、线格式、事件、错误、版本化）、Thread 原始实时订阅流（volatile 语义、推送顺序与事件语义、订阅注册与权威快照对账）、生命周期/中断/后台/inbox 控制与调度指标的协议表面、对外 MCP 适配器的定位。
 
 不负责：内核职责划分（见 `kernel.md`）、内部对象/inbox/synthetic 语义（见 `threads.md`）、调度指标字段与算法（见 `scheduler.md`）、事件类型/payload 归属与持久化模型（见 `persistence.md`）、工具语义（见 `tools.md`）、CLI 参数解析（见 `kernel.md`）。
 
@@ -55,12 +55,12 @@
 | `v0.thread.subscribe` | `{thread_id}` → `{subscription_id, thread_id}`；只建立 Thread 原始实时事件流（volatile；不返回 cursor、不接受 after_seq） |
 | `v0.thread.unsubscribe`（可选；Server 实现） | `{subscription_id}` → `{}` |
 | `v0.scheduler.metrics` | `{}` → `SchedulerMetrics` 对象（字段见 [`scheduler.md`](scheduler.md) 的「可观测指标」） |
-| 通知 `v0.thread.event`（Server→Client） | `{subscription_id, thread_id, thread_seq, event}` |
+| 通知 `v0.thread.event`（Server→Client） | `{subscription_id, thread_id, event}` |
 
 - **生命周期操作语义**：三个生命周期方法参数只有目标 ID，结果统一 `{affected_thread_ids}` 列表（本次内存中实际新转为终态的根与级联 Thread，顺序与 tombstone 事件顺序一致）。合法参数下**不返回错误**：目标不存在/已终态/重复调用返回成功与空列表且不追加事件；已 `terminated` 再 delete 允许并升级为 `deleted`（返回根及本次升级列表）；`deleted` 上 terminate 成功返回空列表且不降级。级联规则/确定性顺序/重启收敛见 [`threads.md`](threads.md) 与 [`persistence.md`](persistence.md)；响应在 Thread 状态转换与事件发布后返回，不等待 storage 落盘，不等待在途 Step。
 - `v0.bot.delete` 不向 thread 订阅推送 `bot.deleted`（客户端经 `v0.bot.get` 查询）；`thread.delete`/`bot.delete` 级联时每个旗下 Thread 在自己的订阅流中收到 `thread.deleted`。
 - tombstone 后该 Thread 不再有新 turn/工具/inbox 事件；Thread 订阅流以最终 `thread.terminated`/`thread.deleted` 为最后事件（`terminated` 升级 `deleted` 时以 `thread.deleted` 为最后）。M2 RPC 不提供 `reason` 参数（payload `reason` 为 `null`）。
-- M2 **不新增 `wait` 相关 RPC/CLI**：`wait` 是测试/模型工具（Agos 扩展，见 [`tools.md`](tools.md)），通过工具定义暴露给模型，走普通 `tool.call.*` 事件（seq 为对应事件 `thread_seq`），不新增独立 wire 事件/RPC。
+- M2 **不新增 `wait` 相关 RPC/CLI**：`wait` 是测试/模型工具（Agos 扩展，见 [`tools.md`](tools.md)），通过工具定义暴露给模型，走普通 `tool.call.*` 实时事件流（与其他事件同一推送顺序），不新增独立 wire 事件/RPC。
 - M2 **不提供公开 fork RPC/CLI**：fork 仅内部/测试 API 或工具 hook；`thread.forked` 为持久域事件，不单独推送 wire 事件；fork 产生的 synthetic 消息通过 `inbox.delivered` 与 `thread.get` 可见，源线程订阅不受影响。
 
 ### 中断、后台与 inbox 控制语义
@@ -80,16 +80,16 @@
 
 ### `v0.thread.subscribe` 与 `v0.scheduler.metrics` 语义
 
-- **原始 Thread 实时事件流（volatile）**：client 订阅直接挂接 Thread 的原始事件流（经 kernel/protocol 订阅适配器实现 domain 订阅契约，不做业务字段映射）；事件按 Thread 本地 `thread_seq`（每事件一个，Thread 内发布顺序连续分配）定序，**可能在持久化之前被看到**，不承诺“客户端只看到已落盘事件”，不等待 storage 确认/内部全局 seq。
+- **原始 Thread 实时事件流（volatile）**：client 订阅直接挂接 Thread 的原始事件流（经 kernel/protocol 订阅适配器实现 domain 订阅契约，不做业务字段映射）；同一订阅/连接内事件按推送顺序（FIFO 单飞投递 + NDJSON 保序）与事件自身语义（`turn_id`/`reply_message_id`/`block_index`、`message_id`、`call_id` 等）保证实时定序，**可能在持久化之前被看到**，不承诺“客户端只看到已落盘事件”，不等待 storage 确认/内部全局 seq；协议没有事件级/线程级序号。
 - **注册**：`v0.thread.subscribe` 只接受 `{thread_id}` 并返回 `{subscription_id, thread_id}`；不返回 `cursor`、不接受 `after_seq`、不发送 `replay_complete`、不从 storage 重放历史事件、不引入 epoch/timeline。Server 必须在同一原子临界区挂接 Thread 实时订阅并返回注册结果，注册成功响应先于该订阅通知。
-- **volatile 语义**：连接期间按序推送实时事件，不承诺跨重连/跨重启增量补齐。断连、慢消费者或队列满时断开该订阅/连接并记录诊断，不阻塞 Thread 或其他订阅者；断线期间事件可能丢失。`thread_seq` 仅用于进程/连接内事件定序、流式块定序与调试，**不是跨重连/跨重启游标**；Thread 重启后可从起始序号重新开始（不读取/不持久化已发布序号），客户端不得拿旧 `thread_seq` 请求重放或假定跨重启有效。storage 异步最佳努力持久化仅用于重启恢复/历史查询/审计，不承担客户端断线续传（见 [`persistence.md`](persistence.md)）。
+- **volatile 语义**：连接期间按序推送实时事件，不承诺跨重连/跨重启增量补齐。断连、慢消费者或队列满时断开该订阅/连接并记录诊断，不阻塞 Thread 或其他订阅者；断线期间事件可能丢失。推送顺序仅保证同一订阅/连接内保序，**不是跨重连/跨重启游标**；客户端不得用旧推送位置请求重放或假定跨重启有效。storage 异步最佳努力持久化仅用于重启恢复/历史查询/审计，不承担客户端断线续传（见 [`persistence.md`](persistence.md)）。
 - **客户端快照对账流程**：1) 发起 `v0.thread.subscribe` 并开始缓冲该订阅的实时事件；2) 拉取权威快照（`v0.thread.get` 的 Thread/`messages` 历史、`v0.thread.inbox` 等）；3) 以快照作为权威基线并按序应用缓冲的实时事件（快照已覆盖的变更按权威数据去重/对账，无法对账时重新拉取快照）；4) 此后实时事件作为增量应用；断线/重启后重新 subscribe + 重新拉取权威快照（不携带旧 cursor/after_seq）。
 - `v0.thread.unsubscribe` 以 `{subscription_id}` 取消当前连接订阅，成功 `{}`；未知 `subscription_id` 返回 `-32001`、`agos_code="subscription_not_found"`。
 - `v0.scheduler.metrics` 参数 `{}`，结果为调度核心内存计数的 `SchedulerMetrics` 快照对象（字段与语义见 [`scheduler.md`](scheduler.md)）；重启后计数清零，不持久化。
 
 ## 流式事件
 
-`v0.thread.event` 通知外层带 `{subscription_id, thread_id, thread_seq, event}`；`event` 为 Thread 原始 domain 流事件（durable 与 ephemeral 同流，包含 turn、inbox、tool、job、model、lifecycle 等全部事件类型，字段同 [`persistence.md`](persistence.md) payload schema，`type` 为事件 kind；不限于 turn 事件），`thread_seq` 是 Thread 本地单调递增实时流序号（每个事件分配一个，Thread 在发布批次时按线程内发布顺序连续分配；durable 与 ephemeral 事件均占用；事件对象以 `type` 区分类型，不在事件内重复 `seq`）。`thread_seq` 只保证同一订阅/连接内按推送顺序单调定序（允许缺口），用于流式块/事件定序与调试，**不是跨重连/跨重启游标**（Thread 重启后可从起始序号重新开始，仍非跨重启游标）；storage 内部全局 `seq` 不暴露给协议，storage 也不保存/校验 `thread_seq`。
+`v0.thread.event` 通知外层带 `{subscription_id, thread_id, event}`；`event` 为 Thread 原始 domain 流事件（durable 与 ephemeral 同流，包含 turn、inbox、tool、job、model、lifecycle 等全部事件类型，字段同 [`persistence.md`](persistence.md) payload schema，`type` 为事件 kind；不限于 turn 事件，也不在事件内嵌事件级序号）。事件顺序只由同一订阅/连接内推送顺序（FIFO 单飞投递 + NDJSON 保序）与事件自身语义（`turn_id`/`reply_message_id`/`block_index`、`message_id`、`call_id` 等）决定；**推送顺序不是跨重连/跨重启游标**。storage 内部全局 `seq` 不暴露给协议，不承担实时定序或断线续传。
 
 - `turn.started`：`{turn_id, trigger_message_id, reply_message_id}`，一次模型请求 turn 开始。
 - `turn.block.started`：`{turn_id, reply_message_id, block_index, block_type}`，声明回复 Message 某内容块开始流式产出；`block_index` 为回复 Message `content` 的 0-based u32 下标（覆盖所有块类型），严格递增不跳号不复用；块先显式声明；`block_type` 与 ContentBlock JSON `type` 一致（当前 `text`，未来加性；Client 容忍未知类型并以 `turn.completed` 对账）。
@@ -102,7 +102,7 @@
 - `inbox.delivered`：`{type:"inbox.delivered", inbox_id, item_type, message}`，一条 user/synthetic inbox 项已交付为可见 canonical Message（含后台 Job 完成/取消通知、子线程结果、重启续接与系统提醒）；`item_type` 与 `message.item_type` 一致；消息保留非用户 `source`/`provenance`/`metadata` 与标记；后台通知不单独发明 Job 事件线类型（Job 持久事件仅内部 ledger）。
 - `thread.terminated`：`{type:"thread.terminated", operation:"terminate", caused_by, reason, cancelled_open_turns}`，字段同 [`persistence.md`](persistence.md) tombstone payload。
 - `thread.deleted`：`{type:"thread.deleted", operation:"delete", caused_by, reason, cancelled_open_turns}`。
-- ephemeral 事件 `turn.block.started` / `turn.text.delta` 不持久化，但仍分配 `thread_seq` 并经原始流实时推送；持久事件与 ephemeral 事件共享同一实时流。断连/慢消费者/重启可造成 `thread_seq` 缺口或已见事件缺失；Client 必须容忍缺口与未知事件类型（加性演进），不得因未知事件断开或报错，并以 `thread.get`/`thread.inbox` 同步权威状态对账。
+- ephemeral 事件 `turn.block.started` / `turn.text.delta` 不持久化，但仍经原始流实时推送；持久事件与 ephemeral 事件共享同一实时流，按同一推送顺序传递。断连/慢消费者/重启可造成事件缺失；Client 必须容忍事件缺失与未知事件类型（加性演进），不得因未知事件断开或报错，并以 `thread.get`/`thread.inbox` 同步权威状态对账。
 
 ## 错误
 
@@ -130,7 +130,7 @@
 
 ## 测试计划（后续 WP 实现时引用）
 
-- **原始 volatile 订阅契约（引用 `INV-PROTO-4`）**：subscribe 仅接受 `{thread_id}` 且返回 `{subscription_id, thread_id}`（无 cursor/after_seq/replay_complete/epoch/timeline）；subscribe 成功响应先于该订阅通知；连接期间实时事件按 `thread_seq` 推送且同一订阅/连接内单调有序；ephemeral 不持久化但占用 `thread_seq` 并实时推送；断连/慢消费者/队列满断开该订阅/连接且不阻塞 Thread/其他订阅者，断线期间事件可能丢失；客户端执行 subscribe 并缓冲实时事件→拉取 `thread.get`/`thread.inbox` 权威快照→快照基线对账并应用缓冲事件→后续增量应用的流程，断线/重启后重新 subscribe + 重新拉快照（不携带旧 cursor/after_seq）；Thread 重启后可从起始序号重新开始；重连/重启后旧 `thread_seq` 仍不作游标，客户端不得用旧 `thread_seq` 请求重放或假定缺口可补齐；tombstone 为流中最后事件；未知事件类型容忍；迁移清单中的旧 after_seq 重放/缺口/跨重启游标测试改写为上述 volatile 流顺序、断连丢事件、重连快照对账、慢订阅隔离场景，不伪造新实现。
+- **原始 volatile 订阅契约（引用 `INV-PROTO-4`）**：subscribe 仅接受 `{thread_id}` 且返回 `{subscription_id, thread_id}`（无 cursor/after_seq/replay_complete/epoch/timeline）；subscribe 成功响应先于该订阅通知；同一订阅/连接内实时事件按推送顺序（FIFO 单飞 + NDJSON 保序）与事件自身语义（`turn_id`/`reply_message_id`/`block_index`、`message_id`、`call_id` 等）判定顺序，不依赖事件级/线程级序号；ephemeral 不持久化但仍实时推送；断连/慢消费者/队列满断开该订阅/连接且不阻塞 Thread/其他订阅者，断线期间事件可能丢失；客户端执行 subscribe 并缓冲实时事件→拉取 `thread.get`/`thread.inbox` 权威快照→快照基线对账并应用缓冲事件→后续增量应用的流程，断线/重启后重新 subscribe + 重新拉快照（不携带旧 cursor/after_seq）；推送顺序不作跨重连/跨重启游标，客户端不得用旧内容请求重放或假定缺口可补齐；tombstone 为流中最后事件；未知事件类型容忍。
 - **方法与事件语义（引用 `INV-PROTO-5/6/7`、`INV-SCHED-*`、`INV-PERSIST-*`、`INV-THREAD-9`）**：`send` 去重/conflict/quota 准入不写事件；生命周期 terminate/delete/bot.delete 合法参数无错误返回（不存在/已终态/重复空列表，升级/不降级，确定性顺序）、响应不等 storage、订阅收到最终 tombstone；`background` 无阻塞空列表/转换事件/不写取消终态；`interrupt` 空闲/重复/tombstone 返回 false 无事件、活跃执行即时返回并后续收到取消终态与 `execution.interrupted`（响应/事件先于落盘可见可接受）；inbox 控制冲突不写事件；`turn.completed`/`turn.failed`/tool 事件字段与 domain 事件一致；订阅通知不携带 storage 内部全局 seq；`scheduler.metrics` 字段与内存快照一致且重启清零；Client 容忍未知事件/块类型并以权威 Message 对账。
 
 ## 约束
@@ -138,7 +138,7 @@
 - **INV-PROTO-1**：所有外部交互必须通过该协议进入 Server；Client 不得直接读写内核存储或绕过调度/隔离。
 - **INV-PROTO-2**：协议消息使用 Agos 内部语义（消息、内容块、来源），不得让供应商协议格式泄漏到协议层。
 - **INV-PROTO-3**：v0 协议不提供绕过内核记忆隔离的接口（不暴露真实记忆路径、不暴露跨 Bot 读取）。
-- **INV-PROTO-4**：每次 `v0.thread.subscribe` 只建立原始 Thread 实时事件流（volatile）：参数仅 `{thread_id}`，结果仅 `{subscription_id, thread_id}`，不返回 cursor、不接受 after_seq、不发送 replay_complete、不从 storage 重放历史事件、不引入 epoch/timeline；subscribe 成功响应先于该订阅通知。同一订阅/连接内 `v0.thread.event` 按 Thread 本地 `thread_seq` 单调有序（允许因断连/丢失形成的缺口）；`thread_seq` 仅用于进程/连接内实时定序/流式块/调试，不是跨重连/跨重启游标；Thread 重启后可从起始序号重新开始，客户端不得用旧 `thread_seq` 请求重放或假定跨重启有效；连接期间按序推送实时事件，断连/慢消费者/队列满时断开该订阅/连接且不阻塞 Thread 或其他订阅者，断线期间事件可能丢失，不承诺跨重连增量补齐；协议不承诺客户端只看到已提交/已落盘事件，storage 异步最佳努力持久化仅用于重启恢复/历史查询/审计，不承担客户端断线续传；客户端必须按「subscribe 并缓冲实时事件 → 拉取权威快照（`thread.get`/`thread.inbox` 等）→ 快照基线对账并应用缓冲事件 → 后续增量」流程使用快照对账，断线/重启后重新 subscribe + 重新拉快照（不携带旧 cursor/after_seq），并容忍缺口与未知事件；`thread.terminated`/`thread.deleted` 为该 Thread 流中最后事件，其后不得再有 turn/工具/inbox 交付事件（`terminated` 升级 `deleted` 时以 `thread.deleted` 为最后）。
+- **INV-PROTO-4**：每次 `v0.thread.subscribe` 只建立原始 Thread 实时事件流（volatile）：参数仅 `{thread_id}`，结果仅 `{subscription_id, thread_id}`，不返回 cursor、不接受 after_seq、不发送 replay_complete、不从 storage 重放历史事件、不引入 epoch/timeline；subscribe 成功响应先于该订阅通知。`v0.thread.event` 外层只有 `{subscription_id, thread_id, event}`，不携带事件级/线程级序号；同一订阅/连接内实时事件按推送顺序（FIFO 单飞投递 + NDJSON 保序）传递，事件顺序只由推送顺序与事件自身语义（`turn_id`/`reply_message_id`/`block_index`、`message_id`、`call_id` 等）判定；推送顺序仅用于连接内实时流，不是跨重连/跨重启游标，客户端不得用旧内容请求重放或假定跨重启有效；连接期间按序推送实时事件，断连/慢消费者/队列满时断开该订阅/连接且不阻塞 Thread 或其他订阅者，断线期间事件可能丢失，不承诺跨重连增量补齐；协议不承诺客户端只看到已提交/已落盘事件，storage 异步最佳努力持久化仅用于重启恢复/历史查询/审计，不承担客户端断线续传；客户端必须按「subscribe 并缓冲实时事件 → 拉取权威快照（`thread.get`/`thread.inbox` 等）→ 快照基线对账并应用缓冲事件 → 后续增量」流程使用快照对账，断线/重启后重新 subscribe + 重新拉快照（不携带旧 cursor/after_seq），并容忍事件缺失与未知事件；`thread.terminated`/`thread.deleted` 为该 Thread 流中最后事件，其后不得再有 turn/工具/inbox 交付事件（`terminated` 升级 `deleted` 时以 `thread.deleted` 为最后）。
 - **INV-PROTO-5**：同一 Thread 中重复 `(thread_id, dedup_key)` 的发送不得追加事件或产生新消息。
 - **INV-PROTO-6**：流式块必须由 `turn.block.started` 显式声明；`block_index` 为 0-based u32 且严格递增、无跳号、无复用；块关闭由下一个块开始、`turn.completed` 或 `turn.failed` 隐含；`turn.text.delta` 只可引用已启动且未关闭的块，Server 不得发出非法 delta；`turn.completed` 或 `turn.failed` 之后不得再发出块或 delta 事件；Client 必须能忽略/标记非法 delta 并以 `turn.completed` 的 Message 对账。
 - **INV-PROTO-7**：`turn.completed.finish_reason` 的 wire 值必须属于封闭枚举 `stop`/`length`/`tool_calls`/`content_filter`/`error`/`unknown`，其他字符串必须被反序列化拒绝；`usage` 为可选任意 JSON 值，内核与协议不解释。

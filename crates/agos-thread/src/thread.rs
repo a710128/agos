@@ -21,12 +21,11 @@ use agos_domain::events::{
     InboxDeliveredPayload, InboxDeliveryChangedPayload, InboxEnqueuedPayload, ItemTypePayload,
     JobCompletedStatusPayload, JobTypePayload, MessagePayload, ModelFailedPayload,
     ModelRequestPayload, ModelResponsePayload, ReferencedBackgroundJobPayload,
-    StepCheckpointPayload, ThreadCreatedPayload, ThreadForkedBoundaryPayload,
-    ThreadForkedCopiedPayload, ThreadForkedPayload, ThreadTombstonePayload, TombstoneCausePayload,
-    TombstoneOperationPayload, ToolCallCompletedPayload, ToolCallFailedPayload,
-    ToolCallStartedPayload, ToolCompletedStatusPayload, TurnBlockStartedPayload,
-    TurnCompletedPayload, TurnFailedPayload, TurnResumedPayload, TurnStartedPayload,
-    TurnTextDeltaPayload,
+    StepCheckpointPayload, ThreadCreatedPayload, ThreadForkedCopiedPayload, ThreadForkedPayload,
+    ThreadTombstonePayload, TombstoneCausePayload, TombstoneOperationPayload,
+    ToolCallCompletedPayload, ToolCallFailedPayload, ToolCallStartedPayload,
+    ToolCompletedStatusPayload, TurnBlockStartedPayload, TurnCompletedPayload, TurnFailedPayload,
+    TurnResumedPayload, TurnStartedPayload, TurnTextDeltaPayload,
 };
 use agos_domain::{
     BotId, ContentBlock, CopiedFrom, DeliveryMode, ErrorInfo, EventEnvelope, FinishReason,
@@ -156,16 +155,16 @@ pub struct RestoredTurn {
     pub reply_message_id: MessageId,
     /// Context message identifiers recorded on model.requested.
     pub message_ids: Vec<MessageId>,
-    /// Global storage sequence of model.requested, if any.
-    pub requested_seq: Option<u64>,
-    /// Global storage sequence of model.responded, if any.
-    pub responded_seq: Option<u64>,
-    /// Global storage sequence of model.failed, if any.
-    pub failed_seq: Option<u64>,
+    /// Whether model.requested was persisted.
+    pub requested: bool,
+    /// Whether model.responded was persisted.
+    pub responded: bool,
+    /// Whether model.failed was persisted.
+    pub failed: bool,
     /// Terminal error of model.failed, if any.
     pub failed_error: Option<ErrorInfo>,
-    /// Global storage sequence of step.checkpointed, if any.
-    pub checkpointed_seq: Option<u64>,
+    /// Whether step.checkpointed was persisted.
+    pub checkpointed: bool,
 }
 
 /// Restored checkpoint row facts.
@@ -195,11 +194,8 @@ pub struct ThreadRestoreInput {
     pub thread: agos_domain::Thread,
     /// Canonical history messages in order.
     pub messages: Vec<Message>,
-    /// Restored durable history events in stored order (re-indexed with fresh
-    /// process-local `thread_seq` values by storage snapshot conversion).
+    /// Restored durable history events in stored order (no synthesized event sequence).
     pub events: Vec<EventEnvelope>,
-    /// Global storage first_seq per restored message (recovery-only fact).
-    pub message_first_seqs: BTreeMap<MessageId, u64>,
     /// Pending inbox items in enqueue order.
     pub pending_inbox: Vec<InboxItem>,
     /// Generic tool call records in start order.
@@ -210,10 +206,6 @@ pub struct ThreadRestoreInput {
     pub checkpoints: Vec<RestoredCheckpoint>,
     /// Restored automatic resume attempt counts per trigger message.
     pub resume_counts: BTreeMap<MessageId, u32>,
-    /// Latest turn.resumed storage sequence per trigger message.
-    pub resume_max_seqs: BTreeMap<MessageId, u64>,
-    /// Latest execution.interrupted storage sequence, if any.
-    pub latest_interrupt_seq: Option<u64>,
     /// Latest terminal model error context.
     pub terminal_error: Option<RestoredTerminalError>,
     /// Whether pending wake work is suspended by a persisted user interrupt.
@@ -336,17 +328,13 @@ struct ThreadState {
     entity: agos_domain::Thread,
     status: ThreadStatus,
     messages: Vec<Message>,
-    message_first_seqs: BTreeMap<MessageId, u64>,
     pending_inbox: Vec<InboxItem>,
     tool_calls: BTreeMap<ToolCallId, ToolCallRecord>,
     tool_start_order: Vec<ToolCallId>,
     turns: BTreeMap<TurnId, TurnMeta>,
     step: Option<StepState>,
-    next_thread_seq: u64,
     terminal_error: Option<TerminalErrorState>,
     resume_counts: BTreeMap<MessageId, u32>,
-    resume_max_seqs: BTreeMap<MessageId, u64>,
-    latest_interrupt_seq: Option<u64>,
     interrupted_suspended: bool,
     steer_changed: BTreeSet<MessageId>,
     consumed_message_ids: BTreeSet<MessageId>,
@@ -368,17 +356,13 @@ impl ThreadState {
             entity,
             status,
             messages: Vec::new(),
-            message_first_seqs: BTreeMap::new(),
             pending_inbox: Vec::new(),
             tool_calls: BTreeMap::new(),
             tool_start_order: Vec::new(),
             turns: BTreeMap::new(),
             step: None,
-            next_thread_seq: 0,
             terminal_error: None,
             resume_counts: BTreeMap::new(),
-            resume_max_seqs: BTreeMap::new(),
-            latest_interrupt_seq: None,
             interrupted_suspended: false,
             steer_changed: BTreeSet::new(),
             consumed_message_ids: BTreeSet::new(),
@@ -391,11 +375,6 @@ impl ThreadState {
             created_published: false,
             recovery_ran: false,
         }
-    }
-
-    fn bump_seq(&mut self) -> u64 {
-        self.next_thread_seq = self.next_thread_seq.saturating_add(1);
-        self.next_thread_seq
     }
 
     fn pending_waking(&self) -> Vec<&InboxItem> {
@@ -470,7 +449,7 @@ pub struct Thread {
 pub struct ThreadTxn<'a> {
     inner: &'a Arc<ThreadInner>,
     state: &'a mut ThreadState,
-    events: Vec<(u64, EventPayload, Option<CopiedFrom>)>,
+    events: Vec<(EventPayload, Option<CopiedFrom>)>,
     post_actions: Vec<Box<dyn FnOnce() + Send + 'static>>,
     now: Timestamp,
 }
@@ -548,8 +527,8 @@ impl<'a> ThreadTxn<'a> {
     }
 
     /// Emit one extension/domain event into the current batch.
-    pub fn emit_event(&mut self, payload: EventPayload) -> u64 {
-        self.emit_event_with_copied(payload, None)
+    pub fn emit_event(&mut self, payload: EventPayload) {
+        self.emit_event_with_copied(payload, None);
     }
 
     /// Emit one event carrying a fork `copied_from` marker.
@@ -557,10 +536,8 @@ impl<'a> ThreadTxn<'a> {
         &mut self,
         payload: EventPayload,
         copied_from: Option<CopiedFrom>,
-    ) -> u64 {
-        let seq = self.state.bump_seq();
-        self.events.push((seq, payload, copied_from));
-        seq
+    ) {
+        self.events.push((payload, copied_from));
     }
 
     /// Allocate a new Message id.
@@ -579,14 +556,11 @@ impl<'a> ThreadTxn<'a> {
     }
 
     /// Append a canonical message and emit `message.appended`.
-    pub fn append_message(&mut self, message: Message) -> Result<u64, ThreadError> {
+    pub fn append_message(&mut self, message: Message) -> Result<(), ThreadError> {
         let payload = EventPayload::MessageAppended(message_to_payload(&message)?);
-        let seq = self.emit_event(payload);
-        self.state
-            .message_first_seqs
-            .insert(message.id().clone(), seq);
+        self.emit_event(payload);
         self.state.messages.push(message);
-        Ok(seq)
+        Ok(())
     }
 
     /// Enqueue a durable inbox item, reconciling duplicates without events.
@@ -644,16 +618,13 @@ impl<'a> ThreadTxn<'a> {
                 item_type,
                 message: message_to_payload(&message)?,
             });
-            let seq = self.emit_event(payload);
+            self.emit_event(payload);
             if message.item_type() == Some(MessageItemType::User)
                 && let Some(error) = self.state.terminal_error.as_mut()
                 && error.target_message_id.is_none()
             {
                 error.target_message_id = Some(message.id().clone());
             }
-            self.state
-                .message_first_seqs
-                .insert(message.id().clone(), seq);
             self.state.messages.push(message.clone());
             messages.push(message);
         }
@@ -724,7 +695,7 @@ impl<'a> ThreadTxn<'a> {
     }
 
     /// Record a started tool call and emit `tool.call.started`.
-    pub fn start_tool_call(&mut self, request: &ToolStartRequest) -> Result<u64, ThreadError> {
+    pub fn start_tool_call(&mut self, request: &ToolStartRequest) -> Result<(), ThreadError> {
         let record = ToolCallRecord {
             call_id: request.call_id.clone(),
             turn_id: request.turn_id.clone(),
@@ -749,10 +720,10 @@ impl<'a> ThreadTxn<'a> {
             idempotency_key: request.idempotency_key.clone(),
             attempt: request.attempt,
         });
-        let seq = self.emit_event(payload);
+        self.emit_event(payload);
         self.state.tool_calls.insert(record.call_id.clone(), record);
         self.state.tool_start_order.push(request.call_id.clone());
-        Ok(seq)
+        Ok(())
     }
 
     /// Emit a terminal tool failed event and update the generic record, without
@@ -785,7 +756,7 @@ impl<'a> ThreadTxn<'a> {
         call_id: &ToolCallId,
         content: String,
         is_error: bool,
-    ) -> Result<u64, ThreadError> {
+    ) -> Result<(), ThreadError> {
         let Some(record) = self.state.tool_calls.get(call_id).cloned() else {
             return Err(ThreadError::InvalidInput(format!(
                 "unknown tool call {call_id}"
@@ -827,10 +798,7 @@ impl<'a> ThreadTxn<'a> {
 
     /// Complete a started tool call, emitting the terminal event, result
     /// message, and optional Step checkpoint in one batch.
-    pub fn complete_tool_call(
-        &mut self,
-        outcome: ToolOutcomeInput,
-    ) -> Result<Option<u64>, ThreadError> {
+    pub fn complete_tool_call(&mut self, outcome: ToolOutcomeInput) -> Result<(), ThreadError> {
         let Some(record) = self.state.tool_calls.get(&outcome.call_id).cloned() else {
             return Err(ThreadError::InvalidInput(format!(
                 "unknown tool call {}",
@@ -838,7 +806,7 @@ impl<'a> ThreadTxn<'a> {
             )));
         };
         if record.status != ToolCallStatus::Started {
-            return Ok(None);
+            return Ok(());
         }
         let status_is_error = outcome.status == ToolCompletedStatusPayload::Error;
         let error = if status_is_error {
@@ -877,10 +845,9 @@ impl<'a> ThreadTxn<'a> {
         );
         self.append_message(message)?;
         if outcome.auto_checkpoint {
-            Ok(self.finish_step_after_tool(&outcome.call_id))
-        } else {
-            Ok(None)
+            let _ = self.finish_step_after_tool(&outcome.call_id);
         }
+        Ok(())
     }
 
     /// Fail a started tool call with an execution/cancellation error.
@@ -891,12 +858,12 @@ impl<'a> ThreadTxn<'a> {
         content: String,
         duration_ms: u64,
         auto_checkpoint: bool,
-    ) -> Result<Option<u64>, ThreadError> {
+    ) -> Result<(), ThreadError> {
         let Some(record) = self.state.tool_calls.get(call_id).cloned() else {
-            return Ok(None);
+            return Ok(());
         };
         if record.status != ToolCallStatus::Started {
-            return Ok(None);
+            return Ok(());
         }
         if let Some(record) = self.state.tool_calls.get_mut(call_id) {
             record.status = ToolCallStatus::Failed;
@@ -921,17 +888,18 @@ impl<'a> ThreadTxn<'a> {
         self.append_message(message)?;
         let _ = duration_ms;
         if auto_checkpoint {
-            Ok(self.finish_step_after_tool(call_id))
-        } else {
-            Ok(None)
+            let _ = self.finish_step_after_tool(call_id);
         }
+        Ok(())
     }
 
-    fn finish_step_after_tool(&mut self, call_id: &ToolCallId) -> Option<u64> {
-        let step = self.state.step.as_mut()?;
+    fn finish_step_after_tool(&mut self, call_id: &ToolCallId) -> bool {
+        let Some(step) = self.state.step.as_mut() else {
+            return false;
+        };
         step.pending.remove(call_id);
         if !step.pending.is_empty() {
-            return None;
+            return false;
         }
         let step = self.state.step.take().expect("step checked above");
         let payload = EventPayload::StepCheckpointed(StepCheckpointPayload {
@@ -943,12 +911,15 @@ impl<'a> ThreadTxn<'a> {
                 .map(ToString::to_string)
                 .collect(),
         });
-        Some(self.emit_event(payload))
+        self.emit_event(payload);
+        true
     }
 
     /// Emit a Step checkpoint for the current Step if present.
-    pub fn emit_current_step_checkpoint(&mut self) -> Option<u64> {
-        let step = self.state.step.take()?;
+    pub fn emit_current_step_checkpoint(&mut self) {
+        let Some(step) = self.state.step.take() else {
+            return;
+        };
         let payload = EventPayload::StepCheckpointed(StepCheckpointPayload {
             turn_id: step.turn_id.to_string(),
             reply_message_id: step.reply_message_id.to_string(),
@@ -958,7 +929,7 @@ impl<'a> ThreadTxn<'a> {
                 .map(ToString::to_string)
                 .collect(),
         });
-        Some(self.emit_event(payload))
+        self.emit_event(payload);
     }
 
     /// Schedule a post-publish action on the Thread lane worker.
@@ -1136,8 +1107,7 @@ impl ThreadInner {
         let events = txn
             .events
             .drain(..)
-            .map(|(thread_seq, payload, copied_from)| EventEnvelope {
-                thread_seq,
+            .map(|(payload, copied_from)| EventEnvelope {
                 kind: payload.kind(),
                 bot_id: self.bot_id.clone(),
                 thread_id: Some(self.id.clone()),
@@ -1289,13 +1259,6 @@ impl Thread {
         state.messages = input.messages;
         state.history_events = input.events;
         state.created_published = !state.history_events.is_empty();
-        state.next_thread_seq = state
-            .history_events
-            .iter()
-            .map(|event| event.thread_seq)
-            .max()
-            .unwrap_or(0);
-        state.message_first_seqs = input.message_first_seqs;
         state.pending_inbox = input.pending_inbox;
         for item in &mut state.pending_inbox {
             item.dedup_key = effective_dedup(&item.dedup_key, &item.id);
@@ -1307,8 +1270,6 @@ impl Thread {
         state.restore_turns = input.turns;
         state.restore_checkpoints = input.checkpoints;
         state.resume_counts = input.resume_counts;
-        state.resume_max_seqs = input.resume_max_seqs;
-        state.latest_interrupt_seq = input.latest_interrupt_seq;
         state.interrupted_suspended = input.interrupted_suspended;
         state.steer_changed = input.steer_changed_inbox_ids.into_iter().collect();
         for turn in &state.restore_turns {
@@ -1966,7 +1927,6 @@ impl Thread {
                     reason: "user".to_owned(),
                 });
                 tx.emit_event(payload);
-                tx.state.latest_interrupt_seq = Some(tx.state.next_thread_seq);
                 tx.state.interrupted_suspended = true;
                 tx.state.turns.clear();
                 tx.state.step = None;
@@ -2239,12 +2199,10 @@ impl Thread {
         self.call(|inner| {
             let state = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
             let copyable = fork_copyable_events(&state.history_events);
-            let boundary_seq = copyable.last().map(|event| event.thread_seq).unwrap_or(0);
             let referenced_background_jobs = referenced_jobs_from_events(&copyable);
             Ok(ForkSnapshot {
                 bot_id: state.bot_id.clone(),
                 entity: state.entity.clone(),
-                boundary_seq,
                 events: state.history_events.clone(),
                 messages: state.messages.clone(),
                 tool_calls: state
@@ -2291,21 +2249,18 @@ impl Thread {
                     let mut map = ForkIdMap::default();
                     let ids = tx.ids();
                     let copyable = fork_copyable_events(&snapshot.events);
-                    let mut open_tool_calls: Vec<(u64, String, String)> = Vec::new();
+                    let mut open_tool_calls: Vec<(usize, String, String)> = Vec::new();
                     let mut terminal_tool_calls: HashSet<String> = HashSet::new();
                     let mut requested_turns: Vec<ForkRequestedTurn> = Vec::new();
                     let mut responded_turns: HashSet<String> = HashSet::new();
                     let mut failed_turns: HashSet<String> = HashSet::new();
                     let mut checkpointed_turns: HashSet<String> = HashSet::new();
                     let mut copied_count = 0_u32;
-                    let mut first_source_seq = None;
-                    let mut last_source_seq = None;
-                    for event in copyable {
-                        let event_seq = event.thread_seq;
+                    for (source_index, event) in copyable.into_iter().enumerate() {
                         match &event.payload {
                             EventPayload::ToolCallStarted(p) => {
                                 open_tool_calls.push((
-                                    event_seq,
+                                    source_index,
                                     p.call_id.clone(),
                                     p.tool_name.clone(),
                                 ));
@@ -2334,7 +2289,7 @@ impl Thread {
                         let transformed = transform_fork_payload(&event.payload, &fork_id, &mut map, &ids)?;
                         if let EventPayload::ModelRequested(p) = &transformed {
                             requested_turns.push(ForkRequestedTurn {
-                                seq: event_seq,
+                                order_index: source_index,
                                 source_turn_id: source_turn_id.unwrap_or_default(),
                                 mapped_turn_id: p.turn_id.clone(),
                                 mapped_trigger_id: p.trigger_message_id.clone(),
@@ -2352,23 +2307,20 @@ impl Thread {
                             });
                         }
                         let message_to_append = fork_event_message(&transformed)?;
-                        let seq = tx.emit_event_with_copied(
+                        tx.emit_event_with_copied(
                             transformed,
                             Some(CopiedFrom {
                                 source_thread_id: source_id.clone(),
-                                source_seq: event_seq,
                             }),
                         );
                         if let Some(message) = message_to_append {
-                            apply_restored_event_state(tx, message, seq);
+                            apply_restored_event_state(tx, message);
                         }
                         copied_count = copied_count.saturating_add(1);
-                        first_source_seq.get_or_insert(event_seq);
-                        last_source_seq = Some(event_seq);
                     }
 
                     // Tail cancellation of copied open tools in source order.
-                    let mut open_tools: Vec<(u64, String, String)> = open_tool_calls
+                    let mut open_tools: Vec<(usize, String, String)> = open_tool_calls
                         .into_iter()
                         .filter(|(_, call_id, _)| !terminal_tool_calls.contains(call_id))
                         .collect();
@@ -2396,8 +2348,8 @@ impl Thread {
                         );
                         let payload =
                             EventPayload::MessageAppended(message_to_payload(&result_message)?);
-                        let seq = tx.emit_event(payload);
-                        apply_restored_event_state(tx, result_message, seq);
+                        tx.emit_event(payload);
+                        apply_restored_event_state(tx, result_message);
                     }
 
                     // Close unresponded copied model requests.
@@ -2408,7 +2360,7 @@ impl Thread {
                                 && !failed_turns.contains(&turn.source_turn_id)
                         })
                         .collect();
-                    unresponded.sort_by_key(|turn| turn.seq);
+                    unresponded.sort_by_key(|turn| turn.order_index);
                     for turn in unresponded {
                         let error = ErrorInfo::non_retryable(
                             "cancelled",
@@ -2435,7 +2387,7 @@ impl Thread {
                                 && !checkpointed_turns.contains(&turn.source_turn_id)
                         })
                         .collect();
-                    incomplete_responded.sort_by_key(|turn| turn.seq);
+                    incomplete_responded.sort_by_key(|turn| turn.order_index);
                     for turn in incomplete_responded {
                         let consumed = fork_consumed_message_ids(tx, &turn.mapped_message_ids);
                         tx.emit_event(EventPayload::StepCheckpointed(StepCheckpointPayload {
@@ -2445,31 +2397,24 @@ impl Thread {
                         }));
                     }
 
-                    let boundary_source_seq = last_source_seq.unwrap_or(0);
                     let referenced_jobs = snapshot.referenced_background_jobs.clone();
                     tx.emit_event(EventPayload::ThreadForked(ThreadForkedPayload {
                         source_thread_id: source_id.to_string(),
-                        boundary: ThreadForkedBoundaryPayload {
-                            source_seq: boundary_source_seq,
-                        },
                         referenced_background_jobs: referenced_jobs.clone(),
                         copied: Some(ThreadForkedCopiedPayload {
                             event_count: copied_count,
-                            first_source_seq,
-                            last_source_seq,
                         }),
                     }));
 
                     let hint_message_id = tx.next_message_id();
                     let snapshot_json = fork_jobs_snapshot_json(&referenced_jobs);
                     let hint_text = format!(
-                        "<agos_forked source_thread_id=\"{}\" source_seq=\"{}\">\nThis thread was forked from {} at source sequence {}. The copied history is read-only context. Background tasks referenced in the copied history belong to the source thread and are not copied or run in this thread; their completion notifications will not be delivered here. Check the source thread or start new work to obtain their results.\n\nReferenced source background jobs: {}\n</agos_forked>",
-                        source_id, boundary_source_seq, source_id, boundary_source_seq, snapshot_json
+                        "<agos_forked source_thread_id=\"{}\">\nThis thread was forked from {}. The copied history is read-only context. Background tasks referenced in the copied history belong to the source thread and are not copied or run in this thread; their completion notifications will not be delivered here. Check the source thread or start new work to obtain their results.\n\nReferenced source background jobs: {}\n</agos_forked>",
+                        source_id, source_id, snapshot_json
                     );
                     let metadata = json!({
                         "kind": "agos_forked",
                         "source_thread_id": source_id.to_string(),
-                        "source_seq": boundary_source_seq,
                         "referenced_background_jobs": fork_jobs_metadata_json(&referenced_jobs),
                     })
                     .to_string();
@@ -2487,7 +2432,6 @@ impl Thread {
                     tx.enqueue_inbox(item)?;
                     tx.deliver_pending(std::slice::from_ref(&hint_message_id))?;
                     Ok(ForkOutcomeBase {
-                        boundary_source_seq,
                         copied_event_count: copied_count,
                         fork_hint_message_id: hint_message_id,
                     })
@@ -2495,7 +2439,6 @@ impl Thread {
                 false,
             )?;
             Ok(ForkOutcome {
-                boundary_source_seq: base.boundary_source_seq,
                 copied_event_count: base.copied_event_count,
                 fork_hint_message_id: Some(base.fork_hint_message_id),
                 events,
@@ -2600,8 +2543,6 @@ pub struct ForkSnapshot {
     pub bot_id: BotId,
     /// Source Thread entity.
     pub entity: agos_domain::Thread,
-    /// Last copied source Thread-local stream sequence (0 for empty source).
-    pub boundary_seq: u64,
     /// Complete determined durable source history events in order.
     pub events: Vec<EventEnvelope>,
     /// Copied canonical history candidate.
@@ -2615,8 +2556,6 @@ pub struct ForkSnapshot {
 /// Outcome of populating a fork Thread from a [`ForkSnapshot`].
 #[derive(Debug, Clone, Default)]
 pub struct ForkOutcome {
-    /// Last copied source Thread-local event sequence (0 when source empty).
-    pub boundary_source_seq: u64,
     /// Number of copied source events.
     pub copied_event_count: u32,
     /// Deterministic synthetic fork hint message identifier.
@@ -2626,13 +2565,12 @@ pub struct ForkOutcome {
 }
 
 struct ForkOutcomeBase {
-    boundary_source_seq: u64,
     copied_event_count: u32,
     fork_hint_message_id: MessageId,
 }
 
 struct ForkRequestedTurn {
-    seq: u64,
+    order_index: usize,
     source_turn_id: String,
     mapped_turn_id: String,
     mapped_trigger_id: String,
@@ -2858,16 +2796,13 @@ fn fork_event_message(payload: &EventPayload) -> Result<Option<Message>, ThreadE
     }
 }
 
-fn apply_restored_event_state(tx: &mut ThreadTxn<'_>, message: Message, seq: u64) {
+fn apply_restored_event_state(tx: &mut ThreadTxn<'_>, message: Message) {
     if message.item_type() == Some(MessageItemType::User)
         && let Some(error) = tx.state.terminal_error.as_mut()
         && error.target_message_id.is_none()
     {
         error.target_message_id = Some(message.id().clone());
     }
-    tx.state
-        .message_first_seqs
-        .insert(message.id().clone(), seq);
     tx.state.messages.push(message);
 }
 
@@ -3733,10 +3668,7 @@ impl ThreadInner {
             // 2. Checkpoint responded incomplete turns with no remaining started tools.
             let turns = tx.state.restore_turns.clone();
             for turn in &turns {
-                if turn.responded_seq.is_some()
-                    && turn.failed_seq.is_none()
-                    && turn.checkpointed_seq.is_none()
-                {
+                if turn.responded && !turn.failed && !turn.checkpointed {
                     let remaining = tx.state.tool_start_order.iter().any(|id| {
                         tx.state.tool_calls.get(id).is_some_and(|record| {
                             record.turn_id == turn.turn_id
@@ -3775,9 +3707,7 @@ impl ThreadInner {
             }
             // 4. Close open model attempts.
             for turn in &turns {
-                let open_model = turn.requested_seq.is_some()
-                    && turn.responded_seq.is_none()
-                    && turn.failed_seq.is_none();
+                let open_model = turn.requested && !turn.responded && !turn.failed;
                 if !open_model {
                     continue;
                 }
@@ -3817,15 +3747,14 @@ impl ThreadInner {
                 if trigger.is_none() {
                     let mut responded_incomplete = turns
                         .iter()
-                        .filter(|turn| {
-                            turn.responded_seq.is_some()
-                                && turn.failed_seq.is_none()
-                                && turn.checkpointed_seq.is_none()
-                        })
+                        .filter(|turn| turn.responded && !turn.failed && !turn.checkpointed)
                         .cloned()
                         .collect::<Vec<_>>();
-                    responded_incomplete
-                        .sort_by_key(|turn| std::cmp::Reverse(turn_activity_seq(turn)));
+                    responded_incomplete.sort_by_key(|turn| {
+                        std::cmp::Reverse(
+                            history_turn_activity_index(tx, &turn.turn_id).unwrap_or(0),
+                        )
+                    });
                     trigger = responded_incomplete
                         .first()
                         .map(|turn| turn.trigger_message_id.clone());
@@ -4054,47 +3983,81 @@ fn consumed_ids_for_turn(tx: &ThreadTxn<'_>, message_ids: &[MessageId]) -> Vec<S
     out
 }
 
-fn turn_activity_seq(turn: &RestoredTurn) -> u64 {
-    [
-        turn.requested_seq,
-        turn.responded_seq,
-        turn.failed_seq,
-        turn.checkpointed_seq,
-    ]
-    .into_iter()
-    .flatten()
-    .max()
-    .unwrap_or(0)
+fn history_last_index<F>(tx: &ThreadTxn<'_>, predicate: F) -> Option<usize>
+where
+    F: Fn(&EventPayload) -> bool,
+{
+    tx.state
+        .history_events
+        .iter()
+        .rposition(|event| predicate(&event.payload))
+}
+
+fn history_last_interrupt_index(tx: &ThreadTxn<'_>) -> Option<usize> {
+    history_last_index(tx, |payload| {
+        matches!(payload, EventPayload::ExecutionInterrupted(_))
+    })
+}
+
+fn history_turn_activity_index(tx: &ThreadTxn<'_>, turn_id: &TurnId) -> Option<usize> {
+    let turn_id = turn_id.to_string();
+    history_last_index(tx, |payload| match payload {
+        EventPayload::ModelRequested(payload) => payload.turn_id == turn_id,
+        EventPayload::ModelResponded(payload) => payload.turn_id == turn_id,
+        EventPayload::ModelFailed(payload) => payload.turn_id == turn_id,
+        EventPayload::StepCheckpointed(payload) => payload.turn_id == turn_id,
+        _ => false,
+    })
+}
+
+fn history_resume_index(tx: &ThreadTxn<'_>, trigger_message_id: &MessageId) -> Option<usize> {
+    let trigger = trigger_message_id.to_string();
+    history_last_index(tx, |payload| {
+        matches!(
+            payload,
+            EventPayload::TurnResumed(payload) if payload.trigger_message_id == trigger
+        )
+    })
+}
+
+fn history_message_index(tx: &ThreadTxn<'_>, message_id: &MessageId) -> Option<usize> {
+    let id = message_id.to_string();
+    history_last_index(tx, |payload| match payload {
+        EventPayload::InboxDelivered(payload) => payload.inbox_id == id || payload.message.id == id,
+        EventPayload::MessageAppended(payload) => payload.id == id,
+        _ => false,
+    })
 }
 
 fn find_continuation_due_trigger(tx: &ThreadTxn<'_>, turns: &[RestoredTurn]) -> Option<MessageId> {
     let mut latest: Option<&RestoredTurn> = None;
+    let mut latest_activity: Option<usize> = None;
     for turn in turns {
-        let replace = match latest {
-            None => true,
-            Some(current) => {
-                let a = (turn_activity_seq(turn), &turn.turn_id);
-                let b = (turn_activity_seq(current), &current.turn_id);
-                a > b
+        let activity = history_turn_activity_index(tx, &turn.turn_id).unwrap_or(0);
+        let replace = match (latest, latest_activity) {
+            (Some(current), Some(current_activity)) => {
+                (activity, turn.turn_id.to_string())
+                    > (current_activity, current.turn_id.to_string())
             }
+            _ => true,
         };
         if replace {
             latest = Some(turn);
+            latest_activity = Some(activity);
         }
     }
     let turn = latest?;
-    if turn.responded_seq.is_none() || turn.failed_seq.is_some() || turn.checkpointed_seq.is_none()
+    if !turn.responded || turn.failed || !turn.checkpointed {
+        return None;
+    }
+    let activity = latest_activity.unwrap_or(0);
+    if let Some(resume_index) = history_resume_index(tx, &turn.trigger_message_id)
+        && resume_index > activity
     {
         return None;
     }
-    let activity = turn_activity_seq(turn);
-    if let Some(resume_seq) = tx.state.resume_max_seqs.get(&turn.trigger_message_id)
-        && *resume_seq > activity
-    {
-        return None;
-    }
-    if let Some(interrupt_seq) = tx.state.latest_interrupt_seq
-        && interrupt_seq >= activity
+    if let Some(interrupt_index) = history_last_interrupt_index(tx)
+        && interrupt_index >= activity
     {
         return None;
     }
@@ -4119,31 +4082,17 @@ fn find_unconsumed_delivered_trigger(
         .iter()
         .flat_map(|checkpoint| checkpoint.consumed_message_ids.iter().cloned())
         .collect();
-    let mut messages: Vec<&Message> = tx.state.messages.iter().collect();
-    messages.sort_by_key(|message| {
-        std::cmp::Reverse(
-            tx.state
-                .message_first_seqs
-                .get(message.id())
-                .copied()
-                .unwrap_or(0),
-        )
-    });
-    for message in messages {
+    let interrupt_index = history_last_interrupt_index(tx);
+    for message in tx.state.messages.iter().rev() {
         if message.item_type().is_none() {
             continue;
         }
-        let first_seq = tx
-            .state
-            .message_first_seqs
-            .get(message.id())
-            .copied()
-            .unwrap_or(0);
         if !message.wake() && !tx.state.steer_changed.contains(message.id()) {
             continue;
         }
-        if let Some(interrupt_seq) = tx.state.latest_interrupt_seq
-            && first_seq <= interrupt_seq
+        if let Some(interrupt_index) = interrupt_index
+            && history_message_index(tx, message.id())
+                .is_none_or(|delivery_index| delivery_index <= interrupt_index)
         {
             continue;
         }

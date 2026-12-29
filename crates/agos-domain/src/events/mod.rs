@@ -26,12 +26,11 @@ pub use payload::{
     JobStartedPayload, JobTypePayload, JobWaitConsumedPayload, MessagePayload,
     MessageSourcePayload, ModelFailedPayload, ModelRequestPayload, ModelResponsePayload,
     ProvenancePayload, ReferencedBackgroundJobPayload, StepCheckpointPayload, ThreadCreatedPayload,
-    ThreadForkedBoundaryPayload, ThreadForkedCopiedPayload, ThreadForkedPayload,
-    ThreadTombstonePayload, TombstoneCauseKindPayload, TombstoneCausePayload,
-    TombstoneOperationPayload, ToolCallCompletedPayload, ToolCallFailedPayload,
-    ToolCallStartedPayload, ToolCompletedStatusPayload, TurnBlockStartedPayload,
-    TurnCompletedPayload, TurnFailedPayload, TurnResumedPayload, TurnStartedPayload,
-    TurnTextDeltaPayload,
+    ThreadForkedCopiedPayload, ThreadForkedPayload, ThreadTombstonePayload,
+    TombstoneCauseKindPayload, TombstoneCausePayload, TombstoneOperationPayload,
+    ToolCallCompletedPayload, ToolCallFailedPayload, ToolCallStartedPayload,
+    ToolCompletedStatusPayload, TurnBlockStartedPayload, TurnCompletedPayload, TurnFailedPayload,
+    TurnResumedPayload, TurnStartedPayload, TurnTextDeltaPayload,
 };
 
 /// Durability classification of one Thread stream event.
@@ -304,33 +303,26 @@ impl EventPayload {
 
 /// Source marker attached to events copied by a fork.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CopiedFrom {
     /// Source Thread whose history event was copied.
     pub source_thread_id: ThreadId,
-    /// Source event sequence number.
-    pub source_seq: u64,
 }
 
 /// Shared Thread event envelope.
 ///
-/// `thread_seq` is assigned by the Thread per published event and lives on the
-/// envelope, never inside payload. Storage's internal global `seq` column is
-/// intentionally not part of this type.
+/// Events carry no event-level or Thread-level sequence number; live ordering
+/// comes from per-subscription push order and event semantics. Storage's
+/// internal global `seq` column is intentionally not part of this type.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct EventEnvelope {
-    /// Thread-local real-time ordering sequence assigned at publication.
-    ///
-    /// Used for ordering within one live subscription connection, streaming
-    /// block ordering, and debugging; it is not a cross-reconnect/restart
-    /// cursor and may be reseeded/reused after restart.
-    pub thread_seq: u64,
     /// Event kind discriminator.
     pub kind: EventKind,
     /// Bot the event belongs to.
     pub bot_id: BotId,
     /// Thread the event belongs to, when applicable.
     pub thread_id: Option<ThreadId>,
-    /// Typed event payload (without `thread_seq`).
+    /// Typed event payload (without envelope fields).
     pub payload: EventPayload,
     /// Injected event timestamp.
     pub created_at: Timestamp,
@@ -342,7 +334,6 @@ pub struct EventEnvelope {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawEventEnvelope {
-    thread_seq: u64,
     kind: EventKind,
     bot_id: BotId,
     thread_id: Option<ThreadId>,
@@ -361,7 +352,6 @@ impl<'de> Deserialize<'de> for EventEnvelope {
         let payload =
             EventPayload::from_kind_json(raw.kind, raw.payload).map_err(de::Error::custom)?;
         Ok(Self {
-            thread_seq: raw.thread_seq,
             kind: raw.kind,
             bot_id: raw.bot_id,
             thread_id: raw.thread_id,
@@ -384,7 +374,7 @@ impl EventEnvelope {
 pub struct ThreadEventBatch {
     /// Thread that produced the batch.
     pub thread_id: ThreadId,
-    /// Events in publication order with contiguous `thread_seq` values.
+    /// Events in publication order.
     pub events: Vec<EventEnvelope>,
 }
 
@@ -478,10 +468,9 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn envelope(kind: EventKind, payload: EventPayload, thread_seq: u64) -> EventEnvelope {
+    fn envelope(kind: EventKind, payload: EventPayload) -> EventEnvelope {
         let mut ids = DeterministicIdGenerator::new(1);
         EventEnvelope {
-            thread_seq,
             kind,
             bot_id: ids.next_bot_id(),
             thread_id: Some(ids.next_thread_id()),
@@ -494,8 +483,7 @@ mod tests {
     #[test]
     fn inv_repo_2_event_contract_is_shared_pure_domain_data() {
         // INV-REPO-2: all shared subscribe event kinds, payload structs,
-        // envelope with thread_seq, durability, and batch types live in the
-        // pure-serde domain crate.
+        // envelope, durability, and batch types live in the pure-serde domain crate.
         fn assert_serialize<T: serde::Serialize>() {}
         fn assert_deserialize<T: for<'de> serde::Deserialize<'de>>() {}
         assert_serialize::<EventEnvelope>();
@@ -518,9 +506,9 @@ mod tests {
     }
 
     #[test]
-    fn inv_repo_2_envelope_keeps_thread_seq_out_of_payload_and_filters_ephemeral_batches() {
-        // INV-REPO-2: thread_seq belongs to the shared envelope, and durable
-        // and ephemeral events share one ordered batch stream.
+    fn inv_repo_2_envelope_has_no_event_seq_and_filters_ephemeral_batches() {
+        // INV-REPO-2: the shared envelope carries no event-level/thread-level
+        // sequence, and durable and ephemeral events share one ordered batch stream.
         let durable = envelope(
             EventKind::ModelRequested,
             EventPayload::ModelRequested(ModelRequestPayload {
@@ -529,7 +517,6 @@ mod tests {
                 reply_message_id: "msg_2".to_owned(),
                 message_ids: Vec::new(),
             }),
-            1,
         );
         let ephemeral = envelope(
             EventKind::TurnTextDelta,
@@ -539,7 +526,6 @@ mod tests {
                 block_index: 0,
                 delta: "hi".to_owned(),
             }),
-            2,
         );
         assert_eq!(durable.payload.kind(), EventKind::ModelRequested);
         assert_eq!(ephemeral.payload.kind(), EventKind::TurnTextDelta);
@@ -564,7 +550,6 @@ mod tests {
             events: vec![envelope(
                 EventKind::BotDeleted,
                 EventPayload::BotDeleted(BotDeletedPayload { reason: None }),
-                1,
             )],
         };
         let delivery = ThreadEventDelivery {

@@ -609,18 +609,12 @@ pub(crate) fn parse_event_payload(
             let object = require_object(
                 kind,
                 payload,
-                &["source_thread_id", "boundary", "referenced_background_jobs"],
+                &["source_thread_id", "referenced_background_jobs"],
             )?;
-            require_nested_object(payload, "boundary", &["source_seq"], "thread.forked")?;
             if let Some(copied) = object.get("copied")
                 && !copied.is_null()
             {
-                require_nested_object(
-                    payload,
-                    "copied",
-                    &["event_count", "first_source_seq", "last_source_seq"],
-                    "thread.forked",
-                )?;
+                require_nested_object(payload, "copied", &["event_count"], "thread.forked")?;
             }
             if let Some(referenced) = object
                 .get("referenced_background_jobs")
@@ -944,7 +938,6 @@ mod tests {
     fn envelope(kind: DomainEventKind, payload: EventPayload) -> serde_json::Value {
         let mut ids = DeterministicIdGenerator::new(1);
         let envelope = EventEnvelope {
-            thread_seq: 1,
             kind,
             bot_id: ids.next_bot_id(),
             thread_id: Some(ids.next_thread_id()),

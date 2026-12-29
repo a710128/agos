@@ -11,12 +11,11 @@ use agos_domain::events::{
     JobTypePayload, JobWaitConsumedPayload, MessagePayload, MessageSourcePayload,
     ModelFailedPayload, ModelRequestPayload, ModelResponsePayload, ProvenancePayload,
     ReferencedBackgroundJobPayload, StepCheckpointPayload, ThreadCreatedPayload,
-    ThreadForkedBoundaryPayload, ThreadForkedCopiedPayload, ThreadForkedPayload,
-    ThreadTombstonePayload, TombstoneCauseKindPayload, TombstoneCausePayload,
-    TombstoneOperationPayload, ToolCallCompletedPayload, ToolCallFailedPayload,
-    ToolCallStartedPayload, ToolCompletedStatusPayload, TurnBlockStartedPayload,
-    TurnCompletedPayload, TurnFailedPayload, TurnResumedPayload, TurnStartedPayload,
-    TurnTextDeltaPayload,
+    ThreadForkedCopiedPayload, ThreadForkedPayload, ThreadTombstonePayload,
+    TombstoneCauseKindPayload, TombstoneCausePayload, TombstoneOperationPayload,
+    ToolCallCompletedPayload, ToolCallFailedPayload, ToolCallStartedPayload,
+    ToolCompletedStatusPayload, TurnBlockStartedPayload, TurnCompletedPayload, TurnFailedPayload,
+    TurnResumedPayload, TurnStartedPayload, TurnTextDeltaPayload,
 };
 use agos_domain::{BotId, DeterministicIdGenerator, IdGenerator, JsonValue, ThreadId, Timestamp};
 use std::collections::BTreeMap;
@@ -146,7 +145,6 @@ fn sample_payload(kind: EventKind) -> EventPayload {
         }),
         EventKind::ThreadForked => EventPayload::ThreadForked(ThreadForkedPayload {
             source_thread_id: "thr_source".to_owned(),
-            boundary: ThreadForkedBoundaryPayload { source_seq: 2 },
             referenced_background_jobs: vec![ReferencedBackgroundJobPayload {
                 job_id: "call_job".to_owned(),
                 call_id: "call_job".to_owned(),
@@ -156,11 +154,7 @@ fn sample_payload(kind: EventKind) -> EventPayload {
                 child_thread_id: None,
                 description: Some("desc".to_owned()),
             }],
-            copied: Some(ThreadForkedCopiedPayload {
-                event_count: 1,
-                first_source_seq: Some(1),
-                last_source_seq: Some(2),
-            }),
+            copied: Some(ThreadForkedCopiedPayload { event_count: 1 }),
         }),
         EventKind::InboxEnqueued => EventPayload::InboxEnqueued(InboxEnqueuedPayload {
             item: sample_inbox_item(),
@@ -334,7 +328,6 @@ fn sample_envelope(kind: EventKind) -> EventEnvelope {
     let bot_id: BotId = ids.next_bot_id();
     let thread_id: ThreadId = ids.next_thread_id();
     EventEnvelope {
-        thread_seq: 9,
         kind,
         bot_id,
         thread_id: Some(thread_id),
@@ -346,7 +339,6 @@ fn sample_envelope(kind: EventKind) -> EventEnvelope {
                     let mut ids = DeterministicIdGenerator::new(8);
                     ids.next_thread_id()
                 },
-                source_seq: 3,
             })
         } else {
             None
@@ -390,7 +382,6 @@ fn inv_repo_2_envelope_deserialization_dispatches_by_kind_not_untagged_guess() {
     // fields are parsed using the exact envelope kind discriminator.
     let mut ids = DeterministicIdGenerator::new(1);
     let thread_envelope = EventEnvelope {
-        thread_seq: 1,
         kind: EventKind::ThreadCreated,
         bot_id: ids.next_bot_id(),
         thread_id: Some(ids.next_thread_id()),
@@ -414,7 +405,6 @@ fn inv_repo_2_envelope_deserialization_dispatches_by_kind_not_untagged_guess() {
     assert!(serde_json::from_value::<EventEnvelope>(mismatch_thread).is_err());
 
     let mut mismatch_bot = serde_json::to_value(EventEnvelope {
-        thread_seq: 2,
         kind: EventKind::BotCreated,
         bot_id: ids.next_bot_id(),
         thread_id: None,
@@ -455,4 +445,36 @@ fn inv_repo_2_envelope_rejects_unknown_kind_unknown_fields_and_missing_fields() 
         .expect("payload object")
         .remove("priority");
     assert!(serde_json::from_value::<EventEnvelope>(missing_payload_field).is_err());
+}
+
+#[test]
+fn inv_repo_2_envelope_fork_payload_and_copied_marker_have_no_sequence_fields() {
+    // INV-REPO-2: event envelopes and fork payloads serialize without
+    // thread_seq/source_seq/boundary; legacy sequence fields are rejected.
+    let envelope = sample_envelope(EventKind::ThreadForked);
+    let value = serde_json::to_value(&envelope).expect("serialize fork envelope");
+    assert!(value.get("thread_seq").is_none());
+    assert!(value["payload"].get("boundary").is_none());
+    assert_eq!(
+        value["payload"]["copied"],
+        serde_json::json!({"event_count": 1})
+    );
+    let copied_envelope = serde_json::to_value(sample_envelope(EventKind::MessageAppended))
+        .expect("serialize copied envelope");
+    assert_eq!(
+        copied_envelope["copied_from"],
+        serde_json::json!({"source_thread_id": DeterministicIdGenerator::new(8).next_thread_id()}),
+    );
+    let mut legacy_envelope = value.clone();
+    legacy_envelope["thread_seq"] = serde_json::json!(1);
+    assert!(serde_json::from_value::<EventEnvelope>(legacy_envelope).is_err());
+    let mut legacy_copied = copied_envelope;
+    legacy_copied["copied_from"]["source_seq"] = serde_json::json!(3);
+    assert!(serde_json::from_value::<EventEnvelope>(legacy_copied).is_err());
+    let mut legacy_forked = value.clone();
+    legacy_forked["payload"]["boundary"] = serde_json::json!({"source_seq": 1});
+    assert!(serde_json::from_value::<EventEnvelope>(legacy_forked).is_err());
+    let mut legacy_copied_summary = value;
+    legacy_copied_summary["payload"]["copied"]["first_source_seq"] = serde_json::json!(1);
+    assert!(serde_json::from_value::<EventEnvelope>(legacy_copied_summary).is_err());
 }
