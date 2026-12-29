@@ -1,6 +1,6 @@
 # ADR-0022: Thread 订阅采用 volatile 实时流与权威快照对账
 
-- 状态：accepted（2026-12-29）
+- 状态：superseded by ADR-0024（部分取代：仅 `thread_seq` 重启续接与 storage 持久化/校验部分；volatile 实时流与权威快照对账继续有效；正文保持不变）
 - Supersedes：ADR-0017
 - 规范位置：[`../architecture/protocol.md`](../architecture/protocol.md)、[`../architecture/threads.md`](../architecture/threads.md)、[`../architecture/persistence.md`](../architecture/persistence.md)、[`../architecture/kernel.md`](../architecture/kernel.md)
 - 相关旧决策：ADR-0017（本 ADR 部分取代/细化其客户端原始 Thread 订阅流的 cursor/after_seq/重放部分；统一 subscribe、最佳努力异步持久化与 `thread_seq` 每事件分配等其余语义继续有效；ADR-0017 仅更新状态行，正文保持不变）

@@ -11,6 +11,7 @@ agos-domain = { path = "../agos-domain" }
 agos-model = { path = "../agos-model" }
 agos-scheduler = { path = "../agos-scheduler" }
 agos-storage = { path = "../agos-storage" }
+agos-thread = { path = "../agos-thread" }
 serde_json = { workspace = true }
 
 [lints]

@@ -23,7 +23,7 @@ v0 目标布局如下；创建阶段指该 crate 首次落地里程碑（M2 的 
 |---|---|---|
 | `agos-domain` | 纯领域类型（Bot/Thread/Message/ContentBlock/InboxItem/ToolCallId 等）与**全部共享 subscribe 事件类型**（事件 payload、信封含 `thread_seq`、事件 kind、订阅契约类型）；无 I/O、无 SQL、无协议 wire、无校验/投影逻辑 | M1 |
 | `agos-protocol` | JSON-RPC 2.0 DTO 与 NDJSON 编解码；独立 wire DTO 与 domain 显式互转 | M1 |
-| `agos-storage` | SQLite WAL、迁移、事件信封落库 schema、校验/CAS、storage 内部落库全局 `seq`（非 domain 信封字段）、事件级 `(thread_id, thread_seq)` 幂等、投影/查询/重建、按 Thread 恢复快照读取；只做持久化，不做业务决策 | M1 |
+| `agos-storage` | SQLite WAL、迁移、事件信封落库 schema、校验/CAS、storage 内部落库全局 `seq`（非 domain 信封字段，用于排序/查询/投影重建；不保存或校验 `thread_seq` 幂等键/恢复输入）、投影/查询/重建、按 Thread 恢复快照读取；只做持久化，不做业务决策 | M1 |
 | `agos-model` | 中性 `ModelDriver` trait、`ModelInput`、流式事件、中性 `ModelError`、取消令牌、纯投影 helper、确定性 Mock 驱动 | M1 |
 | `agos-kernel` | 薄胶水：facade、注册表、Scheduler 宿主与全局定时线程、共享执行线程池、subscribe 接线、启动恢复装配、终止/级联编排 | M1 |
 | `agos-server` | `agos-server` 二进制；薄组合根、UDS 监听、配置与启动、构造并注入 `agos-model-rig` 驱动 | M1 |
@@ -78,6 +78,7 @@ M2 拆分按 WP 独立提交、可回归（范围与里程碑见 [`../roadmap.md
 - 默认测试必须确定性运行并使用 Mock 驱动；真实模型与真实 MCP 测试必须显式门控，默认不执行；文件式记忆测试使用临时 home 目录，不读写用户真实 profile。
 - 数据库迁移文件只能放在 `agos-storage/migrations/`；记忆文件只能由 `agos-bot` 的 memory 模块管理。
 - 代码审查清单（调度核心无 I/O 阻塞）：`agos-scheduler` 源码与命令处理路径禁止 SQLite/文件/网络/存储查询/ModelDriver/工具执行/真实时钟等待/sleep/线程创建/阻塞锁/阻塞通道；空闲时仅阻塞等待内核事件队列；真实等待超时/重试到期由 kernel 全局唯一时间事件触发线程到点投递；所有 I/O 与工作线程等待留在 kernel/工作线程；违反视为架构缺口。
+- 代码审查清单（旧方案遗留清理）：修改契约或实现时同步审查并删除旧方案不再需要的字段、约束、序号、幂等键、接口参数、文档规则与测试断言（例如已退役的 storage `thread_seq` 幂等键/恢复续接、cursor/after_seq/replay_complete 旧订阅表面、响应前提交/失败回滚/跨 Thread 单事务/全局 seq 断言），不保留只为旧方案服务的兼容层或耦合结构。
 
 ## 约束
 
@@ -94,7 +95,7 @@ M2 拆分按 WP 独立提交、可回归（范围与里程碑见 [`../roadmap.md
 ## 实现入口
 
 - 根 `Cargo.toml` 是虚拟 workspace（resolver 3，`members = ["crates/*", "xtask"]`），统一版本、edition、license、`publish = false` 与 lints；单份 `Cargo.lock` 位于仓库根。
-- 当前基线包含 M1 crate 与 M2 WP3 运行时实现（位于旧 kernel/storage 布局）；WP-S1 只冻结目标文档契约。目标入口（WP-S2..S7 落地）：`crates/agos-domain/src/events/`（事件类型与订阅契约）、`crates/agos-thread/src/`（`Spec: docs/architecture/threads.md`）、`crates/agos-tools/src/`（`Spec: docs/architecture/tools.md`）、`crates/agos-bot/src/`（`Spec: docs/architecture/memory-store.md`/`memory-retrieval.md`）、`crates/agos-model-rig/src/`（`Spec: docs/architecture/models.md`）、`crates/agos-scheduler/src/`（`Spec: docs/architecture/scheduler.md`）、`crates/agos-storage/src/` 与 `migrations/`（`Spec: docs/architecture/persistence.md`）、`crates/agos-kernel/src/`（`Spec: docs/architecture/kernel.md`）。
+- 当前基线已落地 WP-S2b：`crates/agos-domain/src/events/`（共享事件类型与订阅契约）、`crates/agos-thread/src/`（`Spec: docs/architecture/threads.md`：Thread 状态/lane/统一 subscribe/hooks/恢复/生命周期/完整 fork 快照复制与尾部收尾及 `SchedulerApi` 直连）、`crates/agos-kernel/src/`（`Spec: docs/architecture/kernel.md`：薄 facade/注册表/SchedulerHost/全局定时线程/共享执行池/subscribe 接线/恢复装配/级联编排，仅保留临时工具/Job/wait/subagent hook 适配与 storage 恢复读取适配）、`crates/agos-server/src/`（`Spec: docs/architecture/protocol.md`：EventHub 直接 domain 订阅者挂接原始 volatile 流，无旧 replay/cursor/TurnEventBridge）、`crates/agos-scheduler/src/`（`Spec: docs/architecture/scheduler.md`：纯策略核心与 `SchedulerApi`）、`crates/agos-storage/src/` 与 `migrations/`（`Spec: docs/architecture/persistence.md`：已实现 domain 订阅者与恢复快照读取，旧业务持久化方法以 `TODO(S3)` 标注保留到 WP-S3 纯化）。协议/client/CLI 的 subscribe 表面已迁移为 volatile 原始流；其余 M2 中断/后台/inbox/生命周期方法仍按 WP4 清单接入。后续阶段入口：`crates/agos-tools/src/`（WP-S4，`Spec: docs/architecture/tools.md`）、`crates/agos-bot/src/`（WP-S5，`Spec: docs/architecture/memory-store.md`/`memory-retrieval.md`）、`crates/agos-model-rig/src/`（WP-S6，`Spec: docs/architecture/models.md`）。
 - `xtask` 提供 `cargo xtask check-docs`（调用 `python3 scripts/check_docs.py`）与 `cargo xtask check`（依次运行 check-docs、`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`）。
 - 已验证命令：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`python3 scripts/check_docs.py`、`python3 scripts/check_docs_impact.py --base HEAD`。
 

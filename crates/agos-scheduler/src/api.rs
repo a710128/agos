@@ -315,6 +315,12 @@ pub trait SchedulerApi: Send + Sync {
     /// Return a deterministic metrics snapshot at the supplied time.
     fn metrics_snapshot(&self, command: MetricsSnapshotCommand) -> SchedulerMetrics;
 
+    /// Return the configured global ready-queue admission limit.
+    fn max_queued_turns(&self) -> usize;
+
+    /// Record one ready-queue admission rejection in scheduler memory.
+    fn record_admission_rejected(&self);
+
     /// Point-in-time snapshot of one Thread.
     fn thread_snapshot(&self, thread_id: &ThreadId) -> Option<ThreadSnapshot>;
 

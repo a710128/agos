@@ -10,9 +10,8 @@ use agos_client::{
 };
 use agos_testkit::{
     BOT_ID, ChildGuard, FakeUdsServer as Server, SUBSCRIPTION_ID, THREAD_ID, TempDir,
-    bot_create_result, bot_get_result, content_text, replay_complete_params, thread_create_result,
-    thread_get_result, thread_send_result, thread_subscribe_result, turn_started_params,
-    wait_until, write_file,
+    bot_create_result, bot_get_result, content_text, thread_create_result, thread_get_result,
+    thread_send_result, thread_subscribe_result, turn_started_params, wait_until, write_file,
 };
 use std::fs;
 use std::io::Read;
@@ -219,12 +218,8 @@ fn help_version_and_usage_errors_use_exit_codes() {
         (&["thread", "send", THREAD_ID, "--text"], "requires a value"),
         (&["thread", "subscribe"], "requires THREAD_ID"),
         (
-            &["thread", "subscribe", THREAD_ID, "--after-seq", "abc"],
-            "invalid value",
-        ),
-        (
-            &["thread", "subscribe", THREAD_ID, "--after-seq", "-1"],
-            "invalid value",
+            &["thread", "subscribe", THREAD_ID, "--after-seq", "0"],
+            "unknown option '--after-seq'",
         ),
         (
             &[
@@ -234,7 +229,7 @@ fn help_version_and_usage_errors_use_exit_codes() {
                 "--after-seq",
                 "18446744073709551616",
             ],
-            "out of range",
+            "unknown option '--after-seq'",
         ),
         (&["--socket"], "requires a value"),
         (&["--home"], "requires a value"),
@@ -453,72 +448,36 @@ fn thread_send_maps_text_blocks_wake_and_dedup_key() {
 }
 
 #[test]
-fn thread_subscribe_prints_replay_events_but_not_replay_complete() {
-    // INV-PROTO-4: the CLI preserves the server push order of replayed
-    // v0.thread.event notifications, treats v0.thread.replay_complete as an
-    // internal control marker (never printed to stdout), and without --follow
-    // exits immediately after that marker.
+fn thread_subscribe_prints_live_events_without_replay_and_rejects_after_seq() {
+    // INV-PROTO-4: subscribe accepts only thread_id, returns {subscription_id,
+    // thread_id} with no cursor, emits no replay_complete, and CLI without
+    // --follow exits immediately after the subscribe result.
     let dir = TempDir::new();
     let socket = dir.join("s.sock");
-    let result = thread_subscribe_result(SUBSCRIPTION_ID, THREAD_ID, 10);
-    let replay_1 = turn_started_params(SUBSCRIPTION_ID, THREAD_ID, 5);
-    let replay_2 = turn_started_params(SUBSCRIPTION_ID, THREAD_ID, 8);
-    let live = turn_started_params(SUBSCRIPTION_ID, THREAD_ID, 11);
-    let empty_result = thread_subscribe_result(SUBSCRIPTION_ID, THREAD_ID, 0);
+    let result = thread_subscribe_result(SUBSCRIPTION_ID, THREAD_ID);
     let server_result = result.clone();
-    let server_replay_1 = replay_1.clone();
-    let server_replay_2 = replay_2.clone();
-    let server_live = live.clone();
-    let server_empty_result = empty_result.clone();
-    let server = Server::start_at(&socket, 2, move |mut peer, index| {
+    let server = Server::start_at(&socket, 1, move |mut peer, _| {
         let request = peer.read_request();
         assert_eq!(request.method, METHOD_THREAD_SUBSCRIBE);
         let params: ThreadSubscribeParams = request.params_as().expect("subscribe params");
         assert_eq!(params.thread_id, THREAD_ID);
-        if index == 0 {
-            assert_eq!(params.after_seq, Some(4));
-            let response = JsonRpcResponse::success_typed(request.id.clone(), &server_result)
-                .expect("response");
-            let replay_1 = server_replay_1
-                .clone()
-                .into_notification()
-                .expect("notification");
-            let replay_2 = server_replay_2
-                .clone()
-                .into_notification()
-                .expect("notification");
-            let complete = replay_complete_params(SUBSCRIPTION_ID, THREAD_ID, 10)
-                .into_notification()
-                .expect("notification");
-            let live = server_live
-                .clone()
-                .into_notification()
-                .expect("notification");
-            let mut bytes = Vec::new();
-            for line in [
-                encode_line(&response).expect("response line"),
-                encode_line(&replay_1).expect("replay line"),
-                encode_line(&replay_2).expect("replay line"),
-                encode_line(&complete).expect("complete line"),
-                encode_line(&live).expect("live line"),
-            ] {
-                bytes.extend(line);
-            }
-            peer.write_raw(&bytes).expect("write subscribe burst");
-        } else {
-            assert_eq!(params.after_seq, None);
-            let response = JsonRpcResponse::success_typed(request.id.clone(), &server_empty_result)
-                .expect("response");
-            let complete = replay_complete_params(SUBSCRIPTION_ID, THREAD_ID, 0)
-                .into_notification()
-                .expect("notification");
-            let mut bytes = encode_line(&response).expect("response line");
-            bytes.extend(encode_line(&complete).expect("complete line"));
-            peer.write_raw(&bytes).expect("write empty replay burst");
-        }
+        let response =
+            JsonRpcResponse::success_typed(request.id.clone(), &server_result).expect("response");
+        peer.write_response(&response);
         peer.wait_for_eof();
     });
 
+    let subscribed = run_cli(
+        &[
+            "--socket",
+            path_str(&socket),
+            "thread",
+            "subscribe",
+            THREAD_ID,
+        ],
+        &[],
+        None,
+    );
     let with_after_seq = run_cli(
         &[
             "--socket",
@@ -532,38 +491,25 @@ fn thread_subscribe_prints_replay_events_but_not_replay_complete() {
         &[],
         None,
     );
-    let without_after_seq = run_cli(
-        &[
-            "--socket",
-            path_str(&socket),
-            "thread",
-            "subscribe",
-            THREAD_ID,
-        ],
-        &[],
-        None,
-    );
     server.finish();
 
-    let expected = format!(
-        "{}{}{}",
-        json_line!(&result),
-        json_line!(&replay_1.clone().into_notification().expect("notification")),
-        json_line!(&replay_2.clone().into_notification().expect("notification")),
+    assert_success(&subscribed, &json_line!(&result));
+    assert!(!stdout(&subscribed).contains("replay_complete"));
+    assert!(!stdout(&subscribed).contains("cursor"));
+    assert_eq!(with_after_seq.status.code(), Some(2));
+    assert_eq!(stdout(&with_after_seq), "");
+    assert!(
+        stderr(&with_after_seq).contains("unknown option '--after-seq'"),
+        "stderr: {}",
+        stderr(&with_after_seq)
     );
-    assert_success(&with_after_seq, &expected);
-    assert!(stdout(&with_after_seq).contains("\"method\":\"v0.thread.event\""));
-    assert!(!stdout(&with_after_seq).contains("replay_complete"));
-    assert!(!stdout(&with_after_seq).contains("\"seq\":11"));
-
-    assert_success(&without_after_seq, &json_line!(&empty_result));
 }
 
 #[test]
 fn thread_subscribe_follow_streams_live_events_until_clean_eof() {
     let dir = TempDir::new();
     let socket = dir.join("s.sock");
-    let result = thread_subscribe_result(SUBSCRIPTION_ID, THREAD_ID, 0);
+    let result = thread_subscribe_result(SUBSCRIPTION_ID, THREAD_ID);
     let live = turn_started_params(SUBSCRIPTION_ID, THREAD_ID, 1);
     let server_result = result.clone();
     let server_live = live.clone();
@@ -578,17 +524,11 @@ fn thread_subscribe_follow_streams_live_events_until_clean_eof() {
         assert_eq!(request.method, METHOD_THREAD_SUBSCRIBE);
         let params: ThreadSubscribeParams = request.params_as().expect("subscribe params");
         assert_eq!(params.thread_id, THREAD_ID);
-        assert_eq!(params.after_seq, None);
         let response =
             JsonRpcResponse::success_typed(request.id.clone(), &server_result).expect("response");
         match index {
             0 => {
                 peer.write_response(&response);
-                let complete = replay_complete_params(SUBSCRIPTION_ID, THREAD_ID, 0)
-                    .into_notification()
-                    .expect("notification");
-                peer.write_raw(&encode_line(&complete).expect("complete line"))
-                    .expect("write complete");
                 wait_until(
                     CLI_TIMEOUT,
                     "test observed follow subscribe response",
@@ -602,7 +542,7 @@ fn thread_subscribe_follow_streams_live_events_until_clean_eof() {
                     .expect("write live event");
             }
             1 => {
-                // EOF before this subscription's replay_complete is an error.
+                // Clean EOF during volatile follow is success.
                 peer.write_response(&response);
                 wait_until(
                     CLI_TIMEOUT,
@@ -611,13 +551,8 @@ fn thread_subscribe_follow_streams_live_events_until_clean_eof() {
                 );
             }
             2 => {
-                // A partial line after replay_complete is a framing/transport error.
+                // A partial line after subscribe result is a framing/transport error.
                 peer.write_response(&response);
-                let complete = replay_complete_params(SUBSCRIPTION_ID, THREAD_ID, 0)
-                    .into_notification()
-                    .expect("notification");
-                peer.write_raw(&encode_line(&complete).expect("complete line"))
-                    .expect("write complete");
                 peer.write_raw(b"{\"jsonrpc\":\"2.0\"")
                     .expect("write partial");
                 wait_until(
@@ -664,13 +599,8 @@ fn thread_subscribe_follow_streams_live_events_until_clean_eof() {
     assert_success(&followed, &expected);
     assert!(!stdout(&followed).contains("replay_complete"));
 
-    assert_eq!(early_eof.status.code(), Some(1));
-    assert_eq!(stdout(&early_eof), json_line!(&result));
-    assert!(
-        stderr(&early_eof).contains("EOF"),
-        "stderr: {}",
-        stderr(&early_eof)
-    );
+    // Clean EOF is success for the volatile stream.
+    assert_success(&early_eof, &json_line!(&result));
 
     assert_eq!(partial_eof.status.code(), Some(1));
     assert_eq!(stdout(&partial_eof), json_line!(&result));

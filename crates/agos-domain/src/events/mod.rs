@@ -435,6 +435,10 @@ pub trait ThreadSubscriber: Send + Sync {
 
     /// Receive one event in publication order.
     fn on_event(&self, _event: &EventEnvelope) {}
+
+    /// Called once when this subscription is closed because of queue overflow,
+    /// subscriber panic, or Thread shutdown.
+    fn on_disconnected(&self, _subscription_id: &SubscriptionId) {}
 }
 
 /// Handle returned by a Thread subscription registration.

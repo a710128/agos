@@ -3,11 +3,9 @@
 //! Spec: docs/architecture/protocol.md
 
 use crate::error::{ClientError, RpcErrorDetails};
-use crate::subscription::SubscriptionEvent;
 use agos_protocol::{
     CodecError, JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, LineFramer,
-    METHOD_THREAD_EVENT, METHOD_THREAD_REPLAY_COMPLETE, RequestId, RpcError, ThreadEventParams,
-    ThreadReplayCompleteParams, decode_message, encode_line,
+    METHOD_THREAD_EVENT, RequestId, RpcError, ThreadEventParams, decode_message, encode_line,
 };
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
@@ -22,7 +20,7 @@ pub(crate) type SubscriptionCloseState = Arc<Mutex<Option<ClientError>>>;
 pub(crate) type SubscriptionReceiver = Receiver<SubscriberItem>;
 
 pub(crate) enum SubscriberItem {
-    Event(SubscriptionEvent),
+    Event(Box<ThreadEventParams>),
     Closed(ClientError),
 }
 
@@ -40,7 +38,7 @@ struct State {
     closed: Option<ClientError>,
     pending: HashMap<RequestId, PendingRequest>,
     subscriptions: HashMap<String, Subscriber>,
-    orphans: HashMap<String, Vec<SubscriptionEvent>>,
+    orphans: HashMap<String, Vec<ThreadEventParams>>,
     closed_subscriptions: HashSet<String>,
     timed_out: HashSet<RequestId>,
     next_id: u64,
@@ -218,7 +216,7 @@ impl Shared {
         let close_state = Arc::new(Mutex::new(None));
         if let Some(orphans) = state.orphans.remove(&subscription_id) {
             for event in orphans {
-                let _ = sender.send(SubscriberItem::Event(event));
+                let _ = sender.send(SubscriberItem::Event(Box::new(event)));
             }
         }
         state.subscriptions.insert(
@@ -292,25 +290,14 @@ impl Shared {
                             message: format!("invalid v0.thread.event params: {error}"),
                         })?;
                 let subscription_id = params.subscription_id.clone();
-                self.dispatch_event(subscription_id, SubscriptionEvent::Event(Box::new(params)));
-                Ok(())
-            }
-            METHOD_THREAD_REPLAY_COMPLETE => {
-                let params: ThreadReplayCompleteParams =
-                    notification
-                        .params_as()
-                        .map_err(|error| ClientError::Protocol {
-                            message: format!("invalid v0.thread.replay_complete params: {error}"),
-                        })?;
-                let subscription_id = params.subscription_id.clone();
-                self.dispatch_event(subscription_id, SubscriptionEvent::ReplayComplete(params));
+                self.dispatch_event(subscription_id, Box::new(params));
                 Ok(())
             }
             _ => Ok(()),
         }
     }
 
-    fn dispatch_event(&self, subscription_id: String, event: SubscriptionEvent) {
+    fn dispatch_event(&self, subscription_id: String, event: Box<ThreadEventParams>) {
         let mut state = lock_state(&self.state);
         if let Some(subscriber) = state.subscriptions.get(&subscription_id) {
             let _ = subscriber.sender.send(SubscriberItem::Event(event));
@@ -319,7 +306,7 @@ impl Shared {
                 .orphans
                 .entry(subscription_id)
                 .or_default()
-                .push(event);
+                .push(*event);
         }
     }
 }

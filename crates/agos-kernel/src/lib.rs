@@ -9,12 +9,13 @@
 
 pub mod clock;
 pub mod error;
-pub mod event;
+mod executor;
 mod fake;
 pub mod kernel;
 pub mod port;
 mod scheduler_host;
 mod timer;
+mod tools;
 
 pub use agos_scheduler::{
     ModelPoolConfig, RetryPolicy, SchedulerConfig, SchedulerMetrics, ThreadPhase,
@@ -22,11 +23,11 @@ pub use agos_scheduler::{
 };
 pub use clock::{Clock, SystemClock};
 pub use error::KernelError;
-pub use event::{ThreadTurnEvent, TurnBlockType, TurnEvent, TurnEventListener, TurnFailure};
 pub use fake::FakeToolController;
 pub use kernel::{
-    DeferredSendOutcome, Kernel, KernelConfig, LifecycleOutcome, SendMessageOutcome,
-    SendMessageRequest, ThreadSnapshot, WakeOutcome,
+    DeferredSendOutcome, ForkThreadOutcome, Kernel, KernelConfig, LifecycleOutcome, RecoveryEvent,
+    RestartRecoveryReport, ResumeExhaustedReport, ResumeReport, SendMessageOutcome,
+    SendMessageRequest, ThreadSnapshot,
 };
 pub use port::{
     NoopPreRetrieval, PreRetrievalHook, PreRetrievalSnapshot, ToolIdempotencyGuard, ToolInvocation,
@@ -56,6 +57,7 @@ mod manifest_tests {
             "agos-model",
             "agos-scheduler",
             "agos-storage",
+            "agos-thread",
             "serde_json",
         ];
         for line in dependencies.lines() {

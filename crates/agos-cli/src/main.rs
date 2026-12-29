@@ -8,8 +8,8 @@ mod args;
 
 use agos_client::{
     BotCreateParams, BotGetParams, Client, ClientError, ContentBlockDto, PathEnv,
-    SubscriptionEvent, ThreadCreateParams, ThreadGetParams, ThreadSendParams,
-    ThreadSubscribeParams, encode_line, resolve_socket_path,
+    ThreadCreateParams, ThreadGetParams, ThreadSendParams, ThreadSubscribeParams, encode_line,
+    resolve_socket_path,
 };
 use args::{Command, Parsed, parse_args};
 use std::ffi::OsString;
@@ -163,35 +163,24 @@ fn execute(
                 .map_err(|error| format_client_error(&error))?;
             emit_json!(out, &result);
         }
-        Command::ThreadSubscribe {
-            thread_id,
-            after_seq,
-            follow,
-        } => {
+        Command::ThreadSubscribe { thread_id, follow } => {
             let subscription = client
-                .thread_subscribe(&ThreadSubscribeParams {
-                    thread_id,
-                    after_seq,
-                })
+                .thread_subscribe(&ThreadSubscribeParams { thread_id })
                 .map_err(|error| format_client_error(&error))?;
             emit_json!(out, subscription.result());
-            let mut replay_complete = false;
+            if !follow {
+                return Ok(());
+            }
             loop {
                 match subscription.next_event() {
-                    Ok(SubscriptionEvent::Event(params)) => {
+                    Ok(params) => {
                         let notification = params.into_notification().map_err(|error| {
                             format!("failed to encode v0.thread.event notification: {error}")
                         })?;
                         emit_json!(out, &notification);
                     }
-                    Ok(SubscriptionEvent::ReplayComplete(_)) => {
-                        replay_complete = true;
-                        if !follow {
-                            return Ok(());
-                        }
-                    }
                     Err(error) => {
-                        if follow && replay_complete && is_clean_eof(&error) {
+                        if is_clean_eof(&error) {
                             return Ok(());
                         }
                         return Err(format_client_error(&error));

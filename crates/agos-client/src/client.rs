@@ -178,11 +178,12 @@ impl Client {
         })
     }
 
-    /// Subscribe to a Thread and return its ordered event stream.
+    /// Subscribe to a Thread and return its volatile live event stream.
     ///
-    /// The returned subscription yields replayed `v0.thread.event` items, then
-    /// the `v0.thread.replay_complete` control marker, then live events in the
-    /// order sent by the server.
+    /// The returned subscription yields live raw `v0.thread.event` items in
+    /// publication order during the connection lifetime; no replay/cursor is
+    /// returned. Reconnect by re-subscribing and reconciling authoritative
+    /// snapshots.
     pub fn thread_subscribe(
         &self,
         params: &ThreadSubscribeParams,
@@ -224,14 +225,9 @@ impl Client {
     }
 
     /// Convenience wrapper around `v0.thread.subscribe`.
-    pub fn subscribe(
-        &self,
-        thread_id: impl Into<String>,
-        after_seq: Option<u64>,
-    ) -> Result<Subscription, ClientError> {
+    pub fn subscribe(&self, thread_id: impl Into<String>) -> Result<Subscription, ClientError> {
         self.thread_subscribe(&ThreadSubscribeParams {
             thread_id: thread_id.into(),
-            after_seq,
         })
     }
 

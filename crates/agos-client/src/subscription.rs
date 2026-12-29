@@ -5,48 +5,10 @@
 use crate::client::Client;
 use crate::error::ClientError;
 use crate::transport::{SubscriberItem, subscription_closed_error};
-use agos_protocol::{
-    ThreadEventParams, ThreadReplayCompleteParams, ThreadSubscribeResult, ThreadUnsubscribeResult,
-};
+use agos_protocol::{ThreadEventParams, ThreadSubscribeResult, ThreadUnsubscribeResult};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-
-/// Ordered subscription output.
-///
-/// Replay events, the `v0.thread.replay_complete` control marker, and live
-/// events are delivered in the order produced by the server. The control marker
-/// is a distinct variant and never appears as a `v0.thread.event` payload.
-#[derive(Debug, Clone, PartialEq)]
-pub enum SubscriptionEvent {
-    /// A `v0.thread.event` notification payload (replayed or live).
-    Event(Box<ThreadEventParams>),
-    /// A `v0.thread.replay_complete` control notification payload.
-    ReplayComplete(ThreadReplayCompleteParams),
-}
-
-impl SubscriptionEvent {
-    /// Return the business event payload, if this is a `v0.thread.event`.
-    pub fn as_event(&self) -> Option<&ThreadEventParams> {
-        match self {
-            Self::Event(params) => Some(params.as_ref()),
-            Self::ReplayComplete(_) => None,
-        }
-    }
-
-    /// Return the control notification payload, if this is `v0.thread.replay_complete`.
-    pub fn as_replay_complete(&self) -> Option<&ThreadReplayCompleteParams> {
-        match self {
-            Self::ReplayComplete(params) => Some(params),
-            Self::Event(_) => None,
-        }
-    }
-
-    /// Whether this item is the `v0.thread.replay_complete` control marker.
-    pub fn is_replay_complete(&self) -> bool {
-        matches!(self, Self::ReplayComplete(_))
-    }
-}
 
 /// Active subscription returned by [`Client::subscribe`].
 ///
@@ -90,13 +52,8 @@ impl Subscription {
         &self.result.thread_id
     }
 
-    /// Global `seq` snapshot cursor captured when the subscription was registered.
-    pub fn cursor(&self) -> u64 {
-        self.result.cursor
-    }
-
-    /// Block until the next event or terminal error arrives.
-    pub fn next_event(&self) -> Result<SubscriptionEvent, ClientError> {
+    /// Block until the next live event or terminal error arrives.
+    pub fn next_event(&self) -> Result<ThreadEventParams, ClientError> {
         match self.receiver.recv() {
             Ok(item) => self.unwrap_item(item),
             Err(_) => Err(self.closed_error()),
@@ -107,7 +64,7 @@ impl Subscription {
     ///
     /// Returns [`ClientError::Timeout`] when the timeout elapses before an
     /// event arrives.
-    pub fn next_event_timeout(&self, timeout: Duration) -> Result<SubscriptionEvent, ClientError> {
+    pub fn next_event_timeout(&self, timeout: Duration) -> Result<ThreadEventParams, ClientError> {
         match self.receiver.recv_timeout(timeout) {
             Ok(item) => self.unwrap_item(item),
             Err(RecvTimeoutError::Timeout) => Err(ClientError::Timeout {
@@ -119,7 +76,7 @@ impl Subscription {
     }
 
     /// Return the next queued item if one is immediately available.
-    pub fn try_next_event(&self) -> Result<Option<SubscriptionEvent>, ClientError> {
+    pub fn try_next_event(&self) -> Result<Option<ThreadEventParams>, ClientError> {
         match self.receiver.try_recv() {
             Ok(item) => self.unwrap_item(item).map(Some),
             Err(TryRecvError::Empty) => Ok(None),
@@ -138,9 +95,9 @@ impl Subscription {
         self.client.unsubscribe(&self.result.subscription_id)
     }
 
-    fn unwrap_item(&self, item: SubscriberItem) -> Result<SubscriptionEvent, ClientError> {
+    fn unwrap_item(&self, item: SubscriberItem) -> Result<ThreadEventParams, ClientError> {
         match item {
-            SubscriberItem::Event(event) => Ok(event),
+            SubscriberItem::Event(event) => Ok(*event),
             SubscriberItem::Closed(error) => Err(error),
         }
     }

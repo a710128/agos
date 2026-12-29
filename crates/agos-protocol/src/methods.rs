@@ -27,8 +27,6 @@ pub const METHOD_THREAD_SUBSCRIBE: &str = "v0.thread.subscribe";
 pub const METHOD_THREAD_UNSUBSCRIBE: &str = "v0.thread.unsubscribe";
 /// Notification method name for Thread events.
 pub const METHOD_THREAD_EVENT: &str = "v0.thread.event";
-/// Additive control notification method marking subscription replay completion.
-pub const METHOD_THREAD_REPLAY_COMPLETE: &str = "v0.thread.replay_complete";
 
 /// Parameters for `v0.bot.create`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,41 +185,34 @@ pub struct ThreadSendResult {
     pub deduplicated: bool,
 }
 
-/// Parameters for `v0.thread.subscribe`.
+/// Parameters for `v0.thread.subscribe` (volatile live stream only).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadSubscribeParams {
     /// Thread to subscribe to.
     pub thread_id: String,
-    /// Replay events with global `seq` strictly greater than this value first.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub after_seq: Option<u64>,
 }
 
 impl ThreadSubscribeParams {
-    /// Validate the target Thread and return it with the optional replay cursor.
-    pub fn into_domain(self) -> Result<(ThreadId, Option<u64>), ConversionError> {
-        let thread_id =
-            ThreadId::parse(self.thread_id).map_err(|_| ConversionError::InvalidId {
-                field: "params.thread_id",
-            })?;
-        Ok((thread_id, self.after_seq))
+    /// Validate the target Thread identifier.
+    pub fn into_domain(self) -> Result<ThreadId, ConversionError> {
+        ThreadId::parse(self.thread_id).map_err(|_| ConversionError::InvalidId {
+            field: "params.thread_id",
+        })
     }
 }
 
-/// Result for `v0.thread.subscribe`.
+/// Result for `v0.thread.subscribe` (no cursor/replay state).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadSubscribeResult {
     /// `subscription_` identifier for the active subscription.
     pub subscription_id: String,
     /// Thread the subscription is attached to.
     pub thread_id: String,
-    /// Global `seq` snapshot cursor at subscription registration time.
-    pub cursor: u64,
 }
 
 impl ThreadSubscribeResult {
-    /// Validate and convert the subscription identifiers and cursor.
-    pub fn into_domain(self) -> Result<(SubscriptionId, ThreadId, u64), ConversionError> {
+    /// Validate and convert the subscription identifiers.
+    pub fn into_domain(self) -> Result<(SubscriptionId, ThreadId), ConversionError> {
         let subscription_id = SubscriptionId::parse(self.subscription_id).map_err(|_| {
             ConversionError::InvalidId {
                 field: "result.subscription_id",
@@ -231,7 +222,7 @@ impl ThreadSubscribeResult {
             ThreadId::parse(self.thread_id).map_err(|_| ConversionError::InvalidId {
                 field: "result.thread_id",
             })?;
-        Ok((subscription_id, thread_id, self.cursor))
+        Ok((subscription_id, thread_id))
     }
 }
 

@@ -355,6 +355,7 @@ fn inv_repo_7_kernel_and_server_avoid_provider_tokio_and_uds_dependencies() {
                 "agos-model",
                 "agos-scheduler",
                 "agos-storage",
+                "agos-thread",
                 "serde_json",
             ],
         );
@@ -521,7 +522,122 @@ fn inv_repo_5_all_workspace_crates_are_unpublished() {
         "agos-server",
         "agos-storage",
         "agos-testkit",
+        "agos-thread",
     ] {
         assert!(seen.contains(expected), "missing existing crate {expected}");
     }
+}
+
+#[test]
+fn inv_repo_9_thread_dependency_whitelist_and_no_concrete_tools() {
+    // INV-REPO-9: agos-thread depends only on domain/model/scheduler/serde/
+    // serde_json, never storage/bot/tools/kernel/server/protocol/rusqlite/rig/tokio.
+    let manifest = read_manifest("agos-thread");
+    let all = parse_manifest_dependencies(&manifest);
+    assert_subset(
+        "agos-thread",
+        "dependencies",
+        &deps(&manifest, "dependencies"),
+        &[
+            "agos-domain",
+            "agos-model",
+            "agos-scheduler",
+            "serde",
+            "serde_json",
+        ],
+    );
+    assert!(deps(&manifest, "build-dependencies").is_empty());
+    for (kind, names) in &all {
+        assert_no_forbidden(
+            "agos-thread",
+            kind,
+            names,
+            &[
+                "agos-storage",
+                "agos-bot",
+                "agos-tools",
+                "agos-kernel",
+                "agos-server",
+                "agos-protocol",
+                "agos-thread-api",
+                "rusqlite",
+                "rig-core",
+                "tokio",
+                "agos-testkit",
+            ],
+        );
+    }
+    let storage = read_manifest("agos-storage");
+    assert_no_forbidden(
+        "agos-storage",
+        "dependencies",
+        &deps(&storage, "dependencies"),
+        &["agos-thread", "agos-thread-api"],
+    );
+    let scheduler = read_manifest("agos-scheduler");
+    assert_no_forbidden(
+        "agos-scheduler",
+        "dependencies",
+        &deps(&scheduler, "dependencies"),
+        &["agos-thread", "agos-thread-api"],
+    );
+    let kernel = read_manifest("agos-kernel");
+    assert_no_forbidden(
+        "agos-kernel",
+        "dependencies",
+        &deps(&kernel, "dependencies"),
+        &["rig-core", "tokio", "agos-model-rig"],
+    );
+    let src_dir = workspace_root().join("crates/agos-thread/src");
+    let mut scanned = 0_usize;
+    for entry in fs::read_dir(&src_dir).expect("agos-thread src dir") {
+        let path = entry.expect("src entry").path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
+            continue;
+        }
+        scanned += 1;
+        let source = fs::read_to_string(&path).expect("thread source");
+        for forbidden in [
+            "fake_shell",
+            "fake_subagent",
+            "fake_echo",
+            "fake_gate",
+            "lookup",
+            "memory_context",
+            "MemoryChangeBlock",
+        ] {
+            assert!(
+                !source.contains(forbidden),
+                "agos-thread source {} must not contain concrete tool/memory logic: {forbidden}",
+                path.display()
+            );
+        }
+        for forbidden in [
+            "std::thread",
+            "thread::spawn",
+            "std::fs",
+            "std::net",
+            "std::time",
+            "SystemTime::now",
+            "Instant::now",
+            ".sleep(",
+            "std::process",
+            "TcpStream",
+            "UdpSocket",
+            "rusqlite",
+            "rig_core",
+            "rig_core::",
+            "tokio::",
+        ] {
+            assert!(
+                !source.contains(forbidden),
+                "agos-thread source {} must stay pure in-memory logic without I/O/threads/real clock: {forbidden}",
+                path.display()
+            );
+        }
+    }
+    assert!(
+        scanned >= 7,
+        "agos-thread manifest guard must scan all src files (scanned {scanned})"
+    );
 }

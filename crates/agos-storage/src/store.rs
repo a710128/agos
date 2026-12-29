@@ -29,23 +29,23 @@ use agos_domain::events::{
     ToolCompletedStatusPayload, TurnResumedPayload,
 };
 use agos_domain::{
-    Bot, BotId, BotStatus, ContentBlock, CopiedFrom, DeliveryMode, ErrorInfo, FinishReason,
-    IdGenerator, InboxItem, InboxItemType, JobStatus, JobType, Message, MessageId, MessageItemType,
-    MessageSource, NotificationState, Provenance, Thread, ThreadId, ThreadStatus, Timestamp,
-    ToolCallId, ToolCallStatus, TurnId,
+    Bot, BotId, BotStatus, ContentBlock, CopiedFrom, DeliveryMode, ErrorInfo, EventEnvelope,
+    FinishReason, IdGenerator, InboxItem, InboxItemType, JobStatus, JobType, Message, MessageId,
+    MessageItemType, MessageSource, NotificationState, Provenance, Thread, ThreadId, ThreadStatus,
+    Timestamp, ToolCallId, ToolCallStatus, TurnId,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 /// Single-writer SQLite storage for the global event log and derived views.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Storage {
-    conn: Mutex<Connection>,
-    fault: Mutex<Option<InjectedFault>>,
+    conn: Arc<Mutex<Connection>>,
+    fault: Arc<Mutex<Option<InjectedFault>>>,
 }
 
 #[derive(Debug)]
@@ -74,8 +74,8 @@ impl Storage {
         let _mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
         conn.execute_batch("PRAGMA synchronous = FULL;")?;
         Ok(Self {
-            conn: Mutex::new(conn),
-            fault: Mutex::new(None),
+            conn: Arc::new(Mutex::new(conn)),
+            fault: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -169,6 +169,54 @@ impl Storage {
         Ok(envelope)
     }
 
+    /// Persist one durable Thread event batch in a single SQLite transaction.
+    ///
+    /// Storage owns its internal global `seq` only; Thread-local `thread_seq`
+    /// is stream-only ordering and is intentionally ignored here. Ephemeral
+    /// events are filtered out. A failed batch rolls back and returns an error
+    /// for the caller to treat as best-effort diagnostics.
+    pub fn append_domain_batch(
+        &self,
+        batch: &agos_domain::ThreadEventBatch,
+    ) -> Result<(), StorageError> {
+        self.check_fault("append_domain_batch")?;
+        let mut guard = self.lock()?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let previous = last_seq_tx(&tx)?;
+        for event in &batch.events {
+            if event.kind.is_ephemeral() {
+                continue;
+            }
+            let payload = serde_json::to_value(&event.payload)?;
+            append_event_tx(
+                &tx,
+                NewEvent {
+                    kind: event.kind,
+                    bot_id: event.bot_id.clone(),
+                    thread_id: event.thread_id.clone(),
+                    payload,
+                    created_at: event.created_at,
+                    copied_from: event.copied_from.clone(),
+                },
+            )?;
+        }
+        crate::projection::validate_stream_batch_invariants(&tx, previous)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Best-effort persistence for a non-Thread global event (bot.created/deleted).
+    pub fn append_best_effort_event(&self, event: NewEvent) -> Result<(), StorageError> {
+        self.check_fault("append_best_effort_event")?;
+        let mut guard = self.lock()?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let previous = last_seq_tx(&tx)?;
+        append_event_tx(&tx, event)?;
+        crate::projection::validate_stream_batch_invariants(&tx, previous)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Read committed events matching `query` in ascending global `seq` order.
     pub fn read_events(&self, query: &EventQuery) -> Result<Vec<StoredEvent>, StorageError> {
         let guard = self.lock()?;
@@ -192,6 +240,7 @@ impl Storage {
     }
 
     /// Append `bot.created` for a caller-constructed Bot.
+    // TODO(S3): legacy storage business orchestration retained; runtime path uses Thread/domain subscriber, remove/mark in WP-S3.
     pub fn create_bot(&self, bot: &Bot) -> Result<StoredEvent, StorageError> {
         // TODO(M3): atomically create the Bot's unique maintainer Thread
         // when the memory subsystem lands; M2 records bot.created only.
@@ -240,6 +289,7 @@ impl Storage {
     }
 
     /// Append `thread.created` for a caller-constructed Thread.
+    // TODO(S3): legacy storage business orchestration retained; runtime path uses Thread/domain subscriber, remove/mark in WP-S3.
     pub fn create_thread(&self, thread: &Thread) -> Result<StoredEvent, StorageError> {
         self.check_fault("create_thread")?;
         if thread.status() != ThreadStatus::Active {
@@ -302,6 +352,7 @@ impl Storage {
     // ---------------------------------------------------------------------
 
     /// Admit a durable inbox item, reconciling by id/type and dedup key.
+    // TODO(S3): legacy storage business orchestration retained; runtime path uses Thread/domain subscriber, remove/mark in WP-S3.
     pub fn enqueue_inbox(
         &self,
         thread_id: &ThreadId,
@@ -452,6 +503,7 @@ impl Storage {
     }
 
     /// Deliver one pending inbox item.
+    // TODO(S3): legacy storage business orchestration retained; runtime path uses Thread/domain subscriber, remove/mark in WP-S3.
     pub fn deliver_inbox(
         &self,
         thread_id: &ThreadId,
@@ -462,6 +514,7 @@ impl Storage {
     }
 
     /// Cancel a pending inbox item.
+    // TODO(S3): legacy storage business orchestration retained; runtime path uses Thread/domain subscriber, remove/mark in WP-S3.
     pub fn cancel_inbox(
         &self,
         thread_id: &ThreadId,
@@ -501,6 +554,7 @@ impl Storage {
     }
 
     /// Change the delivery mode of a pending inbox item.
+    // TODO(S3): legacy storage business orchestration retained; runtime path uses Thread/domain subscriber, remove/mark in WP-S3.
     pub fn change_inbox_delivery(
         &self,
         thread_id: &ThreadId,
@@ -686,6 +740,7 @@ impl Storage {
 
     /// Atomically commit `model.responded`, reply `message.appended`, tool
     /// intents or Step checkpoint.
+    // TODO(S3): legacy storage business orchestration retained; runtime path uses Thread/domain subscriber, remove/mark in WP-S3.
     pub fn commit_model_response(
         &self,
         commit: ModelResponseCommit,
@@ -920,6 +975,7 @@ impl Storage {
     // ---------------------------------------------------------------------
 
     /// Append a standalone `tool.call.started` intent.
+    // TODO(S3): legacy storage business orchestration retained; runtime path uses Thread/domain subscriber, remove/mark in WP-S3.
     pub fn start_tool_call(
         &self,
         request: StartToolCallRequest,
@@ -953,6 +1009,7 @@ impl Storage {
     }
 
     /// Commit `tool.call.completed`, its result message, and optional checkpoint.
+    // TODO(S3): legacy storage business orchestration retained; runtime path uses Thread/domain subscriber, remove/mark in WP-S3.
     pub fn complete_tool_call(
         &self,
         request: CompleteToolCall,
@@ -991,6 +1048,7 @@ impl Storage {
     }
 
     /// Commit `tool.call.failed`, its error result message, and optional checkpoint.
+    // TODO(S3): legacy storage business orchestration retained; runtime path uses Thread/domain subscriber, remove/mark in WP-S3.
     pub fn fail_tool_call(&self, request: FailToolCall) -> Result<ToolCallOutcome, StorageError> {
         self.check_fault("fail_tool_call")?;
         let mut guard = self.lock()?;
@@ -1123,6 +1181,7 @@ impl Storage {
     // ---------------------------------------------------------------------
 
     /// Append a `job.started` event before executing backgroundable work.
+    // TODO(S3): legacy storage business orchestration retained; runtime path uses Thread/domain subscriber, remove/mark in WP-S3.
     pub fn start_job(&self, record: JobStartRecord) -> Result<StoredEvent, StorageError> {
         self.check_fault("start_job")?;
         let mut guard = self.lock()?;
@@ -1161,6 +1220,7 @@ impl Storage {
     }
 
     /// Atomically start a background Job and commit its running origin tool result.
+    // TODO(S3): legacy storage business orchestration retained; runtime path uses Thread/domain subscriber, remove/mark in WP-S3.
     pub fn start_background_job_with_completion(
         &self,
         request: BackgroundJobStartWithCompletionRequest,
@@ -1256,6 +1316,7 @@ impl Storage {
     }
 
     /// Atomically convert foreground Jobs and optionally append a Step checkpoint.
+    // TODO(S3): legacy storage business orchestration retained; runtime path uses Thread/domain subscriber, remove/mark in WP-S3.
     pub fn background_thread_jobs_with_checkpoint(
         &self,
         thread_id: &ThreadId,
@@ -1381,6 +1442,7 @@ impl Storage {
     }
 
     /// Complete a running Job, optionally with active wait results in one transaction.
+    // TODO(S3): legacy storage business orchestration retained; runtime path uses Thread/domain subscriber, remove/mark in WP-S3.
     pub fn complete_job(
         &self,
         request: JobCompletionRequest,
@@ -1389,6 +1451,7 @@ impl Storage {
     }
 
     /// Complete a foreground Job and its origin tool call in one transaction.
+    // TODO(S3): legacy storage business orchestration retained; runtime path uses Thread/domain subscriber, remove/mark in WP-S3.
     pub fn complete_job_with_origin_tool(
         &self,
         request: JobCompletionWithOriginRequest,
@@ -1572,6 +1635,7 @@ impl Storage {
     }
 
     /// Consume a terminal Job result for one or more wait calls atomically.
+    // TODO(S3): legacy storage business orchestration retained; runtime path uses Thread/domain subscriber, remove/mark in WP-S3.
     pub fn consume_wait_result(
         &self,
         request: ConsumeWaitResultRequest,
@@ -1703,6 +1767,7 @@ impl Storage {
     }
 
     /// Resolve a wait timeout, checking Job terminal state first in the same transaction.
+    // TODO(S3): legacy storage business orchestration retained; runtime path uses Thread/domain subscriber, remove/mark in WP-S3.
     pub fn resolve_wait_timeout(
         &self,
         request: ResolveWaitTimeoutRequest,
@@ -1858,6 +1923,7 @@ impl Storage {
     // ---------------------------------------------------------------------
 
     /// Terminate a Thread and all active descendants in one transaction.
+    // TODO(S3): legacy storage business orchestration retained; runtime path uses Thread/domain subscriber, remove/mark in WP-S3.
     pub fn terminate_thread(
         &self,
         root_thread_id: &ThreadId,
@@ -1931,6 +1997,7 @@ impl Storage {
     }
 
     /// Delete a Thread and all non-deleted descendants in one transaction.
+    // TODO(S3): legacy storage business orchestration retained; runtime path uses Thread/domain subscriber, remove/mark in WP-S3.
     pub fn delete_thread(
         &self,
         root_thread_id: &ThreadId,
@@ -2005,6 +2072,7 @@ impl Storage {
     }
 
     /// Delete a Bot and cascade tombstones to all non-deleted Threads.
+    // TODO(S3): legacy storage business orchestration retained; runtime path uses Thread/domain subscriber, remove/mark in WP-S3.
     pub fn delete_bot(
         &self,
         bot_id: &BotId,
@@ -2091,6 +2159,7 @@ impl Storage {
     }
 
     /// Synchronously settle a user interrupt in one transaction.
+    // TODO(S3): legacy storage business orchestration retained; runtime path uses Thread/domain subscriber, remove/mark in WP-S3.
     pub fn interrupt_thread(
         &self,
         thread_id: &ThreadId,
@@ -2174,6 +2243,7 @@ impl Storage {
     // Fork
     // ---------------------------------------------------------------------
 
+    // TODO(S3): legacy storage fork orchestration retained for old tests; runtime fork semantics live in agos-thread.
     /// Fork a Thread's determined history snapshot into a new active Subthread.
     pub fn fork_thread(
         &self,
@@ -2249,6 +2319,15 @@ impl Storage {
                 .map(decode_event_row)
                 .collect::<Result<Vec<_>, _>>()?
         };
+        // Source-local stream ordinals: copied_from.source_seq is the source
+        // Thread's process-local thread_seq semantics, never storage global seq
+        // (see ADR-0024). Legacy storage persists ordered thread events, so the
+        // ordinal in stored thread order is the closest deterministic mapping.
+        let source_local_seqs: HashMap<u64, u64> = source_events
+            .iter()
+            .enumerate()
+            .map(|(index, event)| (event.seq, u64::try_from(index + 1).unwrap_or(u64::MAX)))
+            .collect();
         let mut delivered_ids: HashSet<String> = HashSet::new();
         for event in &source_events {
             if event.kind == EventKind::InboxDelivered
@@ -2441,14 +2520,15 @@ impl Storage {
                     created_at: event.created_at,
                     copied_from: Some(CopiedFrom {
                         source_thread_id: source.id().clone(),
-                        source_seq: event.seq,
+                        source_seq: source_local_seqs.get(&event.seq).copied().unwrap_or(0),
                     }),
                 },
             )?;
             events.push(copied);
             copied_count += 1;
-            first_source_seq.get_or_insert(event.seq);
-            last_source_seq = Some(event.seq);
+            let local_seq = source_local_seqs.get(&event.seq).copied().unwrap_or(0);
+            first_source_seq.get_or_insert(local_seq);
+            last_source_seq = Some(local_seq);
         }
 
         // Tail cancellation for tools that were still started in copied history.
@@ -2737,6 +2817,7 @@ impl Storage {
     // ---------------------------------------------------------------------
 
     /// Run deterministic startup cleanup and resume planning in one transaction.
+    // TODO(S3): legacy storage business orchestration retained; runtime path uses Thread/domain subscriber, remove/mark in WP-S3.
     pub fn recover_after_restart(
         &self,
         request: RestartRecoveryRequest,
@@ -2884,6 +2965,175 @@ impl Storage {
             resumed,
             exhausted,
             runnable_thread_ids,
+        })
+    }
+
+    /// Read a complete read-only recovery snapshot for one Thread.
+    pub fn thread_recovery_snapshot(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<ThreadRecoverySnapshot, StorageError> {
+        self.check_fault("thread_recovery_snapshot")?;
+        let guard = self.lock()?;
+        let thread = load_thread(&guard, thread_id)?.ok_or_else(|| StorageError::NotFound {
+            entity: "thread",
+            id: thread_id.to_string(),
+        })?;
+        let mut stmt = guard.prepare(
+            "SELECT messages.id, messages.first_seq, messages.message_json
+             FROM thread_history JOIN messages ON messages.id = thread_history.message_id
+             WHERE thread_history.thread_id = ?1
+             ORDER BY thread_history.seq ASC",
+        )?;
+        let rows = stmt.query_map(params![thread_id.as_str()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let raw_messages = rows.collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        let mut messages = Vec::new();
+        let mut message_first_seqs = std::collections::BTreeMap::new();
+        for (id, seq, json) in raw_messages {
+            let message = decode_message_json(&json)?;
+            let message_id = payload::parse_message_id(&id)?;
+            message_first_seqs.insert(message_id, u64_from_i64(seq)?);
+            messages.push(message);
+        }
+        let pending_inbox = query_inbox_pending(&guard, thread_id)?
+            .into_iter()
+            .map(|entry| entry.item)
+            .collect();
+        let tool_calls = query_tool_calls(
+            &guard,
+            "WHERE thread_id = ?1 ORDER BY rowid ASC",
+            params![thread_id.as_str()],
+        )?;
+        let jobs = query_background_jobs(
+            &guard,
+            &BackgroundJobQuery {
+                thread_id: Some(thread_id.clone()),
+                ..BackgroundJobQuery::default()
+            },
+        )?;
+        let mut turns = Vec::new();
+        for row in query_turn_rows(&guard, thread_id)? {
+            let failed_error = row
+                .error_json
+                .as_deref()
+                .map(|json| -> Result<ErrorInfo, StorageError> {
+                    let payload: ErrorPayload = serde_json::from_str(json)?;
+                    payload.into_domain()
+                })
+                .transpose()?;
+            turns.push(RecoveryTurn {
+                turn_id: payload::parse_turn_id(&row.turn_id)?,
+                trigger_message_id: payload::parse_message_id(&row.trigger_message_id)?,
+                reply_message_id: payload::parse_message_id(&row.reply_message_id)?,
+                message_ids: row
+                    .message_ids_json
+                    .as_deref()
+                    .map(parse_message_id_list_json)
+                    .transpose()?
+                    .unwrap_or_default(),
+                requested_seq: row.requested_seq.map(u64_from_i64).transpose()?,
+                responded_seq: row.responded_seq.map(u64_from_i64).transpose()?,
+                failed_seq: row.failed_seq.map(u64_from_i64).transpose()?,
+                failed_error,
+                checkpointed_seq: row.checkpointed_seq.map(u64_from_i64).transpose()?,
+            });
+        }
+        let checkpoints = query_checkpoints(&guard, thread_id, false)?
+            .into_iter()
+            .map(|checkpoint| RecoveryCheckpoint {
+                turn_id: checkpoint.turn_id,
+                reply_message_id: checkpoint.reply_message_id,
+                consumed_message_ids: checkpoint.consumed_message_ids,
+            })
+            .collect();
+        let mut resume_counts = std::collections::BTreeMap::new();
+        let mut resume_max_seqs = std::collections::BTreeMap::new();
+        {
+            let mut stmt = guard.prepare(
+                "SELECT trigger_message_id, COUNT(*), MAX(seq)
+                 FROM turn_resumes WHERE thread_id = ?1 GROUP BY trigger_message_id",
+            )?;
+            let rows = stmt.query_map(params![thread_id.as_str()], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (trigger, count, max_seq) = row?;
+                let trigger = payload::parse_message_id(&trigger)?;
+                resume_counts.insert(
+                    trigger.clone(),
+                    u32::try_from(count).map_err(|_| {
+                        StorageError::InvalidEvent("resume count overflow".to_owned())
+                    })?,
+                );
+                if let Some(seq) = max_seq {
+                    resume_max_seqs.insert(trigger, u64_from_i64(seq)?);
+                }
+            }
+        }
+        let latest_interrupt_seq = latest_interruption_seq(&guard, thread_id)?;
+        let terminal_error = match latest_terminal_error_info(&guard, thread_id)? {
+            Some((error_seq, error)) => Some(RecoveryTerminalError {
+                error,
+                target_message_id: next_user_message_after(&guard, thread_id, error_seq)?,
+            }),
+            None => None,
+        };
+        let interrupted_suspended = thread_interrupt_suspended_conn(&guard, thread_id)?;
+        let steer_changed_inbox_ids = inbox_steer_changed_ids(&guard, thread_id)?
+            .into_iter()
+            .map(|id| payload::parse_message_id(&id))
+            .collect::<Result<Vec<_>, _>>()?;
+        let stored_events = read_events_with_conn(
+            &guard,
+            &EventQuery {
+                thread_id: Some(thread_id.clone()),
+                ..EventQuery::default()
+            },
+        )?;
+        let events = stored_events
+            .into_iter()
+            .enumerate()
+            .map(|(index, event)| -> Result<EventEnvelope, StorageError> {
+                Ok(EventEnvelope {
+                    thread_seq: u64::try_from(index + 1).map_err(|_| {
+                        StorageError::InvalidEvent("thread history sequence overflow".to_owned())
+                    })?,
+                    kind: event.kind,
+                    bot_id: event.bot_id,
+                    thread_id: event.thread_id,
+                    payload: payload::parse_event_payload(event.kind, &event.payload)?,
+                    created_at: event.created_at,
+                    copied_from: event.copied_from,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ThreadRecoverySnapshot {
+            thread,
+            messages,
+            events,
+            message_first_seqs,
+            pending_inbox,
+            tool_calls,
+            jobs,
+            turns,
+            checkpoints,
+            resume_counts,
+            resume_max_seqs,
+            latest_interrupt_seq,
+            terminal_error,
+            interrupted_suspended,
+            steer_changed_inbox_ids,
         })
     }
 
@@ -4668,7 +4918,7 @@ where
 fn query_turn_rows(conn: &Connection, thread_id: &ThreadId) -> Result<Vec<TurnRow>, StorageError> {
     let mut stmt = conn.prepare(
         "SELECT turn_id, trigger_message_id, reply_message_id, message_ids_json,
-                requested_seq, responded_seq, failed_seq, checkpointed_seq
+                requested_seq, responded_seq, failed_seq, checkpointed_seq, error_json
          FROM turns WHERE thread_id = ?1
          ORDER BY COALESCE(requested_seq, failed_seq), turn_id ASC",
     )?;
@@ -4682,6 +4932,7 @@ fn query_turn_rows(conn: &Connection, thread_id: &ThreadId) -> Result<Vec<TurnRo
             responded_seq: row.get(5)?,
             failed_seq: row.get(6)?,
             checkpointed_seq: row.get(7)?,
+            error_json: row.get(8)?,
         })
     })?;
     let raw = rows.collect::<Result<Vec<_>, _>>()?;
@@ -4698,6 +4949,7 @@ struct TurnRow {
     responded_seq: Option<i64>,
     failed_seq: Option<i64>,
     checkpointed_seq: Option<i64>,
+    error_json: Option<String>,
 }
 
 fn consumed_ids_for_turn(
