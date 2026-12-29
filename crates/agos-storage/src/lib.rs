@@ -4,7 +4,7 @@
 //!
 //! This crate owns the embedded SQLite engine, schema migrations, the append-only
 //! global event log, and all rebuildable projections. It does not depend on the
-//! protocol, server, or model driver layers.
+//! protocol, server, or model driver layer.
 
 #![forbid(unsafe_code)]
 
@@ -12,15 +12,23 @@ pub mod error;
 pub mod event;
 mod migrations;
 mod payload;
+mod projection;
 pub mod store;
 pub mod view;
 
 pub use error::StorageError;
-pub use event::{EventEnvelope, EventKind, EventQuery, NewEvent};
+pub use event::{CopiedFrom, EventEnvelope, EventKind, EventQuery, NewEvent};
 pub use migrations::CURRENT_SCHEMA_VERSION;
-pub use store::Storage;
+pub use store::{Storage, render_error_context};
 pub use view::{
-    CommitStepOutcome, EnqueueOutcome, InboxEntry, ModelFailedError, ModelFailedRecord,
-    ModelRequestEntry, ModelRequestRecord, ModelResponseEntry, ModelTraceEntry, RebuildReport,
-    StepCheckpoint, StepCommit, StoragePragmas,
+    BackgroundJobQuery, BackgroundJobRecord, BackgroundThreadOutcome, BotDeleteOutcome,
+    CompleteToolCall, ConsumeWaitResultRequest, FailToolCall, ForkThreadOutcome, ForkThreadRequest,
+    IdempotencyCheck, InboxCancelReason, InboxDeliveryOutcome, InboxEnqueueOutcome, InboxEntry,
+    InterruptOutcome, JobCompletionOutcome, JobCompletionRequest, JobStartRecord, LifecycleOutcome,
+    MessageProjection, ModelFailedError, ModelFailedRecord, ModelRequestEntry, ModelRequestRecord,
+    ModelResponseCommit, ModelResponseEntry, ModelResponseOutcome, ModelTraceEntry, RebuildReport,
+    ResolveWaitTimeoutRequest, RestartRecoveryReport, RestartRecoveryRequest,
+    ResumeExhaustedReport, ResumeReport, StartToolCallRequest, StepCheckpoint, StepCheckpointInput,
+    StoragePragmas, ToolCallOutcome, ToolCallRecord, ToolCallStartSpec, ToolCompletionStatus,
+    WaitConsumeOutcome, WaitTargetError, WaitTimeoutOutcome, WaitToolCompletion,
 };

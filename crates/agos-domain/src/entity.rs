@@ -1,26 +1,124 @@
 //! Bot and Thread domain entities.
 //!
-//! Spec: docs/architecture/threads.md
+//! Spec: docs/architecture/threads.md, docs/architecture/scheduler.md
 
 use crate::id::{BotId, ThreadId};
 use crate::timestamp::Timestamp;
 
-/// A Bot: identity, memory boundary, concurrency quota, and Thread tree owner.
+/// Default Bot priority (0 is highest, 255 lowest).
+pub const DEFAULT_PRIORITY: u8 = 128;
+
+/// Lifecycle status of a Bot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BotStatus {
+    /// Bot is live and owns active Threads.
+    Active,
+    /// Bot was deleted by its tombstone.
+    Deleted,
+}
+
+impl BotStatus {
+    /// Canonical snake_case wire string.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Deleted => "deleted",
+        }
+    }
+
+    /// Parse a Bot status string.
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "active" => Ok(Self::Active),
+            "deleted" => Ok(Self::Deleted),
+            other => Err(format!("unsupported bot status {other:?}")),
+        }
+    }
+}
+
+/// Monotonic lifecycle status of a Thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ThreadStatus {
+    /// Thread is live.
+    Active,
+    /// Thread was terminated by a tombstone.
+    Terminated,
+    /// Thread was deleted by a tombstone.
+    Deleted,
+}
+
+impl ThreadStatus {
+    /// Canonical snake_case wire string.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Terminated => "terminated",
+            Self::Deleted => "deleted",
+        }
+    }
+
+    /// Parse a Thread status string.
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "active" => Ok(Self::Active),
+            "terminated" => Ok(Self::Terminated),
+            "deleted" => Ok(Self::Deleted),
+            other => Err(format!("unsupported thread status {other:?}")),
+        }
+    }
+
+    /// Whether a transition to `next` is permitted by the monotonic lifecycle.
+    pub const fn can_transition_to(self, next: Self) -> bool {
+        matches!(
+            (self, next),
+            (Self::Active, Self::Terminated)
+                | (Self::Active, Self::Deleted)
+                | (Self::Terminated, Self::Deleted)
+        )
+    }
+}
+
+/// A Bot: identity, memory boundary, priority, and Thread tree owner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bot {
     id: BotId,
     name: Option<String>,
+    priority: u8,
+    status: BotStatus,
     created_at: Timestamp,
 }
 
 impl Bot {
-    /// Construct a Bot with an optional human-readable name.
+    /// Construct an active Bot with the default priority 128.
     pub fn new(id: BotId, name: Option<String>, created_at: Timestamp) -> Self {
+        Self::from_parts(id, name, DEFAULT_PRIORITY, BotStatus::Active, created_at)
+    }
+
+    /// Construct a Bot with explicit priority and lifecycle status.
+    pub fn from_parts(
+        id: BotId,
+        name: Option<String>,
+        priority: u8,
+        status: BotStatus,
+        created_at: Timestamp,
+    ) -> Self {
         Self {
             id,
             name,
+            priority,
+            status,
             created_at,
         }
+    }
+
+    /// Construct an active Bot with an explicit priority.
+    pub fn with_priority(
+        id: BotId,
+        name: Option<String>,
+        priority: u8,
+        created_at: Timestamp,
+    ) -> Self {
+        Self::from_parts(id, name, priority, BotStatus::Active, created_at)
     }
 
     /// Bot identifier.
@@ -33,28 +131,72 @@ impl Bot {
         self.name.as_deref()
     }
 
+    /// Bot priority in 0..=255 (0 highest).
+    pub const fn priority(&self) -> u8 {
+        self.priority
+    }
+
+    /// Current lifecycle status.
+    pub const fn status(&self) -> BotStatus {
+        self.status
+    }
+
     /// Injected creation timestamp.
-    pub fn created_at(&self) -> Timestamp {
+    pub const fn created_at(&self) -> Timestamp {
         self.created_at
+    }
+
+    /// Return a copy with a different lifecycle status.
+    pub fn with_status(mut self, status: BotStatus) -> Self {
+        self.status = status;
+        self
     }
 }
 
-/// A Thread within a Bot: its private working context and persistent inbox.
+/// A Thread within a Bot: its private working context, priority, and durable inbox.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Thread {
     id: ThreadId,
     bot_id: BotId,
     title: Option<String>,
+    parent_thread_id: Option<ThreadId>,
+    priority: u8,
+    status: ThreadStatus,
     created_at: Timestamp,
 }
 
 impl Thread {
-    /// Construct a Thread belonging to `bot_id`.
+    /// Construct an active root Thread with default priority 128.
     pub fn new(id: ThreadId, bot_id: BotId, title: Option<String>, created_at: Timestamp) -> Self {
+        Self::from_parts(
+            id,
+            bot_id,
+            title,
+            None,
+            DEFAULT_PRIORITY,
+            ThreadStatus::Active,
+            created_at,
+        )
+    }
+
+    /// Construct a Thread with full M2 lifecycle, parent, and priority fields.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts(
+        id: ThreadId,
+        bot_id: BotId,
+        title: Option<String>,
+        parent_thread_id: Option<ThreadId>,
+        priority: u8,
+        status: ThreadStatus,
+        created_at: Timestamp,
+    ) -> Self {
         Self {
             id,
             bot_id,
             title,
+            parent_thread_id,
+            priority,
+            status,
             created_at,
         }
     }
@@ -74,9 +216,40 @@ impl Thread {
         self.title.as_deref()
     }
 
+    /// Optional parent Thread for Subthreads; roots have `None`.
+    pub fn parent_thread_id(&self) -> Option<&ThreadId> {
+        self.parent_thread_id.as_ref()
+    }
+
+    /// Base priority in 0..=255 (0 highest).
+    pub const fn priority(&self) -> u8 {
+        self.priority
+    }
+
+    /// Current lifecycle status.
+    pub const fn status(&self) -> ThreadStatus {
+        self.status
+    }
+
     /// Injected creation timestamp.
-    pub fn created_at(&self) -> Timestamp {
+    pub const fn created_at(&self) -> Timestamp {
         self.created_at
+    }
+
+    /// Validate that a requested child priority is not higher than its parent.
+    pub fn validate_child_priority(parent_priority: u8, child_priority: u8) -> Result<(), String> {
+        if child_priority < parent_priority {
+            return Err(format!(
+                "child priority {child_priority} must not be higher than parent priority {parent_priority}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Return a copy with a different lifecycle status.
+    pub fn with_status(mut self, status: ThreadStatus) -> Self {
+        self.status = status;
+        self
     }
 }
 
@@ -108,5 +281,37 @@ mod tests {
         assert_eq!(thread.bot_id(), &bot_id);
         assert_eq!(thread.title(), Some("main"));
         assert_eq!(thread.created_at(), created_at);
+    }
+
+    #[test]
+    fn m2_status_priority_and_parent_validation() {
+        let bot_id = BotId::parse("bot_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b").expect("valid bot");
+        let thread_id =
+            ThreadId::parse("thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c").expect("valid thread");
+        let ts = Timestamp::from_unix_millis(1);
+        let bot = Bot::with_priority(bot_id.clone(), None, 10, ts);
+        assert_eq!(bot.priority(), 10);
+        assert_eq!(bot.status(), BotStatus::Active);
+        assert!(
+            Thread::validate_child_priority(10, 10).is_ok(),
+            "inherited/equal priority is valid"
+        );
+        assert!(Thread::validate_child_priority(10, 20).is_ok());
+        assert!(Thread::validate_child_priority(10, 9).is_err());
+        let thread = Thread::from_parts(
+            thread_id.clone(),
+            bot_id,
+            None,
+            Some(thread_id.clone()),
+            20,
+            ThreadStatus::Terminated,
+            ts,
+        );
+        assert_eq!(thread.parent_thread_id(), Some(&thread_id));
+        assert_eq!(thread.priority(), 20);
+        assert_eq!(thread.status(), ThreadStatus::Terminated);
+        assert!(ThreadStatus::Active.can_transition_to(ThreadStatus::Terminated));
+        assert!(ThreadStatus::Terminated.can_transition_to(ThreadStatus::Deleted));
+        assert!(!ThreadStatus::Deleted.can_transition_to(ThreadStatus::Terminated));
     }
 }

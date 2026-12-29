@@ -3,9 +3,9 @@
 //! Spec: docs/architecture/threads.md
 
 use agos_domain::{
-    BOT_ID_PREFIX, BotId, IdGenerator, MESSAGE_ID_PREFIX, MessageId, SUBSCRIPTION_ID_PREFIX,
-    SUBTHREAD_ID_PREFIX, SubscriptionId, SubthreadId, THREAD_ID_PREFIX, TURN_ID_PREFIX, ThreadId,
-    TurnId,
+    BOT_ID_PREFIX, BotId, CALL_ID_PREFIX, IdGenerator, MESSAGE_ID_PREFIX, MessageId,
+    SUBSCRIPTION_ID_PREFIX, SUBTHREAD_ID_PREFIX, SubscriptionId, SubthreadId, THREAD_ID_PREFIX,
+    TURN_ID_PREFIX, ThreadId, ToolCallId, TurnId,
 };
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -94,6 +94,10 @@ impl IdGenerator for SharedIdGenerator {
     fn next_subscription_id(&mut self) -> SubscriptionId {
         self.lock().next_subscription_id()
     }
+
+    fn next_tool_call_id(&mut self) -> ToolCallId {
+        self.lock().next_tool_call_id()
+    }
 }
 
 fn format_uuid_v7(unix_millis: u64, rand_a: u16, rand_b: u64) -> String {
@@ -145,5 +149,10 @@ impl IdGenerator for SystemIdGenerator {
     fn next_subscription_id(&mut self) -> SubscriptionId {
         SubscriptionId::parse(self.next_prefixed(SUBSCRIPTION_ID_PREFIX))
             .expect("generated SubscriptionId is valid")
+    }
+
+    fn next_tool_call_id(&mut self) -> ToolCallId {
+        ToolCallId::parse(self.next_prefixed(CALL_ID_PREFIX))
+            .expect("generated ToolCallId is valid")
     }
 }

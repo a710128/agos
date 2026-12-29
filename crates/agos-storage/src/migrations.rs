@@ -5,8 +5,8 @@
 use crate::error::StorageError;
 use rusqlite::{Connection, TransactionBehavior, params};
 
-/// Highest schema version supported by this build.
-pub const CURRENT_SCHEMA_VERSION: u32 = 3;
+/// Highest schema version supported by this build (M2 final schema).
+pub const CURRENT_SCHEMA_VERSION: u32 = 4;
 
 struct Migration {
     version: u32,
@@ -14,23 +14,11 @@ struct Migration {
     sql: &'static str,
 }
 
-const MIGRATIONS: &[Migration] = &[
-    Migration {
-        version: 1,
-        name: "0001_initial",
-        sql: include_str!("../migrations/0001_initial.sql"),
-    },
-    Migration {
-        version: 2,
-        name: "0002_harden_event_log_triggers",
-        sql: include_str!("../migrations/0002_harden_event_log_triggers.sql"),
-    },
-    Migration {
-        version: 3,
-        name: "0003_model_request_turn_ids",
-        sql: include_str!("../migrations/0003_model_request_turn_ids.sql"),
-    },
-];
+const MIGRATIONS: &[Migration] = &[Migration {
+    version: 4,
+    name: "0004_m2_schema",
+    sql: include_str!("../migrations/0004_m2_schema.sql"),
+}];
 
 pub(crate) fn schema_version(conn: &Connection) -> Result<u32, StorageError> {
     let raw: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -57,6 +45,9 @@ fn validate_existing_schema(conn: &Connection, current: u32) -> Result<bool, Sto
         })?;
         let applied = rows.collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
+        if current < CURRENT_SCHEMA_VERSION {
+            return Err(StorageError::LegacySchema { found: current });
+        }
         let expected: Vec<(i64, &str)> = MIGRATIONS
             .iter()
             .filter(|migration| migration.version <= current)
@@ -105,6 +96,9 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<(), StorageError> {
     let has_table = validate_existing_schema(conn, current)?;
     if current == CURRENT_SCHEMA_VERSION {
         return Ok(());
+    }
+    if current != 0 {
+        return Err(StorageError::LegacySchema { found: current });
     }
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
