@@ -22,15 +22,15 @@
 | 文档 | 唯一负责（canonical for） |
 |---|---|
 | `architecture/kernel.md` | 内核与用户态边界、内核职责、CS 架构、Server 运行模型与启动生命周期、运行目录与配置、CLI 表面、MCP 在内核中的位置 |
-| `architecture/threads.md` | Bot / Thread / Subthread 生命周期与所有权级联、中断/后台与 inbox（user/synthetic、delivery/wake）语义、消息与唤醒顺序、内部 thread 金标准格式与内容块、上下文装配与压缩 |
-| `architecture/memory-store.md` | 记忆命名空间与隔离、Markdown 记忆文件、记忆工具权限、记忆维护线程、写入与修订号、记忆变更同步 |
-| `architecture/memory-retrieval.md` | 记忆全文索引、检索工具、事前检索流程、记忆上下文块内容与预算 |
-| `architecture/scheduler.md` | 全局与模型池并发槽、线程派生运行状态、数字优先级与等待关系继承、排队顺序与准入、全局重试等待队列、终止/取消与调度指标 |
-| `architecture/persistence.md` | 事件日志、状态真相、事件 payload schema、inbox/工具/Job 派生 ledger、检查点与持久化节点、崩溃/重启恢复、幂等性与后台任务重启矩阵、tombstone 事务 |
-| `architecture/models.md` | 模型驱动边界、内部格式到模型协议的转换、真实驱动与 Mock 驱动 |
-| `architecture/tools.md` | 工具执行模型、MCP client、工具调用记录、v0 工具权限边界 |
-| `architecture/protocol.md` | 客户端-服务端传输、RPC 表面、流式事件、对外 MCP 适配器 |
-| `architecture/repository.md` | 仓库目录与 Cargo workspace 结构、crate 划分与依赖方向、分阶段创建计划、测试与源码布局约定 |
+| `architecture/threads.md` | Bot / Thread / Subthread 生命周期与所有权级联、Thread 类职责与执行模型（per-thread 串行 lane、Thread 间并行、Step 内工具并行、统一 subscribe、hooks、waitability 抽象、无错幂等终止/由 kernel 调用）、中断/后台与 inbox 语义、消息与唤醒顺序、内部 thread 金标准格式与内容块、fork 前缀语义、上下文装配与压缩 |
+| `architecture/memory-store.md` | 记忆在 agos-bot 的归属与文件式 Markdown 直接读写模型、记忆命名空间与隔离、记忆工具权限、唯一 maintainer、写入与修订号、记忆变更同步（level-triggered） |
+| `architecture/memory-retrieval.md` | 记忆全文索引、检索工具、事前检索流程、记忆上下文块内容与预算、agos-bot hook 接入 |
+| `architecture/scheduler.md` | 全局与模型池并发槽、线程派生运行状态、数字优先级与等待关系继承、排队顺序与准入、全局重试等待队列、SchedulerApi 与纯策略边界、宿主/定时器位置、终止/取消与调度指标 |
+| `architecture/persistence.md` | 事件类型/信封/订阅契约归属分层、最佳努力异步持久化（统一 subscribe）、事件 payload schema、inbox/工具/Job 派生 ledger、持久化节点与恢复收敛、幂等性与后台任务重启矩阵、无事务 tombstone 级联收敛 |
+| `architecture/models.md` | ModelDriver 适配器边界与投影、agos-model/agos-model-rig 划分、中性错误/取消、真实驱动与 Mock 驱动、MSRV |
+| `architecture/tools.md` | Thread 通用工具抽象与 hooks、agos-tools 扩展（工具/Job/wait/subagent/fake）、waitability 不持久化与当前注册表匹配、工具执行模型、MCP client、v0 权限边界 |
+| `architecture/protocol.md` | 客户端-服务端传输、RPC 表面、原始 Thread 订阅流（thread_seq/重放）、流式事件、对外 MCP 适配器 |
+| `architecture/repository.md` | 仓库目录与 Cargo workspace 结构、crate 划分与依赖方向（含 manifest 守卫要求）、WP-S1..S7 拆分阶段、测试与源码布局约定 |
 | `roadmap.md` | v0 范围、里程碑、明确推迟的内容 |
 
 ## 维护规则
@@ -82,5 +82,5 @@
 - 改调度：`architecture/scheduler.md` + `architecture/persistence.md` + `architecture/threads.md`
 - 改记忆：`architecture/memory-store.md` + `architecture/memory-retrieval.md` + `architecture/scheduler.md`
 - 接模型或工具：`architecture/models.md` + `architecture/tools.md` + `architecture/threads.md`
-- 改对外接口：`architecture/protocol.md` + `architecture/kernel.md`
+- 改对外接口：`architecture/protocol.md` + `architecture/kernel.md`；改持久化/恢复：`architecture/persistence.md` + `architecture/threads.md`
 - 改仓库结构、crate 划分或新增 crate：`architecture/repository.md` + `AGENTS.md`

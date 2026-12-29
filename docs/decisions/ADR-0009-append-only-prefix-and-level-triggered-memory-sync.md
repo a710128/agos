@@ -1,6 +1,6 @@
 # ADR-0009: Append-only 前缀稳定性与 level-triggered 记忆变更同步
 
-- 状态：accepted（2026-12-28）
+- 状态：superseded by ADR-0020（部分取代：仅归属与持久化部分被细化/取代，隔离/单写者/append-only/level-triggered 同步语义继续有效）
 - Supersedes：ADR-0002
 - 规范位置：[`../architecture/threads.md`](../architecture/threads.md)、[`../architecture/memory-store.md`](../architecture/memory-store.md)、[`../architecture/memory-retrieval.md`](../architecture/memory-retrieval.md)、[`../architecture/models.md`](../architecture/models.md)、[`../architecture/persistence.md`](../architecture/persistence.md)
 

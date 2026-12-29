@@ -1,6 +1,6 @@
 # ADR-0014: M2 工具调用持久化、幂等边界与 at-most-once 恢复
 
-- 状态：accepted（2026-12-28）
+- 状态：superseded by ADR-0018
 - 规范位置：[`../architecture/tools.md`](../architecture/tools.md)、[`../architecture/persistence.md`](../architecture/persistence.md)、[`../architecture/threads.md`](../architecture/threads.md)、[`../architecture/protocol.md`](../architecture/protocol.md)
 
 ## 背景

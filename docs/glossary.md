@@ -10,7 +10,7 @@
 | Server（服务端） | 长期运行、持有全部持久状态的 Agos 内核进程；所有外部交互经客户端连接它完成。 |
 | Client（客户端） | 连接 Server 的外部程序，例如 CLI、渠道适配器、MCP 适配器。 |
 | Bot | Agent 进程：拥有独立身份、Bot 级记忆边界、Thread 树与数字优先级的执行主体；v0 无 Bot 并发配额。 |
-| Thread（线程） | Bot 内的长期并发执行单元，拥有私有工作上下文、持久 inbox 与 base priority；生命周期状态为 active/terminated/deleted（见 ADR-0015）。 |
+| Thread（线程） | Bot 内的长期并发执行单元，拥有私有工作上下文、持久 inbox 与 base priority；生命周期状态为 active/terminated/deleted（见 ADR-0019）。 |
 | Subthread（子线程） | 由某个 Thread 通过 `parent_thread_id` 创建并归其管理的 Thread。 |
 | Fork（派生线程） | 以源 Thread 在同一提交点的完整已确定历史快照创建 Subthread（不含待交付 inbox/未交付通知）；运行中工具在末尾补取消结果，不复制源后台 Job 与子线程，Bot 记忆不受影响。fork 出的 Thread 是完整普通 Thread（无专门 fork-of-fork 规则）；当前完整复制较重，后续迭代可优化为更轻量 fork。 |
 | 前缀保持 fork（Prefix-preserving fork） | fork 已复制历史前缀的模型投影必须与源线程在 fork 时点一致，所有取消结果/提示仅追加末尾，以复用前缀缓存（KV/prefix cache）；见 `INV-THREAD-8`。 |
@@ -22,10 +22,10 @@
 | 入队 / 准入（admit / admission） | 将输入写入持久 inbox 并执行幂等核对/容量准入控制；同 id/thread/type 重复入队返回既有项；`max_queued_turns` 仅限制调度就绪队列，不计重试等待。 |
 | Message（消息） | 内核统一投递给 Thread 的内容信封；交付后的 canonical 消息保留 `item_type`、`source`、`provenance`、可选 `metadata`。 |
 | Wake（唤醒） | 控制 inbox 输入是否立即唤醒执行的标志（对应 opencode `resume` 语义），不影响持久性；唤醒序号是调度器确定性分配的先到先服务序号。 |
-| Memory（记忆） | Bot 级长期共享的文本存储，由内核记忆子系统管理与隔离。 |
+| Memory（记忆） | Bot 级长期共享的文本存储，由 `agos-bot` 包内 memory 模块以普通 Markdown 文件直接读写管理，按 Bot 逻辑隔离；文件本身是记忆内容的事实来源（不是事件日志派生视图），不依赖 storage/SQLite。 |
 | Memory namespace | 每个 Bot 独占的逻辑记忆命名空间；真实磁盘位置不是公开接口。 |
 | Memory maintainer | 每个 Bot 有且只有一个的记忆维护线程，是记忆的唯一写者。 |
-| Memory revision | Bot 级单调递增的记忆修订号；每次记忆写入 commit 原子推进。 |
+| Memory revision | Bot 级单调递增的记忆修订号；每次记忆文件写入完成/校验通过时由 `agos-bot` memory 模块原子推进（与修订历史一并维护，不依赖 storage/SQLite 事务）。 |
 | `last_memory_revision` | 每个 Thread 持久化的唯一记忆同步游标，唤醒时据此判断是否需要追加变更块。 |
 | MemoryChangeBlock（记忆变更块） | Thread 唤醒时因记忆修订号落后而追加到 Thread 尾部的不可变内容块，按变更规模三档降级，见 [`architecture/memory-store.md`](architecture/memory-store.md)。 |
 | Pre-retrieval（事前检索） | 用户消息批次唤醒后、主 Thread 推理前，由 fork 出的临时检索子线程以只读方式查找并注入相关记忆索引的流程。 |
@@ -35,26 +35,26 @@
 | Source / Provenance（来源 / 来源标记） | Message 的 `source` 与内容块的 `provenance` 字段，标明写入者与来源类型（user/client/model/tool/subthread/system 等）。 |
 | Payload（载荷） | 事件 `payload` 字段内的结构化数据；不重复信封字段。 |
 | Trace | 一次执行过程中产生的原始记录集合，是事件日志的一部分。 |
-| Model driver | 把内部请求转为具体模型协议、并把响应归一化的适配层。 |
+| Model driver | 把内部请求转为具体模型协议、并把响应归一化的适配器层；`agos-model` 保持中性类型/trait/纯投影 helper，真实驱动在 `agos-model-rig`（唯一接触 rig-core/HTTP/tokio 的 crate），由 server 组合根注入。 |
 | Step（步） | 一次模型调用及其后的工具调用阶段组成的可检查点执行单元。 |
 | Turn | 一次模型请求/响应周期及其工具阶段的标识单元（`turn_id`）；工具/恢复续接以新的 turn 沿用触发周期且不重复消费输入。 |
 | 顶层（top-level） | `parent_thread_id == null` 的根 Thread（与子线程相对）；重启自动恢复只针对顶层未终止 turn。 |
 | Slot（并发槽） | 一次正在进行中的模型请求的许可；所有模型请求必须原子获得全局与匹配模型池许可，见 [`architecture/scheduler.md`](architecture/scheduler.md)。 |
 | Priority | 0–255 整数优先级，0 最高、255 最低；Bot 默认 128，根 Thread 继承 Bot 优先级。 |
-| 调度核心（Scheduler core） | `agos-scheduler` 的纯内存、单线程串行命令循环状态机；只依赖 `agos-domain` 与 `std`，命令处理内禁止任何 I/O/阻塞调用，不启动线程、不 sleep、不轮询、不创建定时线程；空闲时仅阻塞等待内核提供的事件队列，只接收内存事件/命令并返回确定性派发指令；存储、模型、工具、真实时钟与工作线程由内核协调层/工作线程及全局时间事件触发线程负责。 |
-| 时间事件触发线程（Time-based event trigger thread） | 位于 scheduler 线程之外、由内核协调层运行的全局唯一基于时间的定时事件线程；按真实时钟（测试可注入/可控时钟）统一处理等待超时、重试等待到期等所有定时事件，并在对应时间将事件/命令投递到 scheduler 事件队列；取消/清理后的定时项不再触发。scheduler 线程不自行 sleep、不轮询、不创建定时线程。 |
+| 调度核心（Scheduler core） | `agos-scheduler` 的纯内存、单线程串行命令循环状态机；只依赖 `agos-domain` 与 `std`，命令处理内禁止任何 I/O/阻塞调用，不启动线程、不 sleep、不轮询、不创建定时线程；空闲时仅阻塞等待内核提供的事件队列，只接收内存事件/命令并返回确定性派发指令；存储、模型、工具、真实时钟与工作线程由 kernel 宿主/工作线程及全局时间事件触发线程负责。 |
+| 时间事件触发线程（Time-based event trigger thread） | 位于 scheduler 线程之外、由 kernel 宿主运行的全局唯一基于时间的定时事件线程；按真实时钟（测试可注入/可控时钟）统一处理等待超时、重试等待到期等所有定时事件，并在对应时间将事件/命令投递到 kernel 调度事件队列/目标 Thread 命令通道；取消/清理后的定时项不再触发。scheduler 线程不自行 sleep、不轮询、不创建定时线程。 |
 | Effective priority（有效优先级） | 自身 base priority 与处于 WaitingChild 的等待者祖先有效优先级递归取最小值后的调度优先级。 |
-| WaitingChild | Thread 阻塞等待前台子线程或 `wait` 工具等待子线程后台任务的派生运行阶段；等待边只能由创建者父线程建立并按 `(parent_thread_id, child_thread_id)` 唯一，每个子线程至多一个等待者（其父线程），边内以 `wait_call_ids` 引用计数，只有最后一个等待引用结束才移除边并还原优先级；显式 `wait` 有 `timeout_ms`，前台工具调用无隐式等待超时。 |
+| WaitingChild | Thread 阻塞等待前台子线程或 waitable/等待工具等待子线程后台任务的派生运行阶段；等待边只能由创建者父线程建立并按 `(parent_thread_id, child_thread_id)` 唯一，每个子线程至多一个等待者（其父线程），边内以 `wait_call_ids` 引用计数，只有最后一个等待引用结束才移除边并还原优先级；显式等待工具有 `timeout_ms`，前台工具调用无隐式等待超时。 |
 | Retry wait queue（重试等待队列） | 调度器内存中的全局队列，无大小限制且不计入 `max_queued_turns`，按 `next_attempt_at` 排序保存可重试模型失败后的等待项，不持久化。 |
 | Retry policy | `[retry]` 可配置的重试次数与退避参数（默认无限重试，2s 初始、2x、10s 上限、±20% 确定性抖动、Retry-After 15min 上限）。 |
-| Interrupt（中断） | `v0.thread.interrupt` 在 RPC 返回前同一 SQLite 事务同步关闭未终态工具/Job/开放 turn 并写入 `execution.interrupted(reason="user")`（提交成功后才返回；递归活跃后代）、保留 inbox/历史、不写 tombstone；提交后仅异步通知在途工作取消并等待实际返回后释放槽位；空闲/重复/tombstone 返回 false 且无事件；不自动续跑除非新 send/steer/resume 或 `resume` 且存在 `steer` 输入。 |
+| Interrupt（中断） | `v0.thread.interrupt` 在 Thread lane 内即时关闭未终态工具/Job/开放 turn 并发布 `execution.interrupted(reason="user")` 后立即返回（不等待 storage、无事务失败路径；递归活跃后代）、保留 inbox/历史、不写 tombstone；随后仅异步通知在途工作取消并等待实际返回后释放槽位，迟到结果丢弃；空闲/重复/tombstone 返回 false 且无事件；不自动续跑除非新 send/steer/resume 或 `resume` 且存在 `steer` 输入。 |
 | 后台任务 / Job（Background / Job） | 只有显式可后台工具（M2 fake 为 `fake_shell`/`fake_subagent`）创建的后台任务；前台默认阻塞且无隐式等待超时，`background:true` 或 `thread.background` 转后台，完成后经合成 inbox 通知（被活跃 `wait` 取得结果时抑制/取消）。 |
 | 可后台工具（backgroundable tool） | 允许以 `background:true` 运行或通过 `thread.background` 转为后台 Job 的工具；其他工具在 Step 内并发启动执行，不经过 Job。 |
 | Wait 工具（`wait`） | Agos 扩展的模型可调用内核/测试工具（opencode 最新实现没有模型 wait 工具）：输入 `{job_id, timeout_ms?}`，只等待当前 Thread 自己的后台任务，且只有创建者父线程能等待自己的子线程（兄弟/祖父/fork/其他线程拒绝且不建边）；超时只结束本次等待、不取消任务也不转后台；等待子线程任务时父 Thread 进入 WaitingChild，按 `(parent_thread_id, child_thread_id)` 共享等待边并以 `wait_call_ids` 引用计数，只有最后一个等待结束才移除边并还原子线程优先级；取得结果时抑制/取消重复合成通知（并发等待同一 job 结果不丢失、通知只处理一次）；目标 error/cancelled 返回工具错误结果而非执行失败事件；仍不提供 cancel/status 工具。 |
 | 续接执行（continuation） | 当前执行结束后继续下一段模型请求/turn 的过程（工具续接、`steer` 合并续接、重启续接说明均属此类）；`parked` 指输入保持等待、不唤醒。 |
-| 过期未完成（stale） | 崩溃（含中断同步事务提交前崩溃）后仍处于无终态状态的工具调用/Job/step；重启时统一清理为 `cancelled`，不重跑。 |
+| 过期未完成（stale） | 崩溃（含事件尚未落盘/尾部丢失）后仍留存在已持久记录中、处于无终态状态的工具调用/Job/step；重启时统一清理为 `cancelled`，不重跑。 |
 | 幂等核对 / 去重对账（reconcile） | inbox/通知恢复时按 id + thread/type 查找既有待交付项或已交付消息并返回既有记录，避免重复事件/消息。 |
-| 中断同步持久化与异步取消 | 中断 RPC 在返回前同步提交取消终态与 `execution.interrupted` 事务，提交成功后才返回；之后仅异步通知在途模型/工具/Job 取消并等待工作线程/驱动实际返回后幂等释放槽位，不阻塞 RPC；迟到结果/通知丢弃。 |
+| 中断即时结算与异步取消 | 中断在 Thread lane 内即时更新状态并发布取消终态与 `execution.interrupted` 事件批次后返回，不等待 storage 落盘、无事务失败/回滚路径；之后仅异步通知在途模型/工具/Job 取消并等待工作线程/驱动实际返回后幂等释放槽位，不阻塞 RPC；迟到结果/通知丢弃；未落盘尾部事件可按最佳努力持久化语义丢失。 |
 | 仅末尾追加 | fork 新增的取消结果/提示只能追加在已复制历史前缀之后，不得插回历史中间或改写早期历史。 |
 | Job ledger | 由 `job.*` 事件重建的 `background_jobs` 派生账本（ledger），记录 Job 状态、结构化结果（`result_json`/`output_json`/`error_json`）、来源 turn/reply/call、notification ID 与状态、子线程，见 [`architecture/persistence.md`](architecture/persistence.md)。 |
 | Ledger（派生账本） | 由事件日志重放重建的查询投影表（如 `tool_calls`、`background_jobs`）；不是独立真相来源。 |
@@ -80,3 +80,10 @@
 | ADR | Architecture Decision Record（架构决策记录），记录关键决策及理由，位于 `docs/decisions/`。 |
 | Invariant（约束） | 规范中的硬性可验证规则，编号 `INV-<领域>-<序号>`。 |
 | Open Question | 归属某份规范文档的未决问题，编号 `Q-<领域>-<序号>`。 |
+| Thread lane（per-thread 串行 lane） | 每个 Thread 独立的有界命令信箱 + 单飞处理上下文，由 kernel 注入的共享线程池排空（不每 Thread 常驻 OS 线程）；同一 Thread 同一时刻只执行一个 turn/命令，Thread 之间并行，Step 内工具并行。 |
+| ThreadSeq（`thread_seq`） | Thread 本地事件流序号（每个事件一个，Thread 发布批次时按线程内发布顺序连续单调分配），用于统一 subscribe、原始客户端事件流定序与 `after_seq` 尽力重放；durable 与 ephemeral 事件都占用；不是 storage 内部全局 `seq`。跨重启旧 `thread_seq`/`cursor`/`after_seq` 不保证有效且序号可能复用，客户端不得依赖跨重启游标，须以权威查询对账并重新订阅（见 `Q-PROTO-6`）。 |
+| 统一 subscribe（Thread 订阅流） | Thread 是唯一事件源；事件 payload/信封/事件 kind/订阅契约类型全部定义在 `agos-domain`；storage/client/bot/指标/测试实现同一订阅接口；kernel 只调用 `Thread::subscribe` 连接，不做逐字段映射。 |
+| Thread hook / HookHost | Thread 的通用扩展点（`ContextHook`/`ToolHook`/`LifecycleHook` 等）与 kernel 提供的能力端口（命令路由/执行池/定时器/子线程工厂/只读 ledger 端口）；工具、memory 等扩展一律经 hook 注入，不写进 Thread 本体。 |
+| Waitability | 工具分为 `Waitable`（可后台/可等待/跨 Step 存活）与 `NonWaitable`（Step 内完成）的抽象；**不持久化**，工具能否等待只看当前注册的工具并按工具名匹配；缺失/改名或分类变化的处理待 `Q-TOOL-5` 用户确认。 |
+| 最佳努力持久化（Best-effort persistence） | Thread 状态更新/事件发布后立即返回，不等待 storage 确认；storage 作为普通订阅者异步按批次尽力落盘；不做 storage ack 水位、不等待提交响应、不做事务失败回滚/失败重载/跨 Thread 单事务；意外重启丢失未落盘尾部事件可接受，恢复仅基于已持久内容。 |
+| 无错终止收敛 | `terminate`/`delete`/`bot.delete` 由 kernel 调用受影响 Thread，合法参数下无错误返回（不存在/已终态幂等空列表）、并发安全、总能收敛到终态；确定性级联顺序、异步持久化、重启对已持久 tombstone 拥有者下存活后代继续收敛。 |

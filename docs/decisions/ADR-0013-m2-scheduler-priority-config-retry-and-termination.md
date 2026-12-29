@@ -1,6 +1,6 @@
 # ADR-0013: M2 调度优先级、并发配置、重试与强制终止
 
-- 状态：accepted（2026-12-28）
+- 状态：superseded by ADR-0017
 - Supersedes：ADR-0004
 - 规范位置：[`../architecture/scheduler.md`](../architecture/scheduler.md)、[`../architecture/persistence.md`](../architecture/persistence.md)、`../architecture/models.md`、[`../architecture/kernel.md`](../architecture/kernel.md)、[`../architecture/threads.md`](../architecture/threads.md)
 
