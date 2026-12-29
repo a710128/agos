@@ -2645,6 +2645,30 @@ fn complete_job_with_origin_tool_commits_atomically_and_rebuilds() {
         None,
     );
     let seq_before = storage.last_seq().expect("seq");
+    let mismatched_origin = storage.complete_job_with_origin_tool(JobCompletionWithOriginRequest {
+        job_id: call_id(10),
+        status: JobStatus::Completed,
+        result: Some(json!({"status":"completed","output":"done","truncated":false,"exit":0})),
+        output: Some("done".to_owned()),
+        error: None,
+        timeout: None,
+        origin: OriginToolCompletion {
+            call_id: call_id(11),
+            status: ToolCompletionStatus::Ok,
+            result: Some(json!({"status":"completed","output":"done"})),
+            error: None,
+            duration_ms: 5,
+            result_message: result_message(30, &call_id(11), "fake_shell", "done", false),
+        },
+        checkpoint: None,
+        notification_suppressed_by_wait: false,
+        created_at: ts(999),
+    });
+    assert!(matches!(
+        mismatched_origin,
+        Err(StorageError::InvalidArgument(_))
+    ));
+    assert_eq!(storage.last_seq().expect("seq"), seq_before);
     let invalid = storage.complete_job_with_origin_tool(JobCompletionWithOriginRequest {
         job_id: call_id(10),
         status: JobStatus::Completed,

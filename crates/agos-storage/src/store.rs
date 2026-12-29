@@ -97,6 +97,16 @@ impl Storage {
         });
     }
 
+    /// Test-only query: whether a fault for `operation` is still pending.
+    #[doc(hidden)]
+    pub fn fault_pending(&self, operation: &str) -> bool {
+        self.fault
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|fault| fault.operation == operation)
+    }
+
     fn check_fault(&self, operation: &str) -> Result<(), StorageError> {
         let mut guard = self
             .fault
@@ -249,6 +259,7 @@ impl Storage {
 
     /// Load a Thread from the derived view.
     pub fn get_thread(&self, thread_id: &ThreadId) -> Result<Option<Thread>, StorageError> {
+        self.check_fault("get_thread")?;
         let guard = self.lock()?;
         load_thread(&guard, thread_id)
     }
@@ -1414,6 +1425,13 @@ impl Storage {
             self.check_fault("complete_job_with_origin_tool")?;
         } else {
             self.check_fault("complete_job")?;
+        }
+        if let Some(origin) = &origin
+            && origin.call_id != request.job_id
+        {
+            return Err(StorageError::InvalidArgument(
+                "origin call_id must equal job_id".to_owned(),
+            ));
         }
         let mut guard = self.lock()?;
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;

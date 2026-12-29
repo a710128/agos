@@ -751,13 +751,13 @@ impl Kernel {
         let mut state = lock(&self.inner.state);
         let (outcome, should_schedule) = enqueue_send_locked(&self.inner, &mut state, request)?;
         if should_schedule {
-            activate_thread_locked(
+            let _ = activate_thread_locked(
                 &self.inner,
                 &mut state,
                 &outcome.message.thread_id().clone(),
                 false,
                 None,
-            )?;
+            );
         }
         Ok(outcome)
     }
@@ -779,7 +779,7 @@ impl Kernel {
     /// Schedule pending waking work after a deferred send response is queued.
     pub fn schedule_pending_after_send(&self, thread_id: &ThreadId) -> Result<(), KernelError> {
         let mut state = lock(&self.inner.state);
-        activate_thread_locked(&self.inner, &mut state, thread_id, false, None)?;
+        let _ = activate_thread_locked(&self.inner, &mut state, thread_id, false, None);
         Ok(())
     }
 
@@ -809,13 +809,8 @@ impl Kernel {
             self.inner.now(),
         );
         let outcome = self.inner.storage.enqueue_inbox(thread_id, item)?;
-        if !outcome.deduplicated
-            && wake
-            && let Err(error) =
-                activate_thread_locked(&self.inner, &mut state, thread_id, false, None)
-            && !matches!(error, KernelError::QuotaExceeded { .. })
-        {
-            return Err(error);
+        if !outcome.deduplicated && wake {
+            let _ = activate_thread_locked(&self.inner, &mut state, thread_id, false, None);
         }
         Ok(SendMessageOutcome {
             message: outcome.message,
@@ -874,7 +869,7 @@ impl Kernel {
             DeliveryMode::Steer,
             self.inner.now(),
         )?;
-        activate_thread_locked(&self.inner, &mut state, thread_id, true, None)?;
+        let _ = activate_thread_locked(&self.inner, &mut state, thread_id, true, None);
         Ok(())
     }
 
