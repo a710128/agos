@@ -2,9 +2,9 @@
 //!
 //! Spec: docs/architecture/threads.md, docs/architecture/tools.md
 //!
-//! `agos-thread` only defines generic extension points. Concrete tool/Job
-//! runtimes and extension hooks are injected by the kernel (temporarily) and
-//! later by the dedicated extension crates.
+//! `agos-thread` only defines generic extension points. Concrete extension
+//! runtimes and hooks are injected by the kernel (temporarily) and later by
+//! the dedicated extension crates.
 
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -207,7 +207,7 @@ pub struct RecoverRemainingContext {
     pub closed_calls: Vec<ToolCallRecord>,
 }
 
-/// Context for recovery notification reconciliation.
+/// Context for recovery reconciliation of extension-owned state.
 #[derive(Debug, Clone)]
 pub struct RecoverNotificationsContext {
     /// Owning Bot.
@@ -360,6 +360,11 @@ pub trait HookHost: Send + Sync {
         true
     }
 
+    /// Release host-side bookkeeping for a timer after its lane/hook execution
+    /// completes. Implementations must only finish the matching token so a
+    /// cancelled or rescheduled timer is not affected.
+    fn finish_timer(&self, _key: &ThreadTimerKey, _token: u64) {}
+
     /// Injected current timestamp.
     fn now(&self) -> Timestamp;
 
@@ -406,7 +411,7 @@ pub trait ToolHook: Send + Sync {
         Vec::new()
     }
 
-    /// Extension-owned historical tool names referenced by restored/forked Job facts.
+    /// Extension-owned historical tool names referenced by restored/forked extension facts.
     fn historical_tool_names(&self, _thread_id: &ThreadId) -> Vec<String> {
         Vec::new()
     }
@@ -488,7 +493,7 @@ pub trait LifecycleHook: Send + Sync {
     ) {
     }
 
-    /// Reconcile missing terminal Job notifications on restart.
+    /// Reconcile extension-owned pending state on restart.
     fn on_recover_notifications(
         &self,
         _ctx: &RecoverNotificationsContext,

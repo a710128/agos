@@ -43,7 +43,7 @@ Commands:
   thread create BOT_ID [--title T]
   thread get THREAD_ID
   thread send THREAD_ID --text TEXT [--text TEXT ...] [--no-wake] [--dedup-key K]
-  thread subscribe THREAD_ID [--after-seq N] [--follow]
+  thread subscribe THREAD_ID [--follow]
 
 Environment:
   AGOS_SOCKET         Unix domain socket path used when --socket is not given

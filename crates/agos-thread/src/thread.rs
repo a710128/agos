@@ -1288,6 +1288,7 @@ impl Thread {
         let mut state = ThreadState::new(bot_id.clone(), input.thread);
         state.messages = input.messages;
         state.history_events = input.events;
+        state.created_published = !state.history_events.is_empty();
         state.next_thread_seq = state
             .history_events
             .iter()
@@ -2544,6 +2545,13 @@ impl Thread {
     /// Timer events are non-blocking lane commands; timers arriving after a
     /// tombstone are dropped by the tombstone write guard.
     pub fn on_extension_timer(&self, key: ThreadTimerKey) {
+        self.on_extension_timer_with_token(key, None);
+    }
+
+    /// Route a timer token from the kernel coordinator into the owning Thread
+    /// lane and finish the host token once lane/hook execution completes.
+    #[doc(hidden)]
+    pub fn on_extension_timer_with_token(&self, key: ThreadTimerKey, token: Option<u64>) {
         let id = self.inner.id.clone();
         self.submit_async(move |inner| {
             let status = inner
@@ -2551,33 +2559,35 @@ impl Thread {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .status;
-            if status != ThreadStatus::Active {
-                return;
-            }
-            let _ = inner.commit(|tx| {
-                if !tx.inner.deps.host.timer_active(&key) {
-                    return Ok(());
-                }
-                let hooks = tx
-                    .inner
-                    .deps
-                    .hooks
-                    .read()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clone();
-                for hook in hooks.tool_hooks() {
-                    if catch_unwind(AssertUnwindSafe(|| {
-                        hook.on_timer(&id, &key, tx, tx.inner.deps.host.as_ref())
-                    }))
-                    .is_err()
-                    {
-                        tx.state
-                            .hook_diagnostics
-                            .push("tool.on_timer panicked; ignored".to_owned());
+            if status == ThreadStatus::Active {
+                let _ = inner.commit(|tx| {
+                    if !tx.inner.deps.host.timer_active(&key) {
+                        return Ok(());
                     }
-                }
-                Ok(())
-            });
+                    let hooks = tx
+                        .inner
+                        .deps
+                        .hooks
+                        .read()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone();
+                    for hook in hooks.tool_hooks() {
+                        if catch_unwind(AssertUnwindSafe(|| {
+                            hook.on_timer(&id, &key, tx, tx.inner.deps.host.as_ref())
+                        }))
+                        .is_err()
+                        {
+                            tx.state
+                                .hook_diagnostics
+                                .push("tool.on_timer panicked; ignored".to_owned());
+                        }
+                    }
+                    Ok(())
+                });
+            }
+            if let Some(token) = token {
+                inner.deps.host.finish_timer(&key, token);
+            }
             inner.maybe_activate();
         });
     }

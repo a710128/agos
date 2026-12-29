@@ -378,6 +378,12 @@ impl HookHost for KernelHookHost {
             .is_some_and(|inner| inner.timer_active(key))
     }
 
+    fn finish_timer(&self, key: &ThreadTimerKey, token: u64) {
+        if let Some(inner) = self.inner.upgrade() {
+            inner.finish_timer_token(key, token);
+        }
+    }
+
     fn now(&self) -> Timestamp {
         self.inner
             .upgrade()
@@ -487,12 +493,22 @@ impl KernelInner {
             .contains_key(key)
     }
 
-    fn consume_timer_token(&self, key: &ThreadTimerKey, token: u64) -> bool {
+    fn timer_token_matches(&self, key: &ThreadTimerKey, token: u64) -> bool {
         let tokens = self
             .timer_tokens
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         tokens.get(key).copied() == Some(token)
+    }
+
+    fn finish_timer_token(&self, key: &ThreadTimerKey, token: u64) {
+        let mut tokens = self
+            .timer_tokens
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if tokens.get(key).copied() == Some(token) {
+            tokens.remove(key);
+        }
     }
 
     fn persist_global_event_async(&self, event: NewEvent) {
@@ -881,6 +897,16 @@ impl Kernel {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// Hidden test/test-diagnostic helper: currently tracked timer tokens.
+    #[doc(hidden)]
+    pub fn active_timer_token_count(&self) -> usize {
+        self.inner
+            .timer_tokens
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
     }
 
     /// Hidden test helper returning a live Thread handle.
@@ -1552,13 +1578,13 @@ impl Kernel {
             }
         }
         for bot in &bots {
-            self.inner
-                .scheduler
-                .register_bot(RegisterBotCommand {
-                    bot_id: bot.id().clone(),
-                    priority: bot.priority(),
-                })
-                .ok();
+            match self.inner.scheduler.register_bot(RegisterBotCommand {
+                bot_id: bot.id().clone(),
+                priority: bot.priority(),
+            }) {
+                Ok(()) | Err(SchedulerError::BotAlreadyExists(_)) => {}
+                Err(error) => return Err(map_scheduler_error(error)),
+            }
         }
         let threads = self.inner.storage.list_all_threads()?;
         let ordered = order_threads_parent_first(&threads);
@@ -1568,41 +1594,50 @@ impl Kernel {
             let snapshot = self.inner.storage.thread_recovery_snapshot(entity.id())?;
             self.inner.tools.restore_jobs(snapshot.jobs.clone());
             let input = restore_input_from_snapshot(&snapshot);
-            let thread = Thread::restore(input, self.inner.thread_deps())?;
-            self.inner.subscribe_thread(&thread)?;
-            self.inner
-                .registry
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .threads
-                .insert(entity.id().clone(), Arc::clone(&thread));
+            let thread = if let Some(existing) = self.inner.thread_handle(entity.id()) {
+                // Retry after a partial startup failure reuses already restored
+                // registry threads and their existing subscriptions.
+                existing
+            } else {
+                let thread = Thread::restore(input, self.inner.thread_deps())?;
+                self.inner.subscribe_thread(&thread)?;
+                self.inner
+                    .registry
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .threads
+                    .insert(entity.id().clone(), Arc::clone(&thread));
+                thread
+            };
             if entity.status() == ThreadStatus::Active {
-                let register = if let Some(parent_id) = entity.parent_thread_id() {
-                    if registered.contains(parent_id) {
+                let register: Result<(), SchedulerError> =
+                    if let Some(parent_id) = entity.parent_thread_id() {
+                        if registered.contains(parent_id) {
+                            self.inner
+                                .scheduler
+                                .register_subthread(RegisterSubthreadCommand {
+                                    thread_id: entity.id().clone(),
+                                    parent_thread_id: parent_id.clone(),
+                                    priority: Some(entity.priority()),
+                                })
+                                .map(|_| ())
+                        } else {
+                            Ok(())
+                        }
+                    } else {
                         self.inner
                             .scheduler
-                            .register_subthread(RegisterSubthreadCommand {
+                            .register_root_thread(RegisterRootThreadCommand {
                                 thread_id: entity.id().clone(),
-                                parent_thread_id: parent_id.clone(),
-                                priority: Some(entity.priority()),
+                                bot_id: entity.bot_id().clone(),
                             })
                             .map(|_| ())
-                            .map_err(map_scheduler_error)
-                    } else {
-                        Ok(())
+                    };
+                match register {
+                    Ok(()) | Err(SchedulerError::ThreadAlreadyExists(_)) => {
+                        registered.insert(entity.id().clone());
                     }
-                } else {
-                    self.inner
-                        .scheduler
-                        .register_root_thread(RegisterRootThreadCommand {
-                            thread_id: entity.id().clone(),
-                            bot_id: entity.bot_id().clone(),
-                        })
-                        .map(|_| ())
-                        .map_err(map_scheduler_error)
-                };
-                if register.is_ok() {
-                    registered.insert(entity.id().clone());
+                    Err(error) => return Err(map_scheduler_error(error)),
                 }
             }
             restored.push((thread, entity));
@@ -1956,13 +1991,15 @@ fn coordinator_loop(inner: Weak<KernelInner>, rx: Receiver<CoordinatorEvent>) {
                 let _ = inner.scheduler.tick(TickCommand { now_ms });
             }
             CoordinatorEvent::TimerFired { key, token } => {
-                if !inner.consume_timer_token(&key, token) {
+                if !inner.timer_token_matches(&key, token) {
                     continue;
                 }
                 // Non-blocking lane command enqueue: coordinator holds no kernel
                 // or Thread state lock and never blocks on Thread work.
                 if let Some(thread) = inner.thread_handle(key.thread_id()) {
-                    thread.on_extension_timer(key);
+                    thread.on_extension_timer_with_token(key, Some(token));
+                } else {
+                    inner.finish_timer_token(&key, token);
                 }
             }
             CoordinatorEvent::DispatchModel {

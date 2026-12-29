@@ -123,6 +123,8 @@ impl EventHub {
         })?;
         // Response is queued on the same writer before activation so the
         // registration response always precedes that subscription's events.
+        // The hub state lock is held only for this bounded single-response
+        // encode/send critical section (the writer channel send is non-blocking).
         if sender.send(WriterMessage::Line(response_line)).is_err() {
             let _ = kernel.unsubscribe_thread(&thread_id, handle.id());
             return Err(SubscribeError::Closed);
@@ -168,31 +170,40 @@ impl EventHub {
 
     /// Remove all subscriptions owned by a disconnected connection.
     pub fn cleanup_connection(&self, connection_id: u64) {
-        let removed: Vec<(String, SubscriptionEntry)> = {
-            let mut state = lock_state(&self.state);
-            let ids: Vec<String> = state
-                .subscriptions
-                .iter()
-                .filter(|(_, entry)| entry.connection_id == connection_id)
-                .map(|(id, _)| id.clone())
-                .collect();
-            ids.into_iter()
-                .filter_map(|id| state.subscriptions.remove(&id).map(|entry| (id, entry)))
-                .collect()
-        };
-        for (subscription_id, entry) in removed {
-            if let (Ok(id), Some(kernel)) = (
-                SubscriptionId::parse(&subscription_id),
-                entry.kernel.upgrade(),
-            ) {
-                let _ = kernel.unsubscribe_thread(&entry.thread_id, &id);
-            }
-        }
+        let removed = self.take_connection_subscriptions(connection_id);
+        unsubscribe_entries(removed);
+    }
+
+    fn take_connection_subscriptions(
+        &self,
+        connection_id: u64,
+    ) -> Vec<(String, SubscriptionEntry)> {
+        let mut state = lock_state(&self.state);
+        let ids: Vec<String> = state
+            .subscriptions
+            .iter()
+            .filter(|(_, entry)| entry.connection_id == connection_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| state.subscriptions.remove(&id).map(|entry| (id, entry)))
+            .collect()
     }
 
     /// Number of currently active subscriptions across all connections.
     pub fn active_subscription_count(&self) -> usize {
         lock_state(&self.state).subscriptions.len()
+    }
+}
+
+fn unsubscribe_entries(entries: Vec<(String, SubscriptionEntry)>) {
+    for (subscription_id, entry) in entries {
+        if let (Ok(id), Some(kernel)) = (
+            SubscriptionId::parse(&subscription_id),
+            entry.kernel.upgrade(),
+        ) {
+            let _ = kernel.unsubscribe_thread(&entry.thread_id, &id);
+        }
     }
 }
 
@@ -205,22 +216,30 @@ struct HubSubscriber {
 
 impl ThreadSubscriber for HubSubscriber {
     fn on_delivery(&self, delivery: &ThreadEventDelivery) {
-        // Lock hub state first so registration can finish writing the response
-        // and slot before any event for this subscription is sent.
-        let mut state = lock_state(&self.state);
-        let subscription_id = self
-            .slot
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        let Some(subscription_id) = subscription_id else {
-            return;
+        // Snapshot the target under the hub state lock only, then encode/send
+        // outside the lock. Volatile delivery stays single-flight per Thread
+        // subscription, so ordering is preserved without blocking registration
+        // or cleanup on writer/codec work.
+        let target = {
+            let state = lock_state(&self.state);
+            let subscription_id = self
+                .slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            let Some(subscription_id) = subscription_id else {
+                return;
+            };
+            let Some(entry) = state.subscriptions.get(&subscription_id) else {
+                return;
+            };
+            (
+                subscription_id,
+                entry.thread_id.clone(),
+                entry.sender.clone(),
+            )
         };
-        let Some(entry) = state.subscriptions.get(&subscription_id) else {
-            return;
-        };
-        let sender = entry.sender.clone();
-        let thread_id = entry.thread_id.clone();
+        let (subscription_id, thread_id, sender) = target;
         let mut close_connection = false;
         for envelope in &delivery.batch.events {
             let event = match ThreadEventDto::from_event(envelope.kind, &envelope.payload) {
@@ -276,16 +295,29 @@ impl ThreadSubscriber for HubSubscriber {
         }
         if close_connection {
             let _ = sender.send(WriterMessage::Close);
-            state
-                .subscriptions
-                .retain(|_, entry| entry.connection_id != self.connection_id);
+            let removed = {
+                let mut state = lock_state(&self.state);
+                let ids: Vec<String> = state
+                    .subscriptions
+                    .iter()
+                    .filter(|(_, entry)| entry.connection_id == self.connection_id)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                ids.into_iter()
+                    .filter_map(|id| state.subscriptions.remove(&id).map(|entry| (id, entry)))
+                    .collect()
+            };
+            unsubscribe_entries(removed);
         }
     }
 
     fn on_disconnected(&self, subscription_id: &SubscriptionId) {
         let id = subscription_id.to_string();
-        let mut state = lock_state(&self.state);
-        if let Some(entry) = state.subscriptions.remove(&id) {
+        let removed = {
+            let mut state = lock_state(&self.state);
+            state.subscriptions.remove(&id)
+        };
+        if let Some(entry) = removed {
             self.logger.warn(format!(
                 "subscription {id} for thread {} on connection {} disconnected (slow/full/panic/shutdown); closing connection",
                 entry.thread_id, entry.connection_id
@@ -311,6 +343,20 @@ mod tests {
     use serde_json::Value;
     use std::sync::mpsc::{self, Receiver};
     use std::time::Duration;
+
+    fn wait_until(timeout: Duration, what: &str, mut check: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if check() {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
 
     struct GateDriver {
         entered: Mutex<Option<mpsc::Sender<()>>>,
@@ -505,5 +551,59 @@ mod tests {
 
         hub.cleanup_connection(1);
         assert_eq!(hub.active_subscription_count(), 0);
+    }
+
+    #[test]
+    fn inv_proto_4_hub_delivery_failure_unsubscribes_thread_registry() {
+        // INV-PROTO-4, INV-PERSIST-1: when a subscription closes because the
+        // connection writer is gone, the hub must also remove the subscription
+        // from the Thread SubscriberRegistry (no stale slow/full subscriber).
+        let (entered_tx, _entered_rx) = mpsc::channel();
+        let (_release_tx, release_rx) = mpsc::channel();
+        let driver = Arc::new(GateDriver {
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(Some(release_rx)),
+        });
+        let kernel = Arc::new(Kernel::new(KernelConfig::new(
+            Storage::open_in_memory().expect("storage"),
+            driver,
+            Arc::new(SystemClock),
+            Box::new(DeterministicIdGenerator::new(1_700_000_000_000)),
+        )));
+        let bot = kernel.create_bot(None).expect("bot");
+        let thread = kernel.create_thread(bot.id(), None).expect("thread");
+        let hub = EventHub::with_logger(Logger::new(LogLevel::Error));
+        let (tx, rx) = mpsc::channel();
+        hub.subscribe(&kernel, 1, tx, RequestId::from("sub"), thread.id().clone())
+            .expect("subscribe");
+        let handle = kernel.thread_handle(thread.id()).expect("thread handle");
+        // Storage subscriber + this hub subscription.
+        assert_eq!(handle.active_subscription_count(), 2);
+        drop(rx);
+        kernel
+            .send_message(
+                SendMessageRequest::new(
+                    thread.id().clone(),
+                    MessageSource::Client {
+                        client_id: "cli".to_owned(),
+                    },
+                    vec![ContentBlock::text(
+                        "trigger close",
+                        Provenance::Client {
+                            client_id: "cli".to_owned(),
+                        },
+                    )],
+                )
+                .with_wake(false),
+            )
+            .expect("send");
+        wait_until(
+            Duration::from_secs(2),
+            "hub cleanup on send failure",
+            || hub.active_subscription_count() == 0,
+        );
+        wait_until(Duration::from_secs(2), "thread subscriber removed", || {
+            handle.active_subscription_count() == 1
+        });
     }
 }
