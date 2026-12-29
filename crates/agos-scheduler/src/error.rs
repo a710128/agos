@@ -27,11 +27,14 @@ pub enum SchedulerError {
         /// Current lifecycle status of the Thread.
         lifecycle: ThreadLifecycle,
     },
-    /// A requested Subthread priority is not lower than its parent's base priority.
-    PriorityNotLower {
+    /// A requested Subthread priority is higher than its parent's base priority.
+    ///
+    /// Numerically smaller values mean higher priority; a Subthread may equal
+    /// or be lower than its parent base priority (`requested >= parent_base`).
+    PriorityHigherThanParent {
         /// Parent Thread base priority.
         parent_base: Priority,
-        /// Requested priority (must be numerically greater than `parent_base`).
+        /// Requested priority (must be numerically greater than or equal to `parent_base`).
         requested: Priority,
     },
     /// The global scheduling-ready turn admission limit was reached.
@@ -119,12 +122,12 @@ impl fmt::Display for SchedulerError {
                 thread_id,
                 lifecycle,
             } => write!(f, "thread {thread_id} is not active ({lifecycle:?})"),
-            Self::PriorityNotLower {
+            Self::PriorityHigherThanParent {
                 parent_base,
                 requested,
             } => write!(
                 f,
-                "subthread priority {requested} must be lower than parent priority {parent_base}"
+                "subthread priority {requested} is higher than parent priority {parent_base}"
             ),
             Self::QuotaExceeded { max_queued_turns } => {
                 write!(
