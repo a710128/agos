@@ -7,14 +7,14 @@ use crate::errors::{internal_error, map_storage_error};
 use crate::id::SystemIdGenerator;
 use crate::logging::Logger;
 use crate::outbound::{WriterMessage, WriterSender};
-use agos_domain::{FinishReason, IdGenerator, Message, MessageId, ThreadId, TurnId};
+use agos_domain::{EventKind, FinishReason, IdGenerator, Message, MessageId, ThreadId, TurnId};
 use agos_kernel::{Kernel, ThreadTurnEvent, TurnBlockType, TurnEvent, TurnEventListener};
 use agos_protocol::{
     BlockTypeDto, CodecError, ContentBlockDto, JsonRpcResponse, RequestId, RpcError,
     ThreadEventDto, ThreadEventParams, ThreadReplayCompleteParams, ThreadSubscribeResult,
     TurnFailedErrorDto, encode_line,
 };
-use agos_storage::{EventKind, EventQuery};
+use agos_storage::EventQuery;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;

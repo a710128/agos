@@ -734,6 +734,7 @@ mod source_guard {
     fn inv_sched_source_and_tests_have_no_io_threads_sync_or_real_time_calls() {
         let sources = [
             ("src/lib.rs", include_str!("../src/lib.rs")),
+            ("src/api.rs", include_str!("../src/api.rs")),
             ("src/config.rs", include_str!("../src/config.rs")),
             ("src/error.rs", include_str!("../src/error.rs")),
             ("src/metrics.rs", include_str!("../src/metrics.rs")),

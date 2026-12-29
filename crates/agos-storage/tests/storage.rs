@@ -3,14 +3,15 @@
 //!
 //! Spec: docs/architecture/persistence.md, docs/architecture/threads.md
 
+use agos_domain::EventKind;
 use agos_domain::{
     Bot, BotId, BotStatus, ContentBlock, DeliveryMode, ErrorInfo, FinishReason, InboxItem,
     InboxItemType, Message, MessageId, MessageItemType, MessageSource, Provenance, Thread,
     ThreadId, ThreadStatus, Timestamp, TurnId,
 };
 use agos_storage::{
-    CURRENT_SCHEMA_VERSION, EventEnvelope, EventKind, EventQuery, InboxCancelReason, InboxEntry,
-    ModelRequestRecord, NewEvent, RebuildReport, Storage, StorageError, render_error_context,
+    CURRENT_SCHEMA_VERSION, EventQuery, InboxCancelReason, InboxEntry, ModelRequestRecord,
+    NewEvent, RebuildReport, Storage, StorageError, StoredEvent, render_error_context,
 };
 use rusqlite::params;
 use serde_json::{Value, json};
@@ -159,7 +160,7 @@ fn setup_thread(storage: &Storage, bot_n: u16) -> Thread {
     thread
 }
 
-fn snapshot_events(storage: &Storage) -> Vec<EventEnvelope> {
+fn snapshot_events(storage: &Storage) -> Vec<StoredEvent> {
     storage
         .read_events(&EventQuery::default())
         .expect("read events")

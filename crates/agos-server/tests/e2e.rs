@@ -4,10 +4,10 @@
 //! Spec: docs/architecture/kernel.md, docs/architecture/protocol.md,
 //! docs/architecture/persistence.md, docs/architecture/models.md
 
-use agos_domain::{MessageId, ThreadId};
+use agos_domain::{EventKind, MessageId, ThreadId};
 use agos_model::{FinishReason, MockOutcome, MockScript, RequestExpectation};
 use agos_protocol::{ThreadEventDto, ThreadEventParams, TurnStreamValidator};
-use agos_storage::{EventKind, EventQuery, Storage};
+use agos_storage::{EventQuery, Storage};
 use agos_testkit::{BOT_ID, ChildGuard, THREAD_ID, TempDir, wait_until, write_file};
 use serde_json::{Value, json};
 use std::fs::{self, File};

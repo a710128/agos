@@ -1,0 +1,527 @@
+//! Workspace crate dependency-matrix manifest guards.
+//!
+//! Spec: docs/architecture/repository.md
+//!
+//! WP-S2a validates the existing workspace crates. WP-S2b and later split WPs
+//! must extend this guard with the new crate whitelists (`agos-thread`,
+//! `agos-bot`, `agos-tools`, `agos-model-rig`) as those crates are created.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root")
+        .to_path_buf()
+}
+
+fn read_manifest(crate_name: &str) -> String {
+    fs::read_to_string(
+        workspace_root()
+            .join("crates")
+            .join(crate_name)
+            .join("Cargo.toml"),
+    )
+    .unwrap_or_else(|error| panic!("failed to read {crate_name} manifest: {error}"))
+}
+
+fn strip_comment(line: &str) -> &str {
+    let mut in_basic = false;
+    let mut in_literal = false;
+    let mut escape = false;
+    for (index, ch) in line.char_indices() {
+        if in_basic {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_basic = false;
+            }
+        } else if in_literal {
+            if ch == '\'' {
+                in_literal = false;
+            }
+        } else if ch == '"' {
+            in_basic = true;
+        } else if ch == '\'' {
+            in_literal = true;
+        } else if ch == '#' {
+            return &line[..index];
+        }
+    }
+    line
+}
+
+/// Parse dependency names by dependency table kind (`dependencies`,
+/// `dev-dependencies`, `build-dependencies`, including `[dependencies.name]`).
+fn parse_manifest_dependencies(manifest: &str) -> BTreeMap<String, BTreeSet<String>> {
+    let mut entries: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut table = String::new();
+    for raw_line in manifest.lines() {
+        let line = strip_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('[') {
+            let inner = rest
+                .strip_suffix("]] ")
+                .or_else(|| rest.strip_suffix("]]"))
+                .or_else(|| rest.strip_suffix(']'))
+                .unwrap_or(rest);
+            let inner = inner.trim_start_matches('[').trim();
+            let segments: Vec<&str> = inner
+                .split('.')
+                .map(str::trim)
+                .filter(|segment| !segment.is_empty())
+                .collect();
+            table = if let Some(kind) = segments
+                .iter()
+                .find(|segment| {
+                    matches!(
+                        **segment,
+                        "dependencies" | "dev-dependencies" | "build-dependencies"
+                    )
+                })
+                .copied()
+            {
+                if let Some(subtable) = segments
+                    .last()
+                    .filter(|name| **name != kind && !name.contains('['))
+                {
+                    entries
+                        .entry(kind.to_owned())
+                        .or_default()
+                        .insert((*subtable).to_owned());
+                    String::new()
+                } else {
+                    kind.to_owned()
+                }
+            } else {
+                String::new()
+            };
+            continue;
+        }
+        if table.is_empty() {
+            continue;
+        }
+        let Some((key, _value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim().trim_matches('"').trim_matches('\'');
+        if !key.is_empty() {
+            entries
+                .entry(table.clone())
+                .or_default()
+                .insert(key.to_owned());
+        }
+    }
+    entries
+}
+
+fn deps(manifest: &str, kind: &str) -> BTreeSet<String> {
+    parse_manifest_dependencies(manifest)
+        .remove(kind)
+        .unwrap_or_default()
+}
+
+fn assert_subset(crate_name: &str, kind: &str, actual: &BTreeSet<String>, allowed: &[&str]) {
+    let allowed: BTreeSet<String> = allowed.iter().map(|value| (*value).to_owned()).collect();
+    let unexpected: Vec<&String> = actual.difference(&allowed).collect();
+    assert!(
+        unexpected.is_empty(),
+        "{crate_name} [{kind}] has dependencies outside the repository whitelist: {unexpected:?}"
+    );
+}
+
+fn assert_no_forbidden(
+    crate_name: &str,
+    kind: &str,
+    actual: &BTreeSet<String>,
+    forbidden: &[&str],
+) {
+    for name in forbidden {
+        assert!(
+            !actual.contains(*name),
+            "{crate_name} [{kind}] must not depend on {name}"
+        );
+    }
+}
+
+#[test]
+fn inv_repo_1_single_virtual_workspace_and_single_lockfile() {
+    // INV-REPO-1: one virtual workspace with one Cargo.lock at the root.
+    let root = workspace_root();
+    let root_manifest = fs::read_to_string(root.join("Cargo.toml")).expect("root manifest");
+    assert!(root_manifest.contains("members = [\"crates/*\", \"xtask\"]"));
+    assert!(root.join("Cargo.lock").is_file());
+    for entry in fs::read_dir(root.join("crates")).expect("crates directory") {
+        let path = entry.expect("crate entry").path();
+        assert!(
+            !path.join("Cargo.lock").exists(),
+            "unexpected nested lockfile in {}",
+            path.display()
+        );
+        let manifest = fs::read_to_string(path.join("Cargo.toml")).expect("crate manifest");
+        assert!(
+            !manifest.contains("[workspace]"),
+            "nested workspace in {}",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn inv_repo_2_domain_depends_only_on_serde_and_owns_shared_event_types() {
+    // INV-REPO-2: agos-domain only depends on serde and owns all shared
+    // subscribe event/kind/envelope/contract types without I/O or runtime deps.
+    let manifest = read_manifest("agos-domain");
+    assert_eq!(
+        deps(&manifest, "dependencies"),
+        BTreeSet::from(["serde".to_owned()])
+    );
+    assert!(deps(&manifest, "build-dependencies").is_empty());
+    let all = parse_manifest_dependencies(&manifest);
+    for (kind, names) in &all {
+        assert_no_forbidden(
+            "agos-domain",
+            kind,
+            names,
+            &[
+                "tokio",
+                "agos-storage",
+                "agos-protocol",
+                "agos-model",
+                "agos-kernel",
+                "agos-server",
+                "agos-thread",
+                "agos-thread-api",
+                "rusqlite",
+                "rig-core",
+                "reqwest",
+                "hyper",
+            ],
+        );
+        assert_subset("agos-domain", kind, names, &["serde"]);
+    }
+    assert!(include_str!("../src/events/mod.rs").contains("pub struct EventEnvelope"));
+    assert!(include_str!("../src/events/mod.rs").contains("pub trait ThreadSubscriber"));
+}
+
+#[test]
+fn inv_repo_9_storage_dependency_whitelist_is_domain_and_sqlite_only() {
+    // INV-REPO-9: storage depends only on domain/serde/serde_json/rusqlite and
+    // never on thread/thread-api/business crates.
+    let manifest = read_manifest("agos-storage");
+    let all = parse_manifest_dependencies(&manifest);
+    assert_subset(
+        "agos-storage",
+        "dependencies",
+        &deps(&manifest, "dependencies"),
+        &["agos-domain", "serde", "serde_json", "rusqlite"],
+    );
+    assert!(deps(&manifest, "build-dependencies").is_empty());
+    assert_no_forbidden(
+        "agos-storage",
+        "dependencies",
+        &deps(&manifest, "dependencies"),
+        &[
+            "agos-thread",
+            "agos-thread-api",
+            "agos-bot",
+            "agos-tools",
+            "agos-kernel",
+            "agos-model",
+            "agos-scheduler",
+            "rig-core",
+            "tokio",
+        ],
+    );
+    for (kind, names) in all {
+        assert_no_forbidden(
+            "agos-storage",
+            &kind,
+            &names,
+            &["agos-testkit", "agos-thread", "agos-thread-api", "tokio"],
+        );
+    }
+}
+
+#[test]
+fn inv_repo_9_scheduler_depends_only_on_domain_and_std_contract() {
+    // INV-REPO-9: scheduler is a pure policy crate with only agos-domain
+    // dependency and exposes the pure SchedulerApi port.
+    let manifest = read_manifest("agos-scheduler");
+    assert_eq!(
+        deps(&manifest, "dependencies"),
+        BTreeSet::from(["agos-domain".to_owned()])
+    );
+    assert!(deps(&manifest, "dev-dependencies").is_empty());
+    assert!(deps(&manifest, "build-dependencies").is_empty());
+    assert_no_forbidden(
+        "agos-scheduler",
+        "dependencies",
+        &deps(&manifest, "dependencies"),
+        &[
+            "agos-thread",
+            "agos-storage",
+            "agos-model",
+            "agos-protocol",
+            "agos-kernel",
+            "agos-server",
+            "tokio",
+            "serde",
+            "serde_json",
+        ],
+    );
+    let api = include_str!("../../agos-scheduler/src/api.rs");
+    assert!(api.contains("pub trait SchedulerApi"));
+    assert!(api.contains("Spec: docs/architecture/scheduler.md"));
+}
+
+#[test]
+fn inv_repo_4_model_depends_only_on_domain_serde_and_serde_json() {
+    // INV-REPO-4: agos-model stays provider-neutral without SDK/HTTP/tokio.
+    let manifest = read_manifest("agos-model");
+    let all = parse_manifest_dependencies(&manifest);
+    for (kind, names) in all {
+        assert_subset(
+            "agos-model",
+            &kind,
+            &names,
+            &["agos-domain", "serde", "serde_json"],
+        );
+        assert_no_forbidden(
+            "agos-model",
+            &kind,
+            &names,
+            &[
+                "rig-core",
+                "tokio",
+                "reqwest",
+                "hyper",
+                "agos-storage",
+                "agos-protocol",
+                "agos-kernel",
+                "agos-server",
+            ],
+        );
+    }
+}
+
+#[test]
+fn inv_repo_6_protocol_depends_only_on_domain_serde_and_serde_json() {
+    // INV-REPO-6: protocol is pure wire DTOs with explicit domain conversion.
+    let manifest = read_manifest("agos-protocol");
+    let all = parse_manifest_dependencies(&manifest);
+    for (kind, names) in all {
+        assert_subset(
+            "agos-protocol",
+            &kind,
+            &names,
+            &["agos-domain", "serde", "serde_json"],
+        );
+        assert_no_forbidden(
+            "agos-protocol",
+            &kind,
+            &names,
+            &[
+                "agos-kernel",
+                "agos-server",
+                "agos-client",
+                "agos-storage",
+                "agos-model",
+                "tokio",
+            ],
+        );
+    }
+}
+
+#[test]
+fn inv_repo_7_kernel_and_server_avoid_provider_tokio_and_uds_dependencies() {
+    // INV-REPO-7: kernel is thin composition glue and server is a thin
+    // composition root; neither may pull provider SDKs or tokio directly.
+    let kernel = read_manifest("agos-kernel");
+    for (kind, names) in parse_manifest_dependencies(&kernel) {
+        assert_subset(
+            "agos-kernel",
+            &kind,
+            &names,
+            &[
+                "agos-domain",
+                "agos-model",
+                "agos-scheduler",
+                "agos-storage",
+                "serde_json",
+            ],
+        );
+        assert_no_forbidden(
+            "agos-kernel",
+            &kind,
+            &names,
+            &[
+                "agos-cli",
+                "agos-client",
+                "agos-protocol",
+                "agos-server",
+                "agos-model-rig",
+                "rig-core",
+                "tokio",
+                "reqwest",
+                "hyper",
+                "interprocess",
+                "openai",
+                "anthropic",
+                "google",
+                "gemini",
+                "genai",
+            ],
+        );
+    }
+
+    let server = read_manifest("agos-server");
+    for (kind, names) in parse_manifest_dependencies(&server) {
+        if kind == "dependencies" {
+            assert_subset(
+                "agos-server",
+                &kind,
+                &names,
+                &[
+                    "agos-domain",
+                    "agos-kernel",
+                    "agos-model",
+                    "agos-model-rig",
+                    "agos-protocol",
+                    "agos-storage",
+                    "serde",
+                    "serde_json",
+                    "toml",
+                ],
+            );
+        }
+        assert_no_forbidden(
+            "agos-server",
+            &kind,
+            &names,
+            &[
+                "rig-core",
+                "tokio",
+                "reqwest",
+                "hyper",
+                "ureq",
+                "interprocess",
+                "openai",
+                "anthropic",
+                "google",
+                "gemini",
+                "genai",
+            ],
+        );
+        if kind == "dependencies" {
+            assert_no_forbidden("agos-server", &kind, &names, &["agos-cli", "agos-client"]);
+        }
+    }
+}
+
+#[test]
+fn inv_repo_3_cli_client_dependency_direction_is_strict() {
+    // INV-REPO-3: CLI depends only on client; client depends only on protocol
+    // and never on kernel/internal crates.
+    let cli = read_manifest("agos-cli");
+    assert_eq!(
+        deps(&cli, "dependencies"),
+        BTreeSet::from(["agos-client".to_owned()])
+    );
+    let client = read_manifest("agos-client");
+    assert_eq!(
+        deps(&client, "dependencies"),
+        BTreeSet::from(["agos-protocol".to_owned()])
+    );
+    for (kind, names) in parse_manifest_dependencies(&client) {
+        assert_no_forbidden(
+            "agos-client",
+            &kind,
+            &names,
+            &[
+                "agos-kernel",
+                "agos-storage",
+                "agos-thread",
+                "agos-scheduler",
+                "agos-domain",
+                "tokio",
+            ],
+        );
+    }
+}
+
+#[test]
+fn inv_repo_8_testkit_is_test_only_and_protocol_serde_json_only() {
+    // INV-REPO-8: testkit depends only on agos-protocol and serde_json and is
+    // allowed only under [dev-dependencies] in other crates.
+    let testkit = read_manifest("agos-testkit");
+    assert_eq!(
+        deps(&testkit, "dependencies"),
+        BTreeSet::from(["agos-protocol".to_owned(), "serde_json".to_owned()])
+    );
+    for entry in fs::read_dir(workspace_root().join("crates")).expect("crates dir") {
+        let path = entry.expect("entry").path();
+        let name = path
+            .file_name()
+            .expect("crate dir name")
+            .to_string_lossy()
+            .into_owned();
+        if name == "agos-testkit" || !path.join("Cargo.toml").is_file() {
+            continue;
+        }
+        let manifest = fs::read_to_string(path.join("Cargo.toml")).expect("manifest");
+        let parsed = parse_manifest_dependencies(&manifest);
+        for kind in ["dependencies", "build-dependencies"] {
+            if let Some(names) = parsed.get(kind) {
+                assert!(
+                    !names.contains("agos-testkit"),
+                    "{name} [{kind}] must not depend on test-only agos-testkit"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn inv_repo_5_all_workspace_crates_are_unpublished() {
+    // INV-REPO-5: all workspace crates are publish=false via workspace inherit.
+    let root_manifest =
+        fs::read_to_string(workspace_root().join("Cargo.toml")).expect("root manifest");
+    assert!(root_manifest.contains("publish = false"));
+    let mut seen = BTreeSet::new();
+    for entry in fs::read_dir(workspace_root().join("crates")).expect("crates dir") {
+        let path = entry.expect("entry").path();
+        let name = path
+            .file_name()
+            .expect("crate dir name")
+            .to_string_lossy()
+            .into_owned();
+        let manifest = fs::read_to_string(path.join("Cargo.toml")).expect("manifest");
+        assert!(
+            manifest.contains("publish.workspace = true"),
+            "{name} must inherit workspace publish=false"
+        );
+        seen.insert(name);
+    }
+    for expected in [
+        "agos-client",
+        "agos-cli",
+        "agos-domain",
+        "agos-kernel",
+        "agos-model",
+        "agos-protocol",
+        "agos-scheduler",
+        "agos-server",
+        "agos-storage",
+        "agos-testkit",
+    ] {
+        assert!(seen.contains(expected), "missing existing crate {expected}");
+    }
+}

@@ -20,7 +20,7 @@
   - 构造/恢复：`Thread::restore(ThreadRestoreInput, ThreadDeps)` 从 kernel 注入的普通记录重建内存状态（不启动模型/工具）；`Thread::recover(RecoveryInput)` 计算并发布恢复事件批次，返回可运行工作意图。`ThreadDeps` 含注入 `Clock`、`IdGenerator`、`Arc<dyn SchedulerApi>`、`Arc<dyn ModelDriver>`、共享执行器与固定顺序 hook 注册表。
   - 查询/输入/控制：`id`/`snapshot`/`history`/`inbox`；`send`/`enqueue_synthetic`/`inbox` 控制；`interrupt(resume)`/`background`；`fork`/`spawn_child` 经 `HookHost`/Bot 工厂创建并注册子线程；`terminate`/`delete` **由 kernel 调用**（见下文无错语义）。
   - 执行事件：`on_wake`、`on_model_dispatched`/`on_model_stream`/`on_model_response`/`on_model_failure`/`on_model_worker_exit`、`on_retry_due`、`on_tool_result`/`on_tool_extension_event`、`on_wait_timeout`/`on_job_timeout`、`on_child_turn_finished`、`add_dependency_wait`/`remove_dependency_wait`。所有方法在 lane 中串行执行；对外操作返回内存状态结果与发布序号（`thread_seq`），**不等待 storage 确认**。
-  - 订阅/关闭：`subscribe(options, Arc<dyn ThreadSubscriber>) -> SubscriptionHandle`、`shutdown()`。
+  - 订阅/关闭：`subscribe(options, Arc<dyn ThreadSubscriber>) -> SubscriptionHandle`（handle 携带注册时由 Thread lane 原子捕获的 `cursor`/`thread_seq` 高水位快照，契约见 [`protocol.md`](protocol.md) 的 `INV-PROTO-4`）、`shutdown()`。
 - **统一 subscribe 与事件归属**：Thread 是唯一事件源；所有线程与 storage/client/bot/指标/测试共享的事件 payload、信封（含 `thread_seq`）、事件 kind 与订阅契约类型全部定义在 `agos-domain`；storage 落库时仅额外分配内部全局 `seq` 列/索引，不属于 domain 信封字段。kernel 只调用 `subscribe` 把 Thread 与 storage 及其他订阅者连接起来，**不做逐字段映射**。每次 Thread 状态转换在 lane 内生成有序 `ThreadEventBatch`，按发布顺序为**每个事件连续分配一个** Thread 本地单调 `thread_seq`（同一批次内事件保持顺序；持久事件与 ephemeral 事件同一订阅流，以 durability 区分；storage 过滤 ephemeral）。每个订阅有独立有界队列与单飞投递，慢/失败/panic 订阅者只影响自己（隔离/断开或按策略丢弃 ephemeral），不回滚 Thread 状态。持久事件发布后立即继续，storage 异步持久化；意外重启丢失尚未落盘的尾部事件/消息是可接受的（见 [`persistence.md`](persistence.md)）；跨重启的 Thread 流身份与旧游标有效性见 [`protocol.md`](protocol.md) 的 `Q-PROTO-6`。
 - **hook 机制**：Thread 只提供固定、通用的 hook 注册表与调用点，不写具体工具或扩展业务实现；所有未来扩展（工具/Job、上下文/状态扩展、权限、压缩、通知等）必须通过 hook 由 kernel 注入：
   - `ContextHook`：唤醒同步（M3 扩展状态同步）、事前检索（`pre_retrieval`）、上下文注入（`inject_context`）、fork/compact 尾部注入（`on_fork`/`on_compact`）。
@@ -70,7 +70,7 @@ InboxItem 含：唯一 ID（`msg_...`）、目标 Thread、`type`、`delivery`�
 2. **交付输入**：按 `delivery`/安全边界规则提升待交付 inbox 项为可见 canonical 消息（多条用户消息保持独立有序，禁止合并正文）。
 3. **事前扩展检索 fork**（`ContextHook::pre_retrieval`）：对当前上下文只读快照并按 hook 计划启动临时 Subthread（M3 实现语义见 [`memory-retrieval.md`](memory-retrieval.md)）。
 4. **注入扩展上下文**（`ContextHook::inject_context`）：在触发消息批次之后追加 hook 返回的整合上下文块（M3 实现语义见 [`memory-retrieval.md`](memory-retrieval.md)）。
-5. **主模型调用**：Thread 装配 canonical `ModelInput` 后调用 `ModelDriver`；模型返回工具调用时持久化/发布工具阶段并按 Step 语义执行，结果写回 canonical history 后以同一触发消息开启续接 turn（事件节点见 [`persistence.md`](persistence.md)）。
+5. **主模型调用**：Thread 装配 canonical `ModelInput` 后调用 `ModelDriver`；模型返回工具调用时更新 Thread 状态并发布工具阶段事件批次（进入工具阶段），按 Step 语义执行，结果写回 canonical history 后以同一触发消息开启续接 turn（事件节点见 [`persistence.md`](persistence.md)）。
 
 顺序约束：扩展上下文同步必须发生在事前扩展检索 fork 之前；扩展上下文块追加在 Thread 尾部，不注入系统提示词顶部；具体块格式/预算/业务规则由对应归属文档定义。
 

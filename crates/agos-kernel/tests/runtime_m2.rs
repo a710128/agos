@@ -9,9 +9,9 @@
 //! directly instead of the retired M1 single-flight behavior.
 
 use agos_domain::{
-    Bot, ContentBlock, DeliveryMode, DeterministicIdGenerator, FinishReason, IdGenerator,
-    InboxItem, InboxItemType, Message, MessageId, MessageSource, Provenance, ThreadId, Timestamp,
-    ToolCallId, TurnId,
+    Bot, ContentBlock, DeliveryMode, DeterministicIdGenerator, EventKind, FinishReason,
+    IdGenerator, InboxItem, InboxItemType, Message, MessageId, MessageSource, Provenance, ThreadId,
+    Timestamp, ToolCallId, TurnId,
 };
 use agos_kernel::{
     Clock, Kernel, KernelConfig, KernelError, PreRetrievalHook, PreRetrievalSnapshot,
@@ -22,8 +22,8 @@ use agos_model::{
     ModelRequest, ModelStream, ToolCallDelta,
 };
 use agos_storage::{
-    CompleteToolCall, EventKind, EventQuery, ModelRequestRecord, ModelResponseCommit,
-    StepCheckpointInput, Storage, ToolCallStartSpec, ToolCompletionStatus,
+    CompleteToolCall, EventQuery, ModelRequestRecord, ModelResponseCommit, StepCheckpointInput,
+    Storage, ToolCallStartSpec, ToolCompletionStatus,
 };
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -8,10 +8,11 @@ use agos_domain::{
     InboxItem, InboxItemType, JobStatus, JobType, Message, MessageId, MessageSource,
     NotificationState, Provenance, Thread, ThreadId, ThreadStatus, Timestamp, ToolCallId, TurnId,
 };
+use agos_domain::{CopiedFrom, EventKind};
 use agos_storage::{
-    CompleteToolCall, EventKind, EventQuery, ForkThreadRequest, JobCompletionRequest,
-    JobStartRecord, ModelRequestRecord, ModelResponseCommit, RestartRecoveryRequest, Storage,
-    StorageError, ToolCallStartSpec, ToolCompletionStatus,
+    CompleteToolCall, EventQuery, ForkThreadRequest, JobCompletionRequest, JobStartRecord,
+    ModelRequestRecord, ModelResponseCommit, RestartRecoveryRequest, Storage, StorageError,
+    ToolCallStartSpec, ToolCompletionStatus,
 };
 use serde_json::{Value, json};
 
@@ -1904,7 +1905,7 @@ fn fork_copies_dedup_keys_deterministically_and_rejects_late_copied_events() {
             thread_id: Some(fork_id.clone()),
             payload: source_event.payload.clone(),
             created_at: ts(3501),
-            copied_from: Some(agos_storage::CopiedFrom {
+            copied_from: Some(CopiedFrom {
                 source_thread_id: thread_id(1),
                 source_seq: source_event.seq,
             }),

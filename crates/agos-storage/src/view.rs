@@ -2,7 +2,7 @@
 //!
 //! Spec: docs/architecture/persistence.md
 
-use crate::event::EventEnvelope;
+use crate::event::StoredEvent;
 use agos_domain::{
     BotId, DeliveryMode, ErrorInfo, FinishReason, InboxItem, InboxItemType, JobStatus, JobType,
     Message, MessageId, NotificationState, ThreadId, Timestamp, ToolCallId, ToolCallStatus, TurnId,
@@ -19,7 +19,7 @@ pub struct InboxEnqueueOutcome {
     /// True when an id/type or dedup-key reconciliation matched an existing item.
     pub deduplicated: bool,
     /// Appended `inbox.enqueued` event, or `None` when deduplicated.
-    pub event: Option<EventEnvelope>,
+    pub event: Option<StoredEvent>,
 }
 
 /// Reason a pending inbox item was cancelled.
@@ -70,7 +70,7 @@ pub struct InboxDeliveryOutcome {
     /// Visible canonical messages inserted by the delivery events.
     pub messages: Vec<Message>,
     /// Appended `inbox.delivered` events in delivery order.
-    pub events: Vec<EventEnvelope>,
+    pub events: Vec<StoredEvent>,
 }
 
 /// Input record for appending a `model.requested` event.
@@ -234,13 +234,13 @@ pub struct ModelResponseCommit {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelResponseOutcome {
     /// The `model.responded` event.
-    pub model_responded: EventEnvelope,
+    pub model_responded: StoredEvent,
     /// The `message.appended` event for the reply Message.
-    pub reply_appended: EventEnvelope,
+    pub reply_appended: StoredEvent,
     /// `tool.call.started` events in tool intent order.
-    pub tool_started: Vec<EventEnvelope>,
+    pub tool_started: Vec<StoredEvent>,
     /// The `step.checkpointed` event when no tool calls were issued.
-    pub checkpoint: Option<EventEnvelope>,
+    pub checkpoint: Option<StoredEvent>,
 }
 
 /// Input for a synthesized Step checkpoint event.
@@ -303,11 +303,11 @@ pub struct FailToolCall {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolCallOutcome {
     /// The `tool.call.completed` or `tool.call.failed` event.
-    pub terminal_event: EventEnvelope,
+    pub terminal_event: StoredEvent,
     /// The `message.appended` tool result message event.
-    pub result_message_event: EventEnvelope,
+    pub result_message_event: StoredEvent,
     /// The optional `step.checkpointed` event.
-    pub checkpoint: Option<EventEnvelope>,
+    pub checkpoint: Option<StoredEvent>,
 }
 
 /// Result of idempotency lookup for `(bot_id, idempotency_key)`.
@@ -597,7 +597,7 @@ pub struct BackgroundJobStartWithCompletionRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackgroundJobStartWithCompletionOutcome {
     /// The `job.started` event.
-    pub job_started: EventEnvelope,
+    pub job_started: StoredEvent,
     /// Origin tool terminal events and optional checkpoint.
     pub tool_outcome: ToolCallOutcome,
 }
@@ -631,13 +631,13 @@ pub struct JobCompletionRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobCompletionOutcome {
     /// The `job.completed` event.
-    pub job_completed: EventEnvelope,
+    pub job_completed: StoredEvent,
     /// Synthetic completion notification enqueued in the same transaction.
-    pub notification_event: Option<EventEnvelope>,
+    pub notification_event: Option<StoredEvent>,
     /// Wait tool completion events.
     pub wait_tool_events: Vec<ToolCallOutcome>,
     /// Step checkpoint events.
-    pub checkpoints: Vec<EventEnvelope>,
+    pub checkpoints: Vec<StoredEvent>,
 }
 
 /// Request to consume an already-terminal Job result from wait tools.
@@ -661,13 +661,13 @@ pub struct WaitConsumeOutcome {
     /// Terminal Job ledger row after the transaction.
     pub job: BackgroundJobRecord,
     /// `job.wait_consumed` event when this transaction won the notification CAS.
-    pub wait_consumed_event: Option<EventEnvelope>,
+    pub wait_consumed_event: Option<StoredEvent>,
     /// `inbox.cancelled(reason="wait_consumed")` event when an admitted notification was cancelled.
-    pub notification_cancelled_event: Option<EventEnvelope>,
+    pub notification_cancelled_event: Option<StoredEvent>,
     /// Wait tool completion events.
     pub wait_tool_events: Vec<ToolCallOutcome>,
     /// Step checkpoint events.
-    pub checkpoints: Vec<EventEnvelope>,
+    pub checkpoints: Vec<StoredEvent>,
 }
 
 /// Request to resolve a wait timeout against current Job state.
@@ -698,7 +698,7 @@ pub enum WaitTimeoutOutcome {
         /// Committed wait timeout events.
         completion: ToolCallOutcome,
         /// Optional Step checkpoint.
-        checkpoint: Option<EventEnvelope>,
+        checkpoint: Option<StoredEvent>,
     },
 }
 
@@ -715,7 +715,7 @@ pub struct BackgroundThreadOutcome {
     /// Job identifiers converted to background in deterministic order.
     pub backgrounded_job_ids: Vec<ToolCallId>,
     /// All events committed in the conversion transaction.
-    pub events: Vec<EventEnvelope>,
+    pub events: Vec<StoredEvent>,
 }
 
 /// Outcome of a thread terminate/delete lifecycle operation.
@@ -724,18 +724,18 @@ pub struct LifecycleOutcome {
     /// Root and cascaded Thread identifiers newly tombstoned, in event order.
     pub affected_thread_ids: Vec<ThreadId>,
     /// All events appended in the single lifecycle transaction.
-    pub events: Vec<EventEnvelope>,
+    pub events: Vec<StoredEvent>,
 }
 
 /// Outcome of a bot.delete lifecycle operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BotDeleteOutcome {
     /// `bot.deleted` tombstone event when the Bot was active.
-    pub bot_deleted: Option<EventEnvelope>,
+    pub bot_deleted: Option<StoredEvent>,
     /// All newly deleted Thread identifiers in tombstone event order.
     pub affected_thread_ids: Vec<ThreadId>,
     /// All events appended in the single lifecycle transaction.
-    pub events: Vec<EventEnvelope>,
+    pub events: Vec<StoredEvent>,
 }
 
 /// Outcome of a synchronous user interrupt transaction.
@@ -748,7 +748,7 @@ pub struct InterruptOutcome {
     /// Open turn identifiers closed by the interrupt.
     pub cancelled_open_turns: Vec<TurnId>,
     /// All events appended in the transaction.
-    pub events: Vec<EventEnvelope>,
+    pub events: Vec<StoredEvent>,
 }
 
 /// Request to fork a Thread's determined history into a new Subthread.
@@ -776,7 +776,7 @@ pub struct ForkThreadOutcome {
     /// Synthetic fork hint message identifier.
     pub fork_hint_message_id: MessageId,
     /// All events appended in the fork transaction, in order.
-    pub events: Vec<EventEnvelope>,
+    pub events: Vec<StoredEvent>,
 }
 
 /// Request for startup restart recovery.
@@ -800,7 +800,7 @@ pub struct ResumeReport {
     /// Restart continuation synthetic notice message id.
     pub notice_message_id: MessageId,
     /// Events appended for this resume.
-    pub events: Vec<EventEnvelope>,
+    pub events: Vec<StoredEvent>,
 }
 
 /// A cycle that exhausted automatic resume attempts.
@@ -815,14 +815,14 @@ pub struct ResumeExhaustedReport {
     /// Reply message identifier recorded as resume_exhausted.
     pub reply_message_id: MessageId,
     /// The `model.failed(resume_exhausted)` event.
-    pub event: EventEnvelope,
+    pub event: StoredEvent,
 }
 
 /// Summary of startup restart recovery cleanup and resume actions.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RestartRecoveryReport {
     /// All events appended by recovery in commit order.
-    pub events: Vec<EventEnvelope>,
+    pub events: Vec<StoredEvent>,
     /// Successful automatic resume attempts.
     pub resumed: Vec<ResumeReport>,
     /// Cycles whose resume budget was exhausted.

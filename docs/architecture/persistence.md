@@ -20,7 +20,7 @@
 
 ## 事件日志、类型与 payload schema
 
-- 事件日志是**单一全局追加写日志**，记录所有已持久化的影响状态的事件；事件一旦写入不可修改/删除，纠正通过追加新事件表达。**domain 事件信封字段**（在 `agos-domain` 定义）包含 `thread_seq`、`kind`、`bot_id`、`thread_id`（可为空）、`payload`、`created_at`、可选 `copied_from`；`thread_seq` 为每个事件一个、由 Thread 在发布批次时按线程内发布顺序连续单调分配（同一批次内事件保持顺序）。**storage 落库额外增加内部全局 `seq` 列**（由 storage 自增/分配，用于落库排序、查询、重建与内部索引，不属于 domain 信封字段，也不暴露给协议）；storage 以事件级 `(thread_id, thread_seq)` 唯一约束作为重复投递幂等键。跨重启 Thread 流身份/旧 `thread_seq` 与客户端游标语义不作保证（见 [`protocol.md`](protocol.md) 的 `Q-PROTO-6`）：Thread 恢复后的 `thread_seq` 起点由实现/持久记录决定，不得被客户端当作跨重启有效游标。
+- 事件日志是**单一全局追加写日志**，记录所有已持久化的影响状态的事件；事件一旦写入不可修改/删除，纠正通过追加新事件表达。**domain 事件信封字段**（在 `agos-domain` 定义）包含 `thread_seq`、`kind`、`bot_id`、`thread_id`（可为空）、`payload`、`created_at`、可选 `copied_from`；`thread_seq` 为每个事件一个、由 Thread 在发布批次时按线程内发布顺序连续单调分配（同一批次内事件保持顺序）。**storage 落库额外增加内部全局 `seq` 列**（由 storage 自增/分配，用于落库排序、查询、重建与内部索引，不属于 domain 信封字段，也不暴露给协议）；storage 以事件级 `(thread_id, thread_seq)` 唯一约束作为重复投递幂等键。重启恢复后，Thread 的 `thread_seq` 从该 Thread 已持久最大 `thread_seq` 之上续接（只可能复用崩溃前已发布但从未落盘/从未持久化的尾部序号）；storage 的 `(thread_id, thread_seq)` 唯一幂等键只与已持久化行冲突，因此不会与旧已持久事件冲突。跨重启 Thread 流身份/旧 `thread_seq` 与客户端游标语义仍不作保证（见 [`protocol.md`](protocol.md) 的 `Q-PROTO-6`）：不得被客户端当作跨重启有效游标；上述续接规则与 `Q-PROTO-6` 的跨重启客户端游标保守规则一致。
 - **storage 持久化的派生视图**（必须可仅通过重放已持久事件重建）：canonical thread store 物化、Bot/Thread 状态与父子/优先级投影、待交付 inbox、`last_memory_revision`（Thread 字段，非记忆内容）、`tool_calls` 与 `background_jobs` ledger、turn 恢复尝试计数。调度队列/等待边/重试状态不持久化；记忆文件不在派生视图中；不存在以独立 KV 标记作为唯一持久边界。
 
 ### 事件类型（M2 终态）
@@ -40,7 +40,7 @@
 | `job.started` / `job.backgrounded` / `job.completed` / `job.wait_consumed` | 可后台工具 Job 开始 / 前台转后台（分配 `notification_id`）/ Job 终态 / `wait` 消费已终态通知记录 |
 | `bot.deleted` / `thread.terminated` / `thread.deleted` | 生命周期 tombstone（含级联后代） |
 
-M2 不保留 M1 `message.enqueued`/`inbox.consumed`/`promoted_seq`；后续事件（memory 扩展事件等）遵循同一 domain 信封与加性演进规则。扩展事件（Job 等）由扩展包生成 domain payload，不直接接触 storage。
+M2 不保留 M1 `message.enqueued`/`inbox.consumed`/`promoted_seq`；后续事件（memory 扩展事件等）遵循同一 domain 信封与加性演进规则。扩展事件（Job 等）由扩展包生成 domain payload，不直接接触 storage。domain 事件类型同时覆盖协议流事件 `turn.started`/`turn.block.started`/`turn.text.delta`/`turn.completed`/`turn.failed`（均标为 ephemeral、不落库）；其中 `turn.started`/`turn.completed`/`turn.failed` 按下方重放规则由持久 `model.*` 事件合成，`turn.block.started`/`turn.text.delta` 仅实时流。
 
 ### 事件 payload schema（要点）
 

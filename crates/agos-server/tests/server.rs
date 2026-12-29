@@ -12,12 +12,12 @@ use agos_client::{
     ThreadSubscribeParams, ThreadUnsubscribeParams, ThreadUnsubscribeResult,
 };
 use agos_domain::{
-    Bot, BotId, ContentBlock, DeterministicIdGenerator, FinishReason, MessageId, MessageSource,
-    Provenance, Thread, ThreadId, Timestamp,
+    Bot, BotId, ContentBlock, DeterministicIdGenerator, EventKind, FinishReason, MessageId,
+    MessageSource, Provenance, Thread, ThreadId, Timestamp,
 };
 use agos_kernel::Clock;
 use agos_server::{Server, ServerPorts};
-use agos_storage::{EventKind, EventQuery, Storage};
+use agos_storage::{EventQuery, Storage};
 use agos_testkit::{
     BOT_ID, ChildGuard, MESSAGE_ID, SUBSCRIPTION_ID, THREAD_ID, TURN_ID, TempDir,
     mock_error_script, mock_response_script, thread_send_params, wait_until, write_file,

@@ -8,14 +8,20 @@
 #![forbid(unsafe_code)]
 
 pub mod entity;
+pub mod events;
 pub mod finish;
 pub mod id;
 pub mod inbox;
+pub mod json;
 pub mod message;
 pub mod timestamp;
 pub mod tool;
 
 pub use entity::{Bot, BotStatus, DEFAULT_PRIORITY, Thread, ThreadStatus};
+pub use events::{
+    CopiedFrom, Durability, EventEnvelope, EventKind, EventPayload, SubscribeOptions,
+    SubscriptionHandle, ThreadEventBatch, ThreadEventDelivery, ThreadSubscriber,
+};
 pub use finish::{FinishReason, FinishReasonParseError};
 pub use id::{
     BOT_ID_PREFIX, BotId, CALL_ID_PREFIX, DeterministicIdGenerator, IdError, IdGenerator,
@@ -23,6 +29,7 @@ pub use id::{
     SubthreadId, THREAD_ID_PREFIX, TURN_ID_PREFIX, ThreadId, ToolCallId, TurnId,
 };
 pub use inbox::{DeliveryMode, InboxItem, InboxItemType};
+pub use json::JsonValue;
 pub use message::{ContentBlock, Message, MessageItemType, MessageSource, Provenance};
 pub use timestamp::Timestamp;
 pub use tool::{ErrorInfo, JobStatus, JobType, NotificationState, ToolCallStatus};
