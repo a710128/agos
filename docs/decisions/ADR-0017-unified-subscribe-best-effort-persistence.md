@@ -1,6 +1,6 @@
 # ADR-0017: 统一 subscribe、最佳努力持久化与客户端原始 Thread 流
 
-- 状态：accepted（2026-12-29）
+- 状态：superseded by ADR-0022（部分取代：仅客户端原始 Thread 订阅流的 cursor/after_seq/重放/replay_complete/epoch 部分被细化/取代；统一 subscribe、最佳努力异步持久化、Thread 每事件分配 thread_seq 与其余语义继续有效；正文保持不变）
 - Supersedes：ADR-0013
 - 规范位置：[`../architecture/persistence.md`](../architecture/persistence.md)、[`../architecture/protocol.md`](../architecture/protocol.md)、[`../architecture/scheduler.md`](../architecture/scheduler.md)、[`../architecture/threads.md`](../architecture/threads.md)、[`../architecture/kernel.md`](../architecture/kernel.md)
 

@@ -55,8 +55,10 @@ ADR 记录关键架构决策的背景、理由与被考虑过的替代方案。�
 | [ADR-0014](ADR-0014-m2-tool-invocation-persistence-and-idempotency-boundary.md) | M2 工具调用持久化、幂等边界与 at-most-once 恢复 | superseded by ADR-0018 |
 | [ADR-0015](ADR-0015-thread-lifecycle-status-and-deleted-tombstone.md) | Thread 生命周期状态与 deleted tombstone 澄清 | superseded by ADR-0019 |
 | [ADR-0016](ADR-0016-thread-centric-crate-boundaries.md) | Thread 中心 Crate 边界与依赖方向 | accepted |
-| [ADR-0017](ADR-0017-unified-subscribe-best-effort-persistence.md) | 统一 subscribe、最佳努力持久化与客户端原始 Thread 流 | accepted |
-| [ADR-0018](ADR-0018-tool-hooks-waitability-and-agos-tools.md) | Thread Hook、工具 waitability 与 agos-tools 扩展包 | accepted |
+| [ADR-0017](ADR-0017-unified-subscribe-best-effort-persistence.md) | 统一 subscribe、最佳努力持久化与客户端原始 Thread 流 | superseded by ADR-0022（部分取代：仅客户端原始 Thread 订阅流的 cursor/after_seq/重放部分） |
+| [ADR-0018](ADR-0018-tool-hooks-waitability-and-agos-tools.md) | Thread Hook、工具 waitability 与 agos-tools 扩展包 | superseded by ADR-0023（部分取代：仅关闭 Q-TOOL-5 并补充缺失/改名工具失效注记） |
 | [ADR-0019](ADR-0019-infallible-idempotent-termination-and-convergence.md) | 终止/删除操作无错幂等与无事务级联收敛 | accepted |
 | [ADR-0020](ADR-0020-bot-owned-file-memory-model.md) | Bot 内文件式记忆模型与取消 agos-memory | accepted |
 | [ADR-0021](ADR-0021-model-rig-adapter-and-msrv.md) | ModelDriver rig 适配器、中性错误/取消与 MSRV | accepted |
+| [ADR-0022](ADR-0022-volatile-thread-subscription-stream-and-snapshot-reconciliation.md) | Thread 订阅采用 volatile 实时流与权威快照对账 | accepted |
+| [ADR-0023](ADR-0023-tool-unavailable-notice.md) | 缺失或改名工具的确定性失效注记 | accepted |

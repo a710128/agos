@@ -69,7 +69,7 @@ M2 拆分按 WP 独立提交、可回归（范围与里程碑见 [`../roadmap.md
 - **WP-S5**：新建最小 `agos-bot`（Bot 生命周期、Thread 所有权与级联编排）；为 M3 memory 模块与 hooks 留边界。
 - **WP-S6**：扩展 `agos-model`（`ModelInput`、中性 `ModelError`、取消、纯投影 helper），新建 `agos-model-rig`，server 组合根注入；根 `Cargo.toml` 的 `rust-version` 后续升至 1.97.1（见 [`models.md`](models.md)）。
 - **WP-S7**：收口回归，清理过渡适配器，补齐新契约测试与 docs strict/manifest 守卫。
-- **WP4（最后接线）**：协议/client/CLI 的 M2 方法与 server 订阅/重放接线在拆分 facade 稳定后落地，不提前绑定旧内部结构。
+- **WP4（最后接线）**：协议/client/CLI 的 M2 方法与 server volatile 实时订阅/快照对账接线在拆分 facade 稳定后落地，不提前绑定旧内部结构。
 
 ## 布局与测试约定
 
