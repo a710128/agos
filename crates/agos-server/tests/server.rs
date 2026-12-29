@@ -22,6 +22,10 @@ use agos_testkit::{
     BOT_ID, ChildGuard, MESSAGE_ID, SUBSCRIPTION_ID, THREAD_ID, TURN_ID, TempDir,
     mock_error_script, mock_response_script, thread_send_params, wait_until, write_file,
 };
+use common::events::{
+    append_bot_created, append_inbox_delivered, append_inbox_enqueued, append_model_requested,
+    append_thread_created,
+};
 use common::{config_for, start_config, start_server, test_ports};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
@@ -1908,14 +1912,14 @@ fn legacy_incompatible_database_refuses_startup() {
             Some("assistant".to_owned()),
             Timestamp::from_unix_millis(100),
         );
-        storage.create_bot(&bot).expect("create bot");
+        append_bot_created(&storage, &bot);
         let thread = Thread::new(
             thread_id.clone(),
             bot_id.clone(),
             Some("main".to_owned()),
             Timestamp::from_unix_millis(101),
         );
-        storage.create_thread(&thread).expect("create thread");
+        append_thread_created(&storage, &thread);
         let item = agos_domain::InboxItem::new(
             message_id.clone(),
             agos_domain::InboxItemType::User,
@@ -1934,9 +1938,7 @@ fn legacy_incompatible_database_refuses_startup() {
             None,
             Timestamp::from_unix_millis(102),
         );
-        storage
-            .enqueue_inbox(&thread_id, item)
-            .expect("enqueue inbox");
+        append_inbox_enqueued(&storage, &bot_id, &thread_id, &item);
     }
     {
         let connection = rusqlite::Connection::open(&db_path).expect("raw open db");
@@ -2121,7 +2123,7 @@ fn startup_recovery_resumes_top_level_open_turn_with_restart_notice() {
             Some("assistant".to_owned()),
             Timestamp::from_unix_millis(100),
         );
-        storage.create_bot(&bot).expect("bot");
+        append_bot_created(&storage, &bot);
         let thread = Thread::from_parts(
             thread_id.clone(),
             bot_id.clone(),
@@ -2131,7 +2133,7 @@ fn startup_recovery_resumes_top_level_open_turn_with_restart_notice() {
             agos_domain::ThreadStatus::Active,
             Timestamp::from_unix_millis(101),
         );
-        storage.create_thread(&thread).expect("thread");
+        append_thread_created(&storage, &thread);
         let item = agos_domain::InboxItem::new(
             trigger.clone(),
             agos_domain::InboxItemType::User,
@@ -2150,20 +2152,24 @@ fn startup_recovery_resumes_top_level_open_turn_with_restart_notice() {
             None,
             Timestamp::from_unix_millis(102),
         );
-        storage.enqueue_inbox(&thread_id, item).expect("enqueue");
-        storage
-            .deliver_inbox(&thread_id, &trigger, Timestamp::from_unix_millis(103))
-            .expect("deliver");
-        storage
-            .record_model_request(agos_storage::ModelRequestRecord {
-                thread_id: thread_id.clone(),
-                turn_id: turn.clone(),
-                trigger_message_id: trigger.clone(),
-                reply_message_id: reply.clone(),
-                message_ids: vec![trigger.clone()],
-                created_at: Timestamp::from_unix_millis(104),
-            })
-            .expect("model.requested");
+        append_inbox_enqueued(&storage, &bot_id, &thread_id, &item);
+        append_inbox_delivered(
+            &storage,
+            &bot_id,
+            &thread_id,
+            &item,
+            Timestamp::from_unix_millis(103),
+        );
+        append_model_requested(
+            &storage,
+            &bot_id,
+            &thread_id,
+            &turn,
+            &trigger,
+            &reply,
+            std::slice::from_ref(&trigger),
+            Timestamp::from_unix_millis(104),
+        );
     }
     let script = r#"{
         "name": "server-resume",

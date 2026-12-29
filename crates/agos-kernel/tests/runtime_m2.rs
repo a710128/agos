@@ -8,15 +8,17 @@
 //! complete global+pool slot model (INV-SCHED-1); M2 tests below assert slots
 //! directly instead of the retired M1 single-flight behavior.
 
+mod common;
+
 use agos_domain::events::{
     EventPayload, ExecutionInterruptedPayload, ThreadTombstonePayload, TombstoneCauseKindPayload,
     TombstoneCausePayload, TombstoneOperationPayload,
 };
 use agos_domain::{
     Bot, ContentBlock, CopiedFrom, DeliveryMode, DeterministicIdGenerator, EventEnvelope,
-    EventKind, FinishReason, IdGenerator, InboxItem, InboxItemType, Message, MessageId,
-    MessageSource, Provenance, SubscribeOptions, ThreadEventBatch, ThreadEventDelivery, ThreadId,
-    ThreadSubscriber, Timestamp, ToolCallId, ToolCallStatus, TurnId,
+    EventKind, FinishReason, IdGenerator, Message, MessageId, MessageSource, Provenance,
+    SubscribeOptions, ThreadEventBatch, ThreadEventDelivery, ThreadId, ThreadSubscriber, Timestamp,
+    ToolCallId, ToolCallStatus, TurnId,
 };
 use agos_kernel::{
     Clock, Kernel, KernelConfig, KernelError, PreRetrievalHook, PreRetrievalSnapshot,
@@ -26,11 +28,12 @@ use agos_model::{
     MockDriver, MockOutcome, MockScript, MockStep, ModelDriver, ModelError, ModelEvent,
     ModelRequest, ModelStream, ToolCallDelta,
 };
-use agos_storage::{
-    CompleteToolCall, EventQuery, ModelRequestRecord, ModelResponseCommit, StepCheckpointInput,
-    Storage, ToolCallStartSpec, ToolCompletionStatus,
-};
+use agos_storage::{EventQuery, Storage};
 use agos_thread::{HookHost, ThreadTimerKey, ToolHook, ToolStartContext, ToolWaitability};
+use common::{
+    SeedToolCall, ToolOkStatus, append_events, event, seed_inbox_delivered, seed_inbox_enqueued,
+    seed_model_failed, seed_model_requested, seed_model_responded, seed_tool_completed,
+};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -2842,6 +2845,106 @@ fn create_thread_and_drop_kernel(
     (bot, thread)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn seed_checkpointed_continuation(
+    storage: &Storage,
+    thread: &agos_domain::Thread,
+    trigger: &MessageId,
+    reply: &MessageId,
+    turn: &TurnId,
+    call: &ToolCallId,
+    result_message_id: &MessageId,
+    ts: Timestamp,
+) {
+    let seeded = item(trigger.clone(), "go", true);
+    seed_inbox_enqueued(
+        storage,
+        thread.bot_id(),
+        thread.id(),
+        &seeded,
+        seeded.created_at,
+    );
+    seed_inbox_delivered(storage, thread.bot_id(), thread.id(), &seeded, ts);
+    seed_model_requested(
+        storage,
+        thread.bot_id(),
+        thread.id(),
+        turn,
+        trigger,
+        reply,
+        std::slice::from_ref(trigger),
+        ts,
+    );
+    let provenance = Provenance::Model {
+        driver: "mock".to_owned(),
+        model: "script".to_owned(),
+    };
+    let reply_message = Message::new(
+        reply.clone(),
+        thread.id().clone(),
+        MessageSource::Model,
+        vec![ContentBlock::tool_call(
+            call.clone(),
+            "fake_echo".to_owned(),
+            json!({"text": "hi"}).to_string(),
+            provenance,
+        )],
+        false,
+        reply.as_str().to_owned(),
+        ts,
+    );
+    seed_model_responded(
+        storage,
+        thread.bot_id(),
+        thread.id(),
+        turn,
+        &reply_message,
+        FinishReason::ToolCalls,
+        None,
+        &[SeedToolCall {
+            call_id: call.clone(),
+            provider_call_id: Some("provider-0".to_owned()),
+            tool_name: "fake_echo".to_owned(),
+            input: json!({"text": "hi"}),
+            idempotency_key: call.to_string(),
+            attempt: 1,
+        }],
+        &[],
+        ts,
+    );
+    let result_message = Message::new(
+        result_message_id.clone(),
+        thread.id().clone(),
+        MessageSource::Tool {
+            name: "fake_echo".to_owned(),
+        },
+        vec![ContentBlock::tool_result(
+            call.clone(),
+            "hi",
+            false,
+            Provenance::Tool {
+                name: "fake_echo".to_owned(),
+            },
+        )],
+        false,
+        call.to_string(),
+        ts,
+    );
+    seed_tool_completed(
+        storage,
+        thread.bot_id(),
+        thread.id(),
+        call,
+        ToolOkStatus,
+        Some(json!({"output": "hi"})),
+        None,
+        1,
+        &result_message,
+        Some((turn, reply, &[])),
+        ts,
+    );
+}
+
 fn item(id: agos_domain::MessageId, text: &str, wake: bool) -> agos_domain::InboxItem {
     agos_domain::InboxItem::new(
         id,
@@ -2876,26 +2979,31 @@ fn m2_startup_recovery_resumes_top_level_open_turn_and_bounds_attempts() {
     let turn = ids.next_turn_id();
     {
         let storage = Storage::open(&path).expect("storage");
-        storage
-            .enqueue_inbox(thread.id(), item(trigger.clone(), "persist me", true))
-            .expect("enqueue");
-        storage
-            .deliver_inbox(
-                thread.id(),
-                &trigger,
-                Timestamp::from_unix_millis(1_700_000_000_600),
-            )
-            .expect("deliver");
-        storage
-            .record_model_request(agos_storage::ModelRequestRecord {
-                thread_id: thread.id().clone(),
-                turn_id: turn.clone(),
-                trigger_message_id: trigger.clone(),
-                reply_message_id: reply.clone(),
-                message_ids: vec![trigger.clone()],
-                created_at: Timestamp::from_unix_millis(1_700_000_000_700),
-            })
-            .expect("model requested");
+        let seeded = item(trigger.clone(), "persist me", true);
+        seed_inbox_enqueued(
+            &storage,
+            thread.bot_id(),
+            thread.id(),
+            &seeded,
+            seeded.created_at,
+        );
+        seed_inbox_delivered(
+            &storage,
+            thread.bot_id(),
+            thread.id(),
+            &seeded,
+            Timestamp::from_unix_millis(1_700_000_000_600),
+        );
+        seed_model_requested(
+            &storage,
+            thread.bot_id(),
+            thread.id(),
+            &turn,
+            &trigger,
+            &reply,
+            std::slice::from_ref(&trigger),
+            Timestamp::from_unix_millis(1_700_000_000_700),
+        );
     }
     // First recovery with attempt cap 0 exhausts instead of calling model.
     let exhaust_driver = QueueDriver::new();
@@ -2975,26 +3083,31 @@ fn m2_startup_recovery_resumes_top_level_open_turn_and_bounds_attempts() {
     let turn2 = ids2.next_turn_id();
     {
         let storage = Storage::open(&path2).expect("storage");
-        storage
-            .enqueue_inbox(thread2.id(), item(trigger2.clone(), "resume work", true))
-            .expect("enqueue");
-        storage
-            .deliver_inbox(
-                thread2.id(),
-                &trigger2,
-                Timestamp::from_unix_millis(1_700_000_001_100),
-            )
-            .expect("deliver");
-        storage
-            .record_model_request(agos_storage::ModelRequestRecord {
-                thread_id: thread2.id().clone(),
-                turn_id: turn2.clone(),
-                trigger_message_id: trigger2.clone(),
-                reply_message_id: reply2.clone(),
-                message_ids: vec![trigger2.clone()],
-                created_at: Timestamp::from_unix_millis(1_700_000_001_200),
-            })
-            .expect("model requested");
+        let seeded = item(trigger2.clone(), "resume work", true);
+        seed_inbox_enqueued(
+            &storage,
+            thread2.bot_id(),
+            thread2.id(),
+            &seeded,
+            seeded.created_at,
+        );
+        seed_inbox_delivered(
+            &storage,
+            thread2.bot_id(),
+            thread2.id(),
+            &seeded,
+            Timestamp::from_unix_millis(1_700_000_001_100),
+        );
+        seed_model_requested(
+            &storage,
+            thread2.bot_id(),
+            thread2.id(),
+            &turn2,
+            &trigger2,
+            &reply2,
+            std::slice::from_ref(&trigger2),
+            Timestamp::from_unix_millis(1_700_000_001_200),
+        );
     }
     let driver = QueueDriver::new();
     driver.push_text("after restart resume");
@@ -3081,40 +3194,62 @@ fn m2_startup_recovery_does_not_resume_interrupted_threads_and_preserves_pending
     let pending = ids.next_message_id();
     {
         let storage = Storage::open(&path).expect("storage");
-        storage
-            .enqueue_inbox(thread.id(), item(first.clone(), "first", true))
-            .expect("enqueue");
-        storage
-            .deliver_inbox(
+        let seeded = item(first.clone(), "first", true);
+        seed_inbox_enqueued(
+            &storage,
+            thread.bot_id(),
+            thread.id(),
+            &seeded,
+            seeded.created_at,
+        );
+        seed_inbox_delivered(
+            &storage,
+            thread.bot_id(),
+            thread.id(),
+            &seeded,
+            Timestamp::from_unix_millis(1_700_000_002_100),
+        );
+        seed_model_requested(
+            &storage,
+            thread.bot_id(),
+            thread.id(),
+            &turn,
+            &first,
+            &reply,
+            std::slice::from_ref(&first),
+            Timestamp::from_unix_millis(1_700_000_002_200),
+        );
+        let pending_item = item(pending.clone(), "pending after interrupt", true);
+        seed_inbox_enqueued(
+            &storage,
+            thread.bot_id(),
+            thread.id(),
+            &pending_item,
+            pending_item.created_at,
+        );
+        let interrupted_at = Timestamp::from_unix_millis(1_700_000_002_400);
+        seed_model_failed(
+            &storage,
+            thread.bot_id(),
+            thread.id(),
+            &turn,
+            &first,
+            &reply,
+            &agos_domain::ErrorInfo::non_retryable("cancelled", "interrupted"),
+            interrupted_at,
+        );
+        append_events(
+            &storage,
+            thread.id(),
+            vec![event(
+                thread.bot_id(),
                 thread.id(),
-                &first,
-                Timestamp::from_unix_millis(1_700_000_002_100),
-            )
-            .expect("deliver");
-        storage
-            .record_model_request(agos_storage::ModelRequestRecord {
-                thread_id: thread.id().clone(),
-                turn_id: turn.clone(),
-                trigger_message_id: first.clone(),
-                reply_message_id: reply.clone(),
-                message_ids: vec![first.clone()],
-                created_at: Timestamp::from_unix_millis(1_700_000_002_200),
-            })
-            .expect("request");
-        storage
-            .enqueue_inbox(
-                thread.id(),
-                item(pending.clone(), "pending after interrupt", true),
-            )
-            .expect("pending");
-        let mut storage_ids = DeterministicIdGenerator::new(1_700_000_002_300);
-        storage
-            .interrupt_thread(
-                thread.id(),
-                Timestamp::from_unix_millis(1_700_000_002_400),
-                &mut storage_ids,
-            )
-            .expect("interrupt");
+                EventPayload::ExecutionInterrupted(ExecutionInterruptedPayload {
+                    reason: "user".to_owned(),
+                }),
+                interrupted_at,
+            )],
+        );
     }
     let driver = QueueDriver::new();
     driver.push_text("new turn reply");
@@ -3193,47 +3328,48 @@ fn m2_startup_recovery_uses_event_order_and_identities_for_interrupt_and_message
     let after_interrupt = ids.next_message_id();
     {
         let storage = Storage::open(&path).expect("storage");
-        storage
-            .enqueue_inbox(
+        let before = item(before_interrupt.clone(), "before interrupt", true);
+        seed_inbox_enqueued(
+            &storage,
+            thread.bot_id(),
+            thread.id(),
+            &before,
+            before.created_at,
+        );
+        seed_inbox_delivered(
+            &storage,
+            thread.bot_id(),
+            thread.id(),
+            &before,
+            Timestamp::from_unix_millis(1_700_000_003_100),
+        );
+        append_events(
+            &storage,
+            thread.id(),
+            vec![event(
+                thread.bot_id(),
                 thread.id(),
-                item(before_interrupt.clone(), "before interrupt", true),
-            )
-            .expect("enqueue before interrupt");
-        storage
-            .deliver_inbox(
-                thread.id(),
-                &before_interrupt,
-                Timestamp::from_unix_millis(1_700_000_003_100),
-            )
-            .expect("deliver before interrupt");
-        storage
-            .append_domain_batch(&ThreadEventBatch {
-                thread_id: thread.id().clone(),
-                events: vec![EventEnvelope {
-                    kind: EventKind::ExecutionInterrupted,
-                    bot_id: thread.bot_id().clone(),
-                    thread_id: Some(thread.id().clone()),
-                    payload: EventPayload::ExecutionInterrupted(ExecutionInterruptedPayload {
-                        reason: "user".to_owned(),
-                    }),
-                    created_at: Timestamp::from_unix_millis(1_700_000_003_200),
-                    copied_from: None,
-                }],
-            })
-            .expect("persist interrupt marker");
-        storage
-            .enqueue_inbox(
-                thread.id(),
-                item(after_interrupt.clone(), "after interrupt", true),
-            )
-            .expect("enqueue after interrupt");
-        storage
-            .deliver_inbox(
-                thread.id(),
-                &after_interrupt,
-                Timestamp::from_unix_millis(1_700_000_003_300),
-            )
-            .expect("deliver after interrupt");
+                EventPayload::ExecutionInterrupted(ExecutionInterruptedPayload {
+                    reason: "user".to_owned(),
+                }),
+                Timestamp::from_unix_millis(1_700_000_003_200),
+            )],
+        );
+        let after = item(after_interrupt.clone(), "after interrupt", true);
+        seed_inbox_enqueued(
+            &storage,
+            thread.bot_id(),
+            thread.id(),
+            &after,
+            after.created_at,
+        );
+        seed_inbox_delivered(
+            &storage,
+            thread.bot_id(),
+            thread.id(),
+            &after,
+            Timestamp::from_unix_millis(1_700_000_003_300),
+        );
     }
     let driver = QueueDriver::new();
     driver.push_text("resumed after interrupt");
@@ -5450,113 +5586,16 @@ fn m2_startup_recovery_resumes_continuation_after_tool_checkpoint() {
     let result_message_id = ids.next_message_id();
     {
         let storage = Storage::open(&path).expect("storage");
-        storage
-            .enqueue_inbox(
-                thread.id(),
-                InboxItem::new(
-                    trigger.clone(),
-                    InboxItemType::User,
-                    DeliveryMode::Steer,
-                    true,
-                    MessageSource::Client {
-                        client_id: "cli".to_owned(),
-                    },
-                    vec![ContentBlock::text(
-                        "go",
-                        Provenance::Client {
-                            client_id: "cli".to_owned(),
-                        },
-                    )],
-                    trigger.to_string(),
-                    None,
-                    ts,
-                ),
-            )
-            .expect("enqueue");
-        storage
-            .deliver_inbox(thread.id(), &trigger, ts)
-            .expect("deliver");
-        storage
-            .record_model_request(ModelRequestRecord {
-                thread_id: thread.id().clone(),
-                turn_id: turn.clone(),
-                trigger_message_id: trigger.clone(),
-                reply_message_id: reply.clone(),
-                message_ids: vec![trigger.clone()],
-                created_at: ts,
-            })
-            .expect("request");
-        let provenance = Provenance::Model {
-            driver: "mock".to_owned(),
-            model: "script".to_owned(),
-        };
-        let reply_message = Message::new(
-            reply.clone(),
-            thread.id().clone(),
-            MessageSource::Model,
-            vec![ContentBlock::tool_call(
-                call.clone(),
-                "fake_echo".to_owned(),
-                json!({"text": "hi"}).to_string(),
-                provenance,
-            )],
-            false,
-            reply.as_str().to_owned(),
+        seed_checkpointed_continuation(
+            &storage,
+            &thread,
+            &trigger,
+            &reply,
+            &turn,
+            &call,
+            &result_message_id,
             ts,
         );
-        storage
-            .commit_model_response(ModelResponseCommit {
-                thread_id: thread.id().clone(),
-                turn_id: turn.clone(),
-                reply: reply_message,
-                finish_reason: FinishReason::ToolCalls,
-                usage: None,
-                tool_calls: vec![ToolCallStartSpec {
-                    call_id: call.clone(),
-                    provider_call_id: Some("provider-0".to_owned()),
-                    tool_name: "fake_echo".to_owned(),
-                    input: json!({"text": "hi"}),
-                    idempotency_key: call.to_string(),
-                    attempt: 1,
-                }],
-                consumed_message_ids: Vec::new(),
-                created_at: ts,
-            })
-            .expect("model response");
-        let result_message = Message::new(
-            result_message_id,
-            thread.id().clone(),
-            MessageSource::Tool {
-                name: "fake_echo".to_owned(),
-            },
-            vec![ContentBlock::tool_result(
-                call.clone(),
-                "hi",
-                false,
-                Provenance::Tool {
-                    name: "fake_echo".to_owned(),
-                },
-            )],
-            false,
-            call.to_string(),
-            ts,
-        );
-        storage
-            .complete_tool_call(CompleteToolCall {
-                call_id: call.clone(),
-                status: ToolCompletionStatus::Ok,
-                result: Some(json!({"output": "hi"})),
-                error: None,
-                duration_ms: 1,
-                result_message,
-                checkpoint: Some(StepCheckpointInput {
-                    turn_id: turn.clone(),
-                    reply_message_id: reply.clone(),
-                    consumed_message_ids: Vec::new(),
-                }),
-                created_at: ts,
-            })
-            .expect("complete tool");
     }
 
     let driver = QueueDriver::new();
@@ -7115,113 +7154,16 @@ fn write_continuation_fixture(path: &std::path::Path, seed: u64) -> (ThreadId, M
     let result_message_id = ids.next_message_id();
     {
         let storage = Storage::open(path).expect("storage");
-        storage
-            .enqueue_inbox(
-                thread.id(),
-                InboxItem::new(
-                    trigger.clone(),
-                    InboxItemType::User,
-                    DeliveryMode::Steer,
-                    true,
-                    MessageSource::Client {
-                        client_id: "cli".to_owned(),
-                    },
-                    vec![ContentBlock::text(
-                        "go",
-                        Provenance::Client {
-                            client_id: "cli".to_owned(),
-                        },
-                    )],
-                    trigger.to_string(),
-                    None,
-                    ts,
-                ),
-            )
-            .expect("enqueue");
-        storage
-            .deliver_inbox(thread.id(), &trigger, ts)
-            .expect("deliver");
-        storage
-            .record_model_request(ModelRequestRecord {
-                thread_id: thread.id().clone(),
-                turn_id: turn.clone(),
-                trigger_message_id: trigger.clone(),
-                reply_message_id: reply.clone(),
-                message_ids: vec![trigger.clone()],
-                created_at: ts,
-            })
-            .expect("request");
-        let provenance = Provenance::Model {
-            driver: "mock".to_owned(),
-            model: "script".to_owned(),
-        };
-        let reply_message = Message::new(
-            reply.clone(),
-            thread.id().clone(),
-            MessageSource::Model,
-            vec![ContentBlock::tool_call(
-                call.clone(),
-                "fake_echo".to_owned(),
-                json!({"text": "hi"}).to_string(),
-                provenance,
-            )],
-            false,
-            reply.as_str().to_owned(),
+        seed_checkpointed_continuation(
+            &storage,
+            &thread,
+            &trigger,
+            &reply,
+            &turn,
+            &call,
+            &result_message_id,
             ts,
         );
-        storage
-            .commit_model_response(ModelResponseCommit {
-                thread_id: thread.id().clone(),
-                turn_id: turn.clone(),
-                reply: reply_message,
-                finish_reason: FinishReason::ToolCalls,
-                usage: None,
-                tool_calls: vec![ToolCallStartSpec {
-                    call_id: call.clone(),
-                    provider_call_id: Some("provider-0".to_owned()),
-                    tool_name: "fake_echo".to_owned(),
-                    input: json!({"text": "hi"}),
-                    idempotency_key: call.to_string(),
-                    attempt: 1,
-                }],
-                consumed_message_ids: Vec::new(),
-                created_at: ts,
-            })
-            .expect("model response");
-        let result_message = Message::new(
-            result_message_id,
-            thread.id().clone(),
-            MessageSource::Tool {
-                name: "fake_echo".to_owned(),
-            },
-            vec![ContentBlock::tool_result(
-                call.clone(),
-                "hi",
-                false,
-                Provenance::Tool {
-                    name: "fake_echo".to_owned(),
-                },
-            )],
-            false,
-            call.to_string(),
-            ts,
-        );
-        storage
-            .complete_tool_call(CompleteToolCall {
-                call_id: call.clone(),
-                status: ToolCompletionStatus::Ok,
-                result: Some(json!({"output": "hi"})),
-                error: None,
-                duration_ms: 1,
-                result_message,
-                checkpoint: Some(StepCheckpointInput {
-                    turn_id: turn.clone(),
-                    reply_message_id: reply.clone(),
-                    consumed_message_ids: Vec::new(),
-                }),
-                created_at: ts,
-            })
-            .expect("complete tool");
     }
     (thread.id().clone(), trigger)
 }
