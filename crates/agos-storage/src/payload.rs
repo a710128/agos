@@ -931,3 +931,74 @@ pub(crate) fn parse_tool_call_id(value: &str) -> Result<ToolCallId, StorageError
     ToolCallId::parse(value)
         .map_err(|error| StorageError::InvalidEvent(format!("invalid call_id: {error}")))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agos_domain::events::{
+        BotCreatedPayload, EventEnvelope, EventKind as DomainEventKind, EventPayload,
+        ThreadCreatedPayload,
+    };
+    use agos_domain::{DeterministicIdGenerator, IdGenerator, Timestamp};
+
+    fn envelope(kind: DomainEventKind, payload: EventPayload) -> serde_json::Value {
+        let mut ids = DeterministicIdGenerator::new(1);
+        let envelope = EventEnvelope {
+            thread_seq: 1,
+            kind,
+            bot_id: ids.next_bot_id(),
+            thread_id: Some(ids.next_thread_id()),
+            payload,
+            created_at: Timestamp::from_unix_millis(10),
+            copied_from: None,
+        };
+        serde_json::to_value(&envelope).expect("serialize domain envelope")
+    }
+
+    #[test]
+    fn inv_persist_1_storage_payload_parser_matches_domain_envelope_json_shapes() {
+        // INV-PERSIST-1/INV-REPO-2: storage strict payload parser consumes the
+        // same event JSON shape produced by the shared domain envelope types.
+        let thread_created = envelope(
+            DomainEventKind::ThreadCreated,
+            EventPayload::ThreadCreated(ThreadCreatedPayload {
+                title: None,
+                parent_thread_id: None,
+                priority: 128,
+            }),
+        );
+        let parsed = parse_event_payload(EventKind::ThreadCreated, &thread_created["payload"])
+            .expect("storage accepts domain thread.created shape");
+        assert_eq!(parsed.kind(), EventKind::ThreadCreated);
+
+        let bot_created = envelope(
+            DomainEventKind::BotCreated,
+            EventPayload::BotCreated(BotCreatedPayload {
+                name: Some("bot".to_owned()),
+                priority: 128,
+            }),
+        );
+        let parsed = parse_event_payload(EventKind::BotCreated, &bot_created["payload"])
+            .expect("storage accepts domain bot.created shape");
+        assert_eq!(parsed.kind(), EventKind::BotCreated);
+
+        // Mismatched kind must fail, not guess via untagged fields.
+        assert!(parse_event_payload(EventKind::ThreadCreated, &bot_created["payload"]).is_err());
+        assert!(parse_event_payload(EventKind::BotCreated, &thread_created["payload"]).is_err());
+
+        let mut unknown_field = thread_created["payload"].clone();
+        unknown_field["extra"] = serde_json::Value::Bool(true);
+        assert!(parse_event_payload(EventKind::ThreadCreated, &unknown_field).is_err());
+
+        let ephemeral = envelope(
+            DomainEventKind::TurnTextDelta,
+            EventPayload::TurnTextDelta(agos_domain::events::TurnTextDeltaPayload {
+                turn_id: "turn_1".to_owned(),
+                reply_message_id: "msg_2".to_owned(),
+                block_index: 0,
+                delta: "hi".to_owned(),
+            }),
+        );
+        assert!(parse_event_payload(EventKind::TurnTextDelta, &ephemeral["payload"]).is_err());
+    }
+}

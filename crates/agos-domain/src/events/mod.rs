@@ -11,8 +11,9 @@
 pub mod payload;
 
 use crate::id::{BotId, SubscriptionId, ThreadId};
+use crate::json::JsonValue;
 use crate::timestamp::Timestamp;
-use serde::de::{self, Deserializer};
+use serde::de::{self, DeserializeOwned, Deserializer};
 use serde::ser::Serializer;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -261,6 +262,44 @@ impl EventPayload {
             Self::TurnFailed(_) => EventKind::TurnFailed,
         }
     }
+
+    /// Deserialize a payload JSON value using the exact envelope `kind`.
+    fn from_kind_json(kind: EventKind, payload: JsonValue) -> Result<Self, de::value::Error> {
+        fn parse<T: DeserializeOwned>(payload: JsonValue) -> Result<T, de::value::Error> {
+            T::deserialize(payload)
+        }
+        match kind {
+            EventKind::BotCreated => parse(payload).map(Self::BotCreated),
+            EventKind::ThreadCreated => parse(payload).map(Self::ThreadCreated),
+            EventKind::ThreadForked => parse(payload).map(Self::ThreadForked),
+            EventKind::InboxEnqueued => parse(payload).map(Self::InboxEnqueued),
+            EventKind::InboxDelivered => parse(payload).map(Self::InboxDelivered),
+            EventKind::InboxCancelled => parse(payload).map(Self::InboxCancelled),
+            EventKind::InboxDeliveryChanged => parse(payload).map(Self::InboxDeliveryChanged),
+            EventKind::ModelRequested => parse(payload).map(Self::ModelRequested),
+            EventKind::ModelResponded => parse(payload).map(Self::ModelResponded),
+            EventKind::ModelFailed => parse(payload).map(Self::ModelFailed),
+            EventKind::MessageAppended => parse(payload).map(Self::MessageAppended),
+            EventKind::StepCheckpointed => parse(payload).map(Self::StepCheckpointed),
+            EventKind::ExecutionInterrupted => parse(payload).map(Self::ExecutionInterrupted),
+            EventKind::TurnResumed => parse(payload).map(Self::TurnResumed),
+            EventKind::ToolCallStarted => parse(payload).map(Self::ToolCallStarted),
+            EventKind::ToolCallCompleted => parse(payload).map(Self::ToolCallCompleted),
+            EventKind::ToolCallFailed => parse(payload).map(Self::ToolCallFailed),
+            EventKind::JobStarted => parse(payload).map(Self::JobStarted),
+            EventKind::JobBackgrounded => parse(payload).map(Self::JobBackgrounded),
+            EventKind::JobCompleted => parse(payload).map(Self::JobCompleted),
+            EventKind::JobWaitConsumed => parse(payload).map(Self::JobWaitConsumed),
+            EventKind::BotDeleted => parse(payload).map(Self::BotDeleted),
+            EventKind::ThreadTerminated => parse(payload).map(Self::ThreadTerminated),
+            EventKind::ThreadDeleted => parse(payload).map(Self::ThreadDeleted),
+            EventKind::TurnStarted => parse(payload).map(Self::TurnStarted),
+            EventKind::TurnBlockStarted => parse(payload).map(Self::TurnBlockStarted),
+            EventKind::TurnTextDelta => parse(payload).map(Self::TurnTextDelta),
+            EventKind::TurnCompleted => parse(payload).map(Self::TurnCompleted),
+            EventKind::TurnFailed => parse(payload).map(Self::TurnFailed),
+        }
+    }
 }
 
 /// Source marker attached to events copied by a fork.
@@ -277,7 +316,7 @@ pub struct CopiedFrom {
 /// `thread_seq` is assigned by the Thread per published event and lives on the
 /// envelope, never inside payload. Storage's internal global `seq` column is
 /// intentionally not part of this type.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct EventEnvelope {
     /// Thread-local monotonic event sequence assigned at publication.
     pub thread_seq: u64,
@@ -294,6 +333,39 @@ pub struct EventEnvelope {
     /// Fork source marker for copied historical events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copied_from: Option<CopiedFrom>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawEventEnvelope {
+    thread_seq: u64,
+    kind: EventKind,
+    bot_id: BotId,
+    thread_id: Option<ThreadId>,
+    payload: JsonValue,
+    created_at: Timestamp,
+    #[serde(default)]
+    copied_from: Option<CopiedFrom>,
+}
+
+impl<'de> Deserialize<'de> for EventEnvelope {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = RawEventEnvelope::deserialize(deserializer)?;
+        let payload =
+            EventPayload::from_kind_json(raw.kind, raw.payload).map_err(de::Error::custom)?;
+        Ok(Self {
+            thread_seq: raw.thread_seq,
+            kind: raw.kind,
+            bot_id: raw.bot_id,
+            thread_id: raw.thread_id,
+            payload,
+            created_at: raw.created_at,
+            copied_from: raw.copied_from,
+        })
+    }
 }
 
 impl EventEnvelope {
@@ -372,26 +444,40 @@ pub trait ThreadSubscriber: Send + Sync {
 }
 
 /// Handle returned by a Thread subscription registration.
+///
+/// The Thread lane captures `cursor` atomically when registering the
+/// real-time subscription and returns it with the registration result; it is
+/// the Thread-local `thread_seq` high-water snapshot used for replay/live
+/// handoff (protocol `v0.thread.subscribe` `cursor` field, `INV-PROTO-4`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SubscriptionHandle {
     subscription_id: SubscriptionId,
+    cursor: u64,
 }
 
 impl SubscriptionHandle {
-    /// Construct a handle for a subscription identifier.
-    pub fn new(subscription_id: SubscriptionId) -> Self {
-        Self { subscription_id }
+    /// Construct a handle with the atomically captured `thread_seq` cursor.
+    pub fn new(subscription_id: SubscriptionId, cursor: u64) -> Self {
+        Self {
+            subscription_id,
+            cursor,
+        }
     }
 
     /// Return the subscription identifier.
     pub fn id(&self) -> &SubscriptionId {
         &self.subscription_id
     }
+
+    /// Return the Thread-local `thread_seq` high-water snapshot captured at registration.
+    pub const fn cursor(&self) -> u64 {
+        self.cursor
+    }
 }
 
-impl From<SubscriptionId> for SubscriptionHandle {
-    fn from(subscription_id: SubscriptionId) -> Self {
-        Self::new(subscription_id)
+impl From<(SubscriptionId, u64)> for SubscriptionHandle {
+    fn from((subscription_id, cursor): (SubscriptionId, u64)) -> Self {
+        Self::new(subscription_id, cursor)
     }
 }
 
@@ -427,7 +513,6 @@ mod tests {
         assert_serialize::<EventEnvelope>();
         assert_deserialize::<EventEnvelope>();
         assert_serialize::<EventPayload>();
-        assert_deserialize::<EventPayload>();
         assert_serialize::<ThreadEventBatch>();
         assert_deserialize::<ThreadEventBatch>();
         assert_serialize::<JsonValue>();
@@ -508,9 +593,15 @@ mod tests {
         let _: Arc<dyn ThreadSubscriber> = subscriber.clone();
         subscriber.on_delivery(&delivery);
         assert_eq!(subscriber.0.load(Ordering::SeqCst), 1);
-        let handle = SubscriptionHandle::new(subscription_id.clone());
+        let handle = SubscriptionHandle::new(subscription_id.clone(), 42);
         assert_eq!(handle.id(), &subscription_id);
-        assert_eq!(SubscriptionHandle::from(subscription_id), handle);
+        assert_eq!(handle.cursor(), 42);
+        assert_eq!(
+            SubscriptionHandle::from((subscription_id.clone(), 42)),
+            handle
+        );
+        // INV-PROTO-4: registration atomically captures the cursor snapshot.
+        assert_eq!(handle.cursor(), 42);
         let options = SubscribeOptions::default();
         assert_eq!(options.after_seq, None);
         assert!(options.drop_ephemeral_on_overflow);

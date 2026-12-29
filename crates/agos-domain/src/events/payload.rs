@@ -32,6 +32,7 @@ pub enum DeliveryPayload {
 
 /// Wire-shaped Message source in event payloads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MessageSourcePayload {
     /// Authored by the user.
@@ -71,6 +72,7 @@ pub enum MessageSourcePayload {
 
 /// Wire-shaped per-content-block provenance in event payloads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ProvenancePayload {
     /// Written directly by the user.
@@ -115,6 +117,7 @@ pub enum ProvenancePayload {
 
 /// Wire-shaped content block in event payloads.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentBlockPayload {
     /// Text block.
@@ -150,6 +153,7 @@ pub enum ContentBlockPayload {
 
 /// Wire-shaped canonical Message in event payloads.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MessagePayload {
     /// Message identifier string.
     pub id: String,
@@ -174,6 +178,7 @@ pub struct MessagePayload {
 
 /// Wire-shaped durable inbox item in event payloads.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InboxItemPayload {
     /// Message identifier string assigned to the inbox item.
     pub id: String,
@@ -199,6 +204,7 @@ pub struct InboxItemPayload {
 
 /// Terminal error details persisted in event payloads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ErrorPayload {
     /// Machine-readable failure code.
     pub agos_code: String,
@@ -210,6 +216,7 @@ pub struct ErrorPayload {
 
 /// `bot.created` payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BotCreatedPayload {
     /// Optional Bot name.
     pub name: Option<String>,
@@ -219,6 +226,7 @@ pub struct BotCreatedPayload {
 
 /// `thread.created` payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ThreadCreatedPayload {
     /// Optional Thread title.
     pub title: Option<String>,
@@ -230,6 +238,7 @@ pub struct ThreadCreatedPayload {
 
 /// `inbox.enqueued` payload.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InboxEnqueuedPayload {
     /// Admitted durable inbox item.
     pub item: InboxItemPayload,
@@ -237,6 +246,7 @@ pub struct InboxEnqueuedPayload {
 
 /// `inbox.delivered` payload.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InboxDeliveredPayload {
     /// Delivered inbox item identifier string.
     pub inbox_id: String,
@@ -258,6 +268,7 @@ pub enum InboxCancelReasonPayload {
 
 /// `inbox.cancelled` payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InboxCancelledPayload {
     /// Cancelled inbox item identifier string.
     pub inbox_id: String,
@@ -267,6 +278,7 @@ pub struct InboxCancelledPayload {
 
 /// `inbox.delivery.changed` payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InboxDeliveryChangedPayload {
     /// Pending inbox item identifier string.
     pub inbox_id: String,
@@ -276,6 +288,7 @@ pub struct InboxDeliveryChangedPayload {
 
 /// `model.requested` payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ModelRequestPayload {
     /// Turn identifier string.
     pub turn_id: String,
@@ -289,6 +302,7 @@ pub struct ModelRequestPayload {
 
 /// `model.responded` payload.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ModelResponsePayload {
     /// Turn identifier string.
     pub turn_id: String,
@@ -305,6 +319,7 @@ pub struct ModelResponsePayload {
 
 /// `model.failed` payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ModelFailedPayload {
     /// Turn identifier string.
     pub turn_id: String,
@@ -318,6 +333,7 @@ pub struct ModelFailedPayload {
 
 /// `step.checkpointed` payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StepCheckpointPayload {
     /// Turn identifier string.
     pub turn_id: String,
@@ -329,6 +345,7 @@ pub struct StepCheckpointPayload {
 
 /// `execution.interrupted` payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExecutionInterruptedPayload {
     /// Interrupt reason; M2 uses `"user"`.
     pub reason: String,
@@ -336,6 +353,7 @@ pub struct ExecutionInterruptedPayload {
 
 /// `turn.resumed` payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TurnResumedPayload {
     /// Triggering message identifier string.
     pub trigger_message_id: String,
@@ -345,6 +363,7 @@ pub struct TurnResumedPayload {
 
 /// `tool.call.started` payload.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ToolCallStartedPayload {
     /// Canonical tool call identifier string.
     pub call_id: String,
@@ -376,6 +395,7 @@ pub enum ToolCompletedStatusPayload {
 
 /// `tool.call.completed` payload.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ToolCallCompletedPayload {
     /// Canonical tool call identifier string.
     pub call_id: String,
@@ -391,6 +411,7 @@ pub struct ToolCallCompletedPayload {
 
 /// `tool.call.failed` payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ToolCallFailedPayload {
     /// Canonical tool call identifier string.
     pub call_id: String,
@@ -410,6 +431,7 @@ pub enum JobTypePayload {
 
 /// `job.started` payload.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct JobStartedPayload {
     /// Job identifier string; equals `call_id`.
     pub job_id: String,
@@ -438,6 +460,7 @@ pub struct JobStartedPayload {
 
 /// `job.backgrounded` payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct JobBackgroundedPayload {
     /// Job identifier string.
     pub job_id: String,
@@ -459,6 +482,7 @@ pub enum JobCompletedStatusPayload {
 
 /// `job.completed` payload.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct JobCompletedPayload {
     /// Job identifier string.
     pub job_id: String,
@@ -480,6 +504,7 @@ pub struct JobCompletedPayload {
 
 /// `job.wait_consumed` payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct JobWaitConsumedPayload {
     /// Job identifier string.
     pub job_id: String,
@@ -491,6 +516,7 @@ pub struct JobWaitConsumedPayload {
 
 /// `bot.deleted` payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BotDeletedPayload {
     /// Optional deletion reason.
     pub reason: Option<String>,
@@ -520,6 +546,7 @@ pub enum TombstoneCauseKindPayload {
 
 /// Cause details of a tombstone cascade.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TombstoneCausePayload {
     /// Cascade cause kind.
     pub kind: TombstoneCauseKindPayload,
@@ -531,6 +558,7 @@ pub struct TombstoneCausePayload {
 
 /// `thread.terminated` / `thread.deleted` payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ThreadTombstonePayload {
     /// Tombstone operation.
     pub operation: TombstoneOperationPayload,
@@ -544,6 +572,7 @@ pub struct ThreadTombstonePayload {
 
 /// Fork boundary in `thread.forked`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ThreadForkedBoundaryPayload {
     /// Source boundary sequence; `0` is the empty-source sentinel.
     pub source_seq: u64,
@@ -551,6 +580,7 @@ pub struct ThreadForkedBoundaryPayload {
 
 /// Referenced source background Job snapshot in `thread.forked`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReferencedBackgroundJobPayload {
     /// Job identifier string.
     pub job_id: String,
@@ -572,6 +602,7 @@ pub struct ReferencedBackgroundJobPayload {
 
 /// Copied-history summary in `thread.forked`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ThreadForkedCopiedPayload {
     /// Number of copied events.
     pub event_count: u32,
@@ -583,6 +614,7 @@ pub struct ThreadForkedCopiedPayload {
 
 /// `thread.forked` payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ThreadForkedPayload {
     /// Source Thread identifier string.
     pub source_thread_id: String,
@@ -597,6 +629,7 @@ pub struct ThreadForkedPayload {
 
 /// Ephemeral `turn.started` stream payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TurnStartedPayload {
     /// Turn identifier string.
     pub turn_id: String,
@@ -608,6 +641,7 @@ pub struct TurnStartedPayload {
 
 /// Ephemeral `turn.block.started` stream payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TurnBlockStartedPayload {
     /// Turn identifier string.
     pub turn_id: String,
@@ -621,6 +655,7 @@ pub struct TurnBlockStartedPayload {
 
 /// Ephemeral `turn.text.delta` stream payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TurnTextDeltaPayload {
     /// Turn identifier string.
     pub turn_id: String,
@@ -634,6 +669,7 @@ pub struct TurnTextDeltaPayload {
 
 /// Ephemeral `turn.completed` stream payload.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TurnCompletedPayload {
     /// Turn identifier string.
     pub turn_id: String,
@@ -650,6 +686,7 @@ pub struct TurnCompletedPayload {
 
 /// Ephemeral `turn.failed` stream payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TurnFailedPayload {
     /// Turn identifier string.
     pub turn_id: String,
@@ -658,7 +695,20 @@ pub struct TurnFailedPayload {
 }
 
 /// Typed payload of one Thread stream event.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// Serialization is untagged so the payload matches the documented payload
+/// object shape. Deserialization is intentionally not derived/untagged:
+/// payload JSON must be dispatched by the envelope `kind` via
+/// [`crate::events::EventEnvelope`], which guarantees `payload.kind() == kind`.
+///
+/// The payload structs in this module are wire/event schema types paired with
+/// the canonical domain value types (`Message`, `ContentBlock`, `InboxItem`,
+/// `ErrorInfo`, `MessageSource`, `Provenance`). They exist so event JSON keeps
+/// its documented shape without requiring `serde_json` in `agos-domain`;
+/// conversion and strict validation are centralized at the storage codec
+/// boundary (`agos-storage`), and S2b/S3 should reuse that boundary rather
+/// than duplicating conversion logic.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum EventPayload {
     /// `bot.created`.
