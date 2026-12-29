@@ -1,6 +1,6 @@
 # ADR-0010: Bot / Thread 所有权与级联生命周期
 
-- 状态：accepted（2026-12-28）
+- 状态：superseded by ADR-0015
 - 规范位置：[`../architecture/threads.md`](../architecture/threads.md)、[`../architecture/persistence.md`](../architecture/persistence.md)、[`../architecture/protocol.md`](../architecture/protocol.md)
 
 ## 背景

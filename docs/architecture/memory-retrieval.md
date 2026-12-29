@@ -21,7 +21,7 @@
 
 1. 内核已完成记忆变更同步（必要时追加 `MemoryChangeBlock`，见 [`memory-store.md`](memory-store.md)），并追加/消费触发消息批次。
 2. 内核 fork 目标 Thread 当前上下文的**只读快照**；快照必须包含本轮的 `MemoryChangeBlock` 与触发消息批次。
-3. 启动临时检索 Subthread（critical-path 工作）：
+3. 启动临时检索 Subthread（关键路径工作）：
    - 只读快照、只暴露只读记忆工具；禁止修改记忆、父 Thread 的 inbox 或历史。
    - 批次内多条用户消息保持为独立、有序的 canonical 消息，禁止合并正文；检索按消息/块顺序处理整个批次。
    - 判断这批消息是否需要长期记忆；需要时使用只读记忆工具（检索、读取）查找相关记忆，可多轮调用工具。
@@ -36,8 +36,8 @@
 - 检索失败、超时或索引不可用时必须降级为“不注入记忆继续”，不能阻塞或卡死主 Thread。
 - 事前检索在用户消息的关键路径上，其检索子线程必须获得足够高的调度优先级，见 [`scheduler.md`](scheduler.md)。
 - 预算按**行数**计算且可配置；早期宽松默认值为 **200 行**，暂不设严格字节上限。超出预算时采用确定性截断，并在块中给出截断/省略信息。
-- `memory_context` 与 `MemoryChangeBlock` 始终追加在 Thread 尾部，禁止注入 system prompt 顶部；稳定记忆索引/说明可以放在 system prompt（类似 `AGENTS.md`），其变更导致 cache 前缀失效是被接受的。模型协议投影规则见 [`models.md`](models.md)。
-- 除事前检索外，Thread 在自身推理过程中也可以主动调用只读记忆检索工具（Agent 自发查找）。
+- `memory_context` 与 `MemoryChangeBlock` 始终追加在 Thread 尾部，禁止注入系统提示词（system prompt）顶部；稳定记忆索引/说明可以放在系统提示词中（类似 `AGENTS.md`），其变更导致模型前缀缓存失效是可接受的。模型协议投影规则见 [`models.md`](models.md)。
+- 除事前检索外，Thread 在自身推理过程中也可以主动调用只读记忆检索工具（模型自发查找）。
 
 ## 约束
 
