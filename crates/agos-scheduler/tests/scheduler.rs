@@ -2571,6 +2571,91 @@ fn tool_phase_continuation_foreground_background_wait_timeout_and_cancel() {
     assert_eq!(scheduler.phase(&parent), Some(ThreadPhase::Ready));
 }
 
+// finish_tool_call removes the active call's own shared wait-edge reference,
+// deletes the edge only on the last reference, restores priority, and returns
+// the continuation decision on the final tool; duplicate/unknown calls no-op.
+#[test]
+fn finish_tool_call_cleans_active_shared_wait_refs_and_is_idempotent() {
+    let mut scheduler = default_scheduler();
+    let parent = add_root(&mut scheduler, 1, 2300, 60);
+    let child = add_child(&mut scheduler, &parent, 2301, Some(180));
+    put_in_tools(
+        &mut scheduler,
+        &parent,
+        1,
+        2,
+        &["wait_one", "wait_two", "other_tool"],
+        0,
+    );
+    scheduler
+        .begin_child_wait(&parent, &child, "wait_one")
+        .unwrap();
+    scheduler
+        .begin_child_wait(&parent, &child, "wait_two")
+        .unwrap();
+    assert_eq!(
+        scheduler.wait_call_ids(&parent, &child),
+        Some(vec!["wait_one".to_owned(), "wait_two".to_owned()])
+    );
+    assert_eq!(scheduler.phase(&parent), Some(ThreadPhase::WaitingChild));
+    assert_eq!(scheduler.effective_priority(&child), Some(60));
+
+    let unknown = scheduler
+        .finish_tool_call(&parent, "not_a_tool", 80)
+        .unwrap();
+    assert!(!unknown.tool_removed);
+    assert!(!unknown.wait_ref_removed);
+    assert!(!unknown.continuation_ready);
+
+    let first = scheduler
+        .finish_tool_call(&parent, "wait_one", 100)
+        .unwrap();
+    assert!(first.tool_removed);
+    assert!(first.wait_ref_removed);
+    assert!(!first.continuation_ready);
+    assert_eq!(
+        scheduler.wait_call_ids(&parent, &child),
+        Some(vec!["wait_two".to_owned()])
+    );
+    assert_eq!(scheduler.wait_edge_count(), 1);
+    assert_eq!(scheduler.phase(&parent), Some(ThreadPhase::WaitingChild));
+    assert_eq!(scheduler.effective_priority(&child), Some(60));
+
+    let duplicate = scheduler
+        .finish_tool_call(&parent, "wait_one", 101)
+        .unwrap();
+    assert!(!duplicate.tool_removed);
+    assert!(!duplicate.wait_ref_removed);
+    assert!(!duplicate.continuation_ready);
+    assert_eq!(
+        scheduler.wait_call_ids(&parent, &child),
+        Some(vec!["wait_two".to_owned()])
+    );
+
+    let second = scheduler
+        .finish_tool_call(&parent, "wait_two", 110)
+        .unwrap();
+    assert!(second.tool_removed);
+    assert!(second.wait_ref_removed);
+    assert!(!second.continuation_ready);
+    assert_eq!(scheduler.wait_edge_count(), 0);
+    assert_eq!(scheduler.effective_priority(&child), Some(180));
+    assert_eq!(scheduler.phase(&parent), Some(ThreadPhase::RunningTools));
+
+    let last = scheduler
+        .finish_tool_call(&parent, "other_tool", 120)
+        .unwrap();
+    assert!(last.tool_removed);
+    assert!(!last.wait_ref_removed);
+    assert!(last.continuation_ready);
+    assert_eq!(scheduler.phase(&parent), Some(ThreadPhase::Ready));
+    let dispatch = scheduler.dispatch_ready(130).pop().unwrap();
+    assert_eq!(dispatch.thread_id, parent);
+    assert_eq!(dispatch.turn_id, turn_id(2));
+    scheduler.complete_model_success(dispatch.request_id, ModelCompletion::Finished, 140);
+    assert_eq!(scheduler.phase(&parent), Some(ThreadPhase::Blocked));
+}
+
 // Determinism and storage-replay reconstruction: identical injected inputs give
 // identical metrics/dispatches; a fresh scheduler rebuilds from persisted
 // relations/work with no lingering wait edges or priority boosts.

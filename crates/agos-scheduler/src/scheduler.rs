@@ -1049,11 +1049,18 @@ impl Scheduler {
         })
     }
 
-    /// Finish one tool call in a Thread's RunningTools/WaitingChild phase.
+    /// Finish one terminal tool call in a Thread's RunningTools/WaitingChild phase.
     ///
-    /// Defensively removes any wait edge reference owned by this call id. When
-    /// the last active tool and wait edge are gone, the Thread returns to Ready
-    /// for the stored continuation turn.
+    /// Active wait calls are tracked in both the Thread's active tool set and a
+    /// wait edge's call id set. When an active tool id is removed here and still
+    /// owns a wait edge reference (timeout, background, and child completion
+    /// have not already removed it), this command removes exactly that call's
+    /// reference and deletes the shared edge only when it was the last reference,
+    /// restoring priorities. Unknown, duplicate, or already-cancelled calls
+    /// return a no-op because edge references only belong to active calls
+    /// validated at wait registration and are removed by every edge cleanup.
+    /// When the last active tool and wait edge are gone, the Thread returns to
+    /// Ready for the stored continuation turn.
     pub fn finish_tool_call(
         &mut self,
         thread_id: &ThreadId,
@@ -1074,6 +1081,8 @@ impl Scheduler {
         if !tool_removed {
             return Ok(ToolFinishOutcome::default());
         }
+        // Reachable for active wait calls that still own an edge reference;
+        // removes only this call id and keeps the shared edge if others remain.
         let target_key = self
             .wait_edges
             .iter()

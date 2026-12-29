@@ -118,6 +118,155 @@ fn dependency_table_info(path: &[String]) -> Option<(String, Option<String>)> {
     None
 }
 
+fn split_toml_assignment(line: &str) -> Option<(&str, &str)> {
+    let mut in_basic = false;
+    let mut in_literal = false;
+    let mut escape = false;
+    for (byte_index, ch) in line.char_indices() {
+        if in_basic {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_basic = false;
+            }
+        } else if in_literal {
+            if ch == '\'' {
+                in_literal = false;
+            }
+        } else {
+            match ch {
+                '"' => in_basic = true,
+                '\'' => in_literal = true,
+                '=' => return Some((&line[..byte_index], &line[byte_index + 1..])),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn split_top_level_items(inner: &str) -> Result<Vec<String>, String> {
+    let mut items = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+    let mut braces = 0_usize;
+    let mut brackets = 0_usize;
+    for ch in inner.chars() {
+        if let Some(q) = quote {
+            current.push(ch);
+            if escape {
+                escape = false;
+            } else if ch == '\\' && q == '"' {
+                escape = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                quote = Some(ch);
+                current.push(ch);
+            }
+            '{' => {
+                braces += 1;
+                current.push(ch);
+            }
+            '}' => {
+                if braces == 0 {
+                    return Err("unbalanced closing brace in inline table".to_owned());
+                }
+                braces -= 1;
+                current.push(ch);
+            }
+            '[' => {
+                brackets += 1;
+                current.push(ch);
+            }
+            ']' => {
+                if brackets == 0 {
+                    return Err("unbalanced closing bracket in inline table".to_owned());
+                }
+                brackets -= 1;
+                current.push(ch);
+            }
+            ',' if braces == 0 && brackets == 0 => {
+                items.push(current.clone());
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+    if quote.is_some() || braces != 0 || brackets != 0 {
+        return Err("unterminated inline table item".to_owned());
+    }
+    if !current.trim().is_empty() {
+        items.push(current);
+    }
+    Ok(items)
+}
+
+fn parse_inline_dependency_names(value: &str) -> Result<Vec<String>, String> {
+    let value = value.trim();
+    let chars: Vec<char> = value.chars().collect();
+    if chars.first() != Some(&'{') {
+        return Err("dependency table assignment must use an inline table".to_owned());
+    }
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+    let mut depth = 0_usize;
+    let mut end_index = None;
+    for (index, ch) in chars.iter().copied().enumerate() {
+        if let Some(q) = quote {
+            if escape {
+                escape = false;
+            } else if ch == '\\' && q == '"' {
+                escape = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    end_index = Some(index);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(end_index) = end_index else {
+        return Err("unterminated dependency inline table".to_owned());
+    };
+    if !chars[end_index + 1..].iter().all(|ch| ch.is_whitespace()) {
+        return Err("trailing content after dependency inline table".to_owned());
+    }
+    let inner: String = chars[1..end_index].iter().collect();
+    let mut names = Vec::new();
+    for item in split_top_level_items(&inner)? {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let Some((key_part, _value_part)) = split_toml_assignment(item) else {
+            return Err(format!("inline dependency table item missing '=': {item}"));
+        };
+        let key_segments = split_toml_key_path(key_part.trim())?;
+        if let Some(name) = key_segments.first() {
+            names.push(name.clone());
+        }
+    }
+    Ok(names)
+}
+
 fn parse_manifest_dependencies(manifest: &str) -> Result<Vec<(String, String)>, String> {
     let mut entries: BTreeSet<(String, String)> = BTreeSet::new();
     let mut table_path: Vec<String> = Vec::new();
@@ -149,7 +298,7 @@ fn parse_manifest_dependencies(manifest: &str) -> Result<Vec<(String, String)>, 
             }
             continue;
         }
-        let Some((key_part, _value_part)) = line.split_once('=') else {
+        let Some((key_part, value_part)) = split_toml_assignment(line) else {
             if dependency_table_info(&table_path).is_some() {
                 return Err(format!(
                     "line {}: expected key = value under dependency table",
@@ -158,13 +307,23 @@ fn parse_manifest_dependencies(manifest: &str) -> Result<Vec<(String, String)>, 
             }
             continue;
         };
-        if let Some((kind, None)) = dependency_table_info(&table_path) {
-            let key_segments = split_toml_key_path(key_part.trim())
-                .map_err(|error| format!("line {}: {error}", line_index + 1))?;
-            let Some(name) = key_segments.first() else {
-                return Err(format!("line {}: missing dependency key", line_index + 1));
-            };
-            entries.insert((kind, name.clone()));
+        let key_segments = split_toml_key_path(key_part.trim())
+            .map_err(|error| format!("line {}: {error}", line_index + 1))?;
+        let mut full_path = table_path.clone();
+        full_path.extend(key_segments);
+        if let Some((kind, name)) = dependency_table_info(&full_path) {
+            match name {
+                Some(name) => {
+                    entries.insert((kind, name));
+                }
+                None => {
+                    let names = parse_inline_dependency_names(value_part)
+                        .map_err(|error| format!("line {}: {error}", line_index + 1))?;
+                    for name in names {
+                        entries.insert((kind.clone(), name));
+                    }
+                }
+            }
         }
     }
     Ok(entries.into_iter().collect())
@@ -341,6 +500,80 @@ path = "../agos-domain"
                 .iter()
                 .any(|(_, name)| name == "extra" || name == "serde" || name == "extra-dep"),
             "{label} must be detected by the parser"
+        );
+    }
+
+    // Root-level dotted keys and root-level inline dependency tables.
+    let valid_root_dotted = "dependencies.agos-domain.path = \"../agos-domain\"\n";
+    assert_eq!(
+        parse_manifest_dependencies(valid_root_dotted).unwrap(),
+        vec![("dependencies".to_owned(), "agos-domain".to_owned())]
+    );
+    assert!(validate_scheduler_manifest(valid_root_dotted).is_ok());
+    let valid_root_inline = "dependencies = { agos-domain = { path = \"../agos-domain\" } }\n";
+    assert_eq!(
+        parse_manifest_dependencies(valid_root_inline).unwrap(),
+        vec![("dependencies".to_owned(), "agos-domain".to_owned())]
+    );
+    assert!(validate_scheduler_manifest(valid_root_inline).is_ok());
+
+    for (label, manifest, expected_names) in [
+        (
+            "root dotted dependency key",
+            "dependencies.extra = \"1\"\n",
+            vec!["extra"],
+        ),
+        (
+            "root dotted dev-dependency key",
+            "dev-dependencies.extra = \"1\"\n",
+            vec!["extra"],
+        ),
+        (
+            "root dotted target dependency key",
+            "target.'cfg(unix)'.dependencies.extra = \"1\"\n",
+            vec!["extra"],
+        ),
+        (
+            "target table dotted dependency key",
+            "[target.'cfg(unix)']\ndependencies.extra = \"1\"\n",
+            vec!["extra"],
+        ),
+        (
+            "target table dotted dev-dependency key",
+            "[target.\"cfg(windows)\"]\ndev-dependencies.extra = \"1\"\n",
+            vec!["extra"],
+        ),
+        (
+            "root inline dependencies table",
+            "dependencies = { extra = \"1\", other = { path = \"../other\" } }\n",
+            vec!["extra", "other"],
+        ),
+        (
+            "root inline dev-dependencies table",
+            "dev-dependencies = { extra = \"1\" }\n",
+            vec!["extra"],
+        ),
+        (
+            "target table inline dependencies table",
+            "[target.'cfg(unix)']\ndependencies = { extra = \"1\" }\n",
+            vec!["extra"],
+        ),
+        (
+            "root inline quoted and dotted keys",
+            "dependencies = { \"extra-dep\" = \"1\", other.version = \"1\" }\n",
+            vec!["extra-dep", "other"],
+        ),
+    ] {
+        let entries = parse_manifest_dependencies(manifest).unwrap();
+        for name in expected_names {
+            assert!(
+                entries.iter().any(|(_, detected)| detected == name),
+                "{label} must detect dependency {name}"
+            );
+        }
+        assert!(
+            validate_scheduler_manifest(manifest).is_err(),
+            "{label} must be rejected"
         );
     }
 }
