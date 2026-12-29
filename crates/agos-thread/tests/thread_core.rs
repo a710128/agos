@@ -1050,6 +1050,99 @@ fn inv_tool_3_missing_tool_notice_is_projection_only_and_classification_change_i
     }
 }
 
+#[test]
+fn restore_with_history_events_does_not_republish_thread_created() {
+    // INV-THREAD-4, INV-PERSIST-2: restored durable history implies the
+    // initial thread.created was already published; publish_created is a no-op
+    // and must not duplicate the creation event.
+    let driver = ScriptedDriver::new(Vec::new());
+    let harness = build_thread(driver);
+    let original_events = Arc::new(CollectorSubscriber {
+        batches: Mutex::new(Vec::new()),
+    });
+    harness
+        .thread
+        .subscribe(
+            SubscribeOptions {
+                queue_capacity: Some(64),
+            },
+            original_events.clone(),
+        )
+        .expect("subscribe original");
+    harness.thread.publish_created().expect("publish created");
+    wait_until(Duration::from_secs(2), "created event delivered", || {
+        original_events
+            .batches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .flat_map(|delivery| delivery.batch.events.iter())
+            .any(|event| event.kind == EventKind::ThreadCreated)
+    });
+    let created = original_events
+        .batches
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .flat_map(|delivery| delivery.batch.events.iter())
+        .find(|event| event.kind == EventKind::ThreadCreated)
+        .cloned()
+        .expect("thread.created event");
+    let input = agos_thread::ThreadRestoreInput {
+        thread: harness.thread.entity().expect("entity"),
+        messages: Vec::new(),
+        events: vec![created],
+        message_first_seqs: BTreeMap::new(),
+        pending_inbox: Vec::new(),
+        tool_calls: Vec::new(),
+        turns: Vec::new(),
+        checkpoints: Vec::new(),
+        resume_counts: BTreeMap::new(),
+        resume_max_seqs: BTreeMap::new(),
+        latest_interrupt_seq: None,
+        terminal_error: None,
+        interrupted_suspended: false,
+        steer_changed_inbox_ids: Vec::new(),
+    };
+    let restored = Thread::restore(input, harness.deps.clone()).expect("restore");
+    let restored_events = Arc::new(CollectorSubscriber {
+        batches: Mutex::new(Vec::new()),
+    });
+    restored
+        .subscribe(
+            SubscribeOptions {
+                queue_capacity: Some(64),
+            },
+            restored_events.clone(),
+        )
+        .expect("subscribe restored");
+    restored.publish_created().expect("publish_created no-op");
+    emit_delta(&restored, "after-restore-marker");
+    wait_until(Duration::from_secs(2), "restored marker delivered", || {
+        restored_events
+            .batches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .flat_map(|delivery| delivery.batch.events.iter())
+            .any(|event| event.kind == EventKind::TurnTextDelta)
+    });
+    let delivered: Vec<EventKind> = restored_events
+        .batches
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .flat_map(|delivery| delivery.batch.events.iter())
+        .map(|event| event.kind)
+        .collect();
+    assert!(
+        delivered
+            .iter()
+            .all(|kind| *kind != EventKind::ThreadCreated),
+        "restored thread must not republish thread.created: {delivered:?}"
+    );
+}
+
 struct ReentrantDisconnectSubscriber {
     thread: Arc<Thread>,
     delivery_entered_tx: Mutex<Option<Sender<()>>>,

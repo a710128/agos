@@ -214,6 +214,16 @@ fn setup_thread(kernel: &Kernel) -> (Bot, agos_domain::Thread) {
     let thread = kernel
         .create_thread(bot.id(), Some("main".to_owned()))
         .expect("thread");
+    wait_until(Duration::from_secs(3), "setup bot/thread persisted", || {
+        kernel
+            .storage()
+            .get_bot(bot.id())
+            .is_ok_and(|bot| bot.is_some())
+            && kernel
+                .storage()
+                .get_thread(thread.id())
+                .is_ok_and(|thread| thread.is_some())
+    });
     (bot, thread)
 }
 
@@ -355,6 +365,12 @@ fn m2_tool_loop_executes_fake_echo_and_continues_model() {
         }
     ));
     assert_eq!(driver.consumed_steps(), 2);
+    wait_until(Duration::from_secs(3), "tool loop trace persisted", || {
+        kernel
+            .storage()
+            .model_trace(thread.id())
+            .is_ok_and(|trace| trace.len() == 4)
+    });
     let trace = kernel.storage().model_trace(thread.id()).expect("trace");
     assert_eq!(trace.len(), 4);
 }
@@ -550,12 +566,30 @@ fn m2_retry_backoff_zero_persistence_and_retry_exhausted() {
     });
     let metrics = kernel.scheduler_metrics().expect("metrics");
     assert_eq!(metrics.retry_count, 1);
+    wait_until(
+        Duration::from_secs(3),
+        "initial retry events persisted",
+        || {
+            kernel
+                .read_events(&EventQuery::default())
+                .is_ok_and(|events| {
+                    events.len() == 5
+                        && events.iter().any(|e| e.kind == EventKind::BotCreated)
+                        && events.iter().any(|e| e.kind == EventKind::ModelRequested)
+                })
+        },
+    );
     let events = kernel.read_events(&EventQuery::default()).expect("events");
-    let kinds: Vec<EventKind> = events.iter().map(|e| e.kind).collect();
+    // Global bot.created and Thread batches have no cross-topic total landing
+    // order; only the Thread-local event sequence is deterministic.
+    let thread_kinds: Vec<EventKind> = events
+        .iter()
+        .filter(|e| e.kind != EventKind::BotCreated)
+        .map(|e| e.kind)
+        .collect();
     assert_eq!(
-        kinds,
+        thread_kinds,
         vec![
-            EventKind::BotCreated,
             EventKind::ThreadCreated,
             EventKind::InboxEnqueued,
             EventKind::InboxDelivered,
@@ -578,6 +612,18 @@ fn m2_retry_backoff_zero_persistence_and_retry_exhausted() {
     });
     let requests = driver.requests();
     assert_eq!(requests.len(), 3);
+    wait_until(Duration::from_secs(3), "retry response persisted", || {
+        kernel
+            .read_events(&EventQuery::default())
+            .is_ok_and(|events| {
+                events
+                    .iter()
+                    .filter(|e| e.kind == EventKind::ModelResponded)
+                    .count()
+                    == 1
+                    && events.iter().all(|e| e.kind != EventKind::ModelFailed)
+            })
+    });
     let events = kernel.read_events(&EventQuery::default()).expect("events");
     assert_eq!(
         events
@@ -989,6 +1035,36 @@ fn m2_fake_shell_foreground_block_and_thread_background_conversion() {
     assert!(!job.background);
     let converted = kernel.background_thread(thread.id()).expect("background");
     assert_eq!(converted, vec![job_id.clone()]);
+    wait_until(
+        Duration::from_secs(3),
+        "background conversion persisted",
+        || {
+            kernel
+                .storage()
+                .get_background_job(&job_id)
+                .ok()
+                .flatten()
+                .is_some_and(|job| {
+                    job.background
+                        && job.notification_state == agos_domain::NotificationState::Pending
+                })
+                && kernel
+                    .storage()
+                    .get_tool_call(&job_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|call| call.status == agos_domain::ToolCallStatus::Completed)
+                && kernel
+                    .read_events(&EventQuery::default())
+                    .is_ok_and(|events| {
+                        events
+                            .iter()
+                            .filter(|e| e.kind == EventKind::JobBackgrounded)
+                            .count()
+                            == 1
+                    })
+        },
+    );
     let job = kernel
         .storage()
         .get_background_job(&job_id)
@@ -1418,6 +1494,28 @@ fn m2_fake_subagent_foreground_wait_edge_priority_and_result() {
             .scheduler_wait_call_ids(parent.id(), child.id())
             .expect("edge")
             .is_none()
+    );
+    wait_until(
+        Duration::from_secs(3),
+        "foreground subagent ledger persisted",
+        || {
+            let calls = kernel
+                .storage()
+                .tool_calls_for_thread(parent.id())
+                .expect("calls");
+            calls
+                .iter()
+                .find(|c| c.tool_name == "fake_subagent")
+                .is_some_and(|call| {
+                    call.status == agos_domain::ToolCallStatus::Completed
+                        && kernel
+                            .storage()
+                            .get_background_job(&call.call_id)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|job| job.status == agos_domain::JobStatus::Completed)
+                })
+        },
     );
     let calls = kernel
         .storage()
@@ -2283,7 +2381,22 @@ fn m2_lifecycle_terminate_delete_cascade_idempotency_and_late_discard() {
         Err(KernelError::InboxConflict(_))
     ));
     assert_eq!(kernel.thread_inbox(child.id()).expect("inbox").len(), 1);
-    // Tombstone events are last per Thread.
+    // Tombstone events are last per Thread; wait for asynchronous persistence
+    // before asserting stored order or the idempotent no-new-events boundary.
+    wait_until(Duration::from_secs(3), "terminate events persisted", || {
+        [parent.id(), child.id()].iter().all(|thread_id| {
+            kernel
+                .read_events(&EventQuery {
+                    thread_id: Some((*thread_id).clone()),
+                    ..EventQuery::default()
+                })
+                .is_ok_and(|events| {
+                    events
+                        .last()
+                        .is_some_and(|event| event.kind == EventKind::ThreadTerminated)
+                })
+        })
+    });
     let child_events = kernel
         .read_events(&EventQuery {
             thread_id: Some(child.id().clone()),
@@ -2397,6 +2510,17 @@ fn m2_bot_delete_cascades_and_conflicts() {
         .create_thread(bot.id(), Some("t2".to_owned()))
         .expect("t2");
     let pending = send_text(&kernel, thread2.id(), "pending", false);
+    wait_until(
+        Duration::from_secs(3),
+        "seed persistence before delete",
+        || {
+            kernel
+                .storage()
+                .list_all_threads()
+                .is_ok_and(|threads| threads.len() == 3)
+                && kernel.storage().get_bot(bot.id()).ok().flatten().is_some()
+        },
+    );
     let deleted = kernel.delete_bot(bot.id()).expect("delete bot");
     assert!(deleted.affected_thread_ids.contains(thread1.id()));
     assert!(deleted.affected_thread_ids.contains(child.id()));
@@ -2408,6 +2532,31 @@ fn m2_bot_delete_cascades_and_conflicts() {
             .expect("exists")
             .status(),
         agos_domain::BotStatus::Deleted
+    );
+    wait_until(
+        Duration::from_secs(3),
+        "delete tombstones persisted",
+        || {
+            let threads_deleted =
+                [thread1.id(), child.id(), thread2.id()]
+                    .iter()
+                    .all(|thread_id| {
+                        kernel
+                            .read_events(&EventQuery {
+                                thread_id: Some((*thread_id).clone()),
+                                ..EventQuery::default()
+                            })
+                            .is_ok_and(|events| {
+                                events
+                                    .last()
+                                    .is_some_and(|event| event.kind == EventKind::ThreadDeleted)
+                            })
+                    });
+            let bot_deleted = kernel
+                .read_events(&EventQuery::default())
+                .is_ok_and(|events| events.iter().any(|e| e.kind == EventKind::BotDeleted));
+            threads_deleted && bot_deleted
+        },
     );
     // Repeated bot delete is idempotent without new events.
     let seq_before = kernel.storage().last_seq().expect("seq");
@@ -2890,6 +3039,19 @@ fn m2_startup_recovery_resumes_top_level_open_turn_and_bounds_attempts() {
     assert_eq!(texts[2], "after restart resume");
     let requests = driver.requests();
     assert_eq!(requests.len(), 1);
+    wait_until(Duration::from_secs(3), "resumed trace persisted", || {
+        kernel
+            .storage()
+            .model_trace(thread2.id())
+            .is_ok_and(|trace| {
+                trace.iter().any(|entry| match entry {
+                    agos_storage::ModelTraceEntry::Request(request) => {
+                        request.trigger_message_id == trigger2 && request.message_ids.is_empty()
+                    }
+                    _ => false,
+                })
+            })
+    });
     let trace = kernel.storage().model_trace(thread2.id()).expect("trace");
     let last_request = trace
         .iter()
@@ -3392,6 +3554,15 @@ fn m2_retry_state_resets_on_restart_from_last_checkpoint() {
             .retry_wait
             == 1
     });
+    wait_until(Duration::from_secs(3), "retry request persisted", || {
+        kernel1
+            .read_events(&EventQuery::default())
+            .is_ok_and(|events| {
+                events
+                    .iter()
+                    .any(|event| event.kind == EventKind::ModelRequested)
+            })
+    });
     assert_eq!(driver1.requests().len(), 1);
     let events = kernel1.read_events(&EventQuery::default()).expect("events");
     assert!(events.iter().all(|e| e.kind != EventKind::ModelFailed));
@@ -3428,6 +3599,19 @@ fn m2_retry_state_resets_on_restart_from_last_checkpoint() {
         },
     );
     assert_eq!(driver2.requests().len(), 1);
+    wait_until(Duration::from_secs(3), "recovered events persisted", || {
+        kernel2
+            .read_events(&EventQuery::default())
+            .is_ok_and(|events| {
+                events.iter().any(|e| e.kind == EventKind::TurnResumed)
+                    && events
+                        .iter()
+                        .filter(|e| e.kind == EventKind::ModelRequested)
+                        .count()
+                        == 2
+                    && events.iter().any(|e| e.kind == EventKind::ModelResponded)
+            })
+    });
     let events = kernel2
         .read_events(&EventQuery::default())
         .expect("events2");
@@ -6795,6 +6979,30 @@ fn write_continuation_fixture(path: &std::path::Path, seed: u64) -> (ThreadId, M
     let thread = seed_kernel
         .create_thread(bot.id(), Some("continuation-thread".to_owned()))
         .expect("thread");
+    wait_until(
+        Duration::from_secs(3),
+        "continuation seed persisted",
+        || {
+            seed_kernel
+                .storage()
+                .get_bot(bot.id())
+                .is_ok_and(|bot| bot.is_some())
+                && seed_kernel
+                    .storage()
+                    .get_thread(thread.id())
+                    .is_ok_and(|thread| thread.is_some())
+                && seed_kernel
+                    .read_events(&EventQuery {
+                        thread_id: Some(thread.id().clone()),
+                        ..EventQuery::default()
+                    })
+                    .is_ok_and(|events| {
+                        events
+                            .iter()
+                            .any(|event| event.kind == EventKind::ThreadCreated)
+                    })
+        },
+    );
     drop(seed_kernel);
 
     let ts = Timestamp::from_unix_millis(seed);
@@ -6931,7 +7139,7 @@ fn m2_kernel_continuation_recovery_exhausts_resume_budget_once() {
     let (_bot2, other_thread) = setup_thread(&seed_kernel);
     send_text(&seed_kernel, other_thread.id(), "other", true);
     wait_until(Duration::from_secs(3), "other thread done", || {
-        seed_kernel
+        let history_done = seed_kernel
             .thread_history(other_thread.id())
             .expect("history")
             .iter()
@@ -6940,7 +7148,22 @@ fn m2_kernel_continuation_recovery_exhausts_resume_budget_once() {
                     .content()
                     .iter()
                     .any(|block| block.text_content() == Some("other done"))
-            })
+            });
+        let persisted = seed_kernel
+            .storage()
+            .checkpoints(other_thread.id())
+            .is_ok_and(|checkpoints| checkpoints.len() == 1)
+            && seed_kernel
+                .read_events(&EventQuery {
+                    thread_id: Some(other_thread.id().clone()),
+                    ..EventQuery::default()
+                })
+                .is_ok_and(|events| {
+                    events
+                        .iter()
+                        .any(|event| event.kind == EventKind::ModelResponded)
+                });
+        history_done && persisted
     });
     let other_events_before = seed_kernel
         .read_events(&EventQuery {
@@ -7014,6 +7237,33 @@ fn m2_kernel_continuation_recovery_exhausts_resume_budget_once() {
         json!("resume_exhausted")
     );
     assert_eq!(*lock(&driver.requests), 0);
+    wait_until(
+        Duration::from_secs(3),
+        "resume exhausted events persisted",
+        || {
+            kernel
+                .read_events(&EventQuery {
+                    thread_id: Some(continuation_thread.clone()),
+                    ..EventQuery::default()
+                })
+                .is_ok_and(|events| {
+                    events
+                        .iter()
+                        .filter(|event| event.kind == EventKind::TurnResumed)
+                        .count()
+                        == 10
+                        && events.iter().any(|event| {
+                            event.kind == EventKind::ModelFailed
+                                && event.payload["error"]["agos_code"] == json!("resume_exhausted")
+                        })
+                        && events
+                            .iter()
+                            .filter(|event| event.kind == EventKind::ModelRequested)
+                            .count()
+                            == 11
+                })
+        },
+    );
     let events = kernel
         .read_events(&EventQuery {
             thread_id: Some(continuation_thread.clone()),
@@ -7324,22 +7574,25 @@ fn m2_startup_recovery_snapshot_error_propagates_and_can_retry() {
     let path = db.path();
     let (seed, _now) = make_kernel(Storage::open(&path).expect("storage"), QueueDriver::new());
     let bot = seed.create_bot(Some("assistant".to_owned())).expect("bot");
-    let thread = seed
+    let parent = seed
         .create_thread(bot.id(), Some("retry".to_owned()))
-        .expect("thread");
+        .expect("parent");
+    let child = seed
+        .create_subthread(parent.id(), Some("retry-child".to_owned()), Some(200))
+        .expect("child");
     wait_until(Duration::from_secs(3), "seed persisted", || {
         seed.storage().get_bot(bot.id()).ok().flatten().is_some()
             && seed
                 .storage()
-                .get_thread(thread.id())
-                .ok()
-                .flatten()
-                .is_some()
+                .list_all_threads()
+                .is_ok_and(|threads| threads.len() == 2)
     });
     drop(seed);
 
     let storage = Storage::open(&path).expect("storage2");
-    storage.inject_fault("thread_recovery_snapshot");
+    // Fail the second Thread snapshot after the parent has already been
+    // restored, subscribed, and registered in the registry/scheduler.
+    storage.inject_fault_nth("thread_recovery_snapshot", 1);
     let (kernel, _now) = make_kernel(storage, QueueDriver::new());
     let error = kernel
         .recover_startup(0)
@@ -7351,13 +7604,28 @@ fn m2_startup_recovery_snapshot_error_propagates_and_can_retry() {
     let report = kernel.recover_startup(0).expect("retry recovery succeeds");
     assert!(report.resumed.is_empty());
     assert!(report.exhausted.is_empty());
-    assert!(
-        kernel
-            .get_thread(thread.id())
-            .expect("get thread")
-            .is_some(),
-        "thread restored on retry"
-    );
+    for thread_id in [parent.id(), child.id()] {
+        assert!(
+            kernel.get_thread(thread_id).expect("get thread").is_some(),
+            "thread restored on retry"
+        );
+        assert_eq!(
+            kernel
+                .thread_handle(thread_id)
+                .expect("thread handle")
+                .active_subscription_count(),
+            1,
+            "retry must not duplicate storage subscriptions"
+        );
+        assert_eq!(
+            kernel
+                .scheduler_thread_snapshot(thread_id)
+                .expect("snapshot")
+                .and_then(|snapshot| snapshot.phase),
+            Some(agos_kernel::ThreadPhase::Blocked),
+            "retry must idempotently keep scheduler registration for every restored thread"
+        );
+    }
     let repeat = kernel.recover_startup(0).expect("repeat recovery");
     assert!(repeat.events.is_empty());
     assert!(
@@ -7613,6 +7881,11 @@ fn m2_custom_extension_timer_routes_key_and_cancelled_timer_does_not_fire() {
         .expect("thread handle")
         .commit(|_| Ok(()))
         .expect("lane barrier");
+    assert_eq!(
+        kernel.active_timer_token_count(),
+        0,
+        "fired and cancelled timer tokens must be released"
+    );
     let fired_keys = fired.lock().unwrap_or_else(|p| p.into_inner()).clone();
     assert_eq!(
         fired_keys,
