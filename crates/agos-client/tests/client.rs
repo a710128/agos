@@ -17,7 +17,7 @@ use agos_testkit::{
     THREAD_ID_2, TempDir, UNKNOWN_SUBSCRIPTION_ID, bot_create_params, bot_create_result, bot_dto,
     bot_get_params, bot_get_result, content_text, message_dto, thread_create_params,
     thread_create_result, thread_get_params, thread_get_result, thread_send_params,
-    thread_send_result, thread_subscribe_result, turn_started_params,
+    thread_send_result, thread_subscribe_result, turn_started_params, turn_text_delta_params,
 };
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -674,12 +674,19 @@ fn subscribe_delivers_live_thread_events_in_order_without_cursor_or_replay() {
         let result = thread_subscribe_result(SUBSCRIPTION_ID, THREAD_ID);
         let response =
             JsonRpcResponse::success_typed(request.id.clone(), &result).expect("response");
-        let first = turn_started_params(SUBSCRIPTION_ID, THREAD_ID, 5)
+        let first = turn_started_params(SUBSCRIPTION_ID, THREAD_ID)
             .into_notification()
             .expect("notification");
-        let second = turn_started_params(SUBSCRIPTION_ID, THREAD_ID, 8)
-            .into_notification()
-            .expect("notification");
+        let second = turn_text_delta_params(
+            SUBSCRIPTION_ID,
+            THREAD_ID,
+            "turn_second",
+            MESSAGE_ID,
+            0,
+            "second event",
+        )
+        .into_notification()
+        .expect("notification");
         let mut bytes = Vec::new();
         for line in [
             encode_line(&response).expect("response line"),
@@ -707,14 +714,26 @@ fn subscribe_delivers_live_thread_events_in_order_without_cursor_or_replay() {
         .expect("first event");
     assert_eq!(first.subscription_id, SUBSCRIPTION_ID);
     assert_eq!(first.thread_id, THREAD_ID);
-    assert_eq!(first.thread_seq, 5);
     assert_eq!(first.event.event_type(), "turn.started");
 
     let second = subscription
         .next_event_timeout(EVENT_TIMEOUT)
         .expect("second event");
-    assert_eq!(second.thread_seq, 8);
-    assert_eq!(second.event, first.event);
+    assert_eq!(second.subscription_id, SUBSCRIPTION_ID);
+    assert_eq!(second.thread_id, THREAD_ID);
+    assert_eq!(second.event.event_type(), "turn.text.delta");
+    assert_eq!(
+        second.event,
+        turn_text_delta_params(
+            SUBSCRIPTION_ID,
+            THREAD_ID,
+            "turn_second",
+            MESSAGE_ID,
+            0,
+            "second event",
+        )
+        .event
+    );
 
     drop(subscription);
     drop(client);
@@ -735,7 +754,7 @@ fn subscribe_without_events_has_no_replay_marker_and_receives_later_live_event()
         event_rx
             .recv_timeout(EVENT_TIMEOUT)
             .expect("wait live event signal");
-        let live = turn_started_params(SUBSCRIPTION_ID, THREAD_ID, 1)
+        let live = turn_started_params(SUBSCRIPTION_ID, THREAD_ID)
             .into_notification()
             .expect("notification");
         peer.write_raw(&encode_line(&live).expect("event line"))
@@ -753,7 +772,7 @@ fn subscribe_without_events_has_no_replay_marker_and_receives_later_live_event()
     let live = subscription
         .next_event_timeout(EVENT_TIMEOUT)
         .expect("live event");
-    assert_eq!(live.thread_seq, 1);
+    assert_eq!(live.subscription_id, SUBSCRIPTION_ID);
     assert_eq!(live.event.event_type(), "turn.started");
     let result_line = String::from_utf8(encode_line(subscription.result()).expect("result line"))
         .expect("result line utf8");
@@ -776,7 +795,7 @@ fn subscription_notifications_interleave_with_other_requests() {
 
         let get_bot = peer.read_request();
         assert_eq!(get_bot.method, METHOD_BOT_GET);
-        let live = turn_started_params(SUBSCRIPTION_ID, THREAD_ID, 4)
+        let live = turn_started_params(SUBSCRIPTION_ID, THREAD_ID)
             .into_notification()
             .expect("notification");
         let response = JsonRpcResponse::success_typed(get_bot.id.clone(), &bot_get_result())
@@ -798,7 +817,8 @@ fn subscription_notifications_interleave_with_other_requests() {
     let live = subscription
         .next_event_timeout(EVENT_TIMEOUT)
         .expect("live event alongside response");
-    assert_eq!(live.thread_seq, 4);
+    assert_eq!(live.subscription_id, SUBSCRIPTION_ID);
+    assert_eq!(live.event.event_type(), "turn.started");
 
     drop(subscription);
     drop(client);
@@ -832,15 +852,22 @@ fn multiple_subscriptions_route_by_subscription_id() {
         let second_result = thread_subscribe_result(SUBSCRIPTION_ID_2, THREAD_ID_2);
         let response =
             JsonRpcResponse::success_typed(second.id.clone(), &second_result).expect("response");
-        let a1 = turn_started_params(SUBSCRIPTION_ID, THREAD_ID, 2)
+        let a1 = turn_started_params(SUBSCRIPTION_ID, THREAD_ID)
             .into_notification()
             .expect("notification");
-        let b1 = turn_started_params(SUBSCRIPTION_ID_2, THREAD_ID_2, 3)
+        let b1 = turn_started_params(SUBSCRIPTION_ID_2, THREAD_ID_2)
             .into_notification()
             .expect("notification");
-        let a2 = turn_started_params(SUBSCRIPTION_ID, THREAD_ID, 4)
-            .into_notification()
-            .expect("notification");
+        let a2 = turn_text_delta_params(
+            SUBSCRIPTION_ID,
+            THREAD_ID,
+            "turn_second_a",
+            MESSAGE_ID,
+            0,
+            "a second event",
+        )
+        .into_notification()
+        .expect("notification");
         let mut bytes = encode_line(&response).expect("response line");
         bytes.extend(encode_line(&a1).expect("a1 line"));
         bytes.extend(encode_line(&b1).expect("b1 line"));
@@ -857,16 +884,30 @@ fn multiple_subscriptions_route_by_subscription_id() {
     let a1 = subscription_a
         .next_event_timeout(EVENT_TIMEOUT)
         .expect("a1");
-    assert_eq!(a1.thread_seq, 2);
+    assert_eq!(a1.thread_id, THREAD_ID);
+    assert_eq!(a1.event.event_type(), "turn.started");
     let a2 = subscription_a
         .next_event_timeout(EVENT_TIMEOUT)
         .expect("a2");
-    assert_eq!(a2.thread_seq, 4);
+    assert_eq!(a2.thread_id, THREAD_ID);
+    assert_eq!(a2.event.event_type(), "turn.text.delta");
+    assert_eq!(
+        a2.event,
+        turn_text_delta_params(
+            SUBSCRIPTION_ID,
+            THREAD_ID,
+            "turn_second_a",
+            MESSAGE_ID,
+            0,
+            "a second event",
+        )
+        .event
+    );
     let b1 = subscription_b
         .next_event_timeout(EVENT_TIMEOUT)
         .expect("b1");
-    assert_eq!(b1.thread_seq, 3);
     assert_eq!(b1.thread_id, THREAD_ID_2);
+    assert_eq!(b1.event.event_type(), "turn.started");
 
     drop(subscription_a);
     drop(subscription_b);

@@ -8,19 +8,11 @@ CREATE TABLE event_log (
     thread_id TEXT,
     payload TEXT NOT NULL,
     created_at INTEGER NOT NULL,
-    copied_from_source_thread_id TEXT,
-    copied_from_source_seq INTEGER,
-    CHECK (
-        (copied_from_source_thread_id IS NULL AND copied_from_source_seq IS NULL)
-        OR (copied_from_source_thread_id IS NOT NULL AND copied_from_source_seq IS NOT NULL)
-    )
+    copied_from_source_thread_id TEXT
 );
 
 CREATE INDEX idx_event_log_bot_seq ON event_log (bot_id, seq);
-CREATE INDEX idx_event_log_thread_seq ON event_log (thread_id, seq);
-CREATE UNIQUE INDEX idx_event_log_copied_unique
-    ON event_log (thread_id, copied_from_source_thread_id, copied_from_source_seq)
-    WHERE copied_from_source_thread_id IS NOT NULL;
+CREATE INDEX idx_event_log_thread_order ON event_log (thread_id, seq);
 
 CREATE TRIGGER event_log_no_update
 BEFORE UPDATE ON event_log
@@ -259,14 +251,12 @@ CREATE TABLE job_wait_consumed (
 CREATE TABLE fork_state (
     thread_id TEXT PRIMARY KEY,
     source_thread_id TEXT NOT NULL,
-    source_seq INTEGER,
     finalized INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE fork_records (
     thread_id TEXT PRIMARY KEY,
     source_thread_id TEXT NOT NULL,
-    source_seq INTEGER NOT NULL,
     payload_json TEXT NOT NULL,
     created_seq INTEGER NOT NULL
 );

@@ -3,6 +3,12 @@
 //!
 //! Spec: docs/architecture/kernel.md, docs/architecture/threads.md,
 //! docs/architecture/persistence.md, docs/architecture/scheduler.md
+//!
+//! TODO(S5): migrate the Bot aggregate (create/delete lifecycle, priority and
+//! Thread ownership/cascade orchestration) into the minimal `agos-bot` crate.
+//! Until WP-S5 lands, kernel directly hosts the transitional Bot/Thread registry
+//! and cascade facade; concrete tools/Job/wait/subagent hooks remain the
+//! separate TODO(S4) adapter in `tools.rs`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -193,8 +199,6 @@ pub struct LifecycleOutcome {
 pub struct ForkThreadOutcome {
     /// Newly created fork Thread entity.
     pub thread: DomainThread,
-    /// Last copied source Thread-local event sequence (0 for empty source).
-    pub boundary_source_seq: u64,
     /// Number of copied source events.
     pub copied_event_count: u32,
     /// Deterministic synthetic fork hint message identifier.
@@ -203,11 +207,10 @@ pub struct ForkThreadOutcome {
     pub events: Vec<EventEnvelope>,
 }
 
-/// Recovery report event DTO using Thread-local `thread_seq`, never storage global seq.
+/// Recovery report event DTO carrying the published domain event without any
+/// event-level sequence.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecoveryEvent {
-    /// Process-local Thread event sequence assigned on recovery publication.
-    pub thread_seq: u64,
     /// Event kind.
     pub kind: EventKind,
     /// Owning Bot.
@@ -703,7 +706,6 @@ impl KernelInner {
             fork_thread,
             ForkThreadOutcome {
                 thread: fork_entity,
-                boundary_source_seq: outcome.boundary_source_seq,
                 copied_event_count: outcome.copied_event_count,
                 fork_hint_message_id,
                 events: outcome.events,
@@ -856,7 +858,7 @@ impl Kernel {
     /// Attach a domain ThreadSubscriber directly to the Thread's volatile stream.
     ///
     /// The kernel performs no field mapping: callers receive raw domain event
-    /// batches with `thread_seq` in publication order.
+    /// batches in publication order without event-level sequence.
     pub fn subscribe_thread(
         &self,
         thread_id: &ThreadId,
@@ -1859,7 +1861,6 @@ fn restore_input_from_snapshot(
     snapshot: &agos_storage::ThreadRecoverySnapshot,
 ) -> ThreadRestoreInput {
     let messages = snapshot.messages.clone();
-    let message_first_seqs = snapshot.message_first_seqs.clone();
     let pending_inbox = snapshot.pending_inbox.clone();
     let tool_calls = snapshot
         .tool_calls
@@ -1874,11 +1875,11 @@ fn restore_input_from_snapshot(
             trigger_message_id: turn.trigger_message_id.clone(),
             reply_message_id: turn.reply_message_id.clone(),
             message_ids: turn.message_ids.clone(),
-            requested_seq: turn.requested_seq,
-            responded_seq: turn.responded_seq,
-            failed_seq: turn.failed_seq,
+            requested: turn.requested,
+            responded: turn.responded,
+            failed: turn.failed,
             failed_error: turn.failed_error.clone(),
-            checkpointed_seq: turn.checkpointed_seq,
+            checkpointed: turn.checkpointed,
         })
         .collect();
     let checkpoints = snapshot
@@ -1901,14 +1902,11 @@ fn restore_input_from_snapshot(
         thread: snapshot.thread.clone(),
         messages,
         events: snapshot.events.clone(),
-        message_first_seqs,
         pending_inbox,
         tool_calls,
         turns,
         checkpoints,
         resume_counts: snapshot.resume_counts.clone(),
-        resume_max_seqs: snapshot.resume_max_seqs.clone(),
-        latest_interrupt_seq: snapshot.latest_interrupt_seq,
         terminal_error,
         interrupted_suspended: snapshot.interrupted_suspended,
         steer_changed_inbox_ids: snapshot.steer_changed_inbox_ids.clone(),
@@ -1964,7 +1962,6 @@ fn order_threads_parent_first(threads: &[DomainThread]) -> Vec<DomainThread> {
 
 fn recovery_event_from_envelope(event: &EventEnvelope) -> RecoveryEvent {
     RecoveryEvent {
-        thread_seq: event.thread_seq,
         kind: event.kind,
         bot_id: event.bot_id.clone(),
         thread_id: event.thread_id.clone(),

@@ -517,7 +517,7 @@ fn event_params_from_notification(
     assert_eq!(typed.thread_id, expected_thread_id);
     assert_eq!(params["subscription_id"], json!(expected_subscription_id));
     assert_eq!(params["thread_id"], json!(expected_thread_id));
-    assert_eq!(params["thread_seq"], json!(typed.thread_seq));
+    assert!(params.get("thread_seq").is_none());
     assert!(params.get("seq").is_none());
     typed
 }
@@ -633,8 +633,8 @@ fn real_binary_cli_surface_turn_and_volatile_subscribe_with_example_script() {
     // enter the real agos-server only through the agos CLI over UDS.
     // INV-THREAD-7: authoritative history keeps message source and block provenance.
     // INV-PROTO-4: subscribe returns only {subscription_id, thread_id} and
-    // --follow streams live raw Thread events (with thread_seq, no cursor or
-    // replay_complete) until connection EOF.
+    // --follow streams live raw Thread events in push order without
+    // event-level sequence or cursor/replay_complete until connection EOF.
     let harness = Harness::new("e2e-surface");
     let temp_path = harness.temp.path().to_path_buf();
     let script = harness.write_script("mock-echo.json", EXAMPLE_MOCK_ECHO);
@@ -765,16 +765,7 @@ fn real_binary_cli_surface_turn_and_volatile_subscribe_with_example_script() {
         .iter()
         .map(|line| event_params_from_notification(line, &subscription_id, &thread_id))
         .collect::<Vec<_>>();
-    let mut previous_seq = 0_u64;
-    for event in &typed_events {
-        assert!(
-            event.thread_seq > previous_seq,
-            "thread_seq moved backwards: {} <= {previous_seq}",
-            event.thread_seq
-        );
-        previous_seq = event.thread_seq;
-        assert!(event.thread_seq > 0);
-    }
+    assert!(!typed_events.is_empty());
     let raw_types: Vec<&str> = notification_lines
         .iter()
         .map(|line| {
@@ -783,6 +774,15 @@ fn real_binary_cli_surface_turn_and_volatile_subscribe_with_example_script() {
                 .expect("event type string")
         })
         .collect();
+    let raw_position = |kind: &str| {
+        raw_types
+            .iter()
+            .position(|candidate| *candidate == kind)
+            .unwrap_or_else(|| panic!("missing raw event {kind}: {raw_types:?}"))
+    };
+    assert!(raw_position("turn.started") < raw_position("turn.block.started"));
+    assert!(raw_position("turn.block.started") < raw_position("turn.text.delta"));
+    assert!(raw_position("turn.text.delta") < raw_position("turn.completed"));
     for expected in [
         "inbox.enqueued",
         "inbox.delivered",
@@ -837,11 +837,6 @@ fn real_binary_cli_surface_turn_and_volatile_subscribe_with_example_script() {
         }
         other => panic!("expected turn.completed, got {other:?}"),
     }
-    assert!(
-        completed.thread_seq > started.thread_seq,
-        "turn.completed must follow turn.started in thread_seq"
-    );
-
     server.kill_hard();
     let follow_output = follow.finish(TIMEOUT, "follow CLI exits cleanly on server EOF");
     assert_eq!(
@@ -1123,9 +1118,9 @@ fn real_binary_cli_wake_false_and_dedup_key_semantics() {
 
 #[test]
 fn real_binary_cli_follow_streams_live_turn_events_and_exits_cleanly_on_eof() {
-    // INV-PROTO-4: a live subscription streams raw Thread events in
-    // thread_seq order, never prints replay_complete/cursor, stays alive until
-    // connection EOF, and treats clean EOF as success.
+    // INV-PROTO-4: a live subscription streams raw Thread events in push
+    // order without event-level sequence, never prints replay_complete/cursor,
+    // stays alive until connection EOF, and treats clean EOF as success.
     // INV-PROTO-6: block.started and delta events form a valid per-turn stream.
     // INV-PROTO-7: turn.completed carries a closed finish_reason enum value.
     let harness = Harness::new("e2e-follow");
@@ -1241,15 +1236,6 @@ fn real_binary_cli_follow_streams_live_turn_events_and_exits_cleanly_on_eof() {
         .iter()
         .map(|line| event_params_from_notification(line, &subscription_id, &thread_id))
         .collect::<Vec<_>>();
-    let mut previous_seq = 0_u64;
-    for event in &typed_events {
-        assert!(
-            event.thread_seq > previous_seq,
-            "event thread_seq {} is not after previous {previous_seq}",
-            event.thread_seq
-        );
-        previous_seq = event.thread_seq;
-    }
     let turn_events: Vec<ThreadEventParams> = typed_events
         .iter()
         .filter(|event| !matches!(event.event, ThreadEventDto::Raw(_)))

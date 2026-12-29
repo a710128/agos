@@ -770,8 +770,6 @@ pub struct ForkThreadRequest {
 pub struct ForkThreadOutcome {
     /// Newly created fork Thread projection.
     pub thread: agos_domain::Thread,
-    /// Last copied source event sequence (0 when no history was copied).
-    pub boundary_source_seq: u64,
     /// Number of copied source events.
     pub copied_event_count: u32,
     /// Synthetic fork hint message identifier.
@@ -870,16 +868,16 @@ pub struct RecoveryTurn {
     pub reply_message_id: MessageId,
     /// Message ids recorded on model.requested.
     pub message_ids: Vec<MessageId>,
-    /// Global storage seq of model.requested.
-    pub requested_seq: Option<u64>,
-    /// Global storage seq of model.responded.
-    pub responded_seq: Option<u64>,
-    /// Global storage seq of model.failed.
-    pub failed_seq: Option<u64>,
+    /// Whether model.requested was persisted.
+    pub requested: bool,
+    /// Whether model.responded was persisted.
+    pub responded: bool,
+    /// Whether model.failed was persisted.
+    pub failed: bool,
     /// Terminal error parsed from failed error_json.
     pub failed_error: Option<ErrorInfo>,
-    /// Global storage seq of step.checkpointed.
-    pub checkpointed_seq: Option<u64>,
+    /// Whether step.checkpointed was persisted.
+    pub checkpointed: bool,
 }
 
 /// Restored checkpoint row.
@@ -909,11 +907,8 @@ pub struct ThreadRecoverySnapshot {
     pub thread: Thread,
     /// Canonical messages in order.
     pub messages: Vec<Message>,
-    /// Durable history events in order, re-indexed with fresh process-local
-    /// `thread_seq` values (storage does not persist `thread_seq`).
+    /// Durable history events in storage order, without synthesized event sequences.
     pub events: Vec<agos_domain::EventEnvelope>,
-    /// Internal storage first_seq per restored message.
-    pub message_first_seqs: std::collections::BTreeMap<MessageId, u64>,
     /// Pending inbox items in enqueue order.
     pub pending_inbox: Vec<InboxItem>,
     /// Tool call ledger records in start order.
@@ -926,10 +921,6 @@ pub struct ThreadRecoverySnapshot {
     pub checkpoints: Vec<RecoveryCheckpoint>,
     /// Resume attempt counts per trigger message.
     pub resume_counts: std::collections::BTreeMap<MessageId, u32>,
-    /// Max resume storage seq per trigger message.
-    pub resume_max_seqs: std::collections::BTreeMap<MessageId, u64>,
-    /// Latest execution.interrupted seq.
-    pub latest_interrupt_seq: Option<u64>,
     /// Latest terminal error context.
     pub terminal_error: Option<RecoveryTerminalError>,
     /// Whether persisted user interrupt suspends pending wake work.

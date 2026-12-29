@@ -29,7 +29,7 @@
 | `architecture/persistence.md` | 事件类型/信封/订阅契约归属分层、最佳努力异步持久化（统一 subscribe）、事件 payload schema、inbox/工具/Job 派生 ledger、持久化节点与恢复收敛、幂等性与后台任务重启矩阵、无事务 tombstone 级联收敛 |
 | `architecture/models.md` | ModelDriver 适配器边界与投影、agos-model/agos-model-rig 划分、中性错误/取消、真实驱动与 Mock 驱动、MSRV |
 | `architecture/tools.md` | Thread 通用工具抽象与 hooks、agos-tools 扩展（工具/Job/wait/subagent/fake）、waitability 不持久化与当前注册表匹配、工具失效注记（`<agos_tool_unavailable>` 投影尾部系统注记）、工具执行模型、MCP client、v0 权限边界 |
-| `architecture/protocol.md` | 客户端-服务端传输、RPC 表面、原始 volatile Thread 实时订阅流（thread_seq/注册/权威快照对账）、流式事件、对外 MCP 适配器 |
+| `architecture/protocol.md` | 客户端-服务端传输、RPC 表面、原始 volatile Thread 实时订阅流（推送顺序/事件语义、注册、权威快照对账）、流式事件、对外 MCP 适配器 |
 | `architecture/repository.md` | 仓库目录与 Cargo workspace 结构、crate 划分与依赖方向（含 manifest 守卫要求）、WP-S1..S7 拆分阶段、测试与源码布局约定 |
 | `roadmap.md` | v0 范围、里程碑、明确推迟的内容 |
 

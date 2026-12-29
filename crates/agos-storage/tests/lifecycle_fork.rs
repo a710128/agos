@@ -969,7 +969,7 @@ fn fork_copies_determined_history_preserves_prefix_appends_tail_and_isolates_led
             ..EventQuery::default()
         })
         .expect("source events");
-    let source_seq_before_fork = storage.last_seq().expect("seq");
+    let storage_seq_before_fork = storage.last_seq().expect("seq");
 
     let mut ids = DeterministicIdGenerator::new(100_000);
     let outcome = storage
@@ -1061,10 +1061,11 @@ fn fork_copies_determined_history_preserves_prefix_appends_tail_and_isolates_led
         forked_event.payload["source_thread_id"],
         thread_id(1).to_string()
     );
-    assert_eq!(
-        forked_event.payload["boundary"]["source_seq"],
-        outcome.boundary_source_seq
-    );
+    assert!(forked_event.payload.get("boundary").is_none());
+    let copied_summary = &forked_event.payload["copied"];
+    assert_eq!(copied_summary["event_count"], outcome.copied_event_count);
+    assert!(copied_summary.get("first_source_seq").is_none());
+    assert!(copied_summary.get("last_source_seq").is_none());
     let referenced = forked_event.payload["referenced_background_jobs"]
         .as_array()
         .expect("referenced");
@@ -1094,11 +1095,15 @@ fn fork_copies_determined_history_preserves_prefix_appends_tail_and_isolates_led
     assert!(!hint.wake());
     let hint_text = hint.content()[0].text_content().expect("hint text");
     assert!(hint_text.starts_with(&format!(
-        "<agos_forked source_thread_id=\"{}\" source_seq=\"{}\">",
-        thread_id(1),
-        outcome.boundary_source_seq
+        "<agos_forked source_thread_id=\"{}\">",
+        thread_id(1)
     )));
+    assert!(!hint_text.contains("source_seq"));
     assert!(!hint_text.contains("\"output\""));
+    let hint_metadata: Value =
+        serde_json::from_str(hint.metadata().expect("hint metadata")).expect("metadata json");
+    assert_eq!(hint_metadata["source_thread_id"], thread_id(1).to_string());
+    assert!(hint_metadata.get("source_seq").is_none());
     assert!(
         storage
             .inbox_pending(&fork_id)
@@ -1155,7 +1160,7 @@ fn fork_copies_determined_history_preserves_prefix_appends_tail_and_isolates_led
         })
         .expect("source events after");
     assert_eq!(source_events_after, source_events);
-    assert!(storage.last_seq().expect("seq") > source_seq_before_fork);
+    assert!(storage.last_seq().expect("seq") > storage_seq_before_fork);
     // Child thread history was not copied.
     assert!(
         fork_history
@@ -1252,21 +1257,22 @@ fn fork_of_empty_source_creates_only_hint_and_fork_of_fork_is_ordinary_thread() 
         )
         .expect("fork empty");
     assert_eq!(outcome.copied_event_count, 0);
-    assert_eq!(outcome.boundary_source_seq, 0);
     let forked_event = outcome
         .events
         .iter()
         .find(|event| event.kind == EventKind::ThreadForked)
         .expect("thread.forked");
-    assert_eq!(forked_event.payload["boundary"]["source_seq"], 0);
+    assert!(forked_event.payload.get("boundary").is_none());
     assert_eq!(forked_event.payload["copied"]["event_count"], 0);
-    assert_eq!(
-        forked_event.payload["copied"]["first_source_seq"],
-        Value::Null
+    assert!(
+        forked_event.payload["copied"]
+            .get("first_source_seq")
+            .is_none()
     );
-    assert_eq!(
-        forked_event.payload["copied"]["last_source_seq"],
-        Value::Null
+    assert!(
+        forked_event.payload["copied"]
+            .get("last_source_seq")
+            .is_none()
     );
     assert_eq!(
         forked_event.payload["referenced_background_jobs"],
@@ -1907,7 +1913,6 @@ fn fork_copies_dedup_keys_deterministically_and_rejects_late_copied_events() {
             created_at: ts(3501),
             copied_from: Some(CopiedFrom {
                 source_thread_id: thread_id(1),
-                source_seq: source_event.seq,
             }),
         })
         .expect_err("late copied_from must fail");

@@ -4,7 +4,10 @@
 //!
 //! TODO(S4): migrate concrete tools/Job/wait/subagent runtime into `agos-tools`.
 //! This module is intentionally the only kernel place that knows concrete tool
-//! names (`fake_*`, `lookup`, `wait`) and Job semantics.
+//! names (`fake_*`, `lookup`, `wait`) and Job semantics; it is a transitional
+//! adapter (see docs/architecture/kernel.md and repository.md). Bot aggregate
+//! and ownership/cascade orchestration remain a separate TODO(S5) transition in
+//! kernel.rs until `agos-bot` lands.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};

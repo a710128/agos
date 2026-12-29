@@ -510,7 +510,7 @@ fn thread_subscribe_follow_streams_live_events_until_clean_eof() {
     let dir = TempDir::new();
     let socket = dir.join("s.sock");
     let result = thread_subscribe_result(SUBSCRIPTION_ID, THREAD_ID);
-    let live = turn_started_params(SUBSCRIPTION_ID, THREAD_ID, 1);
+    let live = turn_started_params(SUBSCRIPTION_ID, THREAD_ID);
     let server_result = result.clone();
     let server_live = live.clone();
     let release_follow = Arc::new(AtomicBool::new(false));

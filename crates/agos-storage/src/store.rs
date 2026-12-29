@@ -22,11 +22,10 @@ use agos_domain::events::{
     ItemTypePayload, JobBackgroundedPayload, JobCompletedPayload, JobCompletedStatusPayload,
     JobStartedPayload, JobTypePayload, JobWaitConsumedPayload, MessagePayload, ModelFailedPayload,
     ModelRequestPayload, ModelResponsePayload, ReferencedBackgroundJobPayload,
-    StepCheckpointPayload, ThreadCreatedPayload, ThreadForkedBoundaryPayload,
-    ThreadForkedCopiedPayload, ThreadForkedPayload, ThreadTombstonePayload,
-    TombstoneCauseKindPayload, TombstoneCausePayload, TombstoneOperationPayload,
-    ToolCallCompletedPayload, ToolCallFailedPayload, ToolCallStartedPayload,
-    ToolCompletedStatusPayload, TurnResumedPayload,
+    StepCheckpointPayload, ThreadCreatedPayload, ThreadForkedCopiedPayload, ThreadForkedPayload,
+    ThreadTombstonePayload, TombstoneCauseKindPayload, TombstoneCausePayload,
+    TombstoneOperationPayload, ToolCallCompletedPayload, ToolCallFailedPayload,
+    ToolCallStartedPayload, ToolCompletedStatusPayload, TurnResumedPayload,
 };
 use agos_domain::{
     Bot, BotId, BotStatus, ContentBlock, CopiedFrom, DeliveryMode, ErrorInfo, EventEnvelope,
@@ -158,6 +157,7 @@ impl Storage {
         last_seq_conn(&guard)
     }
 
+    // TODO(S3): legacy storage business/test entry retained; runtime path uses Thread/domain subscriber, remove/mark in WP-S3.
     /// Append one validated event and atomically apply its projection.
     pub fn append_event(&self, event: NewEvent) -> Result<StoredEvent, StorageError> {
         let mut guard = self.lock()?;
@@ -171,8 +171,8 @@ impl Storage {
 
     /// Persist one durable Thread event batch in a single SQLite transaction.
     ///
-    /// Storage owns its internal global `seq` only; Thread-local `thread_seq`
-    /// is stream-only ordering and is intentionally ignored here. Ephemeral
+    /// Storage owns its internal global `seq` only; Thread events carry no
+    /// event-level sequence and ordering is stream-only. Ephemeral
     /// events are filtered out. A failed batch rolls back and returns an error
     /// for the caller to treat as best-effort diagnostics.
     pub fn append_domain_batch(
@@ -230,7 +230,7 @@ impl Storage {
         let row = guard
             .query_row(
                 "SELECT seq, kind, bot_id, thread_id, payload, created_at,
-                        copied_from_source_thread_id, copied_from_source_seq
+                        copied_from_source_thread_id
                  FROM event_log WHERE seq = ?1",
                 params![seq_i64],
                 raw_event_row,
@@ -461,6 +461,7 @@ impl Storage {
     }
 
     /// Deliver a batch of pending inbox items in one transaction.
+    // TODO(S3): legacy storage business/test entry retained; runtime path uses Thread/domain subscriber, remove/mark in WP-S3.
     pub fn deliver_inbox_batch(
         &self,
         thread_id: &ThreadId,
@@ -619,6 +620,7 @@ impl Storage {
     }
 
     /// Whether the latest execution.interrupted marker is still suspending pending wakes.
+    // TODO(S3): legacy storage business/test entry retained; runtime path uses Thread/domain subscriber, remove/mark in WP-S3.
     pub fn interrupt_mark_suspended(&self, thread_id: &ThreadId) -> Result<bool, StorageError> {
         let guard = self.lock()?;
         let last_interrupt = latest_interruption_seq(&guard, thread_id)?;
@@ -657,6 +659,7 @@ impl Storage {
     // Model, history, checkpoints
     // ---------------------------------------------------------------------
 
+    // TODO(S3): legacy storage business/test entry retained; runtime path uses Thread/domain subscriber, remove/mark in WP-S3.
     /// Append `message.appended` to a Thread's canonical history.
     pub fn append_message(&self, message: &Message) -> Result<StoredEvent, StorageError> {
         let mut guard = self.lock()?;
@@ -679,6 +682,7 @@ impl Storage {
     }
 
     /// Append `model.requested` for a Thread wake turn.
+    // TODO(S3): legacy storage business/test entry retained; runtime path uses Thread/domain subscriber, remove/mark in WP-S3.
     pub fn record_model_request(
         &self,
         record: ModelRequestRecord,
@@ -709,6 +713,7 @@ impl Storage {
     }
 
     /// Append a terminal `model.failed` event.
+    // TODO(S3): legacy storage business/test entry retained; runtime path uses Thread/domain subscriber, remove/mark in WP-S3.
     pub fn record_model_failed(
         &self,
         record: ModelFailedRecord,
@@ -925,6 +930,7 @@ impl Storage {
     }
 
     /// Append `turn.resumed` for an automatic restart attempt.
+    // TODO(S3): legacy storage business/test entry retained; runtime path uses Thread/domain subscriber, remove/mark in WP-S3.
     pub fn record_turn_resumed(
         &self,
         thread_id: &ThreadId,
@@ -1306,6 +1312,7 @@ impl Storage {
 
     /// Atomically convert all running foreground backgroundable Jobs of a
     /// Thread to background observation.
+    // TODO(S3): legacy storage business/test entry retained; runtime path uses Thread/domain subscriber, remove/mark in WP-S3.
     pub fn background_thread_jobs(
         &self,
         thread_id: &ThreadId,
@@ -2304,7 +2311,7 @@ impl Storage {
         let source_events = {
             let mut stmt = tx.prepare(
                 "SELECT seq, kind, bot_id, thread_id, payload, created_at,
-                        copied_from_source_thread_id, copied_from_source_seq
+                        copied_from_source_thread_id
                  FROM event_log
                  WHERE thread_id = ?1 AND seq <= ?2
                  ORDER BY seq ASC",
@@ -2319,15 +2326,6 @@ impl Storage {
                 .map(decode_event_row)
                 .collect::<Result<Vec<_>, _>>()?
         };
-        // Source-local stream ordinals: copied_from.source_seq is the source
-        // Thread's process-local thread_seq semantics, never storage global seq
-        // (see ADR-0024). Legacy storage persists ordered thread events, so the
-        // ordinal in stored thread order is the closest deterministic mapping.
-        let source_local_seqs: HashMap<u64, u64> = source_events
-            .iter()
-            .enumerate()
-            .map(|(index, event)| (event.seq, u64::try_from(index + 1).unwrap_or(u64::MAX)))
-            .collect();
         let mut delivered_ids: HashSet<String> = HashSet::new();
         for event in &source_events {
             if event.kind == EventKind::InboxDelivered
@@ -2339,8 +2337,6 @@ impl Storage {
 
         let mut fork_ids = ForkIdMap::default();
         let mut copied_count = 0_u32;
-        let mut first_source_seq = None;
-        let mut last_source_seq = None;
         let mut open_tool_calls: Vec<(u64, String, String)> = Vec::new(); // (seq, call_id, tool_name)
         let mut terminal_tool_calls: HashSet<String> = HashSet::new();
         let mut requested_turns: Vec<RequestedTurn> = Vec::new();
@@ -2520,15 +2516,11 @@ impl Storage {
                     created_at: event.created_at,
                     copied_from: Some(CopiedFrom {
                         source_thread_id: source.id().clone(),
-                        source_seq: source_local_seqs.get(&event.seq).copied().unwrap_or(0),
                     }),
                 },
             )?;
             events.push(copied);
             copied_count += 1;
-            let local_seq = source_local_seqs.get(&event.seq).copied().unwrap_or(0);
-            first_source_seq.get_or_insert(local_seq);
-            last_source_seq = Some(local_seq);
         }
 
         // Tail cancellation for tools that were still started in copied history.
@@ -2633,7 +2625,6 @@ impl Storage {
             events.push(checkpoint);
         }
 
-        let boundary_source_seq = last_source_seq.unwrap_or(0);
         let mut referenced_jobs = Vec::new();
         for job_id in &referenced_job_ids {
             let row = query_background_job_conn(&tx, &payload::parse_tool_call_id(job_id)?)?;
@@ -2670,14 +2661,9 @@ impl Storage {
         }
         let forked_payload = ThreadForkedPayload {
             source_thread_id: source.id().to_string(),
-            boundary: ThreadForkedBoundaryPayload {
-                source_seq: boundary_source_seq,
-            },
             referenced_background_jobs: referenced_jobs.clone(),
             copied: Some(ThreadForkedCopiedPayload {
                 event_count: copied_count,
-                first_source_seq,
-                last_source_seq,
             }),
         };
         let forked_event = append_event_tx(
@@ -2713,17 +2699,14 @@ impl Storage {
                 .collect::<Vec<_>>(),
         )?;
         let hint_text = format!(
-            "<agos_forked source_thread_id=\"{}\" source_seq=\"{}\">\nThis thread was forked from {} at source sequence {}. The copied history is read-only context. Background tasks referenced in the copied history belong to the source thread and are not copied or run in this thread; their completion notifications will not be delivered here. Check the source thread or start new work to obtain their results.\n\nReferenced source background jobs: {}\n</agos_forked>",
+            "<agos_forked source_thread_id=\"{}\">\nThis thread was forked from {}. The copied history is read-only context. Background tasks referenced in the copied history belong to the source thread and are not copied or run in this thread; their completion notifications will not be delivered here. Check the source thread or start new work to obtain their results.\n\nReferenced source background jobs: {}\n</agos_forked>",
             source.id(),
-            boundary_source_seq,
             source.id(),
-            boundary_source_seq,
             snapshot_json
         );
         let hint_metadata = json!({
             "kind": "agos_forked",
             "source_thread_id": source.id().to_string(),
-            "source_seq": boundary_source_seq,
             "referenced_background_jobs": referenced_jobs
                 .iter()
                 .map(|job| {
@@ -2792,13 +2775,13 @@ impl Storage {
         tx.commit()?;
         Ok(ForkThreadOutcome {
             thread: fork_thread,
-            boundary_source_seq,
             copied_event_count: copied_count,
             fork_hint_message_id: hint_message_id,
             events,
         })
     }
 
+    // TODO(S3): legacy storage business/test entry retained; runtime path uses Thread/domain subscriber, remove/mark in WP-S3.
     /// Whether a Thread has unsettled active work (including wake events or
     /// live turns/tools/Jobs); settled/exhausted/completed Threads return false.
     pub fn thread_has_active_work(&self, thread_id: &ThreadId) -> Result<bool, StorageError> {
@@ -2980,26 +2963,20 @@ impl Storage {
             id: thread_id.to_string(),
         })?;
         let mut stmt = guard.prepare(
-            "SELECT messages.id, messages.first_seq, messages.message_json
+            "SELECT messages.id, messages.message_json
              FROM thread_history JOIN messages ON messages.id = thread_history.message_id
              WHERE thread_history.thread_id = ?1
              ORDER BY thread_history.seq ASC",
         )?;
         let rows = stmt.query_map(params![thread_id.as_str()], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
-            ))
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
         let raw_messages = rows.collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
         let mut messages = Vec::new();
-        let mut message_first_seqs = std::collections::BTreeMap::new();
-        for (id, seq, json) in raw_messages {
+        for (id, json) in raw_messages {
             let message = decode_message_json(&json)?;
-            let message_id = payload::parse_message_id(&id)?;
-            message_first_seqs.insert(message_id, u64_from_i64(seq)?);
+            let _message_id = payload::parse_message_id(&id)?;
             messages.push(message);
         }
         let pending_inbox = query_inbox_pending(&guard, thread_id)?
@@ -3038,11 +3015,11 @@ impl Storage {
                     .map(parse_message_id_list_json)
                     .transpose()?
                     .unwrap_or_default(),
-                requested_seq: row.requested_seq.map(u64_from_i64).transpose()?,
-                responded_seq: row.responded_seq.map(u64_from_i64).transpose()?,
-                failed_seq: row.failed_seq.map(u64_from_i64).transpose()?,
+                requested: row.requested_seq.is_some(),
+                responded: row.responded_seq.is_some(),
+                failed: row.failed_seq.is_some(),
                 failed_error,
-                checkpointed_seq: row.checkpointed_seq.map(u64_from_i64).transpose()?,
+                checkpointed: row.checkpointed_seq.is_some(),
             });
         }
         let checkpoints = query_checkpoints(&guard, thread_id, false)?
@@ -3054,34 +3031,25 @@ impl Storage {
             })
             .collect();
         let mut resume_counts = std::collections::BTreeMap::new();
-        let mut resume_max_seqs = std::collections::BTreeMap::new();
         {
             let mut stmt = guard.prepare(
-                "SELECT trigger_message_id, COUNT(*), MAX(seq)
+                "SELECT trigger_message_id, COUNT(*)
                  FROM turn_resumes WHERE thread_id = ?1 GROUP BY trigger_message_id",
             )?;
             let rows = stmt.query_map(params![thread_id.as_str()], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, Option<i64>>(2)?,
-                ))
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
             })?;
             for row in rows {
-                let (trigger, count, max_seq) = row?;
+                let (trigger, count) = row?;
                 let trigger = payload::parse_message_id(&trigger)?;
                 resume_counts.insert(
-                    trigger.clone(),
+                    trigger,
                     u32::try_from(count).map_err(|_| {
                         StorageError::InvalidEvent("resume count overflow".to_owned())
                     })?,
                 );
-                if let Some(seq) = max_seq {
-                    resume_max_seqs.insert(trigger, u64_from_i64(seq)?);
-                }
             }
         }
-        let latest_interrupt_seq = latest_interruption_seq(&guard, thread_id)?;
         let terminal_error = match latest_terminal_error_info(&guard, thread_id)? {
             Some((error_seq, error)) => Some(RecoveryTerminalError {
                 error,
@@ -3103,12 +3071,8 @@ impl Storage {
         )?;
         let events = stored_events
             .into_iter()
-            .enumerate()
-            .map(|(index, event)| -> Result<EventEnvelope, StorageError> {
+            .map(|event| -> Result<EventEnvelope, StorageError> {
                 Ok(EventEnvelope {
-                    thread_seq: u64::try_from(index + 1).map_err(|_| {
-                        StorageError::InvalidEvent("thread history sequence overflow".to_owned())
-                    })?,
                     kind: event.kind,
                     bot_id: event.bot_id,
                     thread_id: event.thread_id,
@@ -3122,15 +3086,12 @@ impl Storage {
             thread,
             messages,
             events,
-            message_first_seqs,
             pending_inbox,
             tool_calls,
             jobs,
             turns,
             checkpoints,
             resume_counts,
-            resume_max_seqs,
-            latest_interrupt_seq,
             terminal_error,
             interrupted_suspended,
             steer_changed_inbox_ids,
@@ -3184,7 +3145,7 @@ impl Storage {
         let raw_events = {
             let mut stmt = tx.prepare(
                 "SELECT seq, kind, bot_id, thread_id, payload, created_at,
-                        copied_from_source_thread_id, copied_from_source_seq
+                        copied_from_source_thread_id
                  FROM event_log ORDER BY seq ASC",
             )?;
             let rows = stmt.query_map([], raw_event_row)?;
@@ -3193,16 +3154,7 @@ impl Storage {
 
         let mut replayed = 0_u64;
         for raw in raw_events {
-            let (
-                seq,
-                kind,
-                bot_id,
-                thread_id,
-                payload,
-                created_at,
-                copied_source_thread,
-                copied_source_seq,
-            ) = raw;
+            let (seq, kind, bot_id, thread_id, payload, created_at, copied_source_thread) = raw;
             let seq_u64 = u64_from_i64(seq)?;
             let kind = parse_event_kind(&kind)?;
             let bot_id = payload::parse_bot_id(&bot_id)?;
@@ -3212,18 +3164,11 @@ impl Storage {
                 .transpose()?;
             let payload: Value = serde_json::from_str(&payload)?;
             let created_at = Timestamp::from_unix_millis(u64_from_i64(created_at)?);
-            let copied_from = match (copied_source_thread, copied_source_seq) {
-                (None, None) => None,
-                (Some(source_thread), Some(source_seq)) => Some(CopiedFrom {
-                    source_thread_id: payload::parse_thread_id(&source_thread)?,
-                    source_seq: u64_from_i64(source_seq)?,
-                }),
-                _ => {
-                    return Err(StorageError::InvalidEvent(
-                        "copied_from columns are only partially populated".to_owned(),
-                    ));
-                }
-            };
+            let copied_from = copied_source_thread
+                .as_deref()
+                .map(payload::parse_thread_id)
+                .transpose()?
+                .map(|source_thread_id| CopiedFrom { source_thread_id });
             let parsed = payload::parse_event_payload(kind, &payload)?;
             apply_projection(
                 &tx,
@@ -3259,7 +3204,6 @@ type RawEventRow = (
     String,
     i64,
     Option<String>,
-    Option<i64>,
 );
 
 fn raw_event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawEventRow> {
@@ -3271,25 +3215,17 @@ fn raw_event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawEventRow> {
         row.get(4)?,
         row.get(5)?,
         row.get(6)?,
-        row.get(7)?,
     ))
 }
 
 fn decode_event_row(raw: RawEventRow) -> Result<StoredEvent, StorageError> {
-    let (seq, kind, bot_id, thread_id, payload, created_at, copied_thread, copied_seq) = raw;
+    let (seq, kind, bot_id, thread_id, payload, created_at, copied_thread) = raw;
     let payload: Value = serde_json::from_str(&payload)?;
-    let copied_from = match (copied_thread, copied_seq) {
-        (None, None) => None,
-        (Some(source_thread), Some(source_seq)) => Some(CopiedFrom {
-            source_thread_id: payload::parse_thread_id(&source_thread)?,
-            source_seq: u64_from_i64(source_seq)?,
-        }),
-        _ => {
-            return Err(StorageError::InvalidEvent(
-                "copied_from columns are only partially populated".to_owned(),
-            ));
-        }
-    };
+    let copied_from = copied_thread
+        .as_deref()
+        .map(payload::parse_thread_id)
+        .transpose()?
+        .map(|source_thread_id| CopiedFrom { source_thread_id });
     Ok(StoredEvent {
         seq: u64_from_i64(seq)?,
         kind: parse_event_kind(&kind)?,
@@ -3321,7 +3257,7 @@ fn read_events_with_conn(
         .transpose()?;
     let mut stmt = conn.prepare(
         "SELECT seq, kind, bot_id, thread_id, payload, created_at,
-                copied_from_source_thread_id, copied_from_source_seq
+                copied_from_source_thread_id
          FROM event_log
          WHERE (?1 IS NULL OR bot_id = ?1)
            AND (?2 IS NULL OR thread_id = ?2)
@@ -3359,18 +3295,15 @@ fn append_event_tx(tx: &Transaction<'_>, event: NewEvent) -> Result<StoredEvent,
     let seq = u64_from_i64(next_seq)?;
     let created_at = crate::projection::ts_to_i64(event.created_at)?;
     let payload_json = serde_json::to_string(&event.payload)?;
-    let (copied_thread, copied_seq) = match &event.copied_from {
-        Some(copied) => (
-            Some(copied.source_thread_id.as_str().to_owned()),
-            Some(u64_to_i64(copied.source_seq)?),
-        ),
-        None => (None, None),
-    };
+    let copied_thread = event
+        .copied_from
+        .as_ref()
+        .map(|copied| copied.source_thread_id.as_str().to_owned());
     tx.execute(
         "INSERT INTO event_log
          (seq, kind, bot_id, thread_id, payload, created_at,
-          copied_from_source_thread_id, copied_from_source_seq)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+          copied_from_source_thread_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             next_seq,
             event.kind.as_str(),
@@ -3378,8 +3311,7 @@ fn append_event_tx(tx: &Transaction<'_>, event: NewEvent) -> Result<StoredEvent,
             event.thread_id.as_ref().map(ThreadId::as_str),
             payload_json,
             created_at,
-            copied_thread,
-            copied_seq
+            copied_thread
         ],
     )?;
     apply_projection(

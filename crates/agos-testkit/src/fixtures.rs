@@ -178,11 +178,10 @@ pub fn thread_subscribe_result(subscription_id: &str, thread_id: &str) -> Thread
 }
 
 /// Construct `v0.thread.event` params with a `turn.started` payload.
-pub fn turn_started_params(subscription_id: &str, thread_id: &str, seq: u64) -> ThreadEventParams {
+pub fn turn_started_params(subscription_id: &str, thread_id: &str) -> ThreadEventParams {
     ThreadEventParams {
         subscription_id: subscription_id.to_owned(),
         thread_id: thread_id.to_owned(),
-        thread_seq: seq,
         event: ThreadEventDto::TurnStarted {
             turn_id: TURN_ID.to_owned(),
             trigger_message_id: MESSAGE_ID.to_owned(),
@@ -195,7 +194,6 @@ pub fn turn_started_params(subscription_id: &str, thread_id: &str, seq: u64) -> 
 pub fn turn_block_started_params(
     subscription_id: &str,
     thread_id: &str,
-    seq: u64,
     turn_id: &str,
     reply_message_id: &str,
     block_index: u32,
@@ -203,7 +201,6 @@ pub fn turn_block_started_params(
     ThreadEventParams {
         subscription_id: subscription_id.to_owned(),
         thread_id: thread_id.to_owned(),
-        thread_seq: seq,
         event: ThreadEventDto::TurnBlockStarted {
             turn_id: turn_id.to_owned(),
             reply_message_id: reply_message_id.to_owned(),
@@ -217,7 +214,6 @@ pub fn turn_block_started_params(
 pub fn turn_text_delta_params(
     subscription_id: &str,
     thread_id: &str,
-    seq: u64,
     turn_id: &str,
     reply_message_id: &str,
     block_index: u32,
@@ -226,7 +222,6 @@ pub fn turn_text_delta_params(
     ThreadEventParams {
         subscription_id: subscription_id.to_owned(),
         thread_id: thread_id.to_owned(),
-        thread_seq: seq,
         event: ThreadEventDto::TurnTextDelta {
             turn_id: turn_id.to_owned(),
             reply_message_id: reply_message_id.to_owned(),
@@ -240,14 +235,12 @@ pub fn turn_text_delta_params(
 pub fn turn_failed_params(
     subscription_id: &str,
     thread_id: &str,
-    seq: u64,
     turn_id: &str,
     error: TurnFailedErrorDto,
 ) -> ThreadEventParams {
     ThreadEventParams {
         subscription_id: subscription_id.to_owned(),
         thread_id: thread_id.to_owned(),
-        thread_seq: seq,
         event: ThreadEventDto::TurnFailed {
             turn_id: turn_id.to_owned(),
             error,

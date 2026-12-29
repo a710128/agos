@@ -82,7 +82,8 @@ pub struct EventQuery {
     pub bot_id: Option<BotId>,
     /// Restrict to events for this Thread.
     pub thread_id: Option<ThreadId>,
-    /// Only return events with `seq` strictly greater than this value.
+    /// Internal storage pagination: return events whose storage-internal global
+    /// `seq` is strictly greater than this value (not a protocol cursor).
     pub after_seq: Option<u64>,
     /// Maximum number of events to return.
     pub limit: Option<usize>,

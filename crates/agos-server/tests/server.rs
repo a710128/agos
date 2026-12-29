@@ -244,9 +244,9 @@ fn end_to_end_turn_stream_and_authoritative_history() {
         }
         other => panic!("expected turn.started, got {other:?}"),
     };
-    let started_seq = events[0].thread_seq;
-    assert!(started_seq > 0);
-    assert!(events[1].thread_seq > started_seq);
+    assert!(events.iter().all(|event| {
+        event.subscription_id == subscription.subscription_id() && event.thread_id == thread.id
+    }));
     assert_eq!(
         events[1].event,
         ThreadEventDto::TurnBlockStarted {
@@ -256,7 +256,6 @@ fn end_to_end_turn_stream_and_authoritative_history() {
             block_type: agos_protocol::BlockTypeDto::Text,
         }
     );
-    assert!(events[2].thread_seq > events[1].thread_seq);
     assert_eq!(
         events[2].event,
         ThreadEventDto::TurnTextDelta {
@@ -266,7 +265,6 @@ fn end_to_end_turn_stream_and_authoritative_history() {
             delta: "hello".to_owned(),
         }
     );
-    assert!(events[3].thread_seq > events[2].thread_seq);
     assert_eq!(
         events[3].event,
         ThreadEventDto::TurnTextDelta {
@@ -277,7 +275,6 @@ fn end_to_end_turn_stream_and_authoritative_history() {
         }
     );
     let completed = &events[4];
-    assert!(completed.thread_seq > events[3].thread_seq);
     let (reply_id, reply_message) = match &completed.event {
         ThreadEventDto::TurnCompleted {
             turn_id,
@@ -433,8 +430,9 @@ fn wake_false_does_not_wake_and_dedup_returns_original_without_events() {
 }
 
 #[test]
-fn multiple_turns_preserve_order_and_non_decreasing_seq() {
-    // INV-PROTO-4: live events on a subscription are ordered by process-local thread_seq.
+fn multiple_turns_preserve_live_push_order() {
+    // INV-PROTO-4: live events on one subscription arrive in publication push
+    // order without any event-level sequence.
     let temp = TempDir::with_prefix("multi-turn");
     let home = temp.join("home");
     let script = r#"{
@@ -455,17 +453,50 @@ fn multiple_turns_preserve_order_and_non_decreasing_seq() {
     let m2 = send_text(&client, &thread_id, "message two", None, None);
     let turn2 = collect_turn_events(&subscription);
 
-    let all = turn1.iter().chain(turn2.iter());
-    let mut previous_seq = 0;
-    for params in all {
-        assert!(
-            params.thread_seq > previous_seq,
-            "thread_seq moved backwards"
-        );
-        previous_seq = params.thread_seq;
+    for params in turn1.iter().chain(turn2.iter()) {
         assert_eq!(params.thread_id, thread_id);
+        assert_eq!(params.subscription_id, subscription.subscription_id());
     }
-    assert!(turn2[0].thread_seq > turn1.last().expect("turn1 terminal").thread_seq);
+    let turn_id = |params: &ThreadEventParams| -> String {
+        match &params.event {
+            ThreadEventDto::TurnStarted { turn_id, .. }
+            | ThreadEventDto::TurnBlockStarted { turn_id, .. }
+            | ThreadEventDto::TurnTextDelta { turn_id, .. }
+            | ThreadEventDto::TurnCompleted { turn_id, .. }
+            | ThreadEventDto::TurnFailed { turn_id, .. } => turn_id.clone(),
+            other => panic!("expected turn event, got {other:?}"),
+        }
+    };
+    let turn1_id = turn_id(turn1.first().expect("turn1 start"));
+    let turn2_id = turn_id(turn2.first().expect("turn2 start"));
+    assert_ne!(turn1_id, turn2_id);
+    for params in [&turn1, &turn2] {
+        let expected = if params == &turn1 {
+            &turn1_id
+        } else {
+            &turn2_id
+        };
+        assert!(params.iter().all(|event| turn_id(event) == *expected));
+    }
+    assert!(matches!(
+        turn1.first().expect("turn1 start").event,
+        ThreadEventDto::TurnStarted { .. }
+    ));
+    assert!(matches!(
+        turn1.last().expect("turn1 terminal").event,
+        ThreadEventDto::TurnCompleted { .. }
+    ));
+    assert!(matches!(
+        turn2.first().expect("turn2 start").event,
+        ThreadEventDto::TurnStarted { .. }
+    ));
+    assert!(matches!(
+        turn2.last().expect("turn2 terminal").event,
+        ThreadEventDto::TurnCompleted { .. }
+    ));
+    let combined_ids: Vec<String> = turn1.iter().chain(turn2.iter()).map(turn_id).collect();
+    assert!(combined_ids[..turn1.len()].iter().all(|id| id == &turn1_id));
+    assert!(combined_ids[turn1.len()..].iter().all(|id| id == &turn2_id));
 
     let history = client
         .thread_get(&ThreadGetParams {
@@ -552,11 +583,16 @@ fn subscribe_streams_raw_live_events_and_reconnect_uses_snapshot_reconciliation(
     assert!(kinds.contains(&"model.requested"), "raw kinds: {kinds:?}");
     assert!(kinds.contains(&"model.responded"), "raw kinds: {kinds:?}");
     assert!(raw_turn1.iter().all(|params| params.thread_id == thread_id));
-    let seqs: Vec<u64> = raw_turn1.iter().map(|params| params.thread_seq).collect();
-    assert!(
-        seqs.windows(2).all(|pair| pair[0] < pair[1]),
-        "thread_seq order: {seqs:?}"
-    );
+    let position = |kind: &str| {
+        kinds
+            .iter()
+            .position(|candidate| *candidate == kind)
+            .unwrap_or_else(|| panic!("missing raw kind {kind}: {kinds:?}"))
+    };
+    assert!(position("inbox.enqueued") < position("inbox.delivered"));
+    assert!(position("inbox.delivered") < position("model.requested"));
+    assert!(position("model.requested") < position("model.responded"));
+    assert!(position("turn.started") < position("turn.completed"));
 
     // Reconnect with a fresh subscription: no historical replay is sent.
     let reconnect = connect(&server);
@@ -586,8 +622,8 @@ fn subscribe_streams_raw_live_events_and_reconnect_uses_snapshot_reconciliation(
         .expect("thread.get snapshot");
     assert_eq!(snapshot.messages.len(), 2);
 
-    // New live events after reconnect stream in thread_seq order from the new
-    // subscription, independent of the old subscription's sequence history.
+    // New live events after reconnect stream in push order from the fresh
+    // subscription, independent of the old subscription's history.
     send_text(&reconnect, &thread_id, "b", None, None);
     let raw_turn2 = collect_turn_raw_events(&fresh_sub);
     let turn_events2: Vec<&ThreadEventParams> = raw_turn2
@@ -603,9 +639,15 @@ fn subscribe_streams_raw_live_events_and_reconnect_uses_snapshot_reconciliation(
         }
     ));
     assert!(raw_turn2.iter().all(|params| params.thread_id == thread_id));
-    let seqs2: Vec<u64> = raw_turn2.iter().map(|params| params.thread_seq).collect();
-    assert!(seqs2.windows(2).all(|pair| pair[0] < pair[1]));
-    assert!(seqs2[0] > 0, "thread_seq is process-local live ordering");
+    let kinds2: Vec<&str> = raw_turn2
+        .iter()
+        .map(|params| params.event.event_type())
+        .collect();
+    assert!(kinds2.contains(&"turn.started"));
+    assert!(
+        kinds2.iter().position(|kind| *kind == "turn.started")
+            < kinds2.iter().position(|kind| *kind == "turn.completed")
+    );
 
     drop(fresh_sub);
     drop(reconnect);

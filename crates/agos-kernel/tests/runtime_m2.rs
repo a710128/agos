@@ -9,8 +9,8 @@
 //! directly instead of the retired M1 single-flight behavior.
 
 use agos_domain::events::{
-    EventPayload, ThreadTombstonePayload, TombstoneCauseKindPayload, TombstoneCausePayload,
-    TombstoneOperationPayload,
+    EventPayload, ExecutionInterruptedPayload, ThreadTombstonePayload, TombstoneCauseKindPayload,
+    TombstoneCausePayload, TombstoneOperationPayload,
 };
 use agos_domain::{
     Bot, ContentBlock, CopiedFrom, DeliveryMode, DeterministicIdGenerator, EventEnvelope,
@@ -228,9 +228,10 @@ fn setup_thread(kernel: &Kernel) -> (Bot, agos_domain::Thread) {
 }
 
 #[test]
-fn m2_basic_turn_runtime_streams_events_and_commits_step() {
+fn m2_basic_turn_runtime_streams_events_and_publishes_step_best_effort() {
     // INV-THREAD-1, INV-PERSIST-1, INV-MODEL-2: only the neutral ModelDriver
-    // boundary is invoked and turn/step events commit before notification.
+    // boundary is invoked; events publish immediately for subscribers while
+    // storage persists asynchronously on a best-effort basis.
     let driver = Arc::new(MockDriver::new(
         MockScript::new(vec![MockStep::new(
             MockOutcome::response(["hel", "lo"], FinishReason::Stop)
@@ -2103,10 +2104,11 @@ impl ModelDriver for InterruptDriver {
 }
 
 #[test]
-fn m2_interrupt_sync_persist_async_cancel_slot_and_resume_steer() {
-    // INV-SCHED-1, INV-SCHED-3, INV-PERSIST-1, INV-PERSIST-4, INV-THREAD-5: interrupt returns after
-    // synchronous cancellation persists; slot is retained until driver returns;
-    // late output is discarded; resume=true promotes pending steer only after slot frees.
+fn m2_interrupt_publishes_cancel_async_cancel_slot_and_resume_steer() {
+    // INV-SCHED-1, INV-SCHED-3, INV-PERSIST-1, INV-PERSIST-4, INV-THREAD-5: interrupt publishes
+    // cancellation terminal events and execution.interrupted then returns immediately; storage
+    // persistence is asynchronous best-effort; slot is retained until driver returns; late output
+    // is discarded; resume=true promotes pending steer only after slot frees.
     let (entered_tx, entered_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     let driver = Arc::new(InterruptDriver {
@@ -3174,6 +3176,97 @@ fn m2_startup_recovery_does_not_resume_interrupted_threads_and_preserves_pending
         .collect();
     assert!(texts.contains(&"pending after interrupt".to_owned()));
     assert!(texts.contains(&"after restart send".to_owned()));
+}
+
+#[test]
+fn m2_startup_recovery_uses_event_order_and_identities_for_interrupt_and_messages() {
+    // INV-PERSIST-3, INV-THREAD-4: recovery derives interrupt/message ordering
+    // from ordered durable events and message ids (no local-vs-storage seq
+    // comparison): a delivered message before the persisted interrupt marker is
+    // not auto-resumed, while the newest delivered message after the marker is
+    // selected as the restart-resume trigger.
+    let db = TempDb::new("interrupt-event-order");
+    let path = db.path();
+    let (_bot, thread) = create_thread_and_drop_kernel(&path);
+    let mut ids = DeterministicIdGenerator::new(1_700_000_003_000);
+    let before_interrupt = ids.next_message_id();
+    let after_interrupt = ids.next_message_id();
+    {
+        let storage = Storage::open(&path).expect("storage");
+        storage
+            .enqueue_inbox(
+                thread.id(),
+                item(before_interrupt.clone(), "before interrupt", true),
+            )
+            .expect("enqueue before interrupt");
+        storage
+            .deliver_inbox(
+                thread.id(),
+                &before_interrupt,
+                Timestamp::from_unix_millis(1_700_000_003_100),
+            )
+            .expect("deliver before interrupt");
+        storage
+            .append_domain_batch(&ThreadEventBatch {
+                thread_id: thread.id().clone(),
+                events: vec![EventEnvelope {
+                    kind: EventKind::ExecutionInterrupted,
+                    bot_id: thread.bot_id().clone(),
+                    thread_id: Some(thread.id().clone()),
+                    payload: EventPayload::ExecutionInterrupted(ExecutionInterruptedPayload {
+                        reason: "user".to_owned(),
+                    }),
+                    created_at: Timestamp::from_unix_millis(1_700_000_003_200),
+                    copied_from: None,
+                }],
+            })
+            .expect("persist interrupt marker");
+        storage
+            .enqueue_inbox(
+                thread.id(),
+                item(after_interrupt.clone(), "after interrupt", true),
+            )
+            .expect("enqueue after interrupt");
+        storage
+            .deliver_inbox(
+                thread.id(),
+                &after_interrupt,
+                Timestamp::from_unix_millis(1_700_000_003_300),
+            )
+            .expect("deliver after interrupt");
+    }
+    let driver = QueueDriver::new();
+    driver.push_text("resumed after interrupt");
+    let (clock, _now) = ManualClock::new(1_700_000_003_400);
+    let kernel = Kernel::new(
+        KernelConfig::new(
+            Storage::open(&path).expect("storage"),
+            driver.clone(),
+            Arc::new(clock),
+            Box::new(DeterministicIdGenerator::new(1_700_000_003_400)),
+        )
+        .with_timer_mode(TimerMode::Manual),
+    );
+    let report = kernel.recover_startup(10).expect("recover");
+    assert_eq!(report.resumed.len(), 1);
+    assert_eq!(report.resumed[0].trigger_message_id, after_interrupt);
+    assert_ne!(report.resumed[0].trigger_message_id, before_interrupt);
+    wait_until(
+        Duration::from_secs(3),
+        "resumed after interrupt reply",
+        || {
+            kernel
+                .thread_history(thread.id())
+                .expect("history")
+                .iter()
+                .any(|message| {
+                    message
+                        .content()
+                        .iter()
+                        .any(|block| block.text_content() == Some("resumed after interrupt"))
+                })
+        },
+    );
 }
 
 #[test]
@@ -4885,10 +4978,11 @@ fn m2_fake_subagent_fork_mode_copies_parent_history_and_runs_child() {
 }
 
 #[test]
-fn m2_streaming_events_have_monotonic_seq_block_indices_and_finish_metadata() {
-    // INV-PROTO-4/6/7, INV-MODEL-2: streaming block events are explicitly
-    // started, gapless, sequenced by model.requested, and completion carries
-    // the persisted reply plus closed finish_reason and opaque usage.
+fn m2_streaming_events_have_push_order_block_indices_and_finish_metadata() {
+    // INV-PROTO-4/6/7, INV-MODEL-2: streaming block events arrive in single-
+    // subscription push order without event-level sequence, start explicitly,
+    // have gapless block_index values, and completion carries the persisted
+    // reply plus closed finish_reason and opaque usage.
     let driver = Arc::new(MockDriver::new(
         MockScript::new(vec![MockStep::new(
             MockOutcome::response(["a", "b", "c"], FinishReason::Length)
@@ -4965,8 +5059,18 @@ fn m2_streaming_events_have_monotonic_seq_block_indices_and_finish_metadata() {
             .iter()
             .all(|event| event.thread_id.as_ref() == Some(thread.id()))
     );
-    let seqs: Vec<u64> = all_events.iter().map(|event| event.thread_seq).collect();
-    assert!(seqs.windows(2).all(|pair| pair[0] < pair[1]));
+    let event_kinds: Vec<EventKind> = events.iter().map(|event| event.kind).collect();
+    assert_eq!(
+        event_kinds,
+        vec![
+            EventKind::TurnStarted,
+            EventKind::TurnBlockStarted,
+            EventKind::TurnTextDelta,
+            EventKind::TurnTextDelta,
+            EventKind::TurnTextDelta,
+            EventKind::TurnCompleted,
+        ]
+    );
     let (turn_id, reply_id) = match &events[0].payload {
         EventPayload::TurnStarted(payload) => {
             assert_eq!(payload.trigger_message_id, input.id().to_string());
@@ -4981,7 +5085,6 @@ fn m2_streaming_events_have_monotonic_seq_block_indices_and_finish_metadata() {
             assert_eq!(payload.reply_message_id, reply_id);
             assert_eq!(payload.block_index, 0);
             assert_eq!(payload.block_type, "text");
-            assert!(events[1].thread_seq > events[0].thread_seq);
         }
         other => panic!("expected TurnBlockStarted, got {other:?}"),
     }
@@ -4992,7 +5095,6 @@ fn m2_streaming_events_have_monotonic_seq_block_indices_and_finish_metadata() {
                 assert_eq!(payload.turn_id, turn_id);
                 assert_eq!(payload.reply_message_id, reply_id);
                 assert_eq!(payload.block_index, 0);
-                assert!(event.thread_seq > events[1].thread_seq);
                 payload.delta.as_str()
             }
             other => panic!("expected TurnTextDelta, got {other:?}"),
@@ -5014,7 +5116,6 @@ fn m2_streaming_events_have_monotonic_seq_block_indices_and_finish_metadata() {
                     .and_then(|usage| serde_json::to_value(usage).ok()),
                 Some(json!({"output_tokens": 3}))
             );
-            assert!(events[5].thread_seq > events[4].thread_seq);
         }
         other => panic!("expected TurnCompleted, got {other:?}"),
     }
@@ -5541,7 +5642,7 @@ fn m2_startup_recovery_resumes_continuation_after_tool_checkpoint() {
 }
 
 #[test]
-fn m2_background_start_fault_rolls_back_job_and_reports_tool_failure() {
+fn m2_background_start_fault_keeps_job_and_reports_tool_failure() {
     // INV-PERSIST-1, INV-TOOL-1: storage failure during async best-effort
     // persistence never fails or rolls back Thread tool/Job work.
     let driver = QueueDriver::new();
@@ -6291,7 +6392,7 @@ fn m2_real_timer_mode_ignores_manual_advance() {
 }
 
 #[test]
-fn m2_background_thread_storage_failure_is_atomic_and_propagates_error() {
+fn m2_background_thread_storage_failure_is_best_effort_for_conversion() {
     // INV-PERSIST-1, INV-TOOL-1: thread.background returns after lane state
     // update/publish; a storage subscriber failure never fails or rolls back
     // background conversion.
@@ -6350,8 +6451,8 @@ fn m2_background_thread_storage_failure_is_atomic_and_propagates_error() {
 }
 
 #[test]
-fn m2_post_commit_activation_failures_do_not_fail_committed_operations() {
-    // INV-PERSIST-1, INV-THREAD-1: committed in-memory operations and their
+fn m2_async_activation_failures_do_not_fail_in_memory_operations() {
+    // INV-PERSIST-1, INV-THREAD-1: published in-memory operations and their
     // activation never fail because the asynchronous storage subscriber fails.
     let driver = QueueDriver::new();
     for _ in 0..4 {
@@ -6452,7 +6553,7 @@ fn m2_post_commit_activation_failures_do_not_fail_committed_operations() {
 }
 
 #[test]
-fn m2_foreground_origin_completion_fault_rolls_back_and_recovers() {
+fn m2_foreground_origin_completion_fault_keeps_completion_and_recovers() {
     // INV-PERSIST-1, INV-TOOL-1: foreground Job+origin completion is published
     // in memory before async persistence; a storage fault never rolls it back.
     let driver = QueueDriver::new();
@@ -7330,9 +7431,10 @@ fn m2_kernel_continuation_recovery_exhausts_resume_budget_once() {
 #[test]
 fn m2_fork_tail_cancels_open_tool_and_snapshots_background_job() {
     // INV-THREAD-8, INV-PERSIST-2, INV-TOOL-1: fork copies determined history
-    // with copied_from source Thread-local sequences, appends tail cancellation
-    // for open tools/checkpoint, snapshots referenced background jobs without
-    // output, leaves source running, and rebuilds projections deterministically.
+    // with copied_from carrying only the source Thread marker, appends tail
+    // cancellation for open tools/checkpoint, snapshots referenced background
+    // jobs without output, leaves source running, and rebuilds projections
+    // deterministically.
     let driver = FnDriver::new(move |request, _token| {
         let texts: String = request
             .messages()
@@ -7413,17 +7515,11 @@ fn m2_fork_tail_cancels_open_tool_and_snapshots_background_job() {
         .collect();
     assert_eq!(copied_events.len(), fork.copied_event_count as usize);
     assert!(!copied_events.is_empty());
-    let copied_seqs: Vec<u64> = copied_events
-        .iter()
-        .map(|event| {
-            let copied: &CopiedFrom = event.copied_from.as_ref().expect("copied_from");
-            assert_eq!(&copied.source_thread_id, source.id());
-            assert!(copied.source_seq > 0);
-            copied.source_seq
-        })
-        .collect();
-    assert!(copied_seqs.windows(2).all(|pair| pair[0] < pair[1]));
-    assert_eq!(copied_seqs.last().copied(), Some(fork.boundary_source_seq));
+    let copied_kinds: Vec<EventKind> = copied_events.iter().map(|event| event.kind).collect();
+    for event in &copied_events {
+        let copied: &CopiedFrom = event.copied_from.as_ref().expect("copied_from");
+        assert_eq!(&copied.source_thread_id, source.id());
+    }
 
     let last_copied_index = fork
         .events
@@ -7464,14 +7560,9 @@ fn m2_fork_tail_cancels_open_tool_and_snapshots_background_job() {
         EventPayload::ThreadForked(payload) => payload,
         other => panic!("expected thread.forked, got {other:?}"),
     };
-    assert_eq!(forked_payload.boundary.source_seq, fork.boundary_source_seq);
+    assert_eq!(forked_payload.source_thread_id, source.id().to_string());
     let copied_summary = forked_payload.copied.as_ref().expect("copied summary");
     assert_eq!(copied_summary.event_count, fork.copied_event_count);
-    assert_eq!(
-        copied_summary.first_source_seq,
-        copied_seqs.first().copied()
-    );
-    assert_eq!(copied_summary.last_source_seq, copied_seqs.last().copied());
     assert_eq!(forked_payload.referenced_background_jobs.len(), 1);
     let job_snapshot = &forked_payload.referenced_background_jobs[0];
     assert_eq!(job_snapshot.job_id, shell_call_id.to_string());
@@ -7551,11 +7642,23 @@ fn m2_fork_tail_cancels_open_tool_and_snapshots_background_job() {
             ..EventQuery::default()
         })
         .expect("stored fork events");
-    let stored_copied_seqs: Vec<u64> = stored
+    let stored_copied_events = stored
         .iter()
-        .filter_map(|event| event.copied_from.as_ref().map(|copied| copied.source_seq))
-        .collect();
-    assert_eq!(stored_copied_seqs, copied_seqs);
+        .filter(|event| event.copied_from.is_some())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        stored_copied_events
+            .iter()
+            .map(|event| event.kind)
+            .collect::<Vec<_>>(),
+        copied_kinds
+    );
+    assert!(stored_copied_events.iter().all(|event| {
+        event
+            .copied_from
+            .as_ref()
+            .is_some_and(|copied| &copied.source_thread_id == source.id())
+    }));
     kernel.rebuild_projections().expect("rebuild");
     assert_eq!(
         kernel
@@ -7632,7 +7735,7 @@ fn m2_startup_recovery_snapshot_error_propagates_and_can_retry() {
         report
             .events
             .iter()
-            .all(|event| event.thread_seq > 0 && event.thread_id.is_some())
+            .all(|event| event.thread_id.is_some() && !event.payload.is_null())
     );
 }
 
@@ -7726,7 +7829,6 @@ fn m2_startup_recovery_converges_tombstone_descendants_before_recover_in_order()
         .append_domain_batch(&ThreadEventBatch {
             thread_id: parent.id().clone(),
             events: vec![EventEnvelope {
-                thread_seq: 99,
                 kind: EventKind::ThreadTerminated,
                 bot_id: bot.id().clone(),
                 thread_id: Some(parent.id().clone()),

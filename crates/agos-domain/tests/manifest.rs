@@ -2,9 +2,10 @@
 //!
 //! Spec: docs/architecture/repository.md
 //!
-//! WP-S2a validates the existing workspace crates. WP-S2b and later split WPs
-//! must extend this guard with the new crate whitelists (`agos-thread`,
-//! `agos-bot`, `agos-tools`, `agos-model-rig`) as those crates are created.
+//! The guard validates all current workspace crates, including the split
+//! whitelists (`agos-thread` is present; `agos-bot`, `agos-tools`, and
+//! `agos-model-rig` are guarded by their target dependency boundaries as later
+//! split work lands).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
