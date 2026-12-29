@@ -1252,6 +1252,25 @@ fn fork_of_empty_source_creates_only_hint_and_fork_of_fork_is_ordinary_thread() 
         .expect("fork empty");
     assert_eq!(outcome.copied_event_count, 0);
     assert_eq!(outcome.boundary_source_seq, 0);
+    let forked_event = outcome
+        .events
+        .iter()
+        .find(|event| event.kind == EventKind::ThreadForked)
+        .expect("thread.forked");
+    assert_eq!(forked_event.payload["boundary"]["source_seq"], 0);
+    assert_eq!(forked_event.payload["copied"]["event_count"], 0);
+    assert_eq!(
+        forked_event.payload["copied"]["first_source_seq"],
+        Value::Null
+    );
+    assert_eq!(
+        forked_event.payload["copied"]["last_source_seq"],
+        Value::Null
+    );
+    assert_eq!(
+        forked_event.payload["referenced_background_jobs"],
+        json!([])
+    );
     assert_eq!(outcome.thread.priority(), 200);
     let fork_id = outcome.thread.id().clone();
     let history = storage.thread_history(&fork_id).expect("history");
@@ -1580,4 +1599,316 @@ fn fork_copies_error_context_and_source_job_isolation_and_fork_new_jobs_belong_t
         .expect("source jobs");
     assert_eq!(source_jobs.len(), 1);
     assert_eq!(source_jobs[0].job_id, call_id(10));
+}
+
+#[test]
+fn interrupt_on_delivered_without_model_request_is_idempotent_and_not_recovered() {
+    // INV-PERSIST-1/5 + INV-THREAD-9: interrupt closes the execution intent
+    // marker-only for delivered input before model.requested, preserves pending
+    // inbox, and repeated interrupt/restart/replay are no-ops.
+    let storage = Storage::open_in_memory().expect("open");
+    create_bot(&storage);
+    create_thread(&storage, 1, None, 128);
+    deliver_user(&storage, 1, 1, "delivered no request", 300);
+    storage
+        .enqueue_inbox(&thread_id(1), user_item(2, "pending keep", true))
+        .expect("pending");
+    let mut ids = DeterministicIdGenerator::new(140_000);
+    let first = storage
+        .interrupt_thread(&thread_id(1), ts(3400), &mut ids)
+        .expect("first interrupt");
+    assert!(first.interrupted);
+    assert_eq!(first.affected_thread_ids, vec![thread_id(1)]);
+    assert!(first.cancelled_open_turns.is_empty());
+    assert_eq!(
+        first
+            .events
+            .iter()
+            .map(|event| event.kind)
+            .collect::<Vec<_>>(),
+        vec![EventKind::ExecutionInterrupted]
+    );
+    assert_eq!(first.events[0].payload["reason"], "user");
+    assert_eq!(
+        storage
+            .get_thread(&thread_id(1))
+            .expect("thread")
+            .expect("exists")
+            .status(),
+        ThreadStatus::Active
+    );
+    let pending_after_first = storage.inbox_pending(&thread_id(1)).expect("pending");
+    assert_eq!(pending_after_first.len(), 1);
+    assert_eq!(pending_after_first[0].item.id, message_id(2));
+    let history_after_first = storage.thread_history(&thread_id(1)).expect("history");
+    assert_eq!(history_after_first.len(), 1);
+    assert_eq!(history_after_first[0].id(), &message_id(1));
+    let seq_after_first = storage.last_seq().expect("seq");
+    let marker_count = |storage: &Storage| {
+        storage
+            .read_events(&EventQuery {
+                thread_id: Some(thread_id(1)),
+                ..EventQuery::default()
+            })
+            .expect("events")
+            .into_iter()
+            .filter(|event| event.kind == EventKind::ExecutionInterrupted)
+            .count()
+    };
+    let model_failed_count = |storage: &Storage| {
+        storage
+            .read_events(&EventQuery {
+                thread_id: Some(thread_id(1)),
+                ..EventQuery::default()
+            })
+            .expect("events")
+            .into_iter()
+            .filter(|event| event.kind == EventKind::ModelFailed)
+            .count()
+    };
+    assert_eq!(marker_count(&storage), 1);
+    assert_eq!(model_failed_count(&storage), 0);
+    assert!(
+        storage
+            .pending_waking_inbox(&thread_id(1))
+            .expect("waking")
+            .is_empty()
+    );
+    assert!(
+        storage
+            .interrupt_mark_suspended(&thread_id(1))
+            .expect("suspended")
+    );
+
+    // Repeated interrupt is an idempotent no-op with no events or extra results.
+    let repeated = storage
+        .interrupt_thread(&thread_id(1), ts(3401), &mut ids)
+        .expect("repeat interrupt");
+    assert!(!repeated.interrupted);
+    assert!(repeated.events.is_empty());
+    assert_eq!(storage.last_seq().expect("seq"), seq_after_first);
+    assert_eq!(marker_count(&storage), 1);
+    assert_eq!(model_failed_count(&storage), 0);
+    assert_eq!(
+        storage
+            .thread_history(&thread_id(1))
+            .expect("history")
+            .len(),
+        1
+    );
+    assert_eq!(
+        storage.inbox_pending(&thread_id(1)).expect("pending").len(),
+        1
+    );
+
+    // Restart recovery does not resume the interrupted delivered input.
+    let report = storage
+        .recover_after_restart(
+            RestartRecoveryRequest {
+                max_restart_resume_attempts: 10,
+                created_at: ts(3402),
+            },
+            &mut ids,
+        )
+        .expect("recover");
+    assert!(report.events.is_empty());
+    assert!(report.resumed.is_empty());
+    assert!(report.exhausted.is_empty());
+    assert_eq!(storage.last_seq().expect("seq"), seq_after_first);
+    assert_eq!(marker_count(&storage), 1);
+    assert_eq!(model_failed_count(&storage), 0);
+    assert_eq!(
+        storage
+            .thread_history(&thread_id(1))
+            .expect("history")
+            .len(),
+        1
+    );
+    assert_eq!(
+        storage.inbox_pending(&thread_id(1)).expect("pending").len(),
+        1
+    );
+
+    // Rebuild preserves marker/pending/history; repeat interrupt and recovery
+    // remain no-ops.
+    storage.rebuild_projections().expect("rebuild");
+    assert_eq!(storage.last_seq().expect("seq"), seq_after_first);
+    let after_rebuild = storage
+        .interrupt_thread(&thread_id(1), ts(3403), &mut ids)
+        .expect("interrupt after rebuild");
+    assert!(!after_rebuild.interrupted);
+    assert!(after_rebuild.events.is_empty());
+    let report_again = storage
+        .recover_after_restart(
+            RestartRecoveryRequest {
+                max_restart_resume_attempts: 10,
+                created_at: ts(3404),
+            },
+            &mut ids,
+        )
+        .expect("recover after rebuild");
+    assert!(report_again.events.is_empty());
+    assert_eq!(storage.last_seq().expect("seq"), seq_after_first);
+    assert_eq!(marker_count(&storage), 1);
+    assert_eq!(
+        storage.inbox_pending(&thread_id(1)).expect("pending").len(),
+        1
+    );
+}
+
+#[test]
+fn fork_copies_dedup_keys_deterministically_and_rejects_late_copied_events() {
+    // INV-THREAD-8 + INV-PERSIST-2: default id-derived dedup keys map to mapped
+    // message IDs, explicit dedup keys are preserved per fork Thread, and
+    // copied_from events are rejected after thread.forked.
+    let storage = Storage::open_in_memory().expect("open");
+    create_bot(&storage);
+    create_thread(&storage, 1, None, 128);
+    let default_item = InboxItem::new(
+        message_id(1),
+        InboxItemType::User,
+        DeliveryMode::Steer,
+        true,
+        MessageSource::Client {
+            client_id: "cli".to_owned(),
+        },
+        vec![ContentBlock::text(
+            "default dedup",
+            Provenance::Client {
+                client_id: "cli".to_owned(),
+            },
+        )],
+        "",
+        None,
+        ts(300),
+    );
+    let admitted_default = storage
+        .enqueue_inbox(&thread_id(1), default_item)
+        .expect("enqueue default");
+    assert_eq!(admitted_default.item.dedup_key, message_id(1).to_string());
+    storage
+        .deliver_inbox(&thread_id(1), &message_id(1), ts(301))
+        .expect("deliver default");
+    let explicit_item = InboxItem::new(
+        message_id(2),
+        InboxItemType::User,
+        DeliveryMode::Steer,
+        true,
+        MessageSource::Client {
+            client_id: "cli".to_owned(),
+        },
+        vec![ContentBlock::text(
+            "explicit dedup",
+            Provenance::Client {
+                client_id: "cli".to_owned(),
+            },
+        )],
+        "explicit-key",
+        None,
+        ts(302),
+    );
+    storage
+        .enqueue_inbox(&thread_id(1), explicit_item)
+        .expect("enqueue explicit");
+    storage
+        .deliver_inbox(&thread_id(1), &message_id(2), ts(303))
+        .expect("deliver explicit");
+
+    let mut ids = DeterministicIdGenerator::new(150_000);
+    let fork = storage
+        .fork_thread(
+            ForkThreadRequest {
+                source_thread_id: thread_id(1),
+                title: Some("dedup-fork".to_owned()),
+                priority: Some(128),
+                created_at: ts(3500),
+            },
+            &mut ids,
+        )
+        .expect("fork equal priority allowed");
+    let fork_id = fork.thread.id().clone();
+    let fork_history = storage.thread_history(&fork_id).expect("fork history");
+    assert_eq!(fork_history.len(), 3);
+    let copied_default_id = fork_history[0].id().clone();
+    let copied_explicit_id = fork_history[1].id().clone();
+    assert_ne!(copied_default_id, message_id(1));
+    assert_ne!(copied_explicit_id, message_id(2));
+    assert_eq!(
+        fork_history[0].dedup_key(),
+        copied_default_id.as_str(),
+        "id-derived dedup_key must follow mapped message id"
+    );
+    assert_eq!(fork_history[1].dedup_key(), "explicit-key");
+    // Copied inbox.enqueued and inbox.delivered events carry the same mapped
+    // dedup_key values.
+    for event in fork
+        .events
+        .iter()
+        .filter(|event| event.copied_from.is_some())
+    {
+        match event.kind {
+            EventKind::InboxEnqueued => {
+                let id = event.payload["item"]["id"].as_str().expect("id");
+                let dedup = event.payload["item"]["dedup_key"].as_str().expect("dedup");
+                if id == copied_default_id.as_str() {
+                    assert_eq!(dedup, copied_default_id.as_str());
+                } else if id == copied_explicit_id.as_str() {
+                    assert_eq!(dedup, "explicit-key");
+                }
+            }
+            EventKind::InboxDelivered => {
+                let id = event.payload["message"]["id"].as_str().expect("id");
+                let dedup = event.payload["message"]["dedup_key"]
+                    .as_str()
+                    .expect("dedup");
+                if id == copied_default_id.as_str() {
+                    assert_eq!(dedup, copied_default_id.as_str());
+                } else if id == copied_explicit_id.as_str() {
+                    assert_eq!(dedup, "explicit-key");
+                }
+            }
+            _ => {}
+        }
+    }
+    // Source thread dedup keys stay unchanged and fork/new sends with fresh
+    // keys do not conflict across Threads.
+    let source_history = storage
+        .thread_history(&thread_id(1))
+        .expect("source history");
+    assert_eq!(source_history[0].dedup_key(), message_id(1).as_str());
+    assert_eq!(source_history[1].dedup_key(), "explicit-key");
+    let fork_fresh = storage
+        .enqueue_inbox(&fork_id, user_item(80, "fork fresh", true))
+        .expect("fork fresh");
+    assert!(!fork_fresh.deduplicated);
+    let source_fresh = storage
+        .enqueue_inbox(&thread_id(1), user_item(81, "source fresh", true))
+        .expect("source fresh");
+    assert!(!source_fresh.deduplicated);
+    // Rebuild keeps copied dedup keys stable.
+    storage.rebuild_projections().expect("rebuild");
+    let fork_history_after = storage
+        .thread_history(&fork_id)
+        .expect("fork history after");
+    assert_eq!(fork_history_after, fork_history);
+
+    // A copied_from event appended after thread.forked is rejected.
+    let source_after_fork = storage
+        .enqueue_inbox(&thread_id(1), user_item(82, "late source", true))
+        .expect("late source enqueue");
+    let source_event = source_after_fork.event.expect("source event");
+    let err = storage
+        .append_event(agos_storage::NewEvent {
+            kind: EventKind::InboxEnqueued,
+            bot_id: bot_id(1),
+            thread_id: Some(fork_id.clone()),
+            payload: source_event.payload.clone(),
+            created_at: ts(3501),
+            copied_from: Some(agos_storage::CopiedFrom {
+                source_thread_id: thread_id(1),
+                source_seq: source_event.seq,
+            }),
+        })
+        .expect_err("late copied_from must fail");
+    assert!(err.to_string().contains("after thread.forked"), "{err}");
 }

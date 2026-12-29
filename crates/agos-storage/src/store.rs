@@ -262,6 +262,7 @@ impl Storage {
             }
             let existing_payload: InboxItemPayload = serde_json::from_str(&item_json)?;
             let existing_item = existing_payload.into_domain()?;
+            ensure_same_inbox_content(&item, &existing_item)?;
             let message = message_from_item(thread_id, &existing_item);
             return Ok(InboxEnqueueOutcome {
                 message,
@@ -280,6 +281,7 @@ impl Storage {
                     item.id
                 )));
             }
+            ensure_same_message_content(&item, &existing_message)?;
             let existing_item = inbox_item_from_message(&item, &existing_message);
             return Ok(InboxEnqueueOutcome {
                 message: existing_message,
@@ -492,18 +494,7 @@ impl Storage {
         thread_id: &ThreadId,
     ) -> Result<Vec<InboxEntry>, StorageError> {
         let guard = self.lock()?;
-        let pending = query_inbox_pending(&guard, thread_id)?;
-        let last_interrupt = latest_interruption_seq(&guard, thread_id)?;
-        let last_wake = latest_wake_signal_seq(&guard, thread_id)?;
-        let suspended =
-            matches!((last_interrupt, last_wake), (Some(i), w) if w.is_none_or(|w| w <= i));
-        if suspended {
-            return Ok(Vec::new());
-        }
-        Ok(pending
-            .into_iter()
-            .filter(|entry| entry.item.wake)
-            .collect())
+        pending_waking_inbox_conn(&guard, thread_id)
     }
 
     /// Whether the latest execution.interrupted marker is still suspending pending wakes.
@@ -642,6 +633,16 @@ impl Storage {
                 commit.reply.thread_id(),
                 commit.thread_id
             )));
+        }
+        if commit.reply.item_type().is_some() {
+            return Err(StorageError::InvalidEvent(
+                "model reply message must have item_type null".to_owned(),
+            ));
+        }
+        if commit.reply.source() != &MessageSource::Model {
+            return Err(StorageError::InvalidEvent(
+                "model reply message source must be model".to_owned(),
+            ));
         }
         let response_payload = payload_value(&ModelResponsePayload {
             turn_id: commit.turn_id.to_string(),
@@ -1940,8 +1941,7 @@ impl Storage {
                 source.bot_id()
             )));
         }
-        let priority = request.priority.unwrap_or(source.priority());
-        Thread::validate_child_priority(source.priority(), priority)
+        let priority = Thread::resolve_child_priority(source.priority(), request.priority)
             .map_err(StorageError::InvalidArgument)?;
         let fork_thread_id = ids.next_thread_id();
         let fork_thread = Thread::from_parts(
@@ -3114,6 +3114,45 @@ fn inbox_item_from_message(base: &InboxItem, message: &Message) -> InboxItem {
     )
 }
 
+fn ensure_same_inbox_content(
+    incoming: &InboxItem,
+    existing: &InboxItem,
+) -> Result<(), StorageError> {
+    let incoming_dedup = effective_dedup_key_string(&incoming.dedup_key, incoming.id.as_str());
+    if existing.source != incoming.source
+        || existing.content != incoming.content
+        || existing.wake != incoming.wake
+        || existing.dedup_key != incoming_dedup
+        || existing.metadata != incoming.metadata
+    {
+        return Err(StorageError::Conflict(format!(
+            "inbox item {} already exists with different idempotency fields",
+            incoming.id
+        )));
+    }
+    Ok(())
+}
+
+fn ensure_same_message_content(
+    incoming: &InboxItem,
+    message: &Message,
+) -> Result<(), StorageError> {
+    let incoming_dedup = effective_dedup_key_string(&incoming.dedup_key, incoming.id.as_str());
+    let existing_dedup = effective_dedup_key_string(message.dedup_key(), message.id().as_str());
+    if message.source() != &incoming.source
+        || message.content() != incoming.content.as_slice()
+        || message.wake() != incoming.wake
+        || existing_dedup != incoming_dedup
+        || message.metadata() != incoming.metadata.as_deref()
+    {
+        return Err(StorageError::Conflict(format!(
+            "message {} already exists with different idempotency fields",
+            incoming.id
+        )));
+    }
+    Ok(())
+}
+
 fn query_inbox_row_by_id(
     conn: &Connection,
     inbox_id: &MessageId,
@@ -3364,25 +3403,54 @@ fn validate_tool_result_message(
             "tool result message must have item_type null".to_owned(),
         ));
     }
-    let mut found = false;
-    for block in message.content() {
-        if let ContentBlock::ToolResult {
-            call_id: block_call,
-            is_error,
-            ..
-        } = block
-        {
-            if block_call != call_id || *is_error != expected_is_error {
-                return Err(StorageError::InvalidEvent(
-                    "tool result message block does not match call_id/is_error".to_owned(),
-                ));
-            }
-            found = true;
-        }
+    if message.wake() {
+        return Err(StorageError::InvalidEvent(
+            "tool result message must have wake=false".to_owned(),
+        ));
     }
-    if !found {
+    if message.dedup_key() != call_id.as_str() {
+        return Err(StorageError::InvalidEvent(format!(
+            "tool result message dedup_key {} must equal call_id {call_id}",
+            message.dedup_key()
+        )));
+    }
+    if message.content().len() != 1 {
+        return Err(StorageError::InvalidEvent(
+            "tool result message must contain exactly one ToolResult block".to_owned(),
+        ));
+    }
+    let MessageSource::Tool { name: source_name } = message.source() else {
+        return Err(StorageError::InvalidEvent(
+            "tool result message source must be tool {name}".to_owned(),
+        ));
+    };
+    let ContentBlock::ToolResult {
+        call_id: block_call,
+        is_error,
+        provenance,
+        ..
+    } = &message.content()[0]
+    else {
         return Err(StorageError::InvalidEvent(
             "tool result message must contain a ToolResult block".to_owned(),
+        ));
+    };
+    let Provenance::Tool {
+        name: provenance_name,
+    } = provenance
+    else {
+        return Err(StorageError::InvalidEvent(
+            "tool result message ToolResult provenance must be tool {name}".to_owned(),
+        ));
+    };
+    if source_name != provenance_name || source_name.is_empty() {
+        return Err(StorageError::InvalidEvent(
+            "tool result message source and provenance tool names must match".to_owned(),
+        ));
+    }
+    if block_call != call_id || *is_error != expected_is_error {
+        return Err(StorageError::InvalidEvent(
+            "tool result message block does not match call_id/is_error".to_owned(),
         ));
     }
     Ok(())
@@ -3962,6 +4030,30 @@ fn thread_interrupt_suspended_conn(
     ))
 }
 
+fn inbox_steer_changed_ids(
+    conn: &Connection,
+    thread_id: &ThreadId,
+) -> Result<HashSet<String>, StorageError> {
+    let mut stmt = conn.prepare(
+        "SELECT payload FROM event_log
+         WHERE thread_id = ?1 AND kind = 'inbox.delivery.changed'
+         ORDER BY seq ASC",
+    )?;
+    let rows = stmt.query_map(params![thread_id.as_str()], |row| row.get::<_, String>(0))?;
+    let raw = rows.collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    let mut ids = HashSet::new();
+    for payload in raw {
+        let value: Value = serde_json::from_str(&payload)?;
+        if value.get("delivery").and_then(Value::as_str) == Some("steer")
+            && let Some(inbox_id) = value.get("inbox_id").and_then(Value::as_str)
+        {
+            ids.insert(inbox_id.to_owned());
+        }
+    }
+    Ok(ids)
+}
+
 fn pending_waking_inbox_conn(
     conn: &Connection,
     thread_id: &ThreadId,
@@ -3970,10 +4062,16 @@ fn pending_waking_inbox_conn(
     if thread_interrupt_suspended_conn(conn, thread_id)? {
         return Ok(Vec::new());
     }
-    Ok(pending
-        .into_iter()
-        .filter(|entry| entry.item.wake)
-        .collect())
+    let steer_changed = inbox_steer_changed_ids(conn, thread_id)?;
+    let mut waking = Vec::new();
+    for entry in pending {
+        let woke_by_steer_control = entry.item.delivery == DeliveryMode::Steer
+            && steer_changed.contains(entry.item.id.as_str());
+        if entry.item.wake || woke_by_steer_control {
+            waking.push(entry);
+        }
+    }
+    Ok(waking)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4739,22 +4837,56 @@ fn find_unconsumed_delivered_trigger(
     conn: &Connection,
     thread_id: &ThreadId,
 ) -> Result<Option<MessageId>, StorageError> {
+    // A delivered inbox message is an unconsumed trigger only while it has not
+    // been settled by any of:
+    // - an execution.interrupted marker at or after delivery (interrupt closes
+    //   the pending execution intent before a model.requested exists);
+    // - a turn row whose trigger/message_ids or checkpoint consumed list
+    //   already references it (including terminal model.failed/resume_exhausted);
+    // - a turn.resumed attempt recorded for this trigger (the continuation
+    //   notice is tracked separately as pending/delivered work).
+    let latest_interrupt = latest_interruption_seq(conn, thread_id)?;
     let mut stmt = conn.prepare(
-        "SELECT id FROM messages
+        "SELECT id, first_seq, message_json FROM messages
          WHERE thread_id = ?1 AND item_type IS NOT NULL
          ORDER BY first_seq DESC",
     )?;
-    let rows = stmt.query_map(params![thread_id.as_str()], |row| row.get::<_, String>(0))?;
-    let ids = rows.collect::<Result<Vec<_>, _>>()?;
+    let rows = stmt.query_map(params![thread_id.as_str()], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })?;
+    let raw = rows.collect::<Result<Vec<_>, _>>()?;
     drop(stmt);
-    for raw in ids {
+    for (raw_id, first_seq, message_json) in raw {
+        let first_seq_u64 = u64_from_i64(first_seq)?;
+        if let Some(interrupt_seq) = latest_interrupt
+            && first_seq_u64 <= interrupt_seq
+        {
+            continue;
+        }
+        let message_id = payload::parse_message_id(&raw_id)?;
+        let trigger_terminal: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM turns
+                 WHERE thread_id = ?1 AND trigger_message_id = ?2
+                 LIMIT 1",
+                params![thread_id.as_str(), raw_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if trigger_terminal.is_some() {
+            continue;
+        }
         let consumed_by_request: Option<i64> = conn
             .query_row(
                 "SELECT 1 FROM turns
                  WHERE thread_id = ?1 AND message_ids_json IS NOT NULL
                    AND instr(message_ids_json, ?2) > 0
                  LIMIT 1",
-                params![thread_id.as_str(), format!("\"{raw}\"")],
+                params![thread_id.as_str(), format!("\"{raw_id}\"")],
                 |row| row.get(0),
             )
             .optional()?;
@@ -4763,13 +4895,55 @@ fn find_unconsumed_delivered_trigger(
                 "SELECT 1 FROM checkpoints
                  WHERE thread_id = ?1 AND instr(consumed_json, ?2) > 0
                  LIMIT 1",
-                params![thread_id.as_str(), format!("\"{raw}\"")],
+                params![thread_id.as_str(), format!("\"{raw_id}\"")],
                 |row| row.get(0),
             )
             .optional()?;
-        if consumed_by_request.is_none() && consumed_by_checkpoint.is_none() {
-            return Ok(Some(payload::parse_message_id(&raw)?));
+        if consumed_by_request.is_some() || consumed_by_checkpoint.is_some() {
+            continue;
         }
+        let resumed_this_trigger: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM turn_resumes
+                 WHERE thread_id = ?1 AND trigger_message_id = ?2
+                 LIMIT 1",
+                params![thread_id.as_str(), raw_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if resumed_this_trigger.is_some() {
+            continue;
+        }
+        let message = decode_message_json(&message_json)?;
+        let is_restart_notice = message
+            .metadata()
+            .and_then(|metadata| serde_json::from_str::<Value>(metadata).ok())
+            .and_then(|metadata| {
+                metadata
+                    .get("notice")
+                    .and_then(Value::as_str)
+                    .map(|notice| notice == "restart")
+            })
+            .unwrap_or(false);
+        if is_restart_notice {
+            // A delivered restart notice continues its originating trigger
+            // cycle. It is superseded once a later turn.resumed exists.
+            let latest_resume: Option<(i64, String)> = conn
+                .query_row(
+                    "SELECT seq, trigger_message_id FROM turn_resumes
+                     WHERE thread_id = ?1 ORDER BY seq DESC LIMIT 1",
+                    params![thread_id.as_str()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            match latest_resume {
+                Some((resume_seq, trigger)) if resume_seq < first_seq => {
+                    return Ok(Some(payload::parse_message_id(&trigger)?));
+                }
+                _ => continue,
+            }
+        }
+        return Ok(Some(message_id));
     }
     Ok(None)
 }
@@ -4896,11 +5070,18 @@ fn transform_message_value(
         .ok_or_else(|| StorageError::InvalidEvent("forked message.id must be a string".to_owned()))?
         .to_owned();
     let mapped = map.map_message(&source_id, ids)?;
+    let source_dedup = object
+        .get("dedup_key")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     object.insert("id".to_owned(), Value::String(mapped.to_string()));
     object.insert(
         "thread_id".to_owned(),
         Value::String(fork_thread_id.to_string()),
     );
+    if source_dedup.as_deref() == Some(source_id.as_str()) {
+        object.insert("dedup_key".to_owned(), Value::String(mapped.to_string()));
+    }
     Ok(())
 }
 
@@ -4962,7 +5143,22 @@ fn transform_fork_payload(
                 .ok_or_else(|| {
                     StorageError::InvalidEvent("inbox.enqueued.item must be an object".to_owned())
                 })?;
-            map_field(item, "id", map, ids, false)?;
+            let source_id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    StorageError::InvalidEvent("inbox.enqueued.item.id must be a string".to_owned())
+                })?
+                .to_owned();
+            let source_dedup = item
+                .get("dedup_key")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let mapped = map.map_message(&source_id, ids)?;
+            item.insert("id".to_owned(), Value::String(mapped.to_string()));
+            if source_dedup.as_deref() == Some(source_id.as_str()) {
+                item.insert("dedup_key".to_owned(), Value::String(mapped.to_string()));
+            }
         }
         EventKind::InboxDelivered => {
             let id = json_string_field(&payload, "inbox_id", context)?.to_owned();

@@ -237,6 +237,10 @@ impl Thread {
     }
 
     /// Validate that a requested child priority is not higher than its parent.
+    ///
+    /// Priority 0 is highest and 255 is lowest, so a child may use the parent
+    /// base priority or a lower priority (a numerically greater value in
+    /// 0..=255); a numerically smaller value is rejected.
     pub fn validate_child_priority(parent_priority: u8, child_priority: u8) -> Result<(), String> {
         if child_priority < parent_priority {
             return Err(format!(
@@ -244,6 +248,20 @@ impl Thread {
             ));
         }
         Ok(())
+    }
+
+    /// Resolve an optional child priority against the parent's base priority.
+    ///
+    /// `None` inherits the parent base priority. Explicit values must be in the
+    /// 0..=255 range (guaranteed by `u8`) and must not be numerically smaller
+    /// (higher priority) than the parent base; equality is allowed.
+    pub fn resolve_child_priority(
+        parent_priority: u8,
+        requested_priority: Option<u8>,
+    ) -> Result<u8, String> {
+        let priority = requested_priority.unwrap_or(parent_priority);
+        Self::validate_child_priority(parent_priority, priority)?;
+        Ok(priority)
     }
 
     /// Return a copy with a different lifecycle status.
@@ -294,10 +312,32 @@ mod tests {
         assert_eq!(bot.status(), BotStatus::Active);
         assert!(
             Thread::validate_child_priority(10, 10).is_ok(),
-            "inherited/equal priority is valid"
+            "equal priority is allowed (not higher than parent)"
         );
         assert!(Thread::validate_child_priority(10, 20).is_ok());
         assert!(Thread::validate_child_priority(10, 9).is_err());
+        assert_eq!(
+            Thread::resolve_child_priority(10, None).expect("inherit"),
+            10
+        );
+        assert_eq!(
+            Thread::resolve_child_priority(10, Some(10)).expect("equal allowed"),
+            10
+        );
+        assert_eq!(
+            Thread::resolve_child_priority(10, Some(255)).expect("lower allowed"),
+            255
+        );
+        assert!(Thread::resolve_child_priority(10, Some(9)).is_err());
+        assert_eq!(
+            Thread::resolve_child_priority(0, Some(0)).expect("bound min equal"),
+            0
+        );
+        assert_eq!(
+            Thread::resolve_child_priority(0, Some(255)).expect("bound max lower"),
+            255
+        );
+        assert!(Thread::resolve_child_priority(255, Some(254)).is_err());
         let thread = Thread::from_parts(
             thread_id.clone(),
             bot_id,

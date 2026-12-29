@@ -238,6 +238,116 @@ fn insert_message_row(
     Ok(())
 }
 
+fn validate_appended_message_shape(
+    conn: &Connection,
+    thread_id: &ThreadId,
+    message: &Message,
+    read_only: bool,
+) -> Result<(), StorageError> {
+    let has_tool_result = message
+        .content()
+        .iter()
+        .any(|block| matches!(block, ContentBlock::ToolResult { .. }));
+    let is_tool_source = matches!(message.source(), agos_domain::MessageSource::Tool { .. });
+    if !has_tool_result && !is_tool_source {
+        return Ok(());
+    }
+    if message.content().len() != 1 {
+        return Err(StorageError::InvalidEvent(
+            "tool result message must contain exactly one ToolResult block".to_owned(),
+        ));
+    }
+    let ContentBlock::ToolResult {
+        call_id,
+        is_error,
+        provenance,
+        ..
+    } = &message.content()[0]
+    else {
+        return Err(StorageError::InvalidEvent(
+            "tool result message must contain a ToolResult block".to_owned(),
+        ));
+    };
+    let agos_domain::MessageSource::Tool { name: source_name } = message.source() else {
+        return Err(StorageError::InvalidEvent(
+            "tool result message source must be tool {name}".to_owned(),
+        ));
+    };
+    let agos_domain::Provenance::Tool {
+        name: provenance_name,
+    } = provenance
+    else {
+        return Err(StorageError::InvalidEvent(
+            "tool result message ToolResult provenance must be tool {name}".to_owned(),
+        ));
+    };
+    if source_name != provenance_name || source_name.is_empty() {
+        return Err(StorageError::InvalidEvent(
+            "tool result message source and provenance tool names must match".to_owned(),
+        ));
+    }
+    if message.wake() {
+        return Err(StorageError::InvalidEvent(
+            "tool result message must have wake=false".to_owned(),
+        ));
+    }
+    let effective_dedup = effective_dedup_key_string(message.dedup_key(), message.id().as_str());
+    if effective_dedup != call_id.as_str() {
+        return Err(StorageError::InvalidEvent(format!(
+            "tool result message dedup_key {effective_dedup} must equal call_id {call_id}"
+        )));
+    }
+    if read_only {
+        return Ok(());
+    }
+    let row: Option<(String, String, String, Option<String>)> = conn
+        .query_row(
+            "SELECT thread_id, tool_name, status, error_json FROM tool_calls WHERE call_id = ?1",
+            params![call_id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    let (row_thread, tool_name, status, error_json) = row.ok_or_else(|| {
+        StorageError::InvalidEvent(format!(
+            "tool result message references unknown tool call {call_id}"
+        ))
+    })?;
+    if row_thread != thread_id.as_str() {
+        return Err(StorageError::InvalidEvent(format!(
+            "tool result message call {call_id} belongs to another thread"
+        )));
+    }
+    if tool_name != *source_name {
+        return Err(StorageError::InvalidEvent(format!(
+            "tool result message tool_name {source_name} does not match call tool_name {tool_name}"
+        )));
+    }
+    match status.as_str() {
+        "failed" => {
+            if !is_error {
+                return Err(StorageError::InvalidEvent(
+                    "failed tool call result message must have is_error=true".to_owned(),
+                ));
+            }
+        }
+        "completed" => {
+            let expected_error = error_json.is_some();
+            if *is_error != expected_error {
+                return Err(StorageError::InvalidEvent(
+                    "tool result message is_error does not match tool.call.completed status"
+                        .to_owned(),
+                ));
+            }
+        }
+        other => {
+            return Err(StorageError::Conflict(format!(
+                "tool result message cannot be appended while call {call_id} status is {other}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn load_pending_inbox(
     conn: &Connection,
     thread_id: &ThreadId,
@@ -437,6 +547,18 @@ pub(crate) fn apply_projection(
     };
     if let Some(copied_from) = copied_from {
         let thread_id = require_thread_id(thread_id, kind)?;
+        let finalized: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM fork_records WHERE thread_id = ?1",
+                params![thread_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if finalized.is_some() {
+            return Err(StorageError::InvalidEvent(
+                "copied_from event cannot appear after thread.forked".to_owned(),
+            ));
+        }
         validate_copied_event(conn, thread_id, bot_id, kind, copied_from)?;
         refresh_fork_state_from_copied(conn, thread_id, copied_from)?;
     }
@@ -669,6 +791,8 @@ pub(crate) fn apply_projection(
             if message.source() != &pending_item.source
                 || message.content() != pending_item.content.as_slice()
                 || message.wake() != pending_item.wake
+                || message.metadata() != pending_item.metadata.as_deref()
+                || message.created_at() != pending_item.created_at
                 || effective_dedup_key_string(message.dedup_key(), message.id().as_str())
                     != pending_item.dedup_key
             {
@@ -952,6 +1076,7 @@ pub(crate) fn apply_projection(
                     "message.appended non-inbox message must have item_type null".to_owned(),
                 ));
             }
+            validate_appended_message_shape(conn, thread_id, &message, read_only)?;
             insert_message_row(conn, &message, seq_i64, created_i64)?;
         }
         ParsedPayload::StepCheckpointed(payload) => {

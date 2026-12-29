@@ -414,11 +414,25 @@ fn bot_and_thread_priority_parent_and_status_validation() {
     ));
     let root = root_thread(1, 1, 10);
     storage.create_thread(&root).expect("root");
-    // Child can inherit or take a lower priority (larger number), but not higher.
+    // Child can inherit/equal parent base priority or take a lower priority
+    // (larger number); a numerically smaller/higher priority is invalid.
     let bad_child = child_thread(2, 1, 1, 9);
-    assert!(storage.create_thread(&bad_child).is_err());
-    let child = child_thread(2, 1, 1, 20);
-    storage.create_thread(&child).expect("child");
+    assert!(matches!(
+        storage.create_thread(&bad_child),
+        Err(StorageError::InvalidEvent(_))
+    ));
+    let equal_child = child_thread(2, 1, 1, 10);
+    storage
+        .create_thread(&equal_child)
+        .expect("equal priority child allowed");
+    let lower_child = child_thread(3, 1, 1, 20);
+    storage
+        .create_thread(&lower_child)
+        .expect("lower priority child allowed");
+    let max_lower_child = child_thread(4, 1, 1, 255);
+    storage
+        .create_thread(&max_lower_child)
+        .expect("255 child allowed");
     assert_eq!(
         storage
             .get_thread(&thread_id(2))
@@ -433,8 +447,31 @@ fn bot_and_thread_priority_parent_and_status_validation() {
             .expect("thread")
             .expect("exists")
             .priority(),
+        10
+    );
+    assert_eq!(
+        storage
+            .get_thread(&thread_id(3))
+            .expect("thread")
+            .expect("exists")
+            .priority(),
         20
     );
+    // Out-of-range priorities are rejected by M2 event payload parsing.
+    let seq_before_range = storage.last_seq().expect("seq");
+    let out_of_range = storage.append_event(NewEvent::new(
+        EventKind::ThreadCreated,
+        bot_id(1),
+        Some(thread_id(9)),
+        json!({
+            "title": null,
+            "parent_thread_id": thread_id(1).to_string(),
+            "priority": 256
+        }),
+        ts(590),
+    ));
+    assert!(matches!(out_of_range, Err(StorageError::InvalidEvent(_))));
+    assert_eq!(storage.last_seq().expect("seq"), seq_before_range);
 
     // Duplicate bot/thread are conflicts.
     assert!(matches!(
@@ -482,11 +519,24 @@ fn inbox_enqueue_deliver_cancel_and_delivery_changes_are_atomic() {
 
     // Idempotent by id/thread/type and by dedup key, with no new event.
     let duplicate = storage
-        .enqueue_inbox(thread.id(), user_item(1, "changed", true, "dedup-1"))
-        .expect("duplicate id");
+        .enqueue_inbox(thread.id(), user_item(1, "hello", true, "dedup-1"))
+        .expect("duplicate id same content");
     assert!(duplicate.deduplicated);
     assert_eq!(duplicate.message.id(), &message_id(1));
     assert!(duplicate.event.is_none());
+    // Same id/type/thread with different content or metadata conflicts.
+    let mut changed_content = user_item(1, "different content", true, "dedup-1");
+    changed_content.id = message_id(1);
+    assert!(matches!(
+        storage.enqueue_inbox(thread.id(), changed_content),
+        Err(StorageError::Conflict(_))
+    ));
+    let mut changed_meta = user_item(1, "hello", true, "dedup-1");
+    changed_meta.metadata = Some(json!({"changed": true}).to_string());
+    assert!(matches!(
+        storage.enqueue_inbox(thread.id(), changed_meta),
+        Err(StorageError::Conflict(_))
+    ));
     let duplicate_dedup = storage
         .enqueue_inbox(thread.id(), user_item(2, "other", true, "dedup-1"))
         .expect("duplicate dedup");
@@ -579,6 +629,34 @@ fn inbox_enqueue_deliver_cancel_and_delivery_changes_are_atomic() {
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].id(), &message_id(1));
     assert_eq!(history[0].item_type(), Some(MessageItemType::User));
+
+    // Re-enqueue after delivery reconciles by id/thread/type + idempotency
+    // fields; same content returns the delivered message, changed content
+    // conflicts, and a dedup key with another id returns the original message.
+    let after_delivery_same = storage
+        .enqueue_inbox(thread.id(), user_item(1, "hello", true, "dedup-1"))
+        .expect("same delivered id/content reconciles");
+    assert!(after_delivery_same.deduplicated);
+    assert_eq!(after_delivery_same.message.id(), &message_id(1));
+    assert_eq!(
+        after_delivery_same.message.item_type(),
+        Some(MessageItemType::User)
+    );
+    assert!(matches!(
+        storage.enqueue_inbox(
+            thread.id(),
+            user_item(1, "changed after delivery", true, "dedup-1")
+        ),
+        Err(StorageError::Conflict(_))
+    ));
+    let dedup_after_delivery = storage
+        .enqueue_inbox(
+            thread.id(),
+            user_item(3, "different id same dedup", true, "dedup-1"),
+        )
+        .expect("delivered dedup key reconciles");
+    assert!(dedup_after_delivery.deduplicated);
+    assert_eq!(dedup_after_delivery.message.id(), &message_id(1));
 
     // Raw inbox.delivered validation rejects missing pending row/type mismatch.
     let bad_deliver = storage.append_event(NewEvent::new(
@@ -685,6 +763,35 @@ fn event_item_type_is_authoritative_and_error_context_injects_only_next_user_mes
     assert_eq!(
         storage
             .error_context_for_message(thread.id(), &message_id(4))
+            .expect("ctx"),
+        None
+    );
+
+    // A synthetic item whose source.kind is user still must NOT receive error
+    // context; item_type is authoritative, not source.kind.
+    let synthetic_user_source = InboxItem::new(
+        message_id(14),
+        InboxItemType::Synthetic,
+        DeliveryMode::Steer,
+        true,
+        MessageSource::User,
+        vec![ContentBlock::text(
+            "synthetic from user source",
+            Provenance::User,
+        )],
+        "synthetic-user-source",
+        None,
+        ts(505),
+    );
+    storage
+        .enqueue_inbox(thread.id(), synthetic_user_source)
+        .expect("enqueue synthetic user source");
+    storage
+        .deliver_inbox(thread.id(), &message_id(14), ts(505))
+        .expect("deliver synthetic user source");
+    assert_eq!(
+        storage
+            .error_context_for_message(thread.id(), &message_id(14))
             .expect("ctx"),
         None
     );
@@ -1044,6 +1151,65 @@ fn strict_m2_event_payload_validation_rejects_malformed_payloads_atomically() {
             }),
             ts(600),
         ),
+        // model.failed cannot create a second model terminal for a responded turn
+        NewEvent::new(
+            EventKind::ModelFailed,
+            bot_id(1),
+            Some(thread.id().clone()),
+            json!({
+                "turn_id": turn_id(1).to_string(),
+                "trigger_message_id": message_id(1).to_string(),
+                "reply_message_id": message_id(2).to_string(),
+                "error": {"agos_code": "cancelled", "message": "x", "retryable": false}
+            }),
+            ts(600),
+        ),
+        // tool result message without a matching tool call ledger row is rejected
+        NewEvent::new(
+            EventKind::MessageAppended,
+            bot_id(1),
+            Some(thread.id().clone()),
+            json!({
+                "id": message_id(7).to_string(),
+                "thread_id": thread.id().to_string(),
+                "item_type": null,
+                "source": {"kind": "tool", "name": "fake_echo"},
+                "content": [{
+                    "type": "tool_result",
+                    "call_id": call_id(7).to_string(),
+                    "content": "hi",
+                    "is_error": false,
+                    "provenance": {"kind": "tool", "name": "fake_echo"}
+                }],
+                "wake": false,
+                "dedup_key": call_id(7).to_string(),
+                "created_at": 600
+            }),
+            ts(600),
+        ),
+        // tool result message shape violations (source/provenance/wake/dedup/blocks)
+        NewEvent::new(
+            EventKind::MessageAppended,
+            bot_id(1),
+            Some(thread.id().clone()),
+            json!({
+                "id": message_id(8).to_string(),
+                "thread_id": thread.id().to_string(),
+                "item_type": null,
+                "source": {"kind": "model"},
+                "content": [{
+                    "type": "tool_result",
+                    "call_id": call_id(8).to_string(),
+                    "content": "hi",
+                    "is_error": false,
+                    "provenance": {"kind": "tool", "name": "fake_echo"}
+                }],
+                "wake": false,
+                "dedup_key": call_id(8).to_string(),
+                "created_at": 600
+            }),
+            ts(600),
+        ),
     ];
     for event in invalid_events {
         let kind = event.kind;
@@ -1057,4 +1223,259 @@ fn strict_m2_event_payload_validation_rejects_malformed_payloads_atomically() {
         storage.thread_history(thread.id()).expect("history").len(),
         2
     );
+}
+
+#[test]
+fn inbox_delivered_strict_fields_and_steer_wake_false_semantics() {
+    // INV-PERSIST-1/2: inbox.delivered must match all pending item fields
+    // including metadata/created_at and item_type; mismatch rejects atomically.
+    let storage = Storage::open_in_memory().expect("open");
+    let thread = setup_thread(&storage, 1);
+    let mut item = user_item(1, "with metadata", false, "meta-1");
+    item.delivery = DeliveryMode::Steer;
+    item.metadata = Some(json!({"source": "test"}).to_string());
+    storage
+        .enqueue_inbox(thread.id(), item.clone())
+        .expect("admit steer wake=false");
+    assert_eq!(
+        storage.inbox_pending(thread.id()).expect("pending").len(),
+        1
+    );
+    // steer + wake=false is allowed, admitted durably, but does not wake and
+    // does not create a wake signal.
+    assert!(
+        storage
+            .pending_waking_inbox(thread.id())
+            .expect("waking")
+            .is_empty()
+    );
+    assert_eq!(
+        storage.latest_wake_signal_seq(thread.id()).expect("signal"),
+        None
+    );
+    let seq_before = storage.last_seq().expect("seq");
+
+    let base_message = Message::from_parts(
+        item.id.clone(),
+        thread.id().clone(),
+        Some(MessageItemType::User),
+        item.source.clone(),
+        item.content.clone(),
+        item.wake,
+        item.dedup_key.clone(),
+        item.metadata.clone(),
+        item.created_at,
+    );
+    let deliver_payload = |message: &Message, item_type: &str| {
+        json!({
+            "inbox_id": item.id.to_string(),
+            "item_type": item_type,
+            "message": {
+                "id": message.id().to_string(),
+                "thread_id": message.thread_id().to_string(),
+                "item_type": message.item_type().map(|value| value.as_str()),
+                "source": {"kind": "client", "client_id": "cli"},
+                "content": [{
+                    "type": "text",
+                    "text": "with metadata",
+                    "provenance": {"kind": "client", "client_id": "cli"}
+                }],
+                "wake": message.wake(),
+                "dedup_key": message.dedup_key(),
+                "metadata": message.metadata().map(|value| serde_json::from_str::<Value>(value).expect("json")),
+                "created_at": message.created_at().as_unix_millis()
+            }
+        })
+    };
+    // Use serde_json value explicitly because metadata needs omission test below.
+    let mut bad_meta = base_message.clone();
+    // metadata mismatch
+    bad_meta = Message::from_parts(
+        bad_meta.id().clone(),
+        bad_meta.thread_id().clone(),
+        bad_meta.item_type(),
+        bad_meta.source().clone(),
+        bad_meta.content().to_vec(),
+        bad_meta.wake(),
+        bad_meta.dedup_key(),
+        Some(json!({"source": "different"}).to_string()),
+        bad_meta.created_at(),
+    );
+    let mut payload = deliver_payload(&bad_meta, "user");
+    payload["message"]["metadata"] = json!({"source": "different"});
+    assert!(matches!(
+        storage.append_event(NewEvent::new(
+            EventKind::InboxDelivered,
+            bot_id(1),
+            Some(thread.id().clone()),
+            payload,
+            ts(510),
+        )),
+        Err(StorageError::InvalidEvent(_))
+    ));
+    // created_at mismatch
+    let bad_created = Message::from_parts(
+        base_message.id().clone(),
+        base_message.thread_id().clone(),
+        base_message.item_type(),
+        base_message.source().clone(),
+        base_message.content().to_vec(),
+        base_message.wake(),
+        base_message.dedup_key(),
+        base_message.metadata().map(str::to_owned),
+        ts(999),
+    );
+    let mut payload = deliver_payload(&bad_created, "user");
+    payload["message"]["created_at"] = json!(999);
+    assert!(matches!(
+        storage.append_event(NewEvent::new(
+            EventKind::InboxDelivered,
+            bot_id(1),
+            Some(thread.id().clone()),
+            payload,
+            ts(510),
+        )),
+        Err(StorageError::InvalidEvent(_))
+    ));
+    // payload item_type mismatch
+    let payload = deliver_payload(&base_message, "synthetic");
+    assert!(matches!(
+        storage.append_event(NewEvent::new(
+            EventKind::InboxDelivered,
+            bot_id(1),
+            Some(thread.id().clone()),
+            payload,
+            ts(510),
+        )),
+        Err(StorageError::InvalidEvent(_))
+    ));
+    // message.item_type mismatch
+    let mut payload = deliver_payload(&base_message, "user");
+    payload["message"]["item_type"] = json!("synthetic");
+    assert!(matches!(
+        storage.append_event(NewEvent::new(
+            EventKind::InboxDelivered,
+            bot_id(1),
+            Some(thread.id().clone()),
+            payload,
+            ts(510),
+        )),
+        Err(StorageError::InvalidEvent(_))
+    ));
+    // message content/source mismatch
+    let mut payload = deliver_payload(&base_message, "user");
+    payload["message"]["content"][0]["text"] = json!("tampered");
+    assert!(matches!(
+        storage.append_event(NewEvent::new(
+            EventKind::InboxDelivered,
+            bot_id(1),
+            Some(thread.id().clone()),
+            payload,
+            ts(510),
+        )),
+        Err(StorageError::InvalidEvent(_))
+    ));
+    assert_eq!(storage.last_seq().expect("seq"), seq_before);
+    assert_eq!(
+        storage.inbox_pending(thread.id()).expect("pending").len(),
+        1
+    );
+
+    // Explicit safe-boundary delivery of the steer wake=false item succeeds.
+    let delivered = storage
+        .deliver_inbox(thread.id(), &message_id(1), ts(511))
+        .expect("deliver steer wake=false at boundary");
+    assert_eq!(
+        delivered.messages[0].item_type(),
+        Some(MessageItemType::User)
+    );
+    assert_eq!(
+        delivered.messages[0].metadata(),
+        Some(item.metadata.as_deref().expect("meta"))
+    );
+    assert!(
+        storage
+            .inbox_pending(thread.id())
+            .expect("pending")
+            .is_empty()
+    );
+
+    // A later waking steer item triggers a boundary where an earlier
+    // steer/wake=false item is delivered in enqueue order as part of the batch.
+    let earlier = user_item(2, "earlier steer no wake", false, "batch-1");
+    let trigger = user_item(3, "later trigger", true, "batch-2");
+    storage
+        .enqueue_inbox(thread.id(), earlier)
+        .expect("earlier");
+    storage
+        .enqueue_inbox(thread.id(), trigger)
+        .expect("trigger");
+    let waking = storage.pending_waking_inbox(thread.id()).expect("waking");
+    assert_eq!(
+        waking
+            .iter()
+            .map(|entry| entry.item.id.clone())
+            .collect::<Vec<_>>(),
+        vec![message_id(3)]
+    );
+    let batch = storage
+        .deliver_inbox_batch(thread.id(), &[message_id(2), message_id(3)], ts(512))
+        .expect("batch delivery");
+    assert_eq!(
+        batch
+            .messages
+            .iter()
+            .map(|message| message.id().clone())
+            .collect::<Vec<_>>(),
+        vec![message_id(2), message_id(3)]
+    );
+    assert!(
+        batch
+            .messages
+            .iter()
+            .all(|message| message.item_type() == Some(MessageItemType::User))
+    );
+
+    // inbox.steer control on a queue/wake=false item wakes the thread without
+    // mutating its wake flag and includes it in pending waking entries.
+    let thread_two = root_thread(2, 1, 128);
+    storage.create_thread(&thread_two).expect("thread two");
+    let mut queued = user_item(10, "queued no wake", false, "queue-1");
+    queued.delivery = DeliveryMode::Queue;
+    storage
+        .enqueue_inbox(thread_two.id(), queued)
+        .expect("queue");
+    assert!(
+        storage
+            .pending_waking_inbox(thread_two.id())
+            .expect("waking")
+            .is_empty()
+    );
+    assert_eq!(
+        storage
+            .latest_wake_signal_seq(thread_two.id())
+            .expect("seq"),
+        None
+    );
+    storage
+        .change_inbox_delivery(
+            thread_two.id(),
+            &message_id(10),
+            DeliveryMode::Steer,
+            ts(513),
+        )
+        .expect("steer control");
+    assert!(
+        storage
+            .latest_wake_signal_seq(thread_two.id())
+            .expect("seq")
+            .is_some()
+    );
+    let waking_two = storage
+        .pending_waking_inbox(thread_two.id())
+        .expect("waking two");
+    assert_eq!(waking_two.len(), 1);
+    assert_eq!(waking_two[0].item.id, message_id(10));
+    assert!(!waking_two[0].item.wake);
+    assert_eq!(waking_two[0].delivery(), DeliveryMode::Steer);
 }

@@ -658,6 +658,24 @@ fn job_completion_notification_wait_consumption_and_cas() {
     );
     assert_eq!(job.output().expect("output"), Some("done".to_owned()));
     assert_eq!(job.timeout, None);
+    // Duplicate Job terminal submission is rejected without overwriting.
+    let seq_done = storage.last_seq().expect("seq");
+    assert!(matches!(
+        storage.complete_job(JobCompletionRequest {
+            job_id: call_id(10),
+            status: JobStatus::Completed,
+            result: Some(json!({"status":"completed","output":"again"})),
+            output: Some("again".to_owned()),
+            error: None,
+            timeout: None,
+            notification_suppressed_by_wait: false,
+            wait_completions: Vec::new(),
+            checkpoints: Vec::new(),
+            created_at: ts(1000),
+        }),
+        Err(StorageError::Conflict(_))
+    ));
+    assert_eq!(storage.last_seq().expect("seq"), seq_done);
     let pending = storage.inbox_pending(&thread).expect("pending");
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].item.id, message_id(50));
@@ -1497,15 +1515,17 @@ fn restart_matrix_terminal_job_missing_and_present_notifications_are_idempotent(
 }
 
 #[test]
-fn restart_resume_budget_exhaustion_writes_resume_exhausted() {
+fn restart_resume_budget_exhaustion_writes_resume_exhausted_once() {
     let (storage, _bot, thread) = setup();
+    // Thread 1 delivers an input and has an open continuation turn whose
+    // model.requested message_ids is empty (so the delivered trigger is not
+    // referenced by message_ids) with 10 prior resume attempts.
     storage
         .enqueue_inbox(&thread, user_item(1, "go"))
         .expect("enqueue");
     storage
         .deliver_inbox(&thread, &message_id(1), ts(300))
         .expect("deliver");
-    // Record 10 previous resume attempts for this trigger cycle.
     for attempt in 1..=10u32 {
         storage
             .record_turn_resumed(
@@ -1516,29 +1536,59 @@ fn restart_resume_budget_exhaustion_writes_resume_exhausted() {
             )
             .expect("turn.resumed");
     }
-    // Open unfinished model request from a crash.
     storage
         .record_model_request(ModelRequestRecord {
             thread_id: thread.clone(),
             turn_id: turn_id(1),
             trigger_message_id: message_id(1),
             reply_message_id: message_id(2),
-            message_ids: vec![message_id(1)],
+            message_ids: Vec::new(),
             created_at: ts(1811),
         })
         .expect("request");
+    // An independent top-level Thread must still resume normally.
+    let other_thread = Thread::from_parts(
+        thread_id(2),
+        bot_id(1),
+        Some("other".to_owned()),
+        None,
+        128,
+        ThreadStatus::Active,
+        ts(102),
+    );
+    storage.create_thread(&other_thread).expect("other thread");
+    storage
+        .enqueue_inbox(other_thread.id(), user_item(90, "other work"))
+        .expect("other enqueue");
+    storage
+        .deliver_inbox(other_thread.id(), &message_id(90), ts(301))
+        .expect("other deliver");
+    storage
+        .record_model_request(ModelRequestRecord {
+            thread_id: thread_id(2),
+            turn_id: turn_id(10),
+            trigger_message_id: message_id(90),
+            reply_message_id: message_id(91),
+            message_ids: Vec::new(),
+            created_at: ts(1812),
+        })
+        .expect("other request");
+
     let mut ids = DeterministicIdGenerator::new(50_000);
     let report = storage
         .recover_after_restart(
             RestartRecoveryRequest {
                 max_restart_resume_attempts: 10,
-                created_at: ts(1812),
+                created_at: ts(1813),
             },
             &mut ids,
         )
         .expect("recover");
-    assert!(report.resumed.is_empty());
     assert_eq!(report.exhausted.len(), 1);
+    assert_eq!(report.resumed.len(), 1);
+    assert_eq!(report.resumed[0].thread_id, thread_id(2));
+    assert_eq!(report.resumed[0].trigger_message_id, message_id(90));
+    assert_eq!(report.resumed[0].attempt, 1);
     let exhausted = &report.exhausted[0];
     assert_eq!(exhausted.thread_id, thread);
     assert_eq!(exhausted.trigger_message_id, message_id(1));
@@ -1552,9 +1602,40 @@ fn restart_resume_budget_exhaustion_writes_resume_exhausted() {
         exhausted.event.payload["error"]["message"],
         "Execution was interrupted repeatedly and will not be resumed automatically."
     );
-    // No restart notice was enqueued for an exhausted cycle.
-    assert!(storage.inbox_pending(&thread).expect("pending").is_empty());
-    // Again after rebuilding from the log -> no extra resume/exhausted event.
+    // Exhausted thread has no restart notice; other thread has its notice.
+    assert!(
+        storage
+            .inbox_pending(&thread)
+            .expect("pending t1")
+            .is_empty()
+    );
+    let pending_other = storage.inbox_pending(&thread_id(2)).expect("pending t2");
+    assert_eq!(pending_other.len(), 1);
+    assert_eq!(
+        pending_other[0].item.id,
+        report.resumed[0].notice_message_id
+    );
+    assert!(pending_other[0].item.wake);
+    let resume_exhausted_count = |storage: &Storage| {
+        storage
+            .read_events(&EventQuery {
+                thread_id: Some(thread.clone()),
+                ..EventQuery::default()
+            })
+            .expect("events")
+            .into_iter()
+            .filter(|event| {
+                event.kind == EventKind::ModelFailed
+                    && event.payload["error"]["agos_code"] == "resume_exhausted"
+            })
+            .count()
+    };
+    assert_eq!(resume_exhausted_count(&storage), 1);
+    let history_before = storage.thread_history(&thread).expect("history");
+    assert_eq!(history_before.len(), 1);
+
+    // Rebuild and simulate repeated restarts: no repeated resume_exhausted,
+    // no new events, no model request, and no duplicate notice for other thread.
     storage.rebuild_projections().expect("rebuild");
     assert_eq!(
         storage
@@ -1562,17 +1643,145 @@ fn restart_resume_budget_exhaustion_writes_resume_exhausted() {
             .expect("resume count"),
         10
     );
+    assert_eq!(
+        storage
+            .turn_resume_count(&thread_id(2), &message_id(90))
+            .expect("other resume count"),
+        1
+    );
     let seq_before = storage.last_seq().expect("seq");
+    for round in 0..3 {
+        let report = storage
+            .recover_after_restart(
+                RestartRecoveryRequest {
+                    max_restart_resume_attempts: 10,
+                    created_at: ts(1814 + round),
+                },
+                &mut ids,
+            )
+            .expect("recover repeat");
+        assert!(report.events.is_empty(), "round {round} appended events");
+        assert!(report.resumed.is_empty());
+        assert!(report.exhausted.is_empty());
+        assert_eq!(storage.last_seq().expect("seq"), seq_before);
+    }
+    assert_eq!(resume_exhausted_count(&storage), 1);
+    assert_eq!(
+        storage.thread_history(&thread).expect("history after"),
+        history_before
+    );
+    assert_eq!(storage.inbox_pending(&thread).expect("pending t1").len(), 0);
+    assert_eq!(
+        storage
+            .inbox_pending(&thread_id(2))
+            .expect("pending t2")
+            .len(),
+        1
+    );
+    // Interrupting the exhausted thread is an idempotent no-op (terminal
+    // resume_exhausted and delivered trigger are both settled).
+    let interrupted = storage
+        .interrupt_thread(&thread, ts(1820), &mut ids)
+        .expect("interrupt exhausted");
+    assert!(!interrupted.interrupted);
+    assert!(interrupted.events.is_empty());
+    assert_eq!(storage.last_seq().expect("seq"), seq_before);
+}
+
+#[test]
+fn restart_delivered_input_resumes_once_and_tracks_restart_notice_attempts() {
+    let (storage, _bot, thread) = setup();
     storage
+        .enqueue_inbox(&thread, user_item(1, "delivered before request"))
+        .expect("enqueue");
+    storage
+        .deliver_inbox(&thread, &message_id(1), ts(300))
+        .expect("deliver");
+    let mut ids = DeterministicIdGenerator::new(60_000);
+    let first = storage
         .recover_after_restart(
             RestartRecoveryRequest {
                 max_restart_resume_attempts: 10,
-                created_at: ts(1813),
+                created_at: ts(1900),
             },
             &mut ids,
         )
-        .expect("recover 2");
+        .expect("recover first");
+    assert_eq!(first.resumed.len(), 1);
+    assert_eq!(first.resumed[0].attempt, 1);
+    assert_eq!(first.resumed[0].trigger_message_id, message_id(1));
+    let first_notice = first.resumed[0].notice_message_id.clone();
+    assert_eq!(
+        first
+            .events
+            .iter()
+            .map(|event| event.kind)
+            .collect::<Vec<_>>(),
+        vec![EventKind::TurnResumed, EventKind::InboxEnqueued]
+    );
+    assert_eq!(storage.inbox_pending(&thread).expect("pending").len(), 1);
+    assert_eq!(
+        storage.inbox_pending(&thread).expect("pending")[0].item.id,
+        first_notice
+    );
+
+    // Repeated recovery while the restart notice is still pending must not
+    // duplicate turn.resumed or the notice, even after rebuild.
+    let seq_before = storage.last_seq().expect("seq");
+    storage.rebuild_projections().expect("rebuild");
+    let repeat = storage
+        .recover_after_restart(
+            RestartRecoveryRequest {
+                max_restart_resume_attempts: 10,
+                created_at: ts(1901),
+            },
+            &mut ids,
+        )
+        .expect("recover repeat");
+    assert!(repeat.events.is_empty());
+    assert!(repeat.resumed.is_empty());
+    assert!(repeat.exhausted.is_empty());
     assert_eq!(storage.last_seq().expect("seq"), seq_before);
+    assert_eq!(storage.inbox_pending(&thread).expect("pending").len(), 1);
+
+    // Delivering the notice and crashing before model.requested continues the
+    // same original trigger cycle with attempt 2 (not a fresh cycle).
+    storage
+        .deliver_inbox(&thread, &first_notice, ts(1902))
+        .expect("deliver notice");
+    let second = storage
+        .recover_after_restart(
+            RestartRecoveryRequest {
+                max_restart_resume_attempts: 10,
+                created_at: ts(1903),
+            },
+            &mut ids,
+        )
+        .expect("recover second");
+    assert_eq!(second.resumed.len(), 1);
+    assert_eq!(second.resumed[0].attempt, 2);
+    assert_eq!(second.resumed[0].trigger_message_id, message_id(1));
+    let second_notice = second.resumed[0].notice_message_id.clone();
+    assert_ne!(second_notice, first_notice);
+    assert_eq!(storage.inbox_pending(&thread).expect("pending").len(), 1);
+    assert_eq!(
+        storage.inbox_pending(&thread).expect("pending")[0].item.id,
+        second_notice
+    );
+    assert_eq!(
+        storage
+            .turn_resume_count(&thread, &message_id(1))
+            .expect("count"),
+        2
+    );
+    let history = storage.thread_history(&thread).expect("history");
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].id(), &message_id(1));
+    assert_eq!(history[1].id(), &first_notice);
+    // Pending waking work is the new notice, and no duplicate old notice exists.
+    let waking = storage.pending_waking_inbox(&thread).expect("waking");
+    assert_eq!(waking.len(), 1);
+    assert_eq!(waking[0].item.id, second_notice);
 }
 
 trait TestExt {
@@ -1767,4 +1976,247 @@ fn concurrent_wait_consume_records_sorted_call_ids_and_checkpoint() {
             .len(),
         1
     );
+}
+
+#[test]
+fn tool_result_message_strict_shape_validation_rolls_back_atomically() {
+    // INV-TOOL-1 + INV-PERSIST-1/2: tool result messages must follow the
+    // canonical tool result shape and bind to the call ledger atomically.
+    let (storage, _bot, thread) = setup();
+    storage
+        .enqueue_inbox(&thread, user_item(1, "go"))
+        .expect("enqueue");
+    storage
+        .deliver_inbox(&thread, &message_id(1), ts(300))
+        .expect("deliver");
+    start_turn_with_tools(
+        &storage,
+        1,
+        2,
+        1,
+        &[(10, "fake_echo", json!({"text":"hi"}))],
+    );
+    let seq_before = storage.last_seq().expect("seq");
+    let valid_block = ContentBlock::tool_result(
+        call_id(10),
+        "hi",
+        false,
+        Provenance::Tool {
+            name: "fake_echo".to_owned(),
+        },
+    );
+    let make_message = |id: u16,
+                        source: MessageSource,
+                        content: Vec<ContentBlock>,
+                        wake: bool,
+                        dedup_key: &str| {
+        Message::new(
+            message_id(id),
+            thread.clone(),
+            source,
+            content,
+            wake,
+            dedup_key,
+            ts(800 + u64::from(id)),
+        )
+    };
+    let bad_messages = vec![
+        // Wrong source.
+        make_message(
+            21,
+            MessageSource::Model,
+            vec![valid_block.clone()],
+            false,
+            call_id(10).as_str(),
+        ),
+        // Provenance tool name mismatches source tool name.
+        make_message(
+            22,
+            MessageSource::Tool {
+                name: "fake_echo".to_owned(),
+            },
+            vec![ContentBlock::tool_result(
+                call_id(10),
+                "hi",
+                false,
+                Provenance::Tool {
+                    name: "other_tool".to_owned(),
+                },
+            )],
+            false,
+            call_id(10).as_str(),
+        ),
+        // Source/provenance agree but mismatch the ledger tool_name.
+        make_message(
+            23,
+            MessageSource::Tool {
+                name: "other_tool".to_owned(),
+            },
+            vec![ContentBlock::tool_result(
+                call_id(10),
+                "hi",
+                false,
+                Provenance::Tool {
+                    name: "other_tool".to_owned(),
+                },
+            )],
+            false,
+            call_id(10).as_str(),
+        ),
+        // wake must be false.
+        make_message(
+            24,
+            MessageSource::Tool {
+                name: "fake_echo".to_owned(),
+            },
+            vec![valid_block.clone()],
+            true,
+            call_id(10).as_str(),
+        ),
+        // dedup_key must equal call_id.
+        make_message(
+            25,
+            MessageSource::Tool {
+                name: "fake_echo".to_owned(),
+            },
+            vec![valid_block.clone()],
+            false,
+            "wrong-dedup",
+        ),
+        // Exactly one ToolResult block.
+        make_message(
+            26,
+            MessageSource::Tool {
+                name: "fake_echo".to_owned(),
+            },
+            vec![
+                valid_block.clone(),
+                ContentBlock::text(
+                    "extra",
+                    Provenance::Tool {
+                        name: "fake_echo".to_owned(),
+                    },
+                ),
+            ],
+            false,
+            call_id(10).as_str(),
+        ),
+        // Tool result is_error must match completed ok status.
+        make_message(
+            27,
+            MessageSource::Tool {
+                name: "fake_echo".to_owned(),
+            },
+            vec![ContentBlock::tool_result(
+                call_id(10),
+                "hi",
+                true,
+                Provenance::Tool {
+                    name: "fake_echo".to_owned(),
+                },
+            )],
+            false,
+            call_id(10).as_str(),
+        ),
+    ];
+    for message in bad_messages {
+        let result = storage.complete_tool_call(CompleteToolCall {
+            call_id: call_id(10),
+            status: ToolCompletionStatus::Ok,
+            result: Some(json!({"output":"hi"})),
+            error: None,
+            duration_ms: 1,
+            result_message: message,
+            checkpoint: None,
+            created_at: ts(850),
+        });
+        assert!(matches!(result, Err(StorageError::InvalidEvent(_))));
+        assert_eq!(storage.last_seq().expect("seq"), seq_before);
+        assert_eq!(
+            storage
+                .get_tool_call(&call_id(10))
+                .expect("call")
+                .expect("exists")
+                .status,
+            agos_domain::ToolCallStatus::Started
+        );
+    }
+    // Raw message.appended with canonical tool result shape but unknown call_id
+    // is rejected by projection as well.
+    let unknown_call_message = Message::new(
+        message_id(28),
+        thread.clone(),
+        MessageSource::Tool {
+            name: "fake_echo".to_owned(),
+        },
+        vec![ContentBlock::tool_result(
+            call_id(99),
+            "hi",
+            false,
+            Provenance::Tool {
+                name: "fake_echo".to_owned(),
+            },
+        )],
+        false,
+        call_id(99).as_str(),
+        ts(851),
+    );
+    assert!(matches!(
+        storage.append_message(&unknown_call_message),
+        Err(StorageError::InvalidEvent(_))
+    ));
+    assert_eq!(storage.last_seq().expect("seq"), seq_before);
+
+    // Valid canonical shape succeeds and a duplicate terminal is rejected.
+    let valid = make_message(
+        29,
+        MessageSource::Tool {
+            name: "fake_echo".to_owned(),
+        },
+        vec![valid_block],
+        false,
+        call_id(10).as_str(),
+    );
+    storage
+        .complete_tool_call(CompleteToolCall {
+            call_id: call_id(10),
+            status: ToolCompletionStatus::Ok,
+            result: Some(json!({"output":"hi"})),
+            error: None,
+            duration_ms: 1,
+            result_message: valid.clone(),
+            checkpoint: None,
+            created_at: ts(852),
+        })
+        .expect("valid completion");
+    let seq_done = storage.last_seq().expect("seq");
+    assert!(matches!(
+        storage.complete_tool_call(CompleteToolCall {
+            call_id: call_id(10),
+            status: ToolCompletionStatus::Ok,
+            result: Some(json!({"output":"again"})),
+            error: None,
+            duration_ms: 1,
+            result_message: make_message(
+                30,
+                MessageSource::Tool {
+                    name: "fake_echo".to_owned(),
+                },
+                vec![ContentBlock::tool_result(
+                    call_id(10),
+                    "again",
+                    false,
+                    Provenance::Tool {
+                        name: "fake_echo".to_owned(),
+                    },
+                )],
+                false,
+                call_id(10).as_str(),
+            ),
+            checkpoint: None,
+            created_at: ts(853),
+        }),
+        Err(StorageError::Conflict(_))
+    ));
+    assert_eq!(storage.last_seq().expect("seq"), seq_done);
 }
