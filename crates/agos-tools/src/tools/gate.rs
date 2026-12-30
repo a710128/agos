@@ -1,4 +1,4 @@
-//! Controllable in-process gate primitives used by fake tools and fake Jobs.
+//! Controllable in-process gate primitives used by test-support tools and Jobs.
 //!
 //! Spec: docs/architecture/tools.md
 //!
@@ -85,7 +85,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Shared controllable gate registry (used by fake tools/Jobs).
+/// Shared controllable gate registry (used by test-support tools/Jobs).
 #[derive(Clone, Default)]
 pub(crate) struct GateController {
     inner: Arc<Mutex<HashMap<String, Arc<Gate>>>>,

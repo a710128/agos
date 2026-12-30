@@ -21,7 +21,7 @@ pub use idempotency::{
 };
 pub use runtime::{ToolRuntime, ToolsContextHook, ToolsLifecycleHook, ToolsToolHook};
 
-/// Default output truncation threshold for M2 fake tools.
+/// Default output truncation threshold for M2 tool results.
 pub(crate) const DEFAULT_ECHO_TRUNCATE: usize = 1024;
 
 /// Result status of a tool invocation.
@@ -256,7 +256,7 @@ pub(crate) fn error_to_payload(error: &ErrorInfo) -> ErrorPayload {
     }
 }
 
-/// Deterministic output truncation for fake/M2 tool results.
+/// Deterministic output truncation for M2 tool results.
 pub(crate) fn truncate_output(input: &Value, output: String) -> (String, bool, usize) {
     let limit = input
         .get("max_output")

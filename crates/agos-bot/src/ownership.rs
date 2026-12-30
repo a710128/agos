@@ -221,9 +221,9 @@ impl BotDirectory {
                     },
                 ));
             }
-            let mut cursor = ownership.parent_thread_id.clone();
+            let mut ancestor = ownership.parent_thread_id.clone();
             while required_op.is_none() {
-                let Some(parent_id) = cursor else {
+                let Some(parent_id) = ancestor else {
                     break;
                 };
                 let Some(parent) = self.threads.get(&parent_id) else {
@@ -252,7 +252,7 @@ impl BotDirectory {
                         ));
                         break;
                     }
-                    ThreadStatus::Active => cursor = parent.parent_thread_id.clone(),
+                    ThreadStatus::Active => ancestor = parent.parent_thread_id.clone(),
                 }
             }
             if let Some((operation, cause)) = required_op {

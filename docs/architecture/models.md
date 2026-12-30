@@ -99,7 +99,7 @@ v0 至少支持三类驱动，共用同一 `ModelDriver` 接口：
 - 归一化请求 JSON 是纯投影（由 `agos-model` helper 生成），只包含模型相关字段：`messages`（`source`、`item_type`（`user`/`synthetic` 或 `null`）、投影 `role`（`system`/`user`/`assistant`，由 `source`+`item_type` 确定，与真实驱动同一 helper）、`content` 含 `type`/`text`/`provenance`）、`tools`（`name`/`description?`/`parameters`）、`options`；`source`/`provenance` 复用 [`protocol.md`](protocol.md) 的 tagged 形状（`provenance` 另含 `system`，`model` provenance 携带 `driver`/`model`）；`description` 缺失省略，`parameters`/`options` 原样 JSON；`fingerprint` 同步覆盖 `source`/`item_type`/`role`/内容/tools/options，使同内容不同 `item_type`（synthetic user-role 与 system 注记）在归一化与指纹中可区分；消息 ID、Thread ID、时间戳、`wake`、`dedup_key`、取消状态、`attempt_count`/`last_error`/`next_attempt_at` 均不进入投影。
 - **前缀保持 fork 投影契约**（`INV-THREAD-8` / `INV-MODEL-3`）：同一 Bot/模型/工具定义/系统提示/记忆块渲染规则下，fork 已复制历史前缀的消息序列/token 归一化表示必须与源线程 fork 时点一致；复制消息 ID/thread ID 不得改变前缀渲染（`normalized_json()`/`fingerprint()` 不含 ID；若未来缓存键/归一化含 ID 必须保证共享内容前缀缓存键并增加测试）；fork 运行中工具取消结果与 `<agos_forked>` 提示只追加复制前缀之后，`thread.forked` 不渲染模型消息；源线程后续新消息/待交付 inbox 不影响已复制前缀；M4 真实驱动如支持供应商前缀缓存必须允许复用共享到复制历史尾部的前缀缓存。
 - 规则：`name` 标识脚本，Mock `model_name()` 优先返回它、缺失返回 `mock`；步骤按顺序消费，未知字段/缺失必填/成功失败混用/`expect` 非法均拒绝；请求与当前步骤断言不匹配或步骤耗尽，Mock 返回硬错误（不可重试），不得静默降级/补全；请求开始前已取消，Mock 返回取消结果且不消费当前步骤；完全确定性（不睡眠、不使用随机数、不读取真实墙钟，时间/ID 由内核注入）；脚本路径通过内核配置指定（见 [`kernel.md`](kernel.md)）；仓库提供示例脚本，测试夹具可放 `crates/agos-model/tests/fixtures/`；真实驱动录制/回放 cassette 属 M4。
-- **取消与槽位测试计划（后续 WP 引用）**：测试用可控阻塞 fake ModelDriver（测试同步原语/通道阻塞并响应取消令牌，不使用真实 sleep，不属于产品驱动）验证取消后驱动尽快停止返回、取消请求/`thread.interrupt` 返回不提前释放模型槽位、驱动实际返回后槽位幂等释放且并发不超卖；取消/返回后的迟到流事件/增量/工具调用/结果/错误全部丢弃不写状态/事件/投影；中断发布后未落盘尾部丢失按持久状态恢复且迟到结果不覆盖终态；驱动不执行任何持久化写入。
+- **取消与槽位测试计划**：测试用可控阻塞 fake ModelDriver（测试同步原语/通道阻塞并响应取消令牌，不使用真实 sleep，不属于产品驱动）验证取消后驱动尽快停止返回、取消请求/`thread.interrupt` 返回不提前释放模型槽位、驱动实际返回后槽位幂等释放且并发不超卖；取消/返回后的迟到流事件/增量/工具调用/结果/错误全部丢弃不写状态/事件/投影；中断发布后未落盘尾部丢失按持久状态恢复且迟到结果不覆盖终态；驱动不执行任何持久化写入。
 
 ## 转换与投影语义
 
@@ -113,11 +113,11 @@ v0 至少支持三类驱动，共用同一 `ModelDriver` 接口：
 
 ## 调研记录与工具链（非规范性）
 
-- **Rig**（`rig-core` v0.47.2，已选定）：统一 20+ 模型供应商，带流式、typed tools 等能力；Agos 只使用其模型供应商/流式层，`agos-model-rig` 做内部类型 ↔ rig 类型转换/投影与错误归一化，不采用其 agent loop/记忆编排。其 MSRV 要求 Rust **1.97.1**；本地/CI 使用 1.101.0 验证。
+- **Rig**（`rig-core` v0.47.2，已选定）：统一 20+ 模型供应商，带流式、typed tools 等能力；Agos 只使用其模型供应商/流式层，`agos-model-rig` 做内部类型 ↔ rig 类型转换/投影与错误归一化，不采用其 agent loop/记忆编排。其 MSRV 要求 Rust **1.97.1**；本地/主 CI 使用 1.101.0 验证，CI 另有 1.97.1 MSRV check job。
 - **genai**（v0.7.7，曾对比未选）：多协议接入贴近“只做模型接入”，但不作为本决策依赖。
 - **外部 LLM 网关**（LiteLLM、Bifrost 等）：可作运维层选项，不作为内核硬依赖。
-- **MSRV/工具链**：根 `Cargo.toml` `rust-version = "1.97.1"`（最低支持），本地/CI 使用 Rust 1.101.0 验证；`deny.toml` 核对 rig/tokio/reqwest 传递依赖许可。manifest 守卫断言 L2 `agos-model-rig` 是唯一依赖 rig-core/HTTP/tokio 的 crate、只依赖 workspace `agos-model`、且仅 `agos-server` 组合根可依赖它，不被 L0/L1 或其他具体扩展 crate 依赖；`agos-model` 保持仅 domain/serde/serde_json 与禁 SDK/tokio/HTTP 守卫。
-- **验证风险与 M4 边界**：本机实际只验证 Rust 1.101.0（1.97.1 由根 `rust-version` 与 rig-core 0.47.2 元数据声明，尚未在 1.97.1 工具链本地编译）；本机无 `cargo-deny`，已用 `cargo metadata` 核对 271 个包的许可表达式均被 `deny.toml` 覆盖或含允许 OR 分支。建议 M4 启用真实 provider 前在 CI 增加 1.97.1 `cargo check` 并在具备 cargo-deny 的环境运行 `cargo deny check`，同时覆盖真实 reqwest 连接复用、超时与 `Retry-After` 解析、录制/回放；真实 provider 配置键与网络联调仍属 M4。
+- **MSRV/工具链**：根 `Cargo.toml` `rust-version = "1.97.1"`（最低支持）；`rust-toolchain.toml` 与主 CI job pin Rust 1.101.0，CI 另有 MSRV job 运行 `cargo +1.97.1 check --workspace --locked`；`deny.toml` 核对 rig/tokio/reqwest 传递依赖许可（CI 含非阻塞 cargo-deny job）。manifest 守卫断言 L2 `agos-model-rig` 是唯一依赖 rig-core/HTTP/tokio 的 crate、只依赖 workspace `agos-model`、且仅 `agos-server` 组合根可依赖它，不被 L0/L1 或其他具体扩展 crate 依赖；`agos-model` 保持仅 domain/serde/serde_json 与禁 SDK/tokio/HTTP 守卫。
+- **验证风险与 M4 边界**：本机已验证 Rust 1.101.0 的全量检查/测试与 Rust 1.97.1 的 `cargo check --workspace --locked`；1.97.1 由根 `rust-version`、rig-core 0.47.2 元数据与 CI MSRV job 固定；本机无 `cargo-deny`，已用 `cargo metadata` 核对 271 个包的许可表达式均被 `deny.toml` 覆盖或含允许 OR 分支，CI 的 cargo-deny job 为 `continue-on-error` 非阻塞检查（结果以 CI 运行环境为准）。M4 启用真实 provider 前仍需覆盖真实 reqwest 连接复用、超时与 `Retry-After` 解析、录制/回放；真实 provider 配置键与网络联调仍属 M4。
 
 ## 实现状态
 

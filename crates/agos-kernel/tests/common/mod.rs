@@ -482,6 +482,11 @@ use agos_tools::{
 };
 use std::sync::Arc;
 
+// Mirrors the production read-only adapters in
+// crates/agos-server/src/composition.rs (`StorageIdempotencyGuard`,
+// `StorageHookLedgerSource`, and `job_ledger_from_storage`). Keep the field
+// mapping and `prepare`/`ledger_rows` semantics aligned so kernel integration
+// fixtures exercise the same behavior as the L2 composition root.
 struct TestIdempotencyGuard {
     storage: Arc<Storage>,
 }

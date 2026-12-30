@@ -176,3 +176,98 @@ pub(crate) fn tool_runtime(storage: &Storage) -> ToolRuntime {
 pub(crate) fn ledger_source(storage: &Storage) -> Arc<dyn HookLedgerSource> {
     Arc::new(StorageHookLedgerSource::new(Arc::new(storage.clone())))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agos_domain::{
+        BotId, JobStatus, JobType, MessageId, NotificationState, ThreadId, Timestamp, ToolCallId,
+        TurnId,
+    };
+    use agos_tools::JobLedgerRecord;
+
+    #[test]
+    fn production_storage_adapters_match_tool_ledger_mapping_and_fresh_idempotency() {
+        // INV-REPO-7, INV-TOOL-1: the L2 composition-root adapters keep the
+        // same neutral job-ledger mapping as kernel fixtures and delegate
+        // fresh idempotency checks through the read-only storage guard.
+        let record = BackgroundJobRecord {
+            job_id: ToolCallId::parse("call_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d").expect("job id"),
+            bot_id: BotId::parse("bot_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5a").expect("bot id"),
+            thread_id: ThreadId::parse("thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b")
+                .expect("thread id"),
+            call_id: ToolCallId::parse("call_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d")
+                .expect("call id"),
+            turn_id: TurnId::parse("turn_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e").expect("turn id"),
+            reply_message_id: MessageId::parse("msg_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c")
+                .expect("reply message id"),
+            job_started_seq: 7,
+            tool_name: "fake_shell".to_owned(),
+            job_type: JobType::Shell,
+            description: Some("build".to_owned()),
+            input_json: r#"{"command":"echo hi"}"#.to_owned(),
+            child_thread_id: None,
+            status: JobStatus::Completed,
+            background: true,
+            notification_id: Some(
+                MessageId::parse("msg_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5f")
+                    .expect("notification id"),
+            ),
+            notification_state: NotificationState::Delivered,
+            result_json: Some(r#"{"status":"completed","output":"hi"}"#.to_owned()),
+            output_json: Some(r#""hi""#.to_owned()),
+            error_json: None,
+            timeout: Some(false),
+            started_at: Timestamp::from_unix_millis(1_700_000_000_000),
+            completed_at: Some(Timestamp::from_unix_millis(1_700_000_000_010)),
+        };
+        let mapped = job_ledger_from_storage(&record);
+        let row = mapped.to_ledger_row();
+        assert_eq!(row.kind, agos_tools::JOB_LEDGER_KIND);
+        assert_eq!(
+            row.payload,
+            serde_json::json!({
+                "job_id": record.job_id.to_string(),
+                "bot_id": record.bot_id.to_string(),
+                "thread_id": record.thread_id.to_string(),
+                "call_id": record.call_id.to_string(),
+                "turn_id": record.turn_id.to_string(),
+                "reply_message_id": record.reply_message_id.to_string(),
+                "job_started_seq": record.job_started_seq,
+                "tool_name": "fake_shell",
+                "job_type": "shell",
+                "description": "build",
+                "input_json": "{\"command\":\"echo hi\"}",
+                "child_thread_id": null,
+                "status": "completed",
+                "background": true,
+                "notification_id": "msg_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5f",
+                "notification_state": "delivered",
+                "result_json": "{\"status\":\"completed\",\"output\":\"hi\"}",
+                "output_json": "\"hi\"",
+                "error_json": null,
+                "timeout": false,
+                "started_at": 1_700_000_000_000_u64,
+                "completed_at": 1_700_000_000_010_u64,
+            })
+        );
+        let roundtrip = JobLedgerRecord::from_ledger_row(&row)
+            .expect("ledger row must round-trip through the tools-side reader");
+        assert_eq!(roundtrip.to_ledger_row().payload, row.payload);
+
+        let storage = Storage::open_in_memory().expect("storage");
+        let guard = StorageIdempotencyGuard::new(Arc::new(storage.clone()));
+        assert_eq!(
+            guard.prepare(
+                &record.call_id,
+                &record.bot_id,
+                "fresh-key",
+                "missing_tool",
+                &serde_json::json!({})
+            ),
+            IdempotencyCheck::Fresh
+        );
+        let source = StorageHookLedgerSource::new(Arc::new(storage));
+        assert!(source.ledger_rows(&record.thread_id).is_empty());
+    }
+}

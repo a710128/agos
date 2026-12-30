@@ -128,7 +128,7 @@
 - 内核附带薄的 MCP server 适配器，将“向 Bot/Thread 发送消息”等能力暴露给 MCP 客户端；适配器是 Client 的一种，不是内核主协议。
 - MCP 协议本身不进入内核核心对象模型。
 
-## 测试计划（后续 WP 实现时引用）
+## 测试计划
 
 - **原始 volatile 订阅契约（引用 `INV-PROTO-4`）**：subscribe 仅接受 `{thread_id}` 且返回 `{subscription_id, thread_id}`（无 cursor/after_seq/replay_complete/epoch/timeline）；subscribe 成功响应先于该订阅通知；同一订阅/连接内实时事件按推送顺序（FIFO 单飞 + NDJSON 保序）与事件自身语义（`turn_id`/`reply_message_id`/`block_index`、`message_id`、`call_id` 等）判定顺序，不依赖事件级/线程级序号；ephemeral 不持久化但仍实时推送；断连/慢消费者/队列满断开该订阅/连接且不阻塞 Thread/其他订阅者，断线期间事件可能丢失；客户端执行 subscribe 并缓冲实时事件→拉取 `thread.get`/`thread.inbox` 权威快照→快照基线对账并应用缓冲事件→后续增量应用的流程，断线/重启后重新 subscribe + 重新拉快照（不携带旧 cursor/after_seq）；推送顺序不作跨重连/跨重启游标，客户端不得用旧内容请求重放或假定缺口可补齐；tombstone 为流中最后事件；未知事件类型容忍。
 - **方法与事件语义（引用 `INV-PROTO-5/6/7`、`INV-SCHED-*`、`INV-PERSIST-*`、`INV-THREAD-9`）**：`send` 去重/conflict/quota 准入不写事件；生命周期 terminate/delete/bot.delete 合法参数无错误返回（不存在/已终态/重复空列表，升级/不降级，确定性顺序）、响应不等 storage、订阅收到最终 tombstone；`background` 无阻塞空列表/转换事件/不写取消终态；`interrupt` 空闲/重复/tombstone 返回 false 无事件、活跃执行即时返回并后续收到取消终态与 `execution.interrupted`（响应/事件先于落盘可见可接受）；inbox 控制冲突不写事件；`turn.completed`/`turn.failed`/tool 事件字段与 domain 事件一致；订阅通知不携带 storage 内部全局 seq；`scheduler.metrics` 字段与内存快照一致且重启清零；Client 容忍未知事件/块类型并以权威 Message 对账。

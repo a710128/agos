@@ -234,4 +234,60 @@ mod tests {
         let error = map_provider_error(&with_header);
         assert_eq!(error.retry_after_ms(), Some(1500));
     }
+
+    #[test]
+    fn inv_model_1_error_mapping_boundary_statuses_envelopes_auth_and_truncation() {
+        // INV-MODEL-1: timeout (408), payload too large (413), 5xx with a
+        // timeout body, 2xx provider error envelopes, InvalidAuthentication,
+        // and truncated/stalled streams map to final neutral classifications.
+        let timeout = map_provider_error(&ProviderError::from_http_response(
+            StatusCode::REQUEST_TIMEOUT,
+            "request took too long",
+        ));
+        assert!(timeout.retryable());
+        assert!(timeout.is_timeout());
+        assert_eq!(timeout.agos_code(), Some("timeout"));
+        assert_eq!(timeout.http_status(), Some(408));
+
+        let too_large = map_provider_error(&ProviderError::from_http_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload too large",
+        ));
+        assert!(!too_large.retryable());
+        assert_eq!(too_large.agos_code(), Some("context_overflow"));
+        assert_eq!(too_large.http_status(), Some(413));
+
+        let unavailable = map_provider_error(&ProviderError::from_http_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "upstream request timeout",
+        ));
+        assert!(unavailable.retryable());
+        assert!(unavailable.is_timeout());
+        assert_eq!(unavailable.agos_code(), Some("provider_unavailable"));
+        assert_eq!(unavailable.http_status(), Some(503));
+
+        let envelope = map_provider_error(&ProviderError::from_http_response(
+            StatusCode::OK,
+            r#"{"error":{"code":"invalid_request","message":"bad request"}}"#,
+        ));
+        assert!(!envelope.retryable());
+        assert_eq!(envelope.agos_code(), Some("provider_error"));
+        assert_eq!(envelope.http_status(), Some(200));
+
+        let invalid_auth = map_provider_error(&ProviderError::InvalidAuthentication(
+            rig_core::ProviderResponseError::new(StatusCode::UNAUTHORIZED, "denied"),
+        ));
+        assert!(!invalid_auth.retryable());
+        assert_eq!(invalid_auth.agos_code(), Some("auth_failed"));
+        assert_eq!(invalid_auth.http_status(), Some(401));
+
+        let truncated = map_provider_error(&ProviderError::Truncated);
+        assert!(truncated.retryable());
+        assert_eq!(truncated.agos_code(), Some("transport_error"));
+
+        let stalled = map_provider_error(&ProviderError::Stalled(Duration::from_secs(30)));
+        assert!(stalled.retryable());
+        assert!(stalled.is_timeout());
+        assert_eq!(stalled.agos_code(), Some("timeout"));
+    }
 }

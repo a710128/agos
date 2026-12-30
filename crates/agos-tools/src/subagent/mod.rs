@@ -17,7 +17,8 @@ use serde_json::{Value, json};
 use crate::jobs::{JobRecord, OriginSpec, complete_job_external, job_started_payload};
 use crate::tools::runtime::ToolRuntime;
 
-/// Tool specification for the M2 fake subagent tool (test support assembly).
+/// Tool specification for the M2 subagent contract (registered by the
+/// test-support fake assembly; the production registry stays empty).
 pub fn subagent_tool_spec(name: &str) -> agos_thread::ToolSpec {
     agos_thread::ToolSpec::new(
         name,
@@ -35,7 +36,7 @@ pub fn subagent_tool_spec(name: &str) -> agos_thread::ToolSpec {
         }),
         agos_thread::ToolWaitability::Waitable,
     )
-    .with_description("Deterministic fake subagent tool")
+    .with_description("Manage a child subagent thread")
 }
 
 pub(crate) fn on_child_turn_finished(

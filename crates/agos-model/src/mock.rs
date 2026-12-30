@@ -489,7 +489,7 @@ impl MockScript {
 #[derive(Debug)]
 pub struct MockDriver {
     script: Arc<MockScript>,
-    cursor: Mutex<usize>,
+    next_step: Mutex<usize>,
 }
 
 impl MockDriver {
@@ -497,7 +497,7 @@ impl MockDriver {
     pub fn new(script: MockScript) -> Self {
         Self {
             script: Arc::new(script),
-            cursor: Mutex::new(0),
+            next_step: Mutex::new(0),
         }
     }
 
@@ -513,17 +513,17 @@ impl MockDriver {
 
     /// Number of script steps not yet consumed.
     pub fn remaining_steps(&self) -> usize {
-        let cursor = self.lock_cursor();
-        self.script.steps.len().saturating_sub(*cursor)
+        let next_step = self.lock_next_step();
+        self.script.steps.len().saturating_sub(*next_step)
     }
 
     /// Number of script steps consumed by accepted requests.
     pub fn consumed_steps(&self) -> usize {
-        *self.lock_cursor()
+        *self.lock_next_step()
     }
 
-    fn lock_cursor(&self) -> std::sync::MutexGuard<'_, usize> {
-        match self.cursor.lock() {
+    fn lock_next_step(&self) -> std::sync::MutexGuard<'_, usize> {
+        match self.next_step.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         }
@@ -546,8 +546,8 @@ impl ModelDriver for MockDriver {
                 request.cancellation().clone(),
             )));
         }
-        let mut cursor = self.lock_cursor();
-        let step_index = *cursor;
+        let mut next_step = self.lock_next_step();
+        let step_index = *next_step;
         let Some(step) = self.script.steps.get(step_index) else {
             return Err(ModelError::driver(format!(
                 "mock script {:?} exhausted at request {step_index}: {} step(s) configured",
@@ -562,7 +562,7 @@ impl ModelDriver for MockDriver {
                 "mock script step {step_index} request mismatch: {detail}"
             )));
         }
-        *cursor = step_index + 1;
+        *next_step = step_index + 1;
         let events = build_events(&step.outcome);
         Ok(Box::new(MockModelStream::new(
             events,

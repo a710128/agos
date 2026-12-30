@@ -1637,3 +1637,110 @@ fn inv_repo_4_10_global_http_tokio_rig_guard_and_server_model_driver_injection()
     assert!(!kernel_deps.contains("agos-model-rig"));
     assert_no_forbidden("agos-kernel", "dependencies", &kernel_deps, &forbidden);
 }
+
+#[test]
+fn inv_repo_10_ci_toolchain_deny_and_m2_transition_residue_guards() {
+    // INV-REPO-10, INV-MODEL-1: toolchain/CI/deny configuration stays
+    // consistent with MSRV 1.97.1 and pinned 1.101.0 verification; M2
+    // transition markers are gone; the production server source stays free of
+    // test-support/fake tool runtime code.
+    let root = workspace_root();
+    let root_manifest = fs::read_to_string(root.join("Cargo.toml")).expect("root manifest");
+    assert!(root_manifest.contains("rust-version = \"1.97.1\""));
+    let toolchain =
+        fs::read_to_string(root.join("rust-toolchain.toml")).expect("rust-toolchain.toml");
+    assert!(toolchain.contains("channel = \"1.101.0\""));
+    assert!(toolchain.contains("1.97.1"));
+    let ci = fs::read_to_string(root.join(".github/workflows/ci.yml")).expect("CI workflow");
+    assert!(ci.contains("dtolnay/rust-toolchain@1.101.0"));
+    assert!(ci.contains("dtolnay/rust-toolchain@1.97.1"));
+    assert!(ci.contains("cargo +1.97.1 check --workspace --locked"));
+    assert!(ci.contains("cargo-deny"));
+    let deny = fs::read_to_string(root.join("deny.toml")).expect("deny.toml");
+    for license in [
+        "Apache-2.0",
+        "MIT",
+        "Unicode-3.0",
+        "BSD-2-Clause",
+        "BSD-3-Clause",
+        "ISC",
+        "Zlib",
+        "CDLA-Permissive-2.0",
+    ] {
+        assert!(deny.contains(license), "deny.toml missing {license}");
+    }
+
+    let transition_markers = [
+        concat!("TODO(S", "3)"),
+        concat!("TODO(S", "4)"),
+        concat!("TODO(S", "5)"),
+        concat!("TODO(S", "6)"),
+        concat!("TODO(S", "7)"),
+    ];
+    for entry in fs::read_dir(root.join("crates")).expect("crates dir") {
+        let crate_dir = entry.expect("crate entry").path();
+        for sub in ["src", "tests"] {
+            let dir = crate_dir.join(sub);
+            if !dir.is_dir() {
+                continue;
+            }
+            scan_rust_sources(&dir, &mut |path, source| {
+                for marker in transition_markers {
+                    assert!(
+                        !source.contains(marker),
+                        "{} still contains transition marker {marker}",
+                        path.display()
+                    );
+                }
+            });
+        }
+    }
+    for rel in ["docs/README.md", "docs/glossary.md", "docs/roadmap.md"] {
+        let text = fs::read_to_string(root.join(rel)).expect("doc");
+        for marker in transition_markers {
+            assert!(!text.contains(marker), "{rel} still contains {marker}");
+        }
+    }
+    let docs_dir = root.join("docs/architecture");
+    for entry in fs::read_dir(&docs_dir).expect("architecture docs") {
+        let path = entry.expect("doc entry").path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("md") {
+            continue;
+        }
+        let text = fs::read_to_string(&path).expect("architecture doc");
+        for marker in transition_markers {
+            assert!(
+                !text.contains(marker),
+                "{} still contains {marker}",
+                path.display()
+            );
+        }
+    }
+
+    let server = read_manifest("agos-server");
+    let server_dev_line = server
+        .lines()
+        .find(|line| {
+            line.trim_start().starts_with("agos-tools")
+                && line.contains("../agos-tools")
+                && line.contains("features")
+        })
+        .expect("server dev-dependency on agos-tools/test-support for runtime injection");
+    assert!(server_dev_line.contains("test-support"));
+    let server_src = root.join("crates/agos-server/src");
+    scan_rust_sources(&server_src, &mut |path, source| {
+        for forbidden in [
+            "agos_tools::fake",
+            "test_runtime",
+            "FakeToolController",
+            "FAKE_SHELL",
+            "FAKE_SUBAGENT",
+        ] {
+            assert!(
+                !source.contains(forbidden),
+                "server production source {} must not contain test-support/fake token: {forbidden}",
+                path.display()
+            );
+        }
+    });
+}

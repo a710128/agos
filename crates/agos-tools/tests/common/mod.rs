@@ -886,6 +886,19 @@ impl Env {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
+
+    /// Wait until a subscriber delivery contains an event matching `predicate`.
+    ///
+    /// Hub subscription delivery is asynchronous, so tests that inspect the
+    /// collector must synchronize on the delivered event rather than only on
+    /// Thread state or history.
+    pub fn wait_for_event(
+        &self,
+        what: &str,
+        mut predicate: impl FnMut(&agos_domain::EventEnvelope) -> bool,
+    ) {
+        self.wait_until_no_pump(what, || self.collector.events().iter().any(&mut predicate));
+    }
 }
 
 pub fn tool_invoker_registry() -> ToolRegistry {
