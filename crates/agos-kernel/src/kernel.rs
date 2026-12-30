@@ -7,8 +7,8 @@
 //! TODO(S5): migrate the Bot aggregate (create/delete lifecycle, priority and
 //! Thread ownership/cascade orchestration) into the minimal `agos-bot` crate.
 //! Until WP-S5 lands, kernel directly hosts the transitional Bot/Thread registry
-//! and cascade facade; concrete tools/Job/wait/subagent hooks remain the
-//! separate TODO(S4) adapter in `tools.rs`.
+//! and cascade facade; concrete tools/Job/wait/subagent hooks live in the
+//! `agos-tools` extension package and are only wired here through HookHost.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -34,22 +34,23 @@ use agos_scheduler::{
 };
 use agos_storage::{EventQuery, NewEvent, RebuildReport, Storage, StorageSubscriber, StoredEvent};
 use agos_thread::{
-    CloseOperation, HookHost, HookRegistry, IdSource, RecoveryInput, RestoredCheckpoint,
-    RestoredTerminalError, RestoredTurn, SendInput, SharedHookRegistry, TaskExecutor, Thread,
-    ThreadDeps, ThreadError, ThreadRestoreInput, ThreadTimerKey, ToolCallRecord,
+    CloseOperation, HookHost, HookLedgerRow, HookRegistry, IdSource, RecoveryInput,
+    RestoredCheckpoint, RestoredTerminalError, RestoredTurn, SendInput, SharedHookRegistry,
+    TaskExecutor, Thread, ThreadDeps, ThreadError, ThreadRestoreInput, ThreadTimerKey,
+    ToolCallRecord,
 };
+use agos_tools::ToolRuntime;
 use serde_json::{Value, json};
 
 use crate::clock::Clock;
 use crate::error::KernelError;
 use crate::executor::SharedExecutor;
-use crate::fake::FakeToolController;
 use crate::port::{NoopPreRetrieval, PreRetrievalHook, PreRetrievalSnapshot};
 use crate::scheduler_host::{
     SchedulerHost, scheduler_channel, set_dispatch_sink, spawn_scheduler_thread,
 };
 use crate::timer::{CoordinatorEvent, TimerHandle, TimerMode, spawn_timer_thread};
-use crate::tools::{FakeLifecycleHook, FakeToolHook, FakeToolShared};
+use crate::tools_host::{StorageIdempotencyGuard, extension_ledger_rows, job_ledger_from_storage};
 
 const MAX_SUBSCRIBER_QUEUE: usize = 4096;
 
@@ -282,8 +283,9 @@ pub(crate) struct KernelInner {
     pre_retrieval: Arc<dyn PreRetrievalHook>,
     scheduler: Arc<SchedulerHost>,
     executor: SharedExecutor,
-    fake_tools: Arc<FakeToolController>,
-    tools: FakeToolShared,
+    #[cfg(feature = "test-support")]
+    fake_tools: Arc<agos_tools::FakeToolController>,
+    tools: ToolRuntime,
     hooks: SharedHookRegistry,
     hook_host: OnceLock<Arc<dyn HookHost>>,
     timer: TimerHandle,
@@ -410,6 +412,12 @@ impl HookHost for KernelHookHost {
         self.inner
             .upgrade()
             .map_or_else(String::new, |inner| inner.driver.model_name().to_owned())
+    }
+
+    fn extension_ledger(&self, thread_id: &ThreadId) -> Vec<HookLedgerRow> {
+        self.inner.upgrade().map_or_else(Vec::new, |inner| {
+            extension_ledger_rows(inner.storage.as_ref(), thread_id)
+        })
     }
 }
 
@@ -767,8 +775,11 @@ impl Kernel {
         let storage = Arc::new(storage);
         let ids = IdSource::new(id_generator);
         let executor = SharedExecutor::new();
-        let fake_tools = Arc::new(FakeToolController::new());
-        let tool_shared = FakeToolShared::new(Arc::clone(&fake_tools));
+        let guard = Arc::new(StorageIdempotencyGuard::new(Arc::clone(&storage)));
+        #[cfg(feature = "test-support")]
+        let (tool_runtime, fake_tools) = agos_tools::fake::test_runtime(guard);
+        #[cfg(not(feature = "test-support"))]
+        let tool_runtime = ToolRuntime::new(agos_tools::ToolRegistry::new(), guard);
         let hooks: SharedHookRegistry = Arc::new(RwLock::new(HookRegistry::new()));
         let persistence_diagnostics = Arc::new(Mutex::new(Vec::<String>::new()));
         let clock_for_scheduler = Arc::clone(&clock);
@@ -789,8 +800,9 @@ impl Kernel {
             pre_retrieval,
             scheduler,
             executor: executor.clone(),
-            fake_tools: Arc::clone(&fake_tools),
-            tools: tool_shared.clone(),
+            #[cfg(feature = "test-support")]
+            fake_tools,
+            tools: tool_runtime.clone(),
             hooks: Arc::clone(&hooks),
             hook_host: OnceLock::new(),
             timer,
@@ -812,8 +824,9 @@ impl Kernel {
             registry.push_context(Arc::new(KernelContextHook {
                 inner: Arc::downgrade(&inner),
             }));
-            registry.push_tool(Arc::new(FakeToolHook::new(tool_shared.clone())));
-            registry.push_lifecycle(Arc::new(FakeLifecycleHook::new(tool_shared)));
+            registry.push_context(tool_runtime.context_hook());
+            registry.push_tool(tool_runtime.tool_hook());
+            registry.push_lifecycle(tool_runtime.lifecycle_hook());
         }
         let dispatch_tx = coord_tx.clone();
         set_dispatch_sink(
@@ -851,7 +864,8 @@ impl Kernel {
     }
 
     /// Borrow the fake tool controller for deterministic gate/job control.
-    pub fn fake_tools(&self) -> Arc<FakeToolController> {
+    #[cfg(feature = "test-support")]
+    pub fn fake_tools(&self) -> Arc<agos_tools::FakeToolController> {
         Arc::clone(&self.inner.fake_tools)
     }
 
@@ -1327,11 +1341,9 @@ impl Kernel {
         if !interrupted_ids.is_empty()
             && let Some(host) = self.inner.hook_host.get()
         {
-            crate::tools::converge_cross_boundary_child_jobs(
-                &self.inner.tools,
-                host.as_ref(),
-                &interrupted_ids,
-            );
+            self.inner
+                .tools
+                .converge_cross_boundary_child_jobs(host.as_ref(), &interrupted_ids);
         }
         if resume {
             let _ = root_thread.resume_steer();
@@ -1542,11 +1554,9 @@ impl Kernel {
             && let Some(host) = self.inner.hook_host.get()
         {
             let affected_set: HashSet<ThreadId> = affected.iter().cloned().collect();
-            crate::tools::converge_cross_boundary_child_jobs(
-                &self.inner.tools,
-                host.as_ref(),
-                &affected_set,
-            );
+            self.inner
+                .tools
+                .converge_cross_boundary_child_jobs(host.as_ref(), &affected_set);
         }
         LifecycleOutcome {
             affected_thread_ids: affected,
@@ -1594,7 +1604,9 @@ impl Kernel {
         let mut restored: Vec<(Arc<Thread>, DomainThread)> = Vec::new();
         for entity in ordered {
             let snapshot = self.inner.storage.thread_recovery_snapshot(entity.id())?;
-            self.inner.tools.restore_jobs(snapshot.jobs.clone());
+            self.inner
+                .tools
+                .restore_jobs(snapshot.jobs.iter().map(job_ledger_from_storage).collect());
             let input = restore_input_from_snapshot(&snapshot);
             let thread = if let Some(existing) = self.inner.thread_handle(entity.id()) {
                 // Retry after a partial startup failure reuses already restored

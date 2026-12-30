@@ -10,29 +10,26 @@
 pub mod clock;
 pub mod error;
 mod executor;
-mod fake;
 pub mod kernel;
 pub mod port;
 mod scheduler_host;
 mod timer;
-mod tools;
+mod tools_host;
 
 pub use agos_scheduler::{
     ModelPoolConfig, RetryPolicy, SchedulerConfig, SchedulerMetrics, ThreadPhase,
     ThreadSnapshot as SchedulerThreadSnapshot,
 };
+#[cfg(feature = "test-support")]
+pub use agos_tools::FakeToolController;
 pub use clock::{Clock, SystemClock};
 pub use error::KernelError;
-pub use fake::FakeToolController;
 pub use kernel::{
     DeferredSendOutcome, ForkThreadOutcome, Kernel, KernelConfig, LifecycleOutcome, RecoveryEvent,
     RestartRecoveryReport, ResumeExhaustedReport, ResumeReport, SendMessageOutcome,
     SendMessageRequest, ThreadSnapshot,
 };
-pub use port::{
-    NoopPreRetrieval, PreRetrievalHook, PreRetrievalSnapshot, ToolIdempotencyGuard, ToolInvocation,
-    ToolInvocationResult, ToolInvocationStatus, ToolInvoker,
-};
+pub use port::{NoopPreRetrieval, PreRetrievalHook, PreRetrievalSnapshot};
 pub use timer::TimerMode;
 
 #[cfg(test)]
@@ -41,7 +38,7 @@ mod manifest_tests {
     /// infrastructure-only and invokes models only
     /// through the neutral ModelDriver boundary and does not depend on provider
     /// SDKs, HTTP/transport, UDS, CLI, or server crates. It may depend on the
-    /// pure-policy agos-scheduler crate.
+    /// pure-policy agos-scheduler crate and the agos-tools extension hooks.
     #[test]
     fn inv_kernel_4_and_inv_repo_7_kernel_dependencies_stay_kernel_safe() {
         let manifest = include_str!("../Cargo.toml");
@@ -58,6 +55,7 @@ mod manifest_tests {
             "agos-scheduler",
             "agos-storage",
             "agos-thread",
+            "agos-tools",
             "serde_json",
         ];
         for line in dependencies.lines() {
@@ -74,6 +72,10 @@ mod manifest_tests {
         assert!(
             dependencies.contains("agos-scheduler"),
             "agos-kernel must depend on the pure-policy agos-scheduler crate"
+        );
+        assert!(
+            dependencies.contains("agos-tools"),
+            "agos-kernel must wire the agos-tools extension hooks"
         );
         let scheduler_manifest = include_str!("../../agos-scheduler/Cargo.toml");
         let scheduler_dependencies = scheduler_manifest
