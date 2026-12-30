@@ -136,12 +136,6 @@ impl ModelError {
         self
     }
 
-    /// Attach an optional machine-readable failure code.
-    pub fn with_optional_agos_code(mut self, agos_code: Option<String>) -> Self {
-        self.agos_code = agos_code;
-        self
-    }
-
     /// Attach a provider's retry-after hint in milliseconds.
     pub fn with_retry_after_ms(mut self, retry_after_ms: Option<u64>) -> Self {
         self.retry_after_ms = retry_after_ms;

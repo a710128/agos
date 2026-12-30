@@ -52,8 +52,8 @@ fn inv_model_1_inv_repo_4_inv_repo_10_rig_driver_is_constructible_offline() {
 }
 
 #[test]
-fn inv_model_3_pre_cancelled_stream_returns_cancelled_error_without_network() {
-    // INV-MODEL-1, INV-MODEL-3: a pre-cancelled input yields one neutral
+fn inv_model_5_pre_cancelled_stream_returns_cancelled_error_without_network() {
+    // INV-MODEL-1, INV-MODEL-5: a pre-cancelled input yields one neutral
     // non-retryable cancelled error and never touches the network.
     let driver = RigModelDriver::new(
         RigModelConfig::new(RigProvider::OpenAiCompatible, "test-model", "test-key")

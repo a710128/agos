@@ -98,8 +98,8 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     #[test]
-    fn inv_model_3_cancellation_is_shared_idempotent_and_notifies_callbacks_once() {
-        // INV-MODEL-3: cooperative cancellation state is shared across clones;
+    fn inv_model_5_cancellation_is_shared_idempotent_and_notifies_callbacks_once() {
+        // INV-MODEL-5: cooperative cancellation state is shared across clones;
         // callbacks fire once when cancelled and late callbacks run immediately.
         let token = CancellationToken::new();
         let clone = token.clone();

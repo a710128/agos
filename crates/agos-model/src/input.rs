@@ -3,8 +3,8 @@
 //! Spec: docs/architecture/models.md
 
 use crate::cancel::CancellationToken;
-use crate::projection::{ModelAnnotation, project_messages};
-use agos_domain::{ContentBlock, Message, MessageSource, Provenance};
+use crate::projection::{ModelAnnotation, project_messages, projected_role};
+use agos_domain::{ContentBlock, Message, MessageItemType, MessageSource, Provenance};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -226,14 +226,17 @@ impl ModelInput {
 
     /// Deterministic JSON projection of the model-relevant input content.
     ///
-    /// The projection carries `messages` (each with `source` and `content`
-    /// blocks including `type`, `text` or tool fields, and `provenance`),
-    /// `tools` (name, optional description, and parameters), and `options`.
-    /// Annotations are rendered into the message projection through the pure
-    /// projection helper. Message IDs, thread IDs, timestamps, wake flags,
-    /// deduplication keys, and cancellation state are excluded so the
-    /// projection stays deterministic and suitable for Mock `subset`
-    /// assertions.
+    /// The projection carries `messages` (each with `source`, `item_type`
+    /// (`user`/`synthetic` or `null`), projected `role`
+    /// (`system`/`user`/`assistant` derived from `source` + `item_type`), and
+    /// `content` blocks including `type`, `text` or tool fields, and
+    /// `provenance`), `tools` (name, optional description, and parameters),
+    /// and `options`. Annotations are rendered into the message projection
+    /// through the pure projection helper. Message IDs, thread IDs, timestamps,
+    /// wake flags, deduplication keys, and cancellation state are excluded so
+    /// the projection stays deterministic and suitable for Mock `subset`
+    /// assertions, while `item_type` and `role` remain visible so projection
+    /// equivalence matches the actual provider role mapping.
     pub fn normalized_json(&self) -> Value {
         let messages = self
             .projected_messages()
@@ -241,6 +244,8 @@ impl ModelInput {
             .map(|message| {
                 json!({
                     "source": source_to_json(message.source()),
+                    "item_type": item_type_to_json(message.item_type()),
+                    "role": projected_role(message).as_str(),
                     "content": message
                         .content()
                         .iter()
@@ -271,10 +276,11 @@ impl ModelInput {
 
     /// Stable deterministic fingerprint of the model-relevant input projection.
     ///
-    /// The fingerprint covers the projected message sources, content block
-    /// provenance and text, tools, and options; it excludes message IDs,
-    /// timestamps, wake flags, deduplication keys, and cancellation state.
-    /// Options and tool schema hashing uses deterministic JSON serialization.
+    /// The fingerprint covers the projected message sources, item types,
+    /// projected roles, content block provenance and text, tools, and options;
+    /// it excludes message IDs, timestamps, wake flags, deduplication keys, and
+    /// cancellation state. Options and tool schema hashing uses deterministic
+    /// JSON serialization.
     pub fn fingerprint(&self) -> String {
         let projected = self.projected_messages();
         let mut hasher = Fnv1a::new();
@@ -282,6 +288,14 @@ impl ModelInput {
         hasher.write_u64(projected.len() as u64);
         for message in &projected {
             hasher.write_str(&source_key(message.source()));
+            hasher.write_str(projected_role(message).as_str());
+            match message.item_type() {
+                Some(item_type) => {
+                    hasher.write_bytes(&[1]);
+                    hasher.write_str(item_type.as_str());
+                }
+                None => hasher.write_bytes(&[0]),
+            }
             hasher.write_u64(message.content().len() as u64);
             for block in message.content() {
                 match block {
@@ -352,6 +366,12 @@ fn source_to_json(source: &MessageSource) -> Value {
         MessageSource::System => json!({"kind": "system"}),
         _ => json!({"kind": "other"}),
     }
+}
+
+fn item_type_to_json(item_type: Option<MessageItemType>) -> Value {
+    item_type.map_or(Value::Null, |item_type| {
+        Value::String(item_type.as_str().to_owned())
+    })
 }
 
 fn provenance_to_json(provenance: &Provenance) -> Value {
@@ -573,6 +593,8 @@ mod tests {
             json!({
                 "messages": [{
                     "source": {"kind": "client", "client_id": "cli"},
+                    "item_type": null,
+                    "role": "user",
                     "content": [{
                         "type": "text",
                         "text": "hello",
@@ -668,6 +690,49 @@ mod tests {
         );
         let changed = ModelInput::new(input.messages().to_vec());
         assert_ne!(input.fingerprint(), changed.fingerprint());
+    }
+
+    #[test]
+    fn inv_model_3_item_type_and_projected_role_change_normalized_json_and_fingerprint() {
+        // INV-MODEL-3: item_type and the deterministic projected role are part
+        // of the stable normalized/fingerprint projection so synthetic inputs
+        // cannot collide with non-inbox system notes that map to system role.
+        let base = message(
+            "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c",
+            MessageSource::System,
+            "notice",
+            Provenance::System,
+        );
+        let synthetic = Message::from_parts(
+            base.id().clone(),
+            base.thread_id().clone(),
+            Some(MessageItemType::Synthetic),
+            base.source().clone(),
+            base.content().to_vec(),
+            base.wake(),
+            base.dedup_key().to_owned(),
+            base.metadata().map(str::to_owned),
+            base.created_at(),
+        );
+        let non_inbox = ModelInput::new(vec![base]);
+        let synthetic_input = ModelInput::new(vec![synthetic]);
+        assert_eq!(
+            non_inbox.normalized_json()["messages"][0]["item_type"],
+            Value::Null
+        );
+        assert_eq!(
+            non_inbox.normalized_json()["messages"][0]["role"],
+            json!("system")
+        );
+        assert_eq!(
+            synthetic_input.normalized_json()["messages"][0]["item_type"],
+            json!("synthetic")
+        );
+        assert_eq!(
+            synthetic_input.normalized_json()["messages"][0]["role"],
+            json!("user")
+        );
+        assert_ne!(non_inbox.fingerprint(), synthetic_input.fingerprint());
     }
 
     #[test]

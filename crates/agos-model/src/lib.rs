@@ -11,8 +11,8 @@ pub mod mock;
 pub mod projection;
 
 pub use agos_domain::{
-    ContentBlock, FinishReason, Message, MessageId, MessageSource, Provenance, ThreadId, Timestamp,
-    ToolCallId,
+    ContentBlock, FinishReason, Message, MessageId, MessageItemType, MessageSource, Provenance,
+    ThreadId, Timestamp, ToolCallId,
 };
 pub use cancel::CancellationToken;
 pub use event::{ModelDriver, ModelError, ModelErrorKind, ModelEvent, ModelStream, ToolCallDelta};
@@ -23,9 +23,10 @@ pub use mock::{
 pub use projection::{
     ERROR_CONTEXT_CLOSE_TAG, ERROR_CONTEXT_OPEN_TAG, MEMORY_CHANGE_CLOSE_TAG,
     MEMORY_CHANGE_OPEN_TAG, MEMORY_CONTEXT_CLOSE_TAG, MEMORY_CONTEXT_OPEN_TAG, ModelAnnotation,
-    SyntheticMarker, TOOL_UNAVAILABLE_CLOSE_TAG, TOOL_UNAVAILABLE_MESSAGE,
-    TOOL_UNAVAILABLE_OPEN_TAG, project_messages, render_error_context, render_memory_change,
-    render_memory_context, render_synthetic_marker, render_tool_unavailable_notice,
+    ProjectedRole, SyntheticMarker, TOOL_UNAVAILABLE_CLOSE_TAG, TOOL_UNAVAILABLE_MESSAGE,
+    TOOL_UNAVAILABLE_OPEN_TAG, project_messages, projected_role, render_error_context,
+    render_memory_change, render_memory_context, render_synthetic_marker,
+    render_tool_unavailable_notice,
 };
 
 #[cfg(test)]

@@ -1312,7 +1312,6 @@ fn inv_repo_4_9_only_model_rig_may_use_rig_tokio_or_http_and_never_from_l0_l1() 
                         "agos-protocol",
                         "agos-client",
                         "agos-cli",
-                        "rig-core-dev",
                     ],
                 );
                 assert!(
@@ -1612,6 +1611,12 @@ fn inv_repo_4_10_global_http_tokio_rig_guard_and_server_model_driver_injection()
         }
     }
     assert!(model_rig_seen, "agos-model-rig must exist");
+
+    let xtask_manifest =
+        fs::read_to_string(workspace_root().join("xtask/Cargo.toml")).expect("xtask manifest");
+    for (kind, names) in parse_manifest_dependencies(&xtask_manifest) {
+        assert_no_forbidden("xtask", &kind, &names, &forbidden);
+    }
 
     let server = read_manifest("agos-server");
     let server_deps = deps(&server, "dependencies");

@@ -1,12 +1,18 @@
-//! L2 composition-root wiring for `agos-tools` and read-only storage adapters.
+//! L2 composition-root wiring for model drivers, `agos-tools`, and read-only
+//! storage adapters.
 //!
-//! Spec: docs/architecture/kernel.md, docs/architecture/tools.md,
-//! docs/architecture/repository.md
+//! Spec: docs/architecture/kernel.md, docs/architecture/models.md,
+//! docs/architecture/tools.md, docs/architecture/repository.md
 //!
-//! `agos-tools` never touches storage; the composition root adapts read-only
-//! storage queries to the tool idempotency port and the generic extension
-//! ledger port, then injects the runtime/hooks into the L1 kernel via its
-//! public builder API.
+//! The composition root uniquely constructs the neutral `ModelDriver`
+//! (`ModelDriverConfig::Mock` from the M2 script or `ModelDriverConfig::Rig`
+//! from programmatic `RigModelConfig`) and injects it through the kernel
+//! public `KernelConfig`/server ports path into `ThreadDeps`; Mock and Rig
+//! share that same injection path, while real provider network calls remain an
+//! M4 boundary. `agos-tools` never touches storage; the composition root also
+//! adapts read-only storage queries to the tool idempotency port and the
+//! generic extension ledger port, then injects the runtime/hooks into the L1
+//! kernel via its public builder API.
 
 use std::sync::Arc;
 

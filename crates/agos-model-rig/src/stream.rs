@@ -157,12 +157,26 @@ impl RigModelStream {
     }
 }
 
+impl Drop for RigModelStream {
+    fn drop(&mut self) {
+        self.finished = true;
+        self.pending.clear();
+        self.source = None;
+    }
+}
+
 impl ModelStream for RigModelStream {
     fn next_event(&mut self) -> Option<ModelEvent> {
         loop {
             if self.finished {
                 self.pending.clear();
                 return None;
+            }
+            if self.cancellation.is_cancelled() {
+                self.finished = true;
+                self.source = None;
+                self.pending.clear();
+                return Some(ModelEvent::Error(ModelError::cancelled()));
             }
             if let Some(event) = self.pending.pop_front() {
                 if event.is_terminal() {
@@ -171,12 +185,6 @@ impl ModelStream for RigModelStream {
                     self.pending.clear();
                 }
                 return Some(event);
-            }
-            if self.cancellation.is_cancelled() {
-                self.finished = true;
-                self.source = None;
-                self.pending.clear();
-                return Some(ModelEvent::Error(ModelError::cancelled()));
             }
             let Some(source) = self.source.take() else {
                 self.finished = true;
@@ -347,8 +355,8 @@ mod tests {
     }
 
     #[test]
-    fn inv_model_3_cancellation_drops_pending_late_events_and_finishes_as_cancelled() {
-        // INV-MODEL-3: cancellation after a partial stream discards remaining
+    fn inv_model_5_cancellation_drops_pending_late_events_and_finishes_as_cancelled() {
+        // INV-MODEL-5: cancellation after a partial stream discards remaining
         // events and yields one non-retryable cancelled terminal event.
         let token = CancellationToken::new();
         let items: BoxedItemStream = Box::new(futures::stream::iter(vec![
@@ -380,8 +388,8 @@ mod tests {
     }
 
     #[test]
-    fn inv_model_3_inflight_cancellation_stops_pending_stream_without_waiting() {
-        // INV-MODEL-3: cancellation while a provider future is pending wakes
+    fn inv_model_5_inflight_cancellation_stops_pending_stream_without_waiting() {
+        // INV-MODEL-5: cancellation while a provider future is pending wakes
         // the blocking pull immediately and returns a cancelled terminal error.
         let token = CancellationToken::new();
         let (polled_tx, polled_rx) = std::sync::mpsc::channel();
@@ -407,8 +415,8 @@ mod tests {
     }
 
     #[test]
-    fn inv_model_3_inband_provider_error_maps_to_neutral_terminal_error() {
-        // INV-MODEL-1, INV-MODEL-3: in-band rig provider errors normalize to
+    fn inv_model_1_inband_provider_error_maps_to_neutral_terminal_error() {
+        // INV-MODEL-1: in-band rig provider errors normalize to
         // neutral terminal errors with final retryable classification.
         use rig_core::error::ProviderError;
         let items: BoxedItemStream = Box::new(futures::stream::iter(vec![Err(
@@ -429,8 +437,8 @@ mod tests {
     }
 
     #[test]
-    fn inv_model_3_dropping_stream_drops_inflight_rig_source() {
-        // INV-MODEL-3: dropping the neutral stream cancels/drops the underlying
+    fn inv_model_5_dropping_stream_drops_inflight_rig_source() {
+        // INV-MODEL-5: dropping the neutral stream cancels/drops the underlying
         // provider stream instead of leaking it.
         let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
         let items: BoxedItemStream = Box::new(DropSignalStream {

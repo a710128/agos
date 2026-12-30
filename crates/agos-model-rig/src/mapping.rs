@@ -4,7 +4,7 @@
 
 use agos_model::{
     ContentBlock, FinishReason, Message, MessageSource, ModelError, ModelEvent, ModelInput,
-    Provenance, ToolCallDelta,
+    ProjectedRole, Provenance, ToolCallDelta, projected_role,
 };
 use rig_core::completion::message::{
     AssistantContent, AssistantMessage, CallId, Reasoning, Text, ToolCall, ToolFunction, ToolName,
@@ -82,30 +82,24 @@ pub(crate) fn input_to_rig_request(input: &ModelInput) -> Result<CompletionReque
 }
 
 fn message_to_rig(message: &Message) -> Result<RigMessage, ModelError> {
-    if matches!(message.source(), MessageSource::Model) {
-        return assistant_message_to_rig(message);
-    }
-    let is_tool_result = message
-        .content()
-        .iter()
-        .any(|block| matches!(block, ContentBlock::ToolResult { .. }));
-    let is_user_role = message.item_type().is_some()
-        || is_tool_result
-        || !matches!(message.source(), MessageSource::System);
-    if !is_user_role {
-        let mut text = String::new();
-        for block in message.content() {
-            match block {
-                ContentBlock::Text { text: part, .. } => text.push_str(part),
-                ContentBlock::ToolCall { .. } | ContentBlock::ToolResult { .. } => {
-                    return Err(ModelError::driver(
-                        "system message projection contains non-text content",
-                    ));
+    match projected_role(message) {
+        ProjectedRole::Assistant => return assistant_message_to_rig(message),
+        ProjectedRole::System => {
+            let mut text = String::new();
+            for block in message.content() {
+                match block {
+                    ContentBlock::Text { text: part, .. } => text.push_str(part),
+                    ContentBlock::ToolCall { .. } | ContentBlock::ToolResult { .. } => {
+                        return Err(ModelError::driver(
+                            "system message projection contains non-text content",
+                        ));
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
+            return Ok(RigMessage::System { content: text });
         }
-        return Ok(RigMessage::System { content: text });
+        ProjectedRole::User => {}
     }
 
     let mut content = Vec::new();
@@ -223,6 +217,8 @@ struct PartState {
 #[derive(Debug, Default)]
 pub(crate) struct RigStreamNormalizer {
     parts: BTreeMap<usize, PartState>,
+    tool_ordinals: BTreeMap<usize, u32>,
+    next_tool_ordinal: u32,
 }
 
 impl RigStreamNormalizer {
@@ -231,10 +227,23 @@ impl RigStreamNormalizer {
         Self::default()
     }
 
+    fn tool_call_ordinal(&mut self, part_index: usize) -> u32 {
+        if let Some(ordinal) = self.tool_ordinals.get(&part_index) {
+            return *ordinal;
+        }
+        let ordinal = self.next_tool_ordinal;
+        self.next_tool_ordinal = self.next_tool_ordinal.saturating_add(1);
+        self.tool_ordinals.insert(part_index, ordinal);
+        ordinal
+    }
+
     /// Absorb one rig stream event and return the normalized events it emits.
     pub(crate) fn absorb(&mut self, event: RigStreamEvent) -> Vec<ModelEvent> {
         match event {
             RigStreamEvent::Start { part, kind, name } => {
+                if kind == PartKind::ToolCall {
+                    self.tool_call_ordinal(part.index());
+                }
                 let state = self.parts.entry(part.index()).or_default();
                 if kind == PartKind::ToolCall {
                     state.name = name.map(|name| name.as_str().to_owned());
@@ -260,6 +269,7 @@ impl RigStreamNormalizer {
                 vec![ModelEvent::ReasoningDelta { delta: text }]
             }
             RigStreamEvent::Arguments { part, json } => {
+                let ordinal = self.tool_call_ordinal(part.index());
                 let state = self.parts.entry(part.index()).or_default();
                 let name = if state.name_emitted {
                     None
@@ -268,7 +278,7 @@ impl RigStreamNormalizer {
                     state.name.take()
                 };
                 state.arguments_emitted = true;
-                let mut delta = ToolCallDelta::new(part.index() as u32, json);
+                let mut delta = ToolCallDelta::new(ordinal, json);
                 if let Some(name) = name {
                     delta = delta.with_name(name);
                 }
@@ -280,7 +290,6 @@ impl RigStreamNormalizer {
 
     fn finish_part(&mut self, index: usize, content: AssistantContent) -> Vec<ModelEvent> {
         let state = self.parts.remove(&index).unwrap_or_default();
-        let index = index as u32;
         match content {
             AssistantContent::Text(text) => {
                 if text.text.is_empty() || state.text_emitted {
@@ -297,7 +306,8 @@ impl RigStreamNormalizer {
                 }
             }
             AssistantContent::ToolCall(call) => {
-                let mut delta = ToolCallDelta::new(index, String::new());
+                let ordinal = self.tool_call_ordinal(index);
+                let mut delta = ToolCallDelta::new(ordinal, String::new());
                 if !state.arguments_emitted {
                     let arguments = call.function.raw_arguments();
                     delta.arguments_delta = arguments;
@@ -665,19 +675,19 @@ mod tests {
                     delta: "hel".to_owned()
                 },
                 ModelEvent::ToolCallDelta(ToolCallDelta {
-                    index: 2,
+                    index: 0,
                     call_id: None,
                     name: Some("echo".to_owned()),
                     arguments_delta: "{\"x\":".to_owned(),
                 }),
                 ModelEvent::ToolCallDelta(ToolCallDelta {
-                    index: 2,
+                    index: 0,
                     call_id: None,
                     name: None,
                     arguments_delta: "1}".to_owned(),
                 }),
                 ModelEvent::ToolCallDelta(ToolCallDelta {
-                    index: 2,
+                    index: 0,
                     call_id: Some("call_1".to_owned()),
                     name: None,
                     arguments_delta: String::new(),
@@ -693,6 +703,98 @@ mod tests {
             Some(json!({"input_tokens": 3, "output_tokens": 2, "reasoning_tokens": 1}))
         );
         assert_eq!(usage_to_json(&Usage::default()), None);
+    }
+
+    #[test]
+    fn inv_model_2_tool_call_delta_indices_are_zero_based_ordinals_with_text_and_multiple_calls() {
+        // INV-MODEL-2: ToolCallDelta.index is a zero-based tool-call ordinal
+        // assigned by PartKind::ToolCall appearance order, shared across
+        // Arguments and End even when text/reasoning parts precede or separate
+        // multiple tool calls.
+        let mut normalizer = RigStreamNormalizer::new();
+        let first_name = rig_core::completion::message::ToolName::new("echo").expect("name");
+        let second_name = rig_core::completion::message::ToolName::new("lookup").expect("name");
+        let events = [
+            StreamEvent::Start {
+                part: Part::new(0),
+                kind: PartKind::Text,
+                name: None,
+            },
+            StreamEvent::Text {
+                part: Part::new(0),
+                text: "before".to_owned(),
+            },
+            StreamEvent::End {
+                part: Part::new(0),
+                content: AssistantContent::text("before"),
+            },
+            StreamEvent::Start {
+                part: Part::new(1),
+                kind: PartKind::ToolCall,
+                name: Some(first_name.clone()),
+            },
+            StreamEvent::Arguments {
+                part: Part::new(1),
+                json: "{\"a\":".to_owned(),
+            },
+            StreamEvent::Arguments {
+                part: Part::new(1),
+                json: "1}".to_owned(),
+            },
+            StreamEvent::End {
+                part: Part::new(1),
+                content: AssistantContent::tool_call("call_1", first_name, json!({"a": 1})),
+            },
+            StreamEvent::Start {
+                part: Part::new(2),
+                kind: PartKind::Reasoning,
+                name: None,
+            },
+            StreamEvent::Reasoning {
+                part: Part::new(2),
+                text: "between".to_owned(),
+            },
+            StreamEvent::End {
+                part: Part::new(2),
+                content: AssistantContent::reasoning("between"),
+            },
+            StreamEvent::Start {
+                part: Part::new(3),
+                kind: PartKind::ToolCall,
+                name: Some(second_name.clone()),
+            },
+            StreamEvent::Arguments {
+                part: Part::new(3),
+                json: "{}".to_owned(),
+            },
+            StreamEvent::End {
+                part: Part::new(3),
+                content: AssistantContent::tool_call("call_2", second_name, json!({})),
+            },
+        ];
+        let mut deltas = Vec::new();
+        for event in events {
+            for normalized in normalize_stream_item(&mut normalizer, Item::Event(event)) {
+                if let ModelEvent::ToolCallDelta(delta) = normalized {
+                    deltas.push((
+                        delta.index,
+                        delta.call_id,
+                        delta.name,
+                        delta.arguments_delta,
+                    ));
+                }
+            }
+        }
+        assert_eq!(
+            deltas,
+            vec![
+                (0, None, Some("echo".to_owned()), "{\"a\":".to_owned()),
+                (0, None, None, "1}".to_owned()),
+                (0, Some("call_1".to_owned()), None, String::new()),
+                (1, None, Some("lookup".to_owned()), "{}".to_owned()),
+                (1, Some("call_2".to_owned()), None, String::new()),
+            ]
+        );
     }
 
     #[test]

@@ -161,7 +161,7 @@ mod tests {
 
     #[test]
     fn inv_model_1_error_mapping_follows_error_table_and_metadata() {
-        // INV-MODEL-1, INV-MODEL-3: rig/SDK/HTTP errors map to neutral
+        // INV-MODEL-1: rig/SDK/HTTP errors map to neutral
         // ModelError with final retryable classification, codes, HTTP status,
         // retry-after and timeout metadata; unknown failures stay non-retryable.
         let too_many =

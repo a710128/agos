@@ -19,7 +19,9 @@ fn connect(server: &Server) -> Client {
 fn inv_model_1_inv_repo_10_composition_root_constructs_and_injects_drivers() {
     // INV-MODEL-1, INV-REPO-10, INV-KERNEL-4: the L2 server composition root
     // constructs both Mock and rig-backed neutral ModelDriver values and
-    // injects them through the kernel public injection path.
+    // injects them through the same kernel public KernelConfig -> ThreadDeps
+    // path; Rig construction/startup is offline and real provider networking
+    // remains M4.
     let rig = build_model_driver(ModelDriverConfig::Rig(
         RigModelConfig::new(RigProvider::OpenAiCompatible, "test-model", "test-key")
             .with_base_url("http://127.0.0.1:9/v1"),
@@ -37,6 +39,17 @@ fn inv_model_1_inv_repo_10_composition_root_constructs_and_injects_drivers() {
         .expect("missing base_url rejected")
         .to_string(),
         "openai_compatible provider requires a non-empty base_url"
+    );
+    assert_eq!(
+        build_model_driver(ModelDriverConfig::Rig(RigModelConfig::new(
+            RigProvider::OpenAi,
+            "test-model",
+            "",
+        )))
+        .err()
+        .expect("missing api_key rejected")
+        .to_string(),
+        "rig api_key must not be empty"
     );
 
     // Starting the server with the rig driver injected succeeds without any
