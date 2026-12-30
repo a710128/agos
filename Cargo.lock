@@ -40,7 +40,6 @@ version = "0.0.0"
 dependencies = [
  "agos-bot",
  "agos-domain",
- "agos-kernel",
  "agos-model",
  "agos-scheduler",
  "agos-storage",
@@ -85,6 +84,7 @@ dependencies = [
  "agos-protocol",
  "agos-storage",
  "agos-testkit",
+ "agos-tools",
  "rusqlite",
  "serde",
  "serde_json",

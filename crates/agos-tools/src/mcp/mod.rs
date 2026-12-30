@@ -2,7 +2,7 @@
 //!
 //! Spec: docs/architecture/tools.md
 //!
-//! M2 does not implement MCP. M4 adds the `agos-mcp` crate and plugs its
+//! M2 does not implement MCP. TODO(M4): add the `agos-mcp` crate and plug its
 //! executors into the [`crate::tools::ToolInvoker`] port; MCP wire types stay
 //! outside `agos-tools` and never leak into the kernel object model.
 

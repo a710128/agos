@@ -10,7 +10,7 @@
 
 ## 归属与索引
 
-- 记忆检索实现位于 `agos-bot` 的 memory 模块（与 store/maintainer 同包），通过 `ContextHook`（`pre_retrieval`/`inject_context`）与只读记忆工具定义（`ToolHook`）注入 Thread；不依赖 `agos-storage` 或事件日志。Thread 不认识检索内容/记忆业务语义，只接收通用 hook 注入的 `memory_context` 内容块。**M2 状态**：仅保留 `crates/agos-bot/src/memory/` 边界占位与 `TODO(M3)`，不提供索引、检索工具或事前检索 hook/内容块，均留待 M3 实现。
+- 记忆检索实现位于 L1 `agos-bot` 的 memory 模块（与 store/maintainer 同包），构造 `ContextHook`（`pre_retrieval`/`inject_context`）与只读记忆工具定义（`ToolHook`）经 kernel 公开注入 API 注入 Thread；不依赖 `agos-storage` 或事件日志。Thread 不认识检索内容/记忆业务语义，只接收通用 hook 注入的 `memory_context` 内容块。**M2 状态**：仅保留 `crates/agos-bot/src/memory/` 边界占位与 `TODO(M3)`，不提供索引、检索工具或事前检索 hook/内容块，均留待 M3 实现。
 - 内核/`agos-bot` 从 Bot 的 memory 文件夹派生可搜索索引（v0 以文本全文检索为主；向量/语义检索推迟，不做 v0 依赖）。索引是派生视图，可随时从普通 Markdown 记忆文件重建；**记忆文件才是记忆内容的事实来源**。
 - Maintainer 可额外维护人工可读的目录/索引页，但它不是内核检索的唯一入口。
 - 记忆检索只返回调用方 Bot 命名空间内的内容；索引与检索工具路径不跨 Bot 泄漏。

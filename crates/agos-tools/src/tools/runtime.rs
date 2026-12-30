@@ -14,10 +14,10 @@ use agos_domain::{
 use agos_model::CancellationToken;
 use agos_thread::{
     BackgroundPlanContext, BackgroundToolPlan, ChildTurnFinishedContext, CloseRemainingContext,
-    CloseToolContext, ContextHook, HookHost, LifecycleEventContext, LifecycleHook,
-    RecoverNotificationsContext, RecoverRemainingContext, RecoverStaleToolContext, Thread,
-    ThreadTimerKey, ThreadTxn, ToolHook, ToolOutcomeInput, ToolSpec, ToolStartContext,
-    ToolStartRequest,
+    CloseToolContext, ContextHook, ExtensionRuntime, ExtensionWorkCounts, HookHost,
+    LifecycleEventContext, LifecycleHook, RecoverNotificationsContext, RecoverRemainingContext,
+    RecoverStaleToolContext, Thread, ThreadTimerKey, ThreadTxn, ToolHook, ToolOutcomeInput,
+    ToolSpec, ToolStartContext, ToolStartRequest,
 };
 use serde_json::json;
 
@@ -105,7 +105,7 @@ impl ToolRuntime {
         jobs::job_counts(self)
     }
 
-    /// Cancel all in-flight tool tokens (kernel shutdown).
+    /// Cancel all in-flight tool tokens (runtime shutdown).
     pub fn cancel_all_tokens(&self) {
         let state = self.lock();
         for token in state.tool_tokens.values() {
@@ -310,6 +310,28 @@ impl ToolRuntime {
                 let _ = parent.schedule_pending_after_send();
             }
         }
+    }
+}
+
+impl ExtensionRuntime for ToolRuntime {
+    fn restore_thread(&self, thread_id: &ThreadId, host: &dyn HookHost) {
+        jobs::restore_thread_jobs(self, host, thread_id);
+    }
+
+    fn work_counts(&self) -> ExtensionWorkCounts {
+        let (running, backgrounded) = self.job_counts();
+        ExtensionWorkCounts {
+            running,
+            backgrounded,
+        }
+    }
+
+    fn converge_closed_threads(&self, host: &dyn HookHost, affected: &HashSet<ThreadId>) {
+        self.converge_cross_boundary_child_jobs(host, affected);
+    }
+
+    fn shutdown(&self) {
+        self.cancel_all_tokens();
     }
 }
 

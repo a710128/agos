@@ -1,6 +1,6 @@
 # ADR-0016: Thread 中心 Crate 边界与依赖方向
 
-- 状态：accepted（2026-12-29）
+- 状态：superseded by ADR-0026（部分取代：仅 L0/L1/L2 分层、kernel 作为 L1 运行时外壳、`agos-tools`/`agos-model-rig` 归 L2 并由组合根注入部分；Thread 中心 crate 边界与其余依赖方向继续有效；正文保持不变）
 - 规范位置：[`../architecture/repository.md`](../architecture/repository.md)、[`../architecture/threads.md`](../architecture/threads.md)、[`../architecture/scheduler.md`](../architecture/scheduler.md)、[`../architecture/tools.md`](../architecture/tools.md)、[`../architecture/memory-store.md`](../architecture/memory-store.md)
 
 ## 背景

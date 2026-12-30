@@ -1,4 +1,4 @@
-//! Agos kernel composition root and M2 runtime orchestration.
+//! Agos L1 kernel runtime shell and M2 runtime orchestration.
 //!
 //! Spec: docs/architecture/kernel.md, docs/architecture/threads.md,
 //! docs/architecture/persistence.md, docs/architecture/models.md,
@@ -14,14 +14,15 @@ pub mod kernel;
 pub mod port;
 mod scheduler_host;
 mod timer;
-mod tools_host;
 
 pub use agos_scheduler::{
     ModelPoolConfig, RetryPolicy, SchedulerConfig, SchedulerMetrics, ThreadPhase,
     ThreadSnapshot as SchedulerThreadSnapshot,
 };
-#[cfg(feature = "test-support")]
-pub use agos_tools::FakeToolController;
+pub use agos_thread::{
+    ContextHook, ExtensionRuntime, ExtensionWorkCounts, HookHost, HookLedgerRow, HookLedgerSource,
+    LifecycleHook, NoopExtensionRuntime, NoopHookLedgerSource, ToolHook,
+};
 pub use clock::{Clock, SystemClock};
 pub use error::KernelError;
 pub use kernel::{
@@ -34,11 +35,12 @@ pub use timer::TimerMode;
 
 #[cfg(test)]
 mod manifest_tests {
-    /// INV-KERNEL-1, INV-KERNEL-4, INV-MODEL-1, INV-REPO-7: the kernel stays
-    /// infrastructure-only and invokes models only
-    /// through the neutral ModelDriver boundary and does not depend on provider
-    /// SDKs, HTTP/transport, UDS, CLI, or server crates. It may depend on the
-    /// pure-policy agos-scheduler crate and the agos-tools extension hooks.
+    /// INV-KERNEL-1, INV-KERNEL-4, INV-MODEL-1, INV-REPO-7, INV-REPO-10: the
+    /// kernel stays an infrastructure-only L1 runtime shell and invokes models
+    /// only through the neutral ModelDriver boundary; it depends only on L0
+    /// crates + agos-bot and does not depend on provider SDKs, HTTP/transport,
+    /// UDS, CLI, server crates, agos-tools, or agos-model-rig. Integration tests
+    /// inject agos-tools/test-support via dev-dependencies.
     #[test]
     fn inv_kernel_4_and_inv_repo_7_kernel_dependencies_stay_kernel_safe() {
         let manifest = include_str!("../Cargo.toml");
@@ -56,8 +58,6 @@ mod manifest_tests {
             "agos-scheduler",
             "agos-storage",
             "agos-thread",
-            "agos-tools",
-            "serde_json",
         ];
         for line in dependencies.lines() {
             let line = line.trim();
@@ -75,12 +75,17 @@ mod manifest_tests {
             "agos-kernel must depend on the pure-policy agos-scheduler crate"
         );
         assert!(
-            dependencies.contains("agos-tools"),
-            "agos-kernel must wire the agos-tools extension hooks"
+            !dependencies.contains("agos-tools"),
+            "agos-kernel normal dependencies must not include L2 agos-tools; tests inject hooks via dev-dependencies"
         );
         assert!(
             dependencies.contains("agos-bot"),
             "agos-kernel must wire the agos-bot lifecycle/ownership package"
+        );
+        let dev_dependencies = manifest.split("[dev-dependencies]").nth(1).unwrap_or("");
+        assert!(
+            dev_dependencies.contains("agos-tools") && dev_dependencies.contains("test-support"),
+            "agos-kernel dev-dependencies must enable agos-tools/test-support for test fixtures"
         );
         let scheduler_manifest = include_str!("../../agos-scheduler/Cargo.toml");
         let scheduler_dependencies = scheduler_manifest

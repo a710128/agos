@@ -1,10 +1,11 @@
-//! Agos server library: configuration, lifecycle, UDS transport, and protocol
-//! dispatch over the M1 kernel.
+//! Agos L2 server library: composition root, configuration, lifecycle, UDS
+//! transport, and protocol dispatch over the L1 kernel.
 //!
 //! Spec: docs/architecture/kernel.md, docs/architecture/protocol.md
 
 #![forbid(unsafe_code)]
 
+mod composition;
 mod config;
 mod errors;
 mod hub;

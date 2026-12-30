@@ -33,9 +33,9 @@ pub enum IdempotencyCheck {
     Conflict(String),
 }
 
-/// Read-only idempotency guard port injected by the kernel.
+/// Read-only idempotency guard port injected by the L2 composition root.
 ///
-/// The kernel adapts its read-only storage ledger query to this port;
+/// `agos-server` adapts its read-only storage ledger query to this port;
 /// `agos-tools` never depends on storage types or SQL.
 pub trait ToolIdempotencyGuard: Send + Sync {
     /// Classify one `(bot_id, idempotency_key, tool_name, input)` lookup.

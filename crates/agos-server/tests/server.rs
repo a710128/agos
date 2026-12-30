@@ -2338,3 +2338,104 @@ fn server_config_wires_retry_exhaustion_and_quota_admission_errors() {
         json!("retry_exhausted")
     );
 }
+
+#[test]
+fn server_composition_root_injects_tools_hooks_with_empty_default_registry() {
+    // INV-REPO-7, INV-REPO-10, INV-TOOL-1: the L2 server composition root
+    // constructs the production agos-tools runtime (empty default registry, no
+    // fake feature) and injects its hooks into the L1 kernel. A model tool call
+    // therefore executes through the tools hook and yields the model-visible
+    // unknown-tool error result before the next turn continues.
+    let temp = TempDir::with_prefix("server-composition-tools");
+    let home = temp.join("home");
+    let script = r#"{
+        "name": "unknown-tool-continuation",
+        "steps": [
+            {
+                "tool_call_deltas": [
+                    {"index": 0, "call_id": "provider-0", "name": "missing_tool", "arguments_delta": "{}"}
+                ],
+                "text_chunks": [],
+                "finish_reason": "tool_calls"
+            },
+            {
+                "text_chunks": ["recovered"],
+                "finish_reason": "stop"
+            }
+        ]
+    }"#;
+    let (_script_guard, server) = start_server(&home, script);
+    let client = connect(&server);
+    let (_bot_id, thread_id) = create_bot_thread(&client);
+    let sent = send_text(&client, &thread_id, "go", Some(true), None);
+    assert!(!sent.deduplicated);
+
+    wait_until(
+        TIMEOUT,
+        "unknown tool result and continuation committed",
+        || {
+            let Ok(got) = client.thread_get(&ThreadGetParams {
+                thread_id: thread_id.clone(),
+            }) else {
+                return false;
+            };
+            got.messages.iter().any(|message| {
+                message.content.iter().any(|block| {
+                    matches!(block, ContentBlockDto::Text { text, .. } if text == "recovered")
+                })
+            })
+        },
+    );
+    let got = client
+        .thread_get(&ThreadGetParams {
+            thread_id: thread_id.clone(),
+        })
+        .expect("thread.get");
+    let tool_result = got
+        .messages
+        .iter()
+        .find(|message| {
+            matches!(
+                message.source,
+                MessageSourceDto::Tool { ref name } if name == "missing_tool"
+            )
+        })
+        .expect("tool result message from tools hook");
+    assert!(
+        tool_result
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlockDto::Unknown)),
+        "tool result block should be present (mapped to Unknown in M2 wire DTO)"
+    );
+    assert!(
+        got.messages.iter().any(|message| {
+            message.content.iter().any(
+                |block| matches!(block, ContentBlockDto::Text { text, .. } if text == "recovered"),
+            )
+        }),
+        "continuation reply after unknown-tool result must be committed"
+    );
+    let parsed_thread_id: ThreadId = thread_id.parse().expect("thread id");
+    let storage = Storage::open(home.join("data/agos.db")).expect("storage open");
+    wait_until(TIMEOUT, "unknown tool ledger row persisted", || {
+        storage
+            .tool_calls_for_thread(&parsed_thread_id)
+            .is_ok_and(|calls| !calls.is_empty())
+    });
+    let calls = storage
+        .tool_calls_for_thread(&parsed_thread_id)
+        .expect("tool calls");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].tool_name, "missing_tool");
+    assert_eq!(
+        calls[0]
+            .error()
+            .expect("parse error")
+            .expect("tool error")
+            .agos_code,
+        "unknown_tool"
+    );
+    drop(client);
+    drop(server);
+}

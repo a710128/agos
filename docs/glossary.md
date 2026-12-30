@@ -5,11 +5,13 @@
 | 术语 | 定义 |
 |---|---|
 | Agos | 本项目的 Agent OS 内核及其服务端实现，替代传统 Agent 框架。 |
-| Kernel（内核） | 必须在内核中实现的最小系统能力集合，见 [`architecture/kernel.md`](architecture/kernel.md)。 |
+| Kernel（内核） | 必须在内核中实现的最小系统能力集合；实现上 `agos-kernel` 是 L1 运行时外壳（facade/注册表/宿主线程/定时线程/执行池/subscribe 接线/恢复装配/通用 HookHost 端口/Bot 编排接线），见 [`architecture/kernel.md`](architecture/kernel.md)。 |
+| L0 / L1 / L2 分层 | L0 纯能力库（`agos-domain`/`agos-model`/`agos-scheduler`/`agos-thread`/`agos-storage`，无进程级宿主线程/全局时间线程/执行池/注册表，不依赖 L1/L2）；L1 运行时外壳（`agos-kernel` + `agos-bot`，kernel normal 依赖仅 L0+`agos-bot`）；L2 应用/扩展与组合根（`agos-server`/`agos-protocol`/`agos-client`/`agos-cli`/`agos-tools`/`agos-model-rig`/plugins/`agos-testkit` 仅测试），见 [`architecture/repository.md`](architecture/repository.md) 与 ADR-0026。 |
+| Composition root（组合根） | L2 的具体装配入口：`agos-server` 构造 `agos-tools` runtime/hooks、storage 只读适配器与 Mock/未来 `agos-model-rig` `ModelDriver`，经 kernel 公开 builder/注册 API 注入；L0/L1 不反向依赖具体 L2 crate。 |
 | Userland（用户态） | 内核之外的功能，以客户端或独立进程形式运行。 |
 | Server（服务端） | 长期运行、持有全部持久状态的 Agos 内核进程；所有外部交互经客户端连接它完成。 |
 | Client（客户端） | 连接 Server 的外部程序，例如 CLI、渠道适配器、MCP 适配器。 |
-| Bot | Agent 进程：拥有独立身份、Bot 级记忆边界、Thread 树与数字优先级的执行主体；v0 无 Bot 并发配额。Bot 聚合/生命周期与 Thread 所有权/级联编排归 `agos-bot`。 |
+| Bot | Agent 进程：拥有独立身份、Bot 级记忆边界、Thread 树与数字优先级的执行主体；v0 无 Bot 并发配额。Bot 聚合/生命周期与 Thread 所有权/级联编排归 L1 `agos-bot`（仅 kernel 依赖；M3 memory hooks 同包）。 |
 | Thread（线程） | Bot 内的长期并发执行单元，拥有私有工作上下文、持久 inbox 与 base priority；生命周期状态为 active/terminated/deleted（见 ADR-0019）。 |
 | Subthread（子线程） | 由某个 Thread 通过 `parent_thread_id` 创建并归其管理的 Thread。 |
 | Fork（派生线程） | 以源 Thread 在同一提交点的完整已确定历史快照创建 Subthread（不含待交付 inbox/未交付通知）；运行中工具在末尾补取消结果，不复制源后台 Job 与子线程，Bot 记忆不受影响。fork 出的 Thread 是完整普通 Thread（无专门 fork-of-fork 规则）；当前完整复制较重，后续迭代可优化为更轻量 fork。 |
@@ -37,13 +39,13 @@
 | Source / Provenance（来源 / 来源标记） | Message 的 `source` 与内容块的 `provenance` 字段，标明写入者与来源类型（user/client/model/tool/subthread/system 等）。 |
 | Payload（载荷） | 事件 `payload` 字段内的结构化数据；不重复信封字段。 |
 | Trace | 一次执行过程中产生的原始记录集合，是事件日志的一部分。 |
-| Model driver | 把内部请求转为具体模型协议、并把响应归一化的适配器层；`agos-model` 保持中性类型/trait/纯投影 helper，真实驱动在 `agos-model-rig`（唯一接触 rig-core/HTTP/tokio 的 crate），由 server 组合根注入。 |
+| Model driver | 把内部请求转为具体模型协议、并把响应归一化的适配器层；L0 `agos-model` 保持中性类型/trait/纯投影 helper 与 Mock，L2 `agos-model-rig`（唯一接触 rig-core/HTTP/tokio 的 crate，只依赖 `agos-model`）实现真实驱动，由 L2 `agos-server` 组合根构造并经 kernel 公开 API 注入。 |
 | Step（步） | 一次模型调用及其后的工具调用阶段组成的可检查点执行单元。 |
 | Turn | 一次模型请求/响应周期及其工具阶段的标识单元（`turn_id`）；工具/恢复续接以新的 turn 沿用触发周期且不重复消费输入。 |
 | 顶层（top-level） | `parent_thread_id == null` 的根 Thread（与子线程相对）；重启自动恢复只针对顶层未终止 turn。 |
 | Slot（并发槽） | 一次正在进行中的模型请求的许可；所有模型请求必须原子获得全局与匹配模型池许可，见 [`architecture/scheduler.md`](architecture/scheduler.md)。 |
 | Priority | 0–255 整数优先级，0 最高、255 最低；Bot 默认 128，根 Thread 继承 Bot 优先级。 |
-| 调度核心（Scheduler core） | `agos-scheduler` 的纯内存、单线程串行命令循环状态机；只依赖 `agos-domain` 与 `std`，命令处理内禁止任何 I/O/阻塞调用，不启动线程、不 sleep、不轮询、不创建定时线程；空闲时仅阻塞等待内核提供的事件队列，只接收内存事件/命令并返回确定性派发指令；存储、模型、工具、真实时钟与工作线程由 kernel 宿主/工作线程及全局时间事件触发线程负责。 |
+| 调度核心（Scheduler core） | L0 `agos-scheduler` 的纯内存、单线程串行命令循环状态机；只依赖 `agos-domain` 与 `std`，命令处理内禁止任何 I/O/阻塞调用，不启动线程、不 sleep、不轮询、不创建定时线程；空闲时仅阻塞等待内核提供的事件队列，只接收内存事件/命令并返回确定性派发指令；存储、模型、工具、真实时钟与工作线程由 L1 kernel 宿主/工作线程及全局时间事件触发线程负责。 |
 | 时间事件触发线程（Time-based event trigger thread） | 位于 scheduler 线程之外、由 kernel 宿主运行的全局唯一基于时间的定时事件线程；按真实时钟（测试可注入/可控时钟）统一处理等待超时、重试等待到期等所有定时事件，并在对应时间将事件/命令投递到 kernel 调度事件队列/目标 Thread 命令通道；取消/清理后的定时项不再触发。scheduler 线程不自行 sleep、不轮询、不创建定时线程。 |
 | Effective priority（有效优先级） | 自身 base priority 与处于 WaitingChild 的等待者祖先有效优先级递归取最小值后的调度优先级。 |
 | WaitingChild | Thread 阻塞等待前台子线程或 waitable/等待工具等待子线程后台任务的派生运行阶段；等待边只能由创建者父线程建立并按 `(parent_thread_id, child_thread_id)` 唯一，每个子线程至多一个等待者（其父线程），边内以 `wait_call_ids` 引用计数，只有最后一个等待引用结束才移除边并还原优先级；显式等待工具有 `timeout_ms`，前台工具调用无隐式等待超时。 |
@@ -84,7 +86,7 @@
 | Open Question | 归属某份规范文档的未决问题，编号 `Q-<领域>-<序号>`。 |
 | Thread lane（per-thread 串行 lane） | 每个 Thread 独立的有界命令信箱 + 单飞处理上下文，由 kernel 注入的共享线程池排空（不每 Thread 常驻 OS 线程）；同一 Thread 同一时刻只执行一个 turn/命令，Thread 之间并行，Step 内工具并行。 |
 | 统一 subscribe（Thread 订阅流） | Thread 是唯一事件源；事件 payload/信封/事件 kind/订阅契约类型全部定义在 `agos-domain`；storage/client/bot/指标/测试实现同一订阅接口；kernel 只调用 `Thread::subscribe` 连接，不做逐字段映射。 |
-| Thread hook / HookHost | Thread 的通用扩展点（`ContextHook`/`ToolHook`/`LifecycleHook` 等）与 kernel 提供的能力端口（命令路由/执行池/定时器/子线程工厂/只读扩展 ledger 端口 `extension_ledger`）；工具/Job/wait/subagent 扩展由 `agos-tools` 实现（fake 仅 `test-support`），memory 扩展归 `agos-bot`，一律经 hook 注入，不写进 Thread 本体。 |
+| Thread hook / HookHost | Thread 的通用扩展点（`ContextHook`/`ToolHook`/`LifecycleHook` 等）、L0 通用 `ExtensionRuntime`/`HookLedgerSource` 端口与 L1 kernel 提供的能力端口（命令路由/执行池/定时器/子线程工厂/只读扩展 ledger `extension_ledger`）；L2 `agos-tools` 扩展由 `agos-server` 组合根构造并经 kernel 公开注入 API 按固定顺序注册（`ExtensionRuntime` 亦注入，tools 不接触 storage；fake 仅 `test-support`），M3 memory 扩展归 `agos-bot`（L1）并经 kernel 注入，不写进 Thread 本体。 |
 | Waitability | 工具分为 `Waitable`（可后台/可等待/跨 Step 存活）与 `NonWaitable`（Step 内完成）的抽象；**不持久化**，工具能否等待只看当前注册的工具并按工具名匹配；已持久历史引用工具缺失/改名时按 [`architecture/tools.md`](architecture/tools.md) 在模型投影尾部输出 `<agos_tool_unavailable>` 注记；同名分类变化不触发注记且按当前分类用于后续快照/注入、已有 Job 不迁移/取消；恢复/fork/compact 未终态一律取消不重跑、已终态历史不改写（见 `INV-TOOL-3`）。 |
 | 最佳努力持久化（Best-effort persistence） | Thread 状态更新/事件发布后立即返回，不等待 storage 确认；storage 作为单订阅者单飞有序的普通订阅者异步按批次尽力落盘、不重试/不重交付、不依赖事件级/线程级序号幂等键；不做 storage ack 水位、不等待提交响应、不做事务失败回滚/失败重载/跨 Thread 单事务；意外重启丢失未落盘尾部事件可接受，恢复仅基于已持久内容。 |
 | 无错终止收敛 | `terminate`/`delete`/`bot.delete` 由 `agos-bot` 经注入端口调用受影响 Thread（kernel 只做薄接线/清理），合法参数下无错误返回（不存在/已终态幂等空列表）、并发安全、总能收敛到终态；确定性级联顺序、异步持久化、重启从持久记录重建所有权并对已持久 tombstone 拥有者下存活后代继续收敛。 |

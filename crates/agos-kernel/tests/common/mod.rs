@@ -473,3 +473,145 @@ pub fn seed_tool_failed(
 }
 
 pub use ToolCompletedStatusPayload::Ok as ToolOkStatus;
+
+use agos_kernel::{ExtensionRuntime, HookLedgerRow, HookLedgerSource, Kernel, KernelConfig};
+use agos_storage::{BackgroundJobQuery, BackgroundJobRecord};
+use agos_tools::{
+    IdempotencyCheck, JobLedgerRecord, PersistedToolCall, ToolIdempotencyGuard,
+    evaluate_idempotency,
+};
+use std::sync::Arc;
+
+struct TestIdempotencyGuard {
+    storage: Arc<Storage>,
+}
+
+impl TestIdempotencyGuard {
+    fn new(storage: Arc<Storage>) -> Self {
+        Self { storage }
+    }
+}
+
+impl ToolIdempotencyGuard for TestIdempotencyGuard {
+    fn prepare(
+        &self,
+        call_id: &ToolCallId,
+        bot_id: &BotId,
+        idempotency_key: &str,
+        tool_name: &str,
+        input: &Value,
+    ) -> IdempotencyCheck {
+        let record = match self
+            .storage
+            .find_tool_call_by_idempotency(bot_id, idempotency_key)
+        {
+            Ok(record) => record,
+            Err(error) => {
+                return IdempotencyCheck::Conflict(format!("idempotency check failed: {error}"));
+            }
+        };
+        let Some(record) = record else {
+            return IdempotencyCheck::Fresh;
+        };
+        if record.call_id == *call_id {
+            return IdempotencyCheck::Fresh;
+        }
+        let parsed_input = record.input().unwrap_or(Value::Null);
+        let persisted = PersistedToolCall {
+            call_id: record.call_id.clone(),
+            tool_name: record.tool_name.clone(),
+            input: parsed_input,
+            status: record.status,
+            result: record.result().ok().flatten(),
+            error: record.error().ok().flatten(),
+        };
+        evaluate_idempotency(Some(&persisted), tool_name, input)
+    }
+}
+
+struct TestLedgerSource {
+    storage: Arc<Storage>,
+}
+
+impl TestLedgerSource {
+    fn new(storage: Arc<Storage>) -> Self {
+        Self { storage }
+    }
+}
+
+fn test_job_ledger_from_storage(record: &BackgroundJobRecord) -> JobLedgerRecord {
+    JobLedgerRecord {
+        job_id: record.job_id.clone(),
+        bot_id: record.bot_id.clone(),
+        thread_id: record.thread_id.clone(),
+        call_id: record.call_id.clone(),
+        turn_id: record.turn_id.clone(),
+        reply_message_id: record.reply_message_id.clone(),
+        job_started_seq: record.job_started_seq,
+        tool_name: record.tool_name.clone(),
+        job_type: record.job_type,
+        description: record.description.clone(),
+        input_json: record.input_json.clone(),
+        child_thread_id: record.child_thread_id.clone(),
+        status: record.status,
+        background: record.background,
+        notification_id: record.notification_id.clone(),
+        notification_state: record.notification_state,
+        result_json: record.result_json.clone(),
+        output_json: record.output_json.clone(),
+        error_json: record.error_json.clone(),
+        timeout: record.timeout,
+        started_at: record.started_at,
+        completed_at: record.completed_at,
+    }
+}
+
+impl HookLedgerSource for TestLedgerSource {
+    fn ledger_rows(&self, thread_id: &ThreadId) -> Vec<HookLedgerRow> {
+        let query = BackgroundJobQuery {
+            thread_id: Some(thread_id.clone()),
+            ..BackgroundJobQuery::default()
+        };
+        self.storage
+            .background_jobs(&query)
+            .unwrap_or_default()
+            .iter()
+            .map(|record| test_job_ledger_from_storage(record).to_ledger_row())
+            .collect()
+    }
+}
+
+/// Inject the dev-dependency fake `agos-tools` runtime/hooks and storage read
+/// adapters into a kernel test config, returning the fake controller.
+pub fn inject_test_tools(
+    config: KernelConfig,
+) -> (KernelConfig, Arc<agos_tools::FakeToolController>) {
+    let storage = config.storage.clone();
+    let guard = Arc::new(TestIdempotencyGuard::new(Arc::new(storage.clone())));
+    let (runtime, controller) = agos_tools::fake::test_runtime(guard);
+    let extension_runtime: Arc<dyn ExtensionRuntime> = Arc::new(runtime.clone());
+    let ledger_source: Arc<dyn HookLedgerSource> =
+        Arc::new(TestLedgerSource::new(Arc::new(storage)));
+    let config = config
+        .with_extension_runtime(extension_runtime)
+        .with_context_hook(runtime.context_hook())
+        .with_tool_hook(runtime.tool_hook())
+        .with_lifecycle_hook(runtime.lifecycle_hook())
+        .with_ledger_source(ledger_source);
+    (config, controller)
+}
+
+/// Build a kernel with injected fake tools hooks/controller (discarding the
+/// controller for tests that do not drive gates/jobs directly).
+pub fn new_test_kernel(config: KernelConfig) -> Kernel {
+    let (config, _controller) = inject_test_tools(config);
+    Kernel::new(config)
+}
+
+/// Build a kernel with injected fake tools hooks and return its controller.
+pub fn new_test_kernel_with_fake(
+    config: KernelConfig,
+) -> (Kernel, Arc<agos_tools::FakeToolController>) {
+    let (config, controller) = inject_test_tools(config);
+    (Kernel::new(config), controller)
+}

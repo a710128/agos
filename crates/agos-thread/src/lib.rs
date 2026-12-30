@@ -24,13 +24,15 @@ pub use error::ThreadError;
 pub use executor::TaskExecutor;
 pub use hooks::{
     BackgroundPlanContext, BackgroundToolPlan, ChildTurnFinishedContext, ChildTurnOutcome,
-    CloseRemainingContext, CloseToolContext, ContextContribution, ContextHook, ForkHookContext,
-    HookHost, HookLedgerRow, HookRegistry, InboxItemSpec, LifecycleEventContext, LifecycleHook,
-    RecoverNotificationsContext, RecoverRemainingContext, RecoverStaleToolContext, ThreadTimerKey,
-    ToolCallRecord, ToolHook, ToolSpec, ToolStartContext, ToolStartRequest, ToolWaitability,
-    WakeContext,
+    CloseRemainingContext, CloseToolContext, ContextContribution, ContextHook, ExtensionRuntime,
+    ExtensionWorkCounts, ForkHookContext, HookHost, HookLedgerRow, HookLedgerSource, HookRegistry,
+    InboxItemSpec, LifecycleEventContext, LifecycleHook, NoopExtensionRuntime,
+    NoopHookLedgerSource, RecoverNotificationsContext, RecoverRemainingContext,
+    RecoverStaleToolContext, ThreadTimerKey, ToolCallRecord, ToolHook, ToolSpec, ToolStartContext,
+    ToolStartRequest, ToolWaitability, WakeContext,
 };
 pub use payload::message_from_payload as decode_message_payload;
+pub use serde_json;
 pub use subscribe::DEFAULT_SUBSCRIPTION_QUEUE_CAPACITY;
 pub use thread::{
     BackgroundOutcome, CloseOperation, CloseOutcome, EnqueueOutcome, ForkOutcome, ForkSnapshot,
