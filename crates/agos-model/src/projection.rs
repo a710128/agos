@@ -7,7 +7,8 @@
 //! Spec: docs/architecture/models.md
 
 use agos_domain::{
-    ContentBlock, Message, MessageId, MessageSource, Provenance, ThreadId, Timestamp,
+    ContentBlock, Message, MessageId, MessageItemType, MessageSource, Provenance, ThreadId,
+    Timestamp,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -363,9 +364,10 @@ pub fn project_messages(messages: &[Message], annotations: &[ModelAnnotation]) -
                 let id = allocate_id(&mut used_ids, &mut next_generated_id);
                 synthetic_messages.push((
                     target_message_id.clone(),
-                    Message::new(
+                    Message::from_parts(
                         id,
                         thread_id.clone(),
+                        Some(MessageItemType::Synthetic),
                         source.clone(),
                         vec![ContentBlock::text(
                             render_synthetic_marker(*marker, body),
@@ -376,6 +378,7 @@ pub fn project_messages(messages: &[Message], annotations: &[ModelAnnotation]) -
                             "agos_synthetic_{}",
                             marker.open_tag().trim_matches(['<', '>'])
                         ),
+                        None,
                         Timestamp::from_unix_millis(0),
                     ),
                 ));
@@ -537,7 +540,8 @@ mod tests {
     fn inv_model_3_memory_and_synthetic_markers_are_stable_and_preserve_provenance() {
         // INV-MODEL-3: memory/synthetic projection uses explicit stable markers
         // and retains memory provenance and the original non-user synthetic
-        // source/provenance on its projected message.
+        // source/provenance; synthetic projected messages always carry
+        // item_type=Synthetic and project to user role even for System source.
         assert_eq!(
             render_memory_context("{\"index\":[]}"),
             "<agos_memory_context>{\"index\":[]}</agos_memory_context>"
@@ -555,40 +559,54 @@ mod tests {
             "<subagent>done</subagent>"
         );
         let canonical = vec![user_message()];
-        let synthetic_source = MessageSource::Tool {
-            name: "fake_shell".to_owned(),
-        };
-        let synthetic_provenance = Provenance::Tool {
-            name: "fake_shell".to_owned(),
-        };
-        let annotations = [
-            ModelAnnotation::memory_context(message_id(), "ctx"),
-            ModelAnnotation::memory_change(message_id(), "chg"),
-            ModelAnnotation::synthetic(
-                message_id(),
-                synthetic_source.clone(),
-                synthetic_provenance.clone(),
+        let cases = [
+            (
+                MessageSource::Tool {
+                    name: "fake_shell".to_owned(),
+                },
+                Provenance::Tool {
+                    name: "fake_shell".to_owned(),
+                },
+                SyntheticMarker::Shell,
+                "ok",
+                "<shell>ok</shell>",
+            ),
+            (
+                MessageSource::System,
+                Provenance::System,
                 SyntheticMarker::Restart,
                 "resume",
+                "<agos_restart>resume</agos_restart>",
             ),
         ];
-        let projected = project_messages(&canonical, &annotations);
-        assert_eq!(projected.len(), 2);
-        let blocks = projected[0].content();
-        assert_eq!(blocks.len(), 3);
-        assert_eq!(blocks[1].provenance(), &Provenance::Memory);
-        assert_eq!(blocks[2].provenance(), &Provenance::Memory);
-        let synthetic = &projected[1];
-        assert_eq!(synthetic.source(), &synthetic_source);
-        assert_eq!(synthetic.item_type(), None);
-        assert_eq!(synthetic.content().len(), 1);
-        assert_eq!(synthetic.content()[0].provenance(), &synthetic_provenance);
-        assert_eq!(
-            synthetic.content()[0].text_content(),
-            Some("<agos_restart>resume</agos_restart>")
-        );
-        assert_ne!(synthetic.id(), canonical[0].id());
-        assert_eq!(projected, project_messages(&canonical, &annotations));
+        for (source, provenance, marker, body, rendered) in cases {
+            let annotations = [
+                ModelAnnotation::memory_context(message_id(), "ctx"),
+                ModelAnnotation::memory_change(message_id(), "chg"),
+                ModelAnnotation::synthetic(
+                    message_id(),
+                    source.clone(),
+                    provenance.clone(),
+                    marker,
+                    body,
+                ),
+            ];
+            let projected = project_messages(&canonical, &annotations);
+            assert_eq!(projected.len(), 2);
+            let blocks = projected[0].content();
+            assert_eq!(blocks.len(), 3);
+            assert_eq!(blocks[1].provenance(), &Provenance::Memory);
+            assert_eq!(blocks[2].provenance(), &Provenance::Memory);
+            let synthetic = &projected[1];
+            assert_eq!(synthetic.source(), &source);
+            assert_eq!(synthetic.item_type(), Some(MessageItemType::Synthetic));
+            assert_eq!(projected_role(synthetic), ProjectedRole::User);
+            assert_eq!(synthetic.content().len(), 1);
+            assert_eq!(synthetic.content()[0].provenance(), &provenance);
+            assert_eq!(synthetic.content()[0].text_content(), Some(rendered));
+            assert_ne!(synthetic.id(), canonical[0].id());
+            assert_eq!(projected, project_messages(&canonical, &annotations));
+        }
     }
 
     #[test]

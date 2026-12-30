@@ -459,8 +459,8 @@ pub(crate) fn normalize_stream_item(
 mod tests {
     use super::*;
     use agos_model::{
-        MessageId, ModelAnnotation, ModelOptions, ThreadId, Timestamp, ToolCallId, ToolDefinition,
-        render_error_context,
+        MessageId, ModelAnnotation, ModelOptions, SyntheticMarker, ThreadId, Timestamp, ToolCallId,
+        ToolDefinition, render_error_context,
     };
     use rig_core::completion::message::{
         AssistantContent, AssistantMessage, Message as RigMessage, ToolResultContent, UserContent,
@@ -703,6 +703,40 @@ mod tests {
             Some(json!({"input_tokens": 3, "output_tokens": 2, "reasoning_tokens": 1}))
         );
         assert_eq!(usage_to_json(&Usage::default()), None);
+    }
+
+    #[test]
+    fn inv_model_2_inv_model_3_system_source_synthetic_annotation_maps_to_user_message() {
+        // INV-MODEL-2, INV-MODEL-3: Synthetic annotation with System source and
+        // System provenance keeps marker/provenance and converts to a rig user
+        // message (never a rig system message), matching its user projected role.
+        let user_id =
+            MessageId::parse("msg_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c").expect("message id");
+        let input = ModelInput::new(vec![message(
+            "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c",
+            MessageSource::User,
+            vec![ContentBlock::text("hello", Provenance::User)],
+        )])
+        .with_annotation(ModelAnnotation::synthetic(
+            user_id,
+            MessageSource::System,
+            Provenance::System,
+            SyntheticMarker::Restart,
+            "resume",
+        ));
+        let request = input_to_rig_request(&input).expect("conversion");
+        assert_eq!(request.chat_history.len(), 2);
+        assert!(matches!(&*request.chat_history[0], RigMessage::User { .. }));
+        match &*request.chat_history[1] {
+            RigMessage::User { content } => {
+                let text: String = content.iter().filter_map(|item| item.as_text()).collect();
+                assert_eq!(text, "<agos_restart>resume</agos_restart>");
+            }
+            other => panic!("synthetic projected message must be user role, got {other:?}"),
+        }
+        let normalized = input.normalized_json();
+        assert_eq!(normalized["messages"][1]["item_type"], json!("synthetic"));
+        assert_eq!(normalized["messages"][1]["role"], json!("user"));
     }
 
     #[test]

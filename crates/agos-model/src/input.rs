@@ -736,6 +736,61 @@ mod tests {
     }
 
     #[test]
+    fn inv_model_3_system_source_synthetic_annotation_projects_user_role_and_keeps_metadata() {
+        // INV-MODEL-3: Synthetic annotation with System source/System
+        // provenance produces a Synthetic item_type projected as user role,
+        // enters normalized_json/fingerprint, and retains source/provenance/marker.
+        let user_id =
+            MessageId::parse("msg_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c").expect("message id");
+        let base = message(
+            "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c",
+            MessageSource::User,
+            "hello",
+            Provenance::User,
+        );
+        let input =
+            ModelInput::new(vec![base.clone()]).with_annotation(ModelAnnotation::synthetic(
+                user_id,
+                MessageSource::System,
+                Provenance::System,
+                crate::SyntheticMarker::Restart,
+                "resume",
+            ));
+        let projected = input.projected_messages();
+        assert_eq!(projected.len(), 2);
+        let synthetic = &projected[1];
+        assert_eq!(synthetic.source(), &MessageSource::System);
+        assert_eq!(synthetic.item_type(), Some(MessageItemType::Synthetic));
+        assert_eq!(
+            crate::projection::projected_role(synthetic),
+            crate::ProjectedRole::User
+        );
+        assert_eq!(synthetic.content()[0].provenance(), &Provenance::System);
+        assert_eq!(
+            synthetic.content()[0].text_content(),
+            Some("<agos_restart>resume</agos_restart>")
+        );
+        let normalized = input.normalized_json();
+        assert_eq!(
+            normalized["messages"][1]["source"],
+            json!({"kind": "system"})
+        );
+        assert_eq!(normalized["messages"][1]["item_type"], json!("synthetic"));
+        assert_eq!(normalized["messages"][1]["role"], json!("user"));
+        assert_eq!(
+            normalized["messages"][1]["content"][0]["provenance"],
+            json!({"kind": "system"})
+        );
+        assert_ne!(
+            input.fingerprint(),
+            ModelInput::new(vec![base]).fingerprint()
+        );
+        // Canonical message remains untouched.
+        assert_eq!(input.messages().len(), 1);
+        assert_eq!(input.messages()[0].content().len(), 1);
+    }
+
+    #[test]
     fn input_preserves_canonical_messages_and_cancellation() {
         let token = CancellationToken::new();
         let input = ModelInput::new(vec![message(
