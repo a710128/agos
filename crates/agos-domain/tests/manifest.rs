@@ -3,9 +3,9 @@
 //! Spec: docs/architecture/repository.md
 //!
 //! The guard validates all current workspace crates, including the split
-//! whitelists (`agos-thread` is present; `agos-bot`, `agos-tools`, and
-//! `agos-model-rig` are guarded by their target dependency boundaries as later
-//! split work lands).
+//! whitelists (`agos-thread`, `agos-storage`, and `agos-tools` are present;
+//! `agos-bot` and `agos-model-rig` are guarded by their target dependency
+//! boundaries as later split work lands).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -347,19 +347,19 @@ fn inv_repo_7_kernel_and_server_avoid_provider_tokio_and_uds_dependencies() {
     // composition root; neither may pull provider SDKs or tokio directly.
     let kernel = read_manifest("agos-kernel");
     for (kind, names) in parse_manifest_dependencies(&kernel) {
-        assert_subset(
-            "agos-kernel",
-            &kind,
-            &names,
-            &[
-                "agos-domain",
-                "agos-model",
-                "agos-scheduler",
-                "agos-storage",
-                "agos-thread",
-                "serde_json",
-            ],
-        );
+        let mut allowed = vec![
+            "agos-domain",
+            "agos-model",
+            "agos-scheduler",
+            "agos-storage",
+            "agos-thread",
+            "agos-tools",
+            "serde_json",
+        ];
+        if kind == "dev-dependencies" {
+            allowed.push("agos-kernel");
+        }
+        assert_subset("agos-kernel", &kind, &names, &allowed);
         assert_no_forbidden(
             "agos-kernel",
             &kind,
@@ -524,6 +524,7 @@ fn inv_repo_5_all_workspace_crates_are_unpublished() {
         "agos-storage",
         "agos-testkit",
         "agos-thread",
+        "agos-tools",
     ] {
         assert!(seen.contains(expected), "missing existing crate {expected}");
     }
@@ -641,4 +642,202 @@ fn inv_repo_9_thread_dependency_whitelist_and_no_concrete_tools() {
         scanned >= 7,
         "agos-thread manifest guard must scan all src files (scanned {scanned})"
     );
+}
+
+fn scan_rust_sources(dir: &Path, visit: &mut impl FnMut(&Path, &str)) -> usize {
+    let mut scanned = 0_usize;
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .unwrap_or_else(|error| panic!("failed to read dir {}: {error}", dir.display()))
+        .map(|entry| entry.expect("dir entry").path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            scanned += scan_rust_sources(&path, visit);
+        } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+            scanned += 1;
+            let source = fs::read_to_string(&path).expect("read rust source");
+            visit(&path, &source);
+        }
+    }
+    scanned
+}
+
+#[test]
+fn inv_repo_9_tools_dependency_whitelist_no_forbidden_types_or_production_fake() {
+    // INV-REPO-9: agos-tools depends only on domain/thread/scheduler/model/
+    // serde_json (+ optional serde), never storage/kernel/server/protocol/
+    // rusqlite/rig/tokio; fake tools are only compiled under test-support.
+    let manifest = read_manifest("agos-tools");
+    let all = parse_manifest_dependencies(&manifest);
+    assert_subset(
+        "agos-tools",
+        "dependencies",
+        &deps(&manifest, "dependencies"),
+        &[
+            "agos-domain",
+            "agos-thread",
+            "agos-scheduler",
+            "agos-model",
+            "serde_json",
+            "serde",
+        ],
+    );
+    assert!(deps(&manifest, "build-dependencies").is_empty());
+    for (kind, names) in &all {
+        assert_no_forbidden(
+            "agos-tools",
+            kind,
+            names,
+            &[
+                "agos-storage",
+                "agos-kernel",
+                "agos-server",
+                "agos-protocol",
+                "agos-bot",
+                "agos-testkit",
+                "rusqlite",
+                "rig-core",
+                "tokio",
+            ],
+        );
+    }
+    // Only a self dev-dependency may enable test-support for agos-tools tests;
+    // production default features must remain empty.
+    assert!(manifest.contains("[features]"));
+    assert!(manifest.contains("default = []"));
+    assert!(manifest.contains("test-support = []"));
+    assert!(
+        deps(&manifest, "dev-dependencies")
+            .iter()
+            .all(|name| name == "agos-tools"),
+        "agos-tools dev-dependencies must only be the test-support self dev-dependency"
+    );
+
+    let lib = include_str!("../../agos-tools/src/lib.rs");
+    assert!(lib.contains("#[cfg(feature = \"test-support\")]\npub mod fake;"));
+    assert!(!include_str!("../../agos-tools/src/tools/runtime.rs").contains("pub mod fake"));
+    let fake_contents =
+        fs::read_to_string(workspace_root().join("crates/agos-tools/src/fake/mod.rs"))
+            .expect("fake module is test-support gated");
+    assert!(fake_contents.contains("pub struct FakeToolController"));
+
+    // Production default builds must not pull test-support features into
+    // agos-kernel dependencies; tests enable the feature via dev-dependencies.
+    let kernel = read_manifest("agos-kernel");
+    assert!(kernel.contains("[features]"));
+    assert!(kernel.contains("default = []"));
+    assert!(kernel.contains("test-support = [\"agos-tools/test-support\"]"));
+    let kernel_dependencies = kernel
+        .split("[dependencies]")
+        .nth(1)
+        .unwrap_or("")
+        .split('[')
+        .next()
+        .unwrap_or("");
+    let tools_line = kernel_dependencies
+        .lines()
+        .find(|line| line.trim_start().starts_with("agos-tools"))
+        .expect("kernel depends on agos-tools");
+    assert!(!tools_line.contains("test-support"));
+    assert!(!tools_line.contains("features"));
+    assert!(kernel.contains("[dev-dependencies]"));
+    assert!(kernel.contains("agos-kernel = { path = \".\", features = [\"test-support\"] }"));
+
+    let src_dir = workspace_root().join("crates/agos-tools/src");
+    let mut scanned = 0_usize;
+    scanned += scan_rust_sources(&src_dir, &mut |path, source| {
+        for forbidden in [
+            "agos_storage",
+            "agos_kernel",
+            "agos_server",
+            "agos_protocol",
+            "agos_testkit",
+            "agos_bot",
+            "rusqlite",
+            "rig_core",
+            "rig-core",
+            "tokio::",
+            "std::thread",
+            "thread::spawn",
+            "std::fs",
+            "std::net",
+            "std::process",
+            ".sleep(",
+            "SystemTime",
+            "Instant::now",
+        ] {
+            assert!(
+                !source.contains(forbidden),
+                "agos-tools source {} must not contain forbidden dependency/I/O/thread token: {forbidden}",
+                path.display()
+            );
+        }
+    });
+    assert!(
+        scanned >= 8,
+        "agos-tools manifest guard must recursively scan all src files (scanned {scanned})"
+    );
+}
+
+#[test]
+fn inv_repo_9_kernel_has_no_concrete_tools_jobs_or_old_adapter_remnants() {
+    // INV-REPO-7, INV-REPO-9, INV-TOOL-1: kernel carries no concrete tool/Job/
+    // wait/subagent implementation, no old temporary tools.rs/fake.rs adapter,
+    // and no S4 transition marker remnants; tools hooks live in agos-tools.
+    let kernel_src = workspace_root().join("crates/agos-kernel/src");
+    assert!(!kernel_src.join("tools.rs").exists());
+    assert!(!kernel_src.join("fake.rs").exists());
+    let scanned = scan_rust_sources(&kernel_src, &mut |path, source| {
+        for forbidden in [
+            "fake_shell",
+            "fake_subagent",
+            "fake_echo",
+            "fake_gate",
+            "lookup",
+            "JobStartedPayload",
+            "JobCompletedPayload",
+            "JobWaitConsumedPayload",
+            "JobBackgroundedPayload",
+            concat!("TODO(S", "4)"),
+            "tools.rs",
+            "fake.rs",
+        ] {
+            assert!(
+                !source.contains(forbidden),
+                "agos-kernel source {} must not contain concrete tool/Job/old adapter token: {forbidden}",
+                path.display()
+            );
+        }
+    });
+    assert!(scanned >= 8);
+    let kernel_manifest = read_manifest("agos-kernel");
+    assert!(
+        !kernel_manifest.contains("agos-tools/test-support")
+            || kernel_manifest.contains("test-support = [\"agos-tools/test-support\"]"),
+        "kernel test-support feature must be the only place enabling agos-tools fake"
+    );
+    let docs_dir = workspace_root().join("docs/architecture");
+    for name in [
+        "tools.md",
+        "kernel.md",
+        "repository.md",
+        "threads.md",
+        "persistence.md",
+        "glossary.md",
+    ] {
+        let path = docs_dir.join(name);
+        if path.is_file() {
+            let doc = fs::read_to_string(&path).expect("doc");
+            assert!(
+                !doc.contains(concat!("TODO(S", "4)")),
+                "{} must not contain S4 transition notes",
+                path.display()
+            );
+        }
+    }
+    let roadmap = fs::read_to_string(workspace_root().join("docs/roadmap.md")).expect("roadmap");
+    assert!(!roadmap.contains(concat!("TODO(S", "4)")));
+    let tools_doc = fs::read_to_string(docs_dir.join("tools.md")).expect("tools doc");
+    assert!(tools_doc.contains("agos-tools"));
 }

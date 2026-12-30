@@ -25,7 +25,7 @@ pub use executor::TaskExecutor;
 pub use hooks::{
     BackgroundPlanContext, BackgroundToolPlan, ChildTurnFinishedContext, ChildTurnOutcome,
     CloseRemainingContext, CloseToolContext, ContextContribution, ContextHook, ForkHookContext,
-    HookHost, HookRegistry, InboxItemSpec, LifecycleEventContext, LifecycleHook,
+    HookHost, HookLedgerRow, HookRegistry, InboxItemSpec, LifecycleEventContext, LifecycleHook,
     RecoverNotificationsContext, RecoverRemainingContext, RecoverStaleToolContext, ThreadTimerKey,
     ToolCallRecord, ToolHook, ToolSpec, ToolStartContext, ToolStartRequest, ToolWaitability,
     WakeContext,

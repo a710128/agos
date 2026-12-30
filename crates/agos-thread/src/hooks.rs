@@ -320,6 +320,18 @@ impl ThreadTimerKey {
     }
 }
 
+/// A read-only row from the host's extension ledger.
+///
+/// The row kind label and JSON payload are owned by the extension package;
+/// `agos-thread` itself never interprets them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HookLedgerRow {
+    /// Extension-defined ledger row kind label.
+    pub kind: String,
+    /// Extension-defined JSON payload.
+    pub payload: Value,
+}
+
 /// HookHost capability port implemented by the kernel.
 ///
 /// It exposes routing, execution, timers, child creation, clock/ids, and
@@ -376,6 +388,11 @@ pub trait HookHost: Send + Sync {
 
     /// Active ModelDriver model/script name.
     fn model_name(&self) -> String;
+
+    /// Read-only extension ledger rows for one Thread (opaque to `agos-thread`).
+    fn extension_ledger(&self, _thread_id: &ThreadId) -> Vec<HookLedgerRow> {
+        Vec::new()
+    }
 }
 
 /// Context hook extension point invoked in fixed registration order.

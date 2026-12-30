@@ -84,7 +84,7 @@
 | Open Question | 归属某份规范文档的未决问题，编号 `Q-<领域>-<序号>`。 |
 | Thread lane（per-thread 串行 lane） | 每个 Thread 独立的有界命令信箱 + 单飞处理上下文，由 kernel 注入的共享线程池排空（不每 Thread 常驻 OS 线程）；同一 Thread 同一时刻只执行一个 turn/命令，Thread 之间并行，Step 内工具并行。 |
 | 统一 subscribe（Thread 订阅流） | Thread 是唯一事件源；事件 payload/信封/事件 kind/订阅契约类型全部定义在 `agos-domain`；storage/client/bot/指标/测试实现同一订阅接口；kernel 只调用 `Thread::subscribe` 连接，不做逐字段映射。 |
-| Thread hook / HookHost | Thread 的通用扩展点（`ContextHook`/`ToolHook`/`LifecycleHook` 等）与 kernel 提供的能力端口（命令路由/执行池/定时器/子线程工厂/只读 ledger 端口）；工具、memory 等扩展一律经 hook 注入，不写进 Thread 本体。 |
+| Thread hook / HookHost | Thread 的通用扩展点（`ContextHook`/`ToolHook`/`LifecycleHook` 等）与 kernel 提供的能力端口（命令路由/执行池/定时器/子线程工厂/只读扩展 ledger 端口 `extension_ledger`）；工具/Job/wait/subagent 扩展由 `agos-tools` 实现（fake 仅 `test-support`），memory 扩展归 `agos-bot`，一律经 hook 注入，不写进 Thread 本体。 |
 | Waitability | 工具分为 `Waitable`（可后台/可等待/跨 Step 存活）与 `NonWaitable`（Step 内完成）的抽象；**不持久化**，工具能否等待只看当前注册的工具并按工具名匹配；已持久历史引用工具缺失/改名时按 [`architecture/tools.md`](architecture/tools.md) 在模型投影尾部输出 `<agos_tool_unavailable>` 注记；同名分类变化不触发注记且按当前分类用于后续快照/注入、已有 Job 不迁移/取消；恢复/fork/compact 未终态一律取消不重跑、已终态历史不改写（见 `INV-TOOL-3`）。 |
 | 最佳努力持久化（Best-effort persistence） | Thread 状态更新/事件发布后立即返回，不等待 storage 确认；storage 作为单订阅者单飞有序的普通订阅者异步按批次尽力落盘、不重试/不重交付、不依赖事件级/线程级序号幂等键；不做 storage ack 水位、不等待提交响应、不做事务失败回滚/失败重载/跨 Thread 单事务；意外重启丢失未落盘尾部事件可接受，恢复仅基于已持久内容。 |
 | 无错终止收敛 | `terminate`/`delete`/`bot.delete` 由 kernel 调用受影响 Thread，合法参数下无错误返回（不存在/已终态幂等空列表）、并发安全、总能收敛到终态；确定性级联顺序、异步持久化、重启对已持久 tombstone 拥有者下存活后代继续收敛。 |

@@ -1,17 +1,27 @@
-//! Deterministic fake tool controller and gates for M2 kernel tests.
+//! Controllable in-process gate primitives used by fake tools and fake Jobs.
 //!
-//! Spec: docs/architecture/tools.md, docs/architecture/kernel.md
+//! Spec: docs/architecture/tools.md
+//!
+//! Gates use only standard synchronization primitives and never spawn or poll
+//! an OS timer thread. Cancellation is observed cooperatively through the
+//! injected [`CancellationToken`].
 
-use agos_model::CancellationToken;
+#![cfg_attr(not(feature = "test-support"), allow(dead_code))]
+
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-/// Result of waiting on a controllable fake gate/job.
+use agos_model::CancellationToken;
+
+/// Result of waiting on a controllable gate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum GateWait {
+    /// Gate was released.
     Released,
+    /// Gate was failed with a message.
     Failed(String),
+    /// Wait was cancelled.
     Cancelled,
 }
 
@@ -21,6 +31,7 @@ enum GateState {
     Failed(String),
 }
 
+/// One controllable gate state.
 pub(crate) struct Gate {
     state: Mutex<GateState>,
     cv: Condvar,
@@ -34,7 +45,7 @@ impl Gate {
         }
     }
 
-    fn release(&self) {
+    pub(crate) fn release(&self) {
         let mut state = lock(&self.state);
         if matches!(*state, GateState::Pending) {
             *state = GateState::Released;
@@ -42,7 +53,7 @@ impl Gate {
         self.cv.notify_all();
     }
 
-    fn fail(&self, message: String) {
+    pub(crate) fn fail(&self, message: String) {
         let mut state = lock(&self.state);
         if matches!(*state, GateState::Pending) {
             *state = GateState::Failed(message);
@@ -50,7 +61,7 @@ impl Gate {
         self.cv.notify_all();
     }
 
-    fn wait(&self, cancellation: &CancellationToken) -> GateWait {
+    pub(crate) fn wait(&self, cancellation: &CancellationToken) -> GateWait {
         let mut state = lock(&self.state);
         loop {
             match &*state {
@@ -74,15 +85,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Test controller for deterministic fake gate and fake shell job coordination.
+/// Shared controllable gate registry (used by fake tools/Jobs).
 #[derive(Clone, Default)]
-pub struct FakeToolController {
+pub(crate) struct GateController {
     inner: Arc<Mutex<HashMap<String, Arc<Gate>>>>,
 }
 
-impl FakeToolController {
-    /// Create an empty controller.
-    pub fn new() -> Self {
+impl GateController {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
@@ -95,70 +105,30 @@ impl FakeToolController {
         )
     }
 
-    fn release_key(&self, key: &str) {
-        let gate = self.gate(key);
-        gate.release();
+    pub(crate) fn release(&self, key: &str) {
+        self.gate(key).release();
     }
 
-    fn fail_key(&self, key: &str, message: String) {
-        let gate = self.gate(key);
-        gate.fail(message);
+    pub(crate) fn fail(&self, key: &str, message: String) {
+        self.gate(key).fail(message);
     }
 
-    /// Release a blocking `fake_gate` identified by gate id (or call id).
-    pub fn release_gate(&self, id: &str) -> bool {
-        self.release_key(id);
-        true
-    }
-
-    /// Complete a blocking `fake_gate` with a tool-level failure.
-    pub fn fail_gate(&self, id: &str, message: impl Into<String>) -> bool {
-        self.fail_key(id, message.into());
-        true
-    }
-
-    /// Release a blocking backgroundable fake job identified by job/call/gate id.
-    pub fn release_job(&self, id: &str) -> bool {
-        self.release_key(id);
-        true
-    }
-
-    /// Fail a blocking backgroundable fake job identified by job/call/gate id.
-    pub fn fail_job(&self, id: &str, message: impl Into<String>) -> bool {
-        self.fail_key(id, message.into());
-        true
-    }
-
-    /// Alias for [`FakeToolController::release_gate`]/`release_job`.
-    pub fn release(&self, id: &str) -> bool {
-        self.release_key(id);
-        true
-    }
-
-    /// Alias for [`FakeToolController::fail_gate`]/`fail_job`.
-    pub fn fail(&self, id: &str, message: impl Into<String>) -> bool {
-        self.fail_key(id, message.into());
-        true
-    }
-
-    /// Release every currently known gate/job block.
-    pub fn release_all(&self) {
+    pub(crate) fn release_all(&self) {
         let gates: Vec<Arc<Gate>> = lock(&self.inner).values().cloned().collect();
         for gate in gates {
             gate.release();
         }
     }
 
-    /// Fail every currently known gate/job block with `message`.
-    pub fn fail_all(&self, message: impl Into<String>) {
-        let message = message.into();
+    pub(crate) fn fail_all(&self, message: &str) {
         let gates: Vec<Arc<Gate>> = lock(&self.inner).values().cloned().collect();
         for gate in gates {
-            gate.fail(message.clone());
+            gate.fail(message.to_owned());
         }
     }
 }
 
+/// Wait on a gate until released, failed, or cancelled.
 pub(crate) fn wait_gate(gate: &Gate, cancellation: &CancellationToken) -> GateWait {
     gate.wait(cancellation)
 }

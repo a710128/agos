@@ -30,10 +30,12 @@ name = "agos-kernel"
 version = "0.0.0"
 dependencies = [
  "agos-domain",
+ "agos-kernel",
  "agos-model",
  "agos-scheduler",
  "agos-storage",
  "agos-thread",
+ "agos-tools",
  "serde_json",
 ]
 
@@ -105,6 +107,18 @@ dependencies = [
  "agos-model",
  "agos-scheduler",
  "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "agos-tools"
+version = "0.0.0"
+dependencies = [
+ "agos-domain",
+ "agos-model",
+ "agos-scheduler",
+ "agos-thread",
+ "agos-tools",
  "serde_json",
 ]
 
