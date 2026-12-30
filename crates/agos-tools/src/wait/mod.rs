@@ -179,6 +179,7 @@ pub(crate) fn handle_wait_tool(
         return;
     }
     let now = host.now();
+    let now_ms = now.as_unix_millis();
     let started_at_ms = thread
         .tool_calls()
         .ok()
@@ -187,11 +188,8 @@ pub(crate) fn handle_wait_tool(
                 .into_iter()
                 .find(|record| record.call_id == call.call_id)
         })
-        .map_or_else(
-            || now.as_unix_millis(),
-            |record| record.started_at.as_unix_millis(),
-        );
-    let now_ms = started_at_ms;
+        .map_or(now_ms, |record| record.started_at.as_unix_millis());
+    let elapsed_ms = now_ms.saturating_sub(started_at_ms);
     let job = lookup_job(shared, host.as_ref(), thread.id(), &job_id);
     let Some(job) = job else {
         finish_wait_error(
@@ -201,7 +199,7 @@ pub(crate) fn handle_wait_tool(
             token,
             "wait_unavailable",
             "wait target is not available",
-            now_ms,
+            elapsed_ms,
         );
         return;
     };
@@ -213,7 +211,7 @@ pub(crate) fn handle_wait_tool(
             token,
             "wait_unavailable",
             "wait target is not available",
-            now_ms,
+            elapsed_ms,
         );
         return;
     }
@@ -226,7 +224,7 @@ pub(crate) fn handle_wait_tool(
                 token,
                 "wait_unavailable",
                 "wait target is not available",
-                now_ms,
+                elapsed_ms,
             );
             return;
         };
@@ -242,7 +240,7 @@ pub(crate) fn handle_wait_tool(
                 token,
                 "wait_unavailable",
                 "wait target is not available",
-                now_ms,
+                elapsed_ms,
             );
             return;
         }
@@ -251,8 +249,9 @@ pub(crate) fn handle_wait_tool(
         shared.remove_token(&call.call_id);
         let shared_owned = shared.clone();
         let call_id = call.call_id.clone();
+        let host_owned = Arc::clone(host);
         let _ = thread.commit(move |tx| {
-            consume_terminal_wait_tx(&shared_owned, &call_id, &job, tx, now);
+            consume_terminal_wait_tx(&shared_owned, &call_id, &job, tx, now, host_owned.as_ref());
             Ok(())
         });
         let _ = thread.schedule_pending_after_send();
@@ -266,7 +265,7 @@ pub(crate) fn handle_wait_tool(
     }
     let timeout_key = timeout_ms.map(|ms| {
         let key = wait_timer_key(thread.id(), &call.call_id, TOOL_TIMER_WAIT);
-        host.schedule_timer(key.clone(), started_at_ms.saturating_add(ms));
+        host.schedule_timer(key.clone(), now_ms.saturating_add(ms));
         key
     });
     {
@@ -278,7 +277,7 @@ pub(crate) fn handle_wait_tool(
                 thread_id: thread.id().clone(),
                 job_id,
                 child_thread_id: job.child_thread_id,
-                started_ms: started_at_ms,
+                started_ms: now_ms,
                 timeout_key,
             },
         );
@@ -387,8 +386,16 @@ pub(crate) fn consume_terminal_wait_tx(
     job: &JobRecord,
     tx: &mut ThreadTxn<'_>,
     now: Timestamp,
+    host: &dyn HookHost,
 ) {
-    consume_terminal_wait_calls_tx(shared, std::slice::from_ref(wait_call_id), job, tx, now);
+    consume_terminal_wait_calls_tx(
+        shared,
+        std::slice::from_ref(wait_call_id),
+        job,
+        tx,
+        now,
+        host,
+    );
 }
 
 pub(crate) fn consume_terminal_wait_calls_tx(
@@ -397,6 +404,7 @@ pub(crate) fn consume_terminal_wait_calls_tx(
     job: &JobRecord,
     tx: &mut ThreadTxn<'_>,
     now: Timestamp,
+    host: &dyn HookHost,
 ) {
     let mut call_ids = wait_call_ids.to_vec();
     call_ids.sort();
@@ -434,7 +442,7 @@ pub(crate) fn consume_terminal_wait_calls_tx(
             if let Some(entry) = state.wait_entries.remove(call_id)
                 && let Some(key) = entry.timeout_key
             {
-                let _ = key;
+                host.cancel_timer(&key);
             }
         }
     }
@@ -475,7 +483,7 @@ pub(crate) fn handle_wait_timeout_tx(
     };
     shared.lock().wait_entries.remove(&call_id);
     if job.status != JobStatus::Running {
-        consume_terminal_wait_tx(shared, &call_id, &job, tx, now);
+        consume_terminal_wait_tx(shared, &call_id, &job, tx, now, host);
         return;
     }
     let now_ms = now.as_unix_millis();

@@ -379,12 +379,25 @@ fn inv_tool_3_and_thread_8_unavailable_notice_missing_rename_and_classification_
 }
 
 #[test]
-fn inv_tool_1_fake_controller_and_hooks_are_exposed_only_with_test_support() {
-    // Compile-time marker: this integration test crate only compiles with the
-    // agos-tools test-support dev-dependency feature enabled.
+fn inv_tool_1_test_support_feature_enables_fake_controller_and_hooks() {
+    // This integration test is compiled with agos-tools/test-support enabled
+    // through the crate self dev-dependency; production isolation is asserted
+    // statically by agos-domain manifest guards (default feature empty, fake
+    // module/export cfg-gated, server tree has no test-support feature).
     let env = env_with_fake_tools();
-    assert!(env.fake.is_some());
-    assert!(!env.runtime.registry().specs().is_empty());
+    let fake = env.fake.as_ref().expect("test-support fake controller");
+    assert!(fake.release_gate("no-such-gate"));
+    let specs = env.runtime.registry().specs();
+    for name in [
+        agos_tools::fake::FAKE_ECHO,
+        agos_tools::fake::LOOKUP,
+        agos_tools::fake::FAKE_GATE,
+        agos_tools::fake::FAKE_SHELL,
+        agos_tools::fake::FAKE_SUBAGENT,
+        agos_tools::wait::WAIT_TOOL_NAME,
+    ] {
+        assert!(specs.iter().any(|spec| spec.name == name), "missing {name}");
+    }
 }
 
 #[test]

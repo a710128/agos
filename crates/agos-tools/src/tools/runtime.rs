@@ -374,6 +374,10 @@ impl ToolHook for ToolsToolHook {
                 regular_calls.push(call);
             }
         }
+        // Terminal-wait fast path intentionally does not consult
+        // `guard_cached_outcome`: each model call has a fresh call_id /
+        // idempotency_key and this path only consumes an existing terminal
+        // Job result without executing the tool or side effects.
         for (job_id, mut calls) in terminal_wait_groups {
             calls.sort_by(|a, b| a.call_id.cmp(&b.call_id));
             let wait_call_ids: Vec<ToolCallId> =
@@ -403,6 +407,7 @@ impl ToolHook for ToolsToolHook {
                     };
                     let now = task_host.now();
                     let shared_owned = shared.clone();
+                    let host_owned = Arc::clone(&task_host);
                     let _ = thread.commit(move |tx| {
                         wait::consume_terminal_wait_calls_tx(
                             &shared_owned,
@@ -410,6 +415,7 @@ impl ToolHook for ToolsToolHook {
                             &job,
                             tx,
                             now,
+                            host_owned.as_ref(),
                         );
                         Ok(())
                     });
@@ -735,7 +741,7 @@ fn run_tool_task(
             wait::handle_wait_tool(&shared, &host, &thread, &call, &token);
         }
         Some(ToolKind::Shell) => {
-            jobs::shell::handle_fake_shell(
+            jobs::shell::handle_shell_tool(
                 shared.clone(),
                 host.clone(),
                 thread.clone(),
@@ -744,7 +750,7 @@ fn run_tool_task(
             );
         }
         Some(ToolKind::Subagent) => {
-            subagent::handle_fake_subagent(
+            subagent::handle_subagent_tool(
                 shared.clone(),
                 host.clone(),
                 thread.clone(),

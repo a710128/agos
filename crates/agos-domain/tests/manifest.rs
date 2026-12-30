@@ -716,7 +716,22 @@ fn inv_repo_9_tools_dependency_whitelist_no_forbidden_types_or_production_fake()
 
     let lib = include_str!("../../agos-tools/src/lib.rs");
     assert!(lib.contains("#[cfg(feature = \"test-support\")]\npub mod fake;"));
+    assert!(lib.contains("#[cfg(feature = \"test-support\")]\npub use fake::FakeToolController;"));
+    assert_eq!(lib.matches("pub mod fake;").count(), 1);
+    assert_eq!(lib.matches("pub use fake::FakeToolController;").count(), 1);
     assert!(!include_str!("../../agos-tools/src/tools/runtime.rs").contains("pub mod fake"));
+    for rel in ["jobs/shell.rs", "subagent/mod.rs", "wait/mod.rs"] {
+        let source = fs::read_to_string(workspace_root().join("crates/agos-tools/src").join(rel))
+            .expect("runtime source");
+        assert!(
+            !source.contains("fake_shell"),
+            "production runtime source {rel} must not hardcode fake_shell"
+        );
+        assert!(
+            !source.contains("fake_subagent"),
+            "production runtime source {rel} must not hardcode fake_subagent"
+        );
+    }
     let fake_contents =
         fs::read_to_string(workspace_root().join("crates/agos-tools/src/fake/mod.rs"))
             .expect("fake module is test-support gated");
@@ -777,6 +792,35 @@ fn inv_repo_9_tools_dependency_whitelist_no_forbidden_types_or_production_fake()
     assert!(
         scanned >= 8,
         "agos-tools manifest guard must recursively scan all src files (scanned {scanned})"
+    );
+    // Tests directory may use deterministic harness threads/Instant (like the
+    // existing kernel/thread integration suites) but must not reference
+    // forbidden business crates or concrete kernel/storage types.
+    let tests_dir = workspace_root().join("crates/agos-tools/tests");
+    let mut test_scanned = 0_usize;
+    test_scanned += scan_rust_sources(&tests_dir, &mut |path, source| {
+        for forbidden in [
+            "agos_storage",
+            "agos_kernel",
+            "agos_server",
+            "agos_protocol",
+            "agos_testkit",
+            "agos_bot",
+            "rusqlite",
+            "rig_core",
+            "rig-core",
+            "tokio::",
+        ] {
+            assert!(
+                !source.contains(forbidden),
+                "agos-tools test {} must not reference forbidden crate/type: {forbidden}",
+                path.display()
+            );
+        }
+    });
+    assert!(
+        test_scanned >= 4,
+        "agos-tools manifest guard must scan all integration test sources (scanned {test_scanned})"
     );
 }
 

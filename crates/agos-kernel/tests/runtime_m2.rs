@@ -884,6 +884,11 @@ fn m2_wait_timeout_returns_success_and_keeps_job_running() {
             .iter()
             .any(|c| c.tool_name == "wait")
     });
+    wait_until(
+        Duration::from_secs(3),
+        "wait timeout timer scheduled",
+        || kernel.active_timer_token_count() > 0,
+    );
     let base = now.load(Ordering::SeqCst);
     now.store(base + 100, Ordering::SeqCst);
     kernel.advance_time_to(base + 100).expect("advance");

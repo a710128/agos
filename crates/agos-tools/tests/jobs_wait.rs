@@ -125,6 +125,9 @@ fn inv_tool_1_fake_shell_foreground_success_and_execution_timeout() {
             .iter()
             .any(|event| matches!(event.payload, EventPayload::JobStarted(_)))
     });
+    env.wait_until("shell timeout timer scheduled", || {
+        env.host.timer_count() > 0
+    });
     let clock = env.clock.now().as_unix_millis();
     env.host.advance_time(clock + 100);
     env.wait_until("timeout continuation", || {
@@ -342,6 +345,9 @@ fn inv_tool_1_wait_timeout_keeps_job_running_and_late_result_notifies() {
             .iter()
             .any(|record| record.tool_name == "wait" && record.status == ToolCallStatus::Started)
     });
+    env.wait_until("wait timeout timer scheduled", || {
+        env.host.timer_count() > 0
+    });
     let clock = env.clock.now().as_unix_millis();
     env.host.advance_time(clock + 100);
     env.wait_until("wait timeout result", || {
@@ -407,20 +413,39 @@ fn inv_tool_1_wait_rejects_invalid_ownership_foreground_and_terminated_child() {
         .filter(|record| record.tool_name == "wait")
         .collect();
     assert_eq!(waits.len(), 3);
-    for wait in waits {
+    for wait in &waits {
         assert_eq!(wait.status, ToolCallStatus::Completed);
         assert!(wait.error.is_some());
+        let duration_ms = env
+            .collector
+            .events()
+            .into_iter()
+            .find_map(|event| match event.payload {
+                EventPayload::ToolCallCompleted(payload)
+                    if payload.call_id == wait.call_id.to_string() =>
+                {
+                    Some(payload.duration_ms)
+                }
+                _ => None,
+            })
+            .expect("wait completion event");
+        assert_eq!(
+            duration_ms, 0,
+            "wait error duration must be elapsed time, not a timestamp"
+        );
     }
     assert_eq!(env.scheduler.wait_edge_count(), 0);
 
-    // A wait on a foreground fake_shell job is rejected as unavailable.
+    // A wait on a foreground shell job is rejected as unavailable even after
+    // the foreground job reaches a terminal state (background flag is false).
     let env = env_with_fake_tools();
     env.driver.push_tools(vec![(
         FAKE_SHELL,
         json!({"command": "block", "gate_id": "fg-wait"}),
     )]);
+    env.driver.push_text("front shell done");
     env.send(&env.thread, "front shell");
-    env.wait_until("job started", || {
+    env.wait_until("foreground job started", || {
         env.collector
             .events()
             .iter()
@@ -433,11 +458,32 @@ fn inv_tool_1_wait_rejects_invalid_ownership_foreground_and_terminated_child() {
         .expect("shell")
         .call_id
         .clone();
-    // While foreground shell blocks, the thread cannot run a wait tool; instead
-    // terminate the thread and verify wait on a terminated child returns error
-    // through the separate scenario below.
     assert!(env.fake.as_ref().expect("fake").release_job("fg-wait"));
-    let _ = job_id;
+    env.wait_until("foreground shell done", || {
+        history_has_text(&env.thread, "front shell done")
+    });
+    assert_eq!(env.runtime.job_counts().0, 0);
+    env.driver.push_tools(vec![(
+        agos_tools::wait::WAIT_TOOL_NAME,
+        json!({"job_id": job_id.to_string()}),
+    )]);
+    env.driver.push_text("foreground wait handled");
+    env.send(&env.thread, "wait foreground job");
+    env.wait_until("foreground wait handled", || {
+        history_has_text(&env.thread, "foreground wait handled")
+    });
+    let records = tool_call_records(&env.thread);
+    let foreground_wait = latest_tool(&records, agos_tools::wait::WAIT_TOOL_NAME);
+    assert_eq!(foreground_wait.status, ToolCallStatus::Completed);
+    assert_eq!(
+        foreground_wait
+            .error
+            .as_ref()
+            .expect("foreground wait error")
+            .agos_code,
+        "wait_unavailable"
+    );
+    assert_eq!(env.scheduler.wait_edge_count(), 0);
 
     // Terminated child job target returns the generic wait_unavailable error.
     let env = env_with_fake_tools();
@@ -805,6 +851,7 @@ fn inv_tool_1_and_persist_4_wait_call_cancelled_on_tombstone_without_late_notice
             .any(|event| { matches!(event.payload, EventPayload::InboxEnqueued(_)) })
     );
     // Late release after tombstone must not append notifications or events.
+    // Wait deterministically for all worker tasks to drain instead of sleeping.
     let before = events.len();
     assert!(
         env.fake
@@ -812,6 +859,8 @@ fn inv_tool_1_and_persist_4_wait_call_cancelled_on_tombstone_without_late_notice
             .expect("fake")
             .release_job(job_id.as_str())
     );
-    std::thread::sleep(std::time::Duration::from_millis(20));
+    env.wait_until_no_pump("late worker tasks drained", || {
+        env.host.in_flight_tasks() == 0
+    });
     assert_eq!(env.collector.events().len(), before);
 }

@@ -114,7 +114,7 @@ pub(crate) fn on_child_turn_finished(
     );
 }
 
-pub(crate) fn handle_fake_subagent(
+pub(crate) fn handle_subagent_tool(
     shared: ToolRuntime,
     host: Arc<dyn HookHost>,
     thread: Arc<Thread>,
@@ -142,7 +142,7 @@ pub(crate) fn handle_fake_subagent(
             &call,
             &token,
             "invalid_arguments",
-            "fake_subagent requires a JSON object input".to_owned(),
+            format!("{} requires a JSON object input", call.tool_name),
             duration_ms(),
         );
         return;
@@ -154,7 +154,7 @@ pub(crate) fn handle_fake_subagent(
             &call,
             &token,
             "invalid_arguments",
-            "fake_subagent requires a string description".to_owned(),
+            format!("{} requires a string description", call.tool_name),
             duration_ms(),
         );
         return;
@@ -166,7 +166,7 @@ pub(crate) fn handle_fake_subagent(
             &call,
             &token,
             "invalid_arguments",
-            "fake_subagent requires a string prompt".to_owned(),
+            format!("{} requires a string prompt", call.tool_name),
             duration_ms(),
         );
         return;

@@ -54,12 +54,32 @@ impl agos_thread::Clock for TestClock {
 #[derive(Default)]
 pub struct RecordingExecutor {
     spawns: AtomicUsize,
+    in_flight: Arc<AtomicUsize>,
+}
+
+impl RecordingExecutor {
+    pub fn in_flight(&self) -> usize {
+        self.in_flight.load(Ordering::SeqCst)
+    }
+}
+
+struct InFlightGuard(Arc<AtomicUsize>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl TaskExecutor for RecordingExecutor {
     fn spawn(&self, _name: String, task: Box<dyn FnOnce() + Send + 'static>) {
         self.spawns.fetch_add(1, Ordering::SeqCst);
-        std::thread::spawn(task);
+        let in_flight = Arc::clone(&self.in_flight);
+        in_flight.fetch_add(1, Ordering::SeqCst);
+        std::thread::spawn(move || {
+            let _guard = InFlightGuard(in_flight);
+            task();
+        });
     }
 }
 
@@ -499,6 +519,18 @@ impl TestHost {
 
     pub fn set_clock(&self, now_ms: u64) {
         self.state.clock.set(now_ms);
+    }
+
+    pub fn timer_count(&self) -> usize {
+        self.state
+            .timers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    pub fn in_flight_tasks(&self) -> usize {
+        self.state.executor.in_flight()
     }
 
     pub fn advance_time(&self, now_ms: u64) {

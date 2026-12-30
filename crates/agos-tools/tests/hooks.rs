@@ -135,6 +135,9 @@ fn inv_tool_1_fake_shell_background_explicit_timeout_notifies_timeout() {
     env.wait_until("background accepted", || {
         history_has_text(&env.thread, "background accepted")
     });
+    env.wait_until("background timeout timer scheduled", || {
+        env.host.timer_count() > 0
+    });
     let clock = env.clock.now().as_unix_millis();
     env.host.advance_time(clock + 150);
     env.wait_until("timeout notification", || {

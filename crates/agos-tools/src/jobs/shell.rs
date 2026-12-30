@@ -79,7 +79,7 @@ pub(crate) fn finish_tool_error(
     shared.remove_token(&call.call_id);
 }
 
-pub(crate) fn handle_fake_shell(
+pub(crate) fn handle_shell_tool(
     shared: ToolRuntime,
     host: Arc<dyn HookHost>,
     thread: Arc<Thread>,
@@ -107,7 +107,7 @@ pub(crate) fn handle_fake_shell(
             &call,
             &token,
             "invalid_arguments",
-            "fake_shell requires a JSON object input".to_owned(),
+            format!("{} requires a JSON object input", call.tool_name),
             duration_ms(),
         );
         return;
@@ -119,7 +119,7 @@ pub(crate) fn handle_fake_shell(
             &call,
             &token,
             "invalid_arguments",
-            "fake_shell requires a string command".to_owned(),
+            format!("{} requires a string command", call.tool_name),
             duration_ms(),
         );
         return;

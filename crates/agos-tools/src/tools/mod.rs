@@ -2,7 +2,7 @@
 //!
 //! Spec: docs/architecture/tools.md
 
-pub mod gate;
+pub(crate) mod gate;
 pub mod idempotency;
 pub mod runtime;
 
