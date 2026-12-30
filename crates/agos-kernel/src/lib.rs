@@ -50,6 +50,7 @@ mod manifest_tests {
             .next()
             .unwrap_or("");
         let allowed = [
+            "agos-bot",
             "agos-domain",
             "agos-model",
             "agos-scheduler",
@@ -76,6 +77,10 @@ mod manifest_tests {
         assert!(
             dependencies.contains("agos-tools"),
             "agos-kernel must wire the agos-tools extension hooks"
+        );
+        assert!(
+            dependencies.contains("agos-bot"),
+            "agos-kernel must wire the agos-bot lifecycle/ownership package"
         );
         let scheduler_manifest = include_str!("../../agos-scheduler/Cargo.toml");
         let scheduler_dependencies = scheduler_manifest

@@ -1,30 +1,31 @@
 //! Thin kernel composition root: facade, registry, host threads, subscribe
-//! wiring, startup recovery assembly, and lifecycle orchestration.
+//! wiring, startup recovery assembly, and lifecycle port wiring.
 //!
 //! Spec: docs/architecture/kernel.md, docs/architecture/threads.md,
 //! docs/architecture/persistence.md, docs/architecture/scheduler.md
 //!
-//! TODO(S5): migrate the Bot aggregate (create/delete lifecycle, priority and
-//! Thread ownership/cascade orchestration) into the minimal `agos-bot` crate.
-//! Until WP-S5 lands, kernel directly hosts the transitional Bot/Thread registry
-//! and cascade facade; concrete tools/Job/wait/subagent hooks live in the
-//! `agos-tools` extension package and are only wired here through HookHost.
+//! Bot lifecycle, Thread ownership, and deterministic cascade/recovery ordering
+//! live in `agos-bot`; kernel only wires the Bot host/observer ports, Thread
+//! registry, scheduler cleanup, and hooks. Concrete tools/Job/wait/subagent
+//! hooks live in `agos-tools`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
 use std::thread::{self, JoinHandle};
 
-use agos_domain::events::{
-    BotCreatedPayload, BotDeletedPayload, EventKind, TombstoneCauseKindPayload,
-    TombstoneCausePayload,
+pub use agos_bot::LifecycleOutcome;
+use agos_bot::{
+    BotError, BotHostError, BotLifecycleEvent, BotLifecycleObserver, BotManager, BotThread,
+    BotThreadHost, order_threads_parent_first,
 };
+use agos_domain::events::EventKind;
 use agos_domain::{
     Bot, BotId, BotStatus, ContentBlock, CopiedFrom, DeliveryMode, EventEnvelope, InboxItem,
     InboxItemType, Message, MessageId, MessageSource, SubscribeOptions, SubscriptionHandle,
-    Thread as DomainThread, ThreadId, ThreadStatus, ThreadSubscriber, Timestamp, ToolCallId,
-    TurnId,
+    Thread as DomainThread, ThreadEventDelivery, ThreadId, ThreadStatus, ThreadSubscriber,
+    Timestamp, ToolCallId, TurnId,
 };
 use agos_model::ModelDriver;
 use agos_scheduler::{
@@ -34,10 +35,9 @@ use agos_scheduler::{
 };
 use agos_storage::{EventQuery, NewEvent, RebuildReport, Storage, StorageSubscriber, StoredEvent};
 use agos_thread::{
-    CloseOperation, HookHost, HookLedgerRow, HookRegistry, IdSource, RecoveryInput,
-    RestoredCheckpoint, RestoredTerminalError, RestoredTurn, SendInput, SharedHookRegistry,
-    TaskExecutor, Thread, ThreadDeps, ThreadError, ThreadRestoreInput, ThreadTimerKey,
-    ToolCallRecord,
+    HookHost, HookLedgerRow, HookRegistry, IdSource, RecoveryInput, RestoredCheckpoint,
+    RestoredTerminalError, RestoredTurn, SendInput, SharedHookRegistry, TaskExecutor, Thread,
+    ThreadDeps, ThreadError, ThreadRestoreInput, ThreadTimerKey, ToolCallRecord,
 };
 use agos_tools::ToolRuntime;
 use serde_json::{Value, json};
@@ -188,13 +188,6 @@ pub struct ThreadSnapshot {
     pub messages: Vec<Message>,
 }
 
-/// Lifecycle result returned by terminate/delete/bot.delete.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct LifecycleOutcome {
-    /// Newly tombstoned Thread identifiers in deterministic order.
-    pub affected_thread_ids: Vec<ThreadId>,
-}
-
 /// Result of a kernel-internal or test fork operation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ForkThreadOutcome {
@@ -271,8 +264,95 @@ pub struct RestartRecoveryReport {
 
 #[derive(Default)]
 struct Registry {
-    bots: BTreeMap<BotId, Bot>,
     threads: HashMap<ThreadId, Arc<Thread>>,
+}
+
+#[derive(Clone)]
+struct OrderedStorageWriter {
+    inner: Arc<OrderedStorageInner>,
+}
+
+struct OrderedStorageInner {
+    executor: SharedExecutor,
+    state: Mutex<OrderedStorageState>,
+}
+
+#[derive(Default)]
+struct OrderedStorageState {
+    queue: VecDeque<Box<dyn FnOnce() + Send + 'static>>,
+    draining: bool,
+}
+
+impl OrderedStorageWriter {
+    fn new(executor: SharedExecutor) -> Self {
+        Self {
+            inner: Arc::new(OrderedStorageInner {
+                executor,
+                state: Mutex::new(OrderedStorageState::default()),
+            }),
+        }
+    }
+
+    fn submit(&self, task: Box<dyn FnOnce() + Send + 'static>) {
+        let should_spawn = {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            state.queue.push_back(task);
+            if state.draining {
+                false
+            } else {
+                state.draining = true;
+                true
+            }
+        };
+        if should_spawn {
+            let inner = Arc::clone(&self.inner);
+            self.inner.executor.spawn(
+                "agos-storage-writer".to_owned(),
+                Box::new(move || drain_ordered_storage(inner)),
+            );
+        }
+    }
+}
+
+fn drain_ordered_storage(inner: Arc<OrderedStorageInner>) {
+    loop {
+        let task = {
+            let mut state = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
+            match state.queue.pop_front() {
+                Some(task) => Some(task),
+                None => {
+                    state.draining = false;
+                    None
+                }
+            }
+        };
+        let Some(task) = task else {
+            break;
+        };
+        task();
+    }
+}
+
+struct KernelStorageSubscriber {
+    writer: OrderedStorageWriter,
+    subscriber: Arc<StorageSubscriber>,
+}
+
+impl ThreadSubscriber for KernelStorageSubscriber {
+    fn on_delivery(&self, delivery: &ThreadEventDelivery) {
+        let delivery = delivery.clone();
+        let subscriber = Arc::clone(&self.subscriber);
+        self.writer
+            .submit(Box::new(move || subscriber.on_delivery(&delivery)));
+    }
+
+    fn on_disconnected(&self, subscription_id: &agos_domain::SubscriptionId) {
+        self.subscriber.on_disconnected(subscription_id);
+    }
 }
 
 pub(crate) struct KernelInner {
@@ -293,7 +373,8 @@ pub(crate) struct KernelInner {
     next_timer_token: AtomicU64,
     coordinator_tx: Sender<CoordinatorEvent>,
     registry: Mutex<Registry>,
-    storage_subscriber: Arc<StorageSubscriber>,
+    bots: OnceLock<Arc<BotManager>>,
+    storage_subscriber: Arc<dyn ThreadSubscriber>,
     persistence_diagnostics: Arc<Mutex<Vec<String>>>,
     recovery_done: AtomicBool,
     shutdown: AtomicBool,
@@ -309,6 +390,91 @@ struct RuntimeThreads {
 pub struct Kernel {
     inner: Arc<KernelInner>,
     threads: Mutex<Option<RuntimeThreads>>,
+}
+
+struct KernelBotThreadHost {
+    inner: Weak<KernelInner>,
+}
+
+impl BotThreadHost for KernelBotThreadHost {
+    fn thread(&self, thread_id: &ThreadId) -> Option<Arc<dyn BotThread>> {
+        let inner = self.inner.upgrade()?;
+        inner
+            .thread_handle(thread_id)
+            .map(|thread| thread as Arc<dyn BotThread>)
+    }
+
+    fn register_bot(&self, bot: &Bot) -> Result<(), BotHostError> {
+        let inner = self
+            .inner
+            .upgrade()
+            .ok_or_else(|| BotHostError::InvalidInput("kernel unavailable".to_owned()))?;
+        inner
+            .scheduler
+            .register_bot(RegisterBotCommand {
+                bot_id: bot.id().clone(),
+                priority: bot.priority(),
+            })
+            .map_err(|error| match &error {
+                SchedulerError::BotAlreadyExists(_) => {
+                    BotHostError::AlreadyExists(error.to_string())
+                }
+                _ => BotHostError::InvalidInput(error.to_string()),
+            })
+    }
+
+    fn unregister_bot(&self, bot_id: &BotId) {
+        if let Some(inner) = self.inner.upgrade() {
+            let _ = inner.scheduler.delete_bot(DeleteBotCommand {
+                bot_id: bot_id.clone(),
+            });
+        }
+    }
+
+    fn threads_closed(&self, affected: &[ThreadId]) {
+        if affected.is_empty() {
+            return;
+        }
+        let Some(inner) = self.inner.upgrade() else {
+            return;
+        };
+        let Some(host) = inner.hook_host.get() else {
+            return;
+        };
+        let affected_set: HashSet<ThreadId> = affected.iter().cloned().collect();
+        inner
+            .tools
+            .converge_cross_boundary_child_jobs(host.as_ref(), &affected_set);
+    }
+}
+
+struct KernelBotEventObserver {
+    storage: Arc<Storage>,
+    writer: OrderedStorageWriter,
+    persistence_diagnostics: Arc<Mutex<Vec<String>>>,
+}
+
+impl BotLifecycleObserver for KernelBotEventObserver {
+    fn observe(&self, event: &BotLifecycleEvent) {
+        let storage = Arc::clone(&self.storage);
+        let diagnostics = Arc::clone(&self.persistence_diagnostics);
+        let new_event = NewEvent::new(
+            event.kind(),
+            event.bot_id.clone(),
+            None,
+            event.payload_json(),
+            event.created_at,
+        );
+        self.writer.submit(Box::new(move || {
+            if let Err(error) = storage.append_best_effort_event(new_event) {
+                let mut diagnostics = diagnostics.lock().unwrap_or_else(PoisonError::into_inner);
+                if diagnostics.len() >= 64 {
+                    diagnostics.remove(0);
+                }
+                diagnostics.push(format!("global event persist failed: {error}"));
+            }
+        }));
+    }
 }
 
 struct ThreadClock(Arc<dyn Clock>);
@@ -449,6 +615,17 @@ impl KernelInner {
             .cloned()
     }
 
+    fn bots(&self) -> &Arc<BotManager> {
+        self.bots.get().expect("bot manager initialized")
+    }
+
+    fn resolve_bot(&self, bot_id: &BotId) -> Result<Option<Bot>, KernelError> {
+        if let Some(bot) = self.bots().get_bot(bot_id) {
+            return Ok(Some(bot));
+        }
+        Ok(self.storage.get_bot(bot_id)?)
+    }
+
     fn now_ms(&self) -> u64 {
         self.clock.now().as_unix_millis()
     }
@@ -470,7 +647,7 @@ impl KernelInner {
     }
 
     fn subscribe_thread(&self, thread: &Arc<Thread>) -> Result<(), ThreadError> {
-        let storage_subscriber = Arc::clone(&self.storage_subscriber);
+        let storage_subscriber: Arc<dyn ThreadSubscriber> = Arc::clone(&self.storage_subscriber);
         thread.subscribe(
             SubscribeOptions {
                 queue_capacity: Some(MAX_SUBSCRIBER_QUEUE),
@@ -522,24 +699,6 @@ impl KernelInner {
         }
     }
 
-    fn persist_global_event_async(&self, event: NewEvent) {
-        let storage = Arc::clone(&self.storage);
-        let diagnostics = Arc::clone(&self.persistence_diagnostics);
-        self.executor.spawn(
-            "agos-global-event".to_owned(),
-            Box::new(move || {
-                if let Err(error) = storage.append_best_effort_event(event) {
-                    let mut diagnostics =
-                        diagnostics.lock().unwrap_or_else(PoisonError::into_inner);
-                    if diagnostics.len() >= 64 {
-                        diagnostics.remove(0);
-                    }
-                    diagnostics.push(format!("global event persist failed: {error}"));
-                }
-            }),
-        );
-    }
-
     fn create_thread_inner(
         self: &Arc<Self>,
         bot_id: &BotId,
@@ -547,15 +706,12 @@ impl KernelInner {
         parent_thread_id: Option<&ThreadId>,
         priority: Option<u8>,
     ) -> Result<Arc<Thread>, KernelError> {
-        let bot = {
-            let registry = self.registry.lock().unwrap_or_else(PoisonError::into_inner);
-            registry.bots.get(bot_id).cloned()
-        }
-        .or(self.storage.get_bot(bot_id)?)
-        .ok_or_else(|| KernelError::NotFound {
-            entity: "bot",
-            id: bot_id.to_string(),
-        })?;
+        let bot = self
+            .resolve_bot(bot_id)?
+            .ok_or_else(|| KernelError::NotFound {
+                entity: "bot",
+                id: bot_id.to_string(),
+            })?;
         if bot.status() != BotStatus::Active {
             return Err(KernelError::Conflict(format!("bot {bot_id} is deleted")));
         }
@@ -626,6 +782,7 @@ impl KernelInner {
             .unwrap_or_else(PoisonError::into_inner)
             .threads
             .insert(entity.id().clone(), Arc::clone(&thread));
+        self.bots().register_thread(&entity);
         Ok(thread)
     }
 
@@ -665,15 +822,12 @@ impl KernelInner {
                 source_entity.status().as_str()
             )));
         }
-        let bot = {
-            let registry = self.registry.lock().unwrap_or_else(PoisonError::into_inner);
-            registry.bots.get(source_entity.bot_id()).cloned()
-        }
-        .or(self.storage.get_bot(source_entity.bot_id())?)
-        .ok_or_else(|| KernelError::NotFound {
-            entity: "bot",
-            id: source_entity.bot_id().to_string(),
-        })?;
+        let bot =
+            self.resolve_bot(source_entity.bot_id())?
+                .ok_or_else(|| KernelError::NotFound {
+                    entity: "bot",
+                    id: source_entity.bot_id().to_string(),
+                })?;
         if bot.status() != BotStatus::Active {
             return Err(KernelError::Conflict(format!(
                 "bot {} is deleted",
@@ -707,6 +861,7 @@ impl KernelInner {
             .unwrap_or_else(PoisonError::into_inner)
             .threads
             .insert(fork_entity.id().clone(), Arc::clone(&fork_thread));
+        self.bots().register_thread(&fork_entity);
         let fork_hint_message_id = outcome
             .fork_hint_message_id
             .ok_or_else(|| KernelError::Unavailable("fork hint id missing".to_owned()))?;
@@ -719,6 +874,18 @@ impl KernelInner {
                 events: outcome.events,
             },
         ))
+    }
+}
+
+fn map_bot_error(error: BotError) -> KernelError {
+    match error {
+        BotError::Host(BotHostError::AlreadyExists(detail)) => KernelError::Conflict(detail),
+        BotError::Host(BotHostError::InvalidInput(detail)) => KernelError::InvalidInput(detail),
+        BotError::Deleted(bot_id) => KernelError::Conflict(format!("bot {bot_id} is deleted")),
+        BotError::NotFound(bot_id) => KernelError::NotFound {
+            entity: "bot",
+            id: bot_id.to_string(),
+        },
     }
 }
 
@@ -789,7 +956,12 @@ impl Kernel {
         let (timer_tx, timer_rx) = mpsc::channel::<crate::timer::TimerCommand>();
         let timer = TimerHandle::new(timer_tx.clone());
         let (coord_tx, coord_rx) = mpsc::channel::<CoordinatorEvent>();
-        let storage_subscriber = Arc::new(StorageSubscriber::new((*storage).clone()));
+        let storage_writer = OrderedStorageWriter::new(executor.clone());
+        let raw_storage_subscriber = Arc::new(StorageSubscriber::new((*storage).clone()));
+        let storage_subscriber: Arc<dyn ThreadSubscriber> = Arc::new(KernelStorageSubscriber {
+            writer: storage_writer.clone(),
+            subscriber: raw_storage_subscriber,
+        });
         let scheduler_policy =
             Scheduler::new(scheduler_config.clone()).expect("validated scheduler configuration");
         let inner = Arc::new(KernelInner {
@@ -810,6 +982,7 @@ impl Kernel {
             next_timer_token: AtomicU64::new(0),
             coordinator_tx: coord_tx.clone(),
             registry: Mutex::new(Registry::default()),
+            bots: OnceLock::new(),
             storage_subscriber,
             persistence_diagnostics,
             recovery_done: AtomicBool::new(false),
@@ -819,6 +992,17 @@ impl Kernel {
             inner: Arc::downgrade(&inner),
         });
         let _ = inner.hook_host.set(Arc::clone(&hook_host));
+        let bot_host: Arc<dyn BotThreadHost> = Arc::new(KernelBotThreadHost {
+            inner: Arc::downgrade(&inner),
+        });
+        let bot_observer: Arc<dyn BotLifecycleObserver> = Arc::new(KernelBotEventObserver {
+            storage: Arc::clone(&inner.storage),
+            writer: storage_writer.clone(),
+            persistence_diagnostics: Arc::clone(&inner.persistence_diagnostics),
+        });
+        let _ = inner
+            .bots
+            .set(Arc::new(BotManager::new(bot_host, bot_observer)));
         {
             let mut registry = hooks.write().unwrap_or_else(PoisonError::into_inner);
             registry.push_context(Arc::new(KernelContextHook {
@@ -952,107 +1136,25 @@ impl Kernel {
         name: Option<String>,
         priority: Option<u8>,
     ) -> Result<Bot, KernelError> {
-        let now = self.inner.clock.now();
-        let bot = match priority {
-            Some(priority) => Bot::with_priority(self.inner.ids.next_bot_id(), name, priority, now),
-            None => Bot::new(self.inner.ids.next_bot_id(), name, now),
-        };
-        let payload = serde_json::to_value(BotCreatedPayload {
-            name: bot.name().map(str::to_owned),
-            priority: bot.priority(),
-        })
-        .map_err(|error| KernelError::InvalidInput(error.to_string()))?;
-        let event = NewEvent::new(
-            EventKind::BotCreated,
-            bot.id().clone(),
-            None,
-            payload,
-            bot.created_at(),
-        );
-        self.inner.persist_global_event_async(event);
         self.inner
-            .scheduler
-            .register_bot(RegisterBotCommand {
-                bot_id: bot.id().clone(),
-                priority: bot.priority(),
-            })
-            .map_err(map_scheduler_error)?;
-        self.inner
-            .registry
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .bots
-            .insert(bot.id().clone(), bot.clone());
-        Ok(bot)
+            .bots()
+            .create_bot(
+                self.inner.ids.next_bot_id(),
+                name,
+                priority,
+                self.inner.clock.now(),
+            )
+            .map_err(map_bot_error)
     }
 
     /// Look up a Bot by identifier.
     pub fn get_bot(&self, bot_id: &BotId) -> Result<Option<Bot>, KernelError> {
-        if let Some(bot) = self
-            .inner
-            .registry
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .bots
-            .get(bot_id)
-            .cloned()
-        {
-            return Ok(Some(bot));
-        }
-        Ok(self.inner.storage.get_bot(bot_id)?)
+        self.inner.resolve_bot(bot_id)
     }
 
     /// Delete a Bot and cascade-delete all non-deleted Threads deterministically.
     pub fn delete_bot(&self, bot_id: &BotId) -> Result<LifecycleOutcome, KernelError> {
-        let bot = {
-            let registry = self
-                .inner
-                .registry
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            registry.bots.get(bot_id).cloned()
-        };
-        let Some(bot) = bot else {
-            return Ok(LifecycleOutcome::default());
-        };
-        if bot.status() == BotStatus::Deleted {
-            return Ok(LifecycleOutcome::default());
-        }
-        let now = self.inner.clock.now();
-        let deleted_bot = bot.clone().with_status(BotStatus::Deleted);
-        self.inner
-            .registry
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .bots
-            .insert(bot_id.clone(), deleted_bot);
-        let payload = serde_json::to_value(BotDeletedPayload { reason: None })
-            .map_err(|error| KernelError::InvalidInput(error.to_string()))?;
-        let bot_event = NewEvent::new(EventKind::BotDeleted, bot_id.clone(), None, payload, now);
-        self.inner.persist_global_event_async(bot_event);
-        let root_ids = self.bot_forest_preorder(bot_id);
-        let cause = TombstoneCausePayload {
-            kind: TombstoneCauseKindPayload::BotDelete,
-            root_thread_id: None,
-            bot_id: Some(bot_id.to_string()),
-        };
-        let mut affected = Vec::new();
-        for root_id in root_ids {
-            if let Some(thread) = self.inner.thread_handle(&root_id) {
-                if thread.status() == ThreadStatus::Deleted {
-                    continue;
-                }
-                let outcome =
-                    self.close_subtree(&root_id, CloseOperation::Delete, cause.clone(), None);
-                affected.extend(outcome.affected_thread_ids);
-            }
-        }
-        let _ = self.inner.scheduler.delete_bot(DeleteBotCommand {
-            bot_id: bot_id.clone(),
-        });
-        Ok(LifecycleOutcome {
-            affected_thread_ids: affected,
-        })
+        Ok(self.inner.bots().delete_bot(bot_id, self.inner.clock.now()))
     }
 
     /// Create a root Thread within a Bot, inheriting the Bot priority.
@@ -1159,15 +1261,7 @@ impl Kernel {
                 id: request.thread_id.to_string(),
             })?;
         let bot_id = thread.entity()?.bot_id().clone();
-        let bot = self
-            .inner
-            .registry
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .bots
-            .get(&bot_id)
-            .cloned()
-            .or(self.inner.storage.get_bot(&bot_id)?);
+        let bot = self.inner.resolve_bot(&bot_id)?;
         if let Some(bot) = bot
             && bot.status() != BotStatus::Active
         {
@@ -1324,7 +1418,7 @@ impl Kernel {
         if root_thread.status() != ThreadStatus::Active {
             return Ok(false);
         }
-        let subtree = self.subtree_preorder(thread_id);
+        let subtree = self.inner.bots().subtree_preorder(thread_id);
         let mut interrupted = false;
         let mut interrupted_ids = HashSet::new();
         for id in &subtree {
@@ -1361,34 +1455,12 @@ impl Kernel {
 
     /// Terminate a Thread and its active descendants.
     pub fn terminate_thread(&self, thread_id: &ThreadId) -> Result<LifecycleOutcome, KernelError> {
-        let Some(root) = self.inner.thread_handle(thread_id) else {
-            return Ok(LifecycleOutcome::default());
-        };
-        if root.status() != ThreadStatus::Active {
-            return Ok(LifecycleOutcome::default());
-        }
-        let cause = TombstoneCausePayload {
-            kind: TombstoneCauseKindPayload::ThreadTerminate,
-            root_thread_id: Some(thread_id.to_string()),
-            bot_id: None,
-        };
-        Ok(self.close_subtree(thread_id, CloseOperation::Terminate, cause, None))
+        Ok(self.inner.bots().terminate_thread(thread_id))
     }
 
     /// Delete a Thread and its non-deleted descendants.
     pub fn delete_thread(&self, thread_id: &ThreadId) -> Result<LifecycleOutcome, KernelError> {
-        let Some(root) = self.inner.thread_handle(thread_id) else {
-            return Ok(LifecycleOutcome::default());
-        };
-        if root.status() == ThreadStatus::Deleted {
-            return Ok(LifecycleOutcome::default());
-        }
-        let cause = TombstoneCausePayload {
-            kind: TombstoneCauseKindPayload::ThreadDelete,
-            root_thread_id: Some(thread_id.to_string()),
-            bot_id: None,
-        };
-        Ok(self.close_subtree(thread_id, CloseOperation::Delete, cause, None))
+        Ok(self.inner.bots().delete_thread(thread_id))
     }
 
     /// Return a deterministic in-memory scheduler metrics snapshot.
@@ -1433,136 +1505,6 @@ impl Kernel {
             .map_err(KernelError::Unavailable)
     }
 
-    fn subtree_preorder(&self, root_id: &ThreadId) -> Vec<ThreadId> {
-        let registry = self
-            .inner
-            .registry
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let mut children: HashMap<ThreadId, Vec<ThreadId>> = HashMap::new();
-        for (id, thread) in &registry.threads {
-            if let Ok(entity) = thread.entity()
-                && let Some(parent) = entity.parent_thread_id()
-            {
-                children.entry(parent.clone()).or_default().push(id.clone());
-            }
-        }
-        for list in children.values_mut() {
-            list.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-        }
-        let mut out = Vec::new();
-        fn visit(
-            id: &ThreadId,
-            children: &HashMap<ThreadId, Vec<ThreadId>>,
-            out: &mut Vec<ThreadId>,
-        ) {
-            out.push(id.clone());
-            if let Some(kids) = children.get(id) {
-                for kid in kids {
-                    visit(kid, children, out);
-                }
-            }
-        }
-        visit(root_id, &children, &mut out);
-        out
-    }
-
-    fn bot_forest_preorder(&self, bot_id: &BotId) -> Vec<ThreadId> {
-        let registry = self
-            .inner
-            .registry
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let mut roots = Vec::new();
-        let mut children: HashMap<ThreadId, Vec<ThreadId>> = HashMap::new();
-        for (id, thread) in &registry.threads {
-            if let Ok(entity) = thread.entity() {
-                if entity.bot_id() != bot_id {
-                    continue;
-                }
-                if let Some(parent) = entity.parent_thread_id() {
-                    children.entry(parent.clone()).or_default().push(id.clone());
-                } else {
-                    roots.push(id.clone());
-                }
-            }
-        }
-        roots.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-        for list in children.values_mut() {
-            list.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-        }
-        let mut out = Vec::new();
-        fn visit(
-            id: &ThreadId,
-            children: &HashMap<ThreadId, Vec<ThreadId>>,
-            out: &mut Vec<ThreadId>,
-        ) {
-            out.push(id.clone());
-            if let Some(kids) = children.get(id) {
-                for kid in kids {
-                    visit(kid, children, out);
-                }
-            }
-        }
-        for root in roots {
-            visit(&root, &children, &mut out);
-        }
-        out
-    }
-
-    fn close_subtree(
-        &self,
-        root_id: &ThreadId,
-        operation: CloseOperation,
-        cause: TombstoneCausePayload,
-        reason: Option<String>,
-    ) -> LifecycleOutcome {
-        let Some(root_thread) = self.inner.thread_handle(root_id) else {
-            return LifecycleOutcome::default();
-        };
-        let root_status = root_thread.status();
-        match operation {
-            CloseOperation::Terminate if root_status != ThreadStatus::Active => {
-                return LifecycleOutcome::default();
-            }
-            CloseOperation::Delete if root_status == ThreadStatus::Deleted => {
-                return LifecycleOutcome::default();
-            }
-            _ => {}
-        }
-        let subtree = self.subtree_preorder(root_id);
-        let mut affected = Vec::new();
-        for id in subtree {
-            let Some(thread) = self.inner.thread_handle(&id) else {
-                continue;
-            };
-            let status = thread.status();
-            let attempt = match operation {
-                CloseOperation::Terminate => status == ThreadStatus::Active,
-                CloseOperation::Delete => status != ThreadStatus::Deleted,
-            };
-            if !attempt {
-                continue;
-            }
-            if let Ok(outcome) = thread.close(operation, cause.clone(), reason.clone())
-                && outcome.affected
-            {
-                affected.push(id);
-            }
-        }
-        if !affected.is_empty()
-            && let Some(host) = self.inner.hook_host.get()
-        {
-            let affected_set: HashSet<ThreadId> = affected.iter().cloned().collect();
-            self.inner
-                .tools
-                .converge_cross_boundary_child_jobs(host.as_ref(), &affected_set);
-        }
-        LifecycleOutcome {
-            affected_thread_ids: affected,
-        }
-    }
-
     /// Run startup projection rebuild, recovery, scheduler rebuild, tombstone
     /// convergence, and scheduling activation.
     pub fn recover_startup(
@@ -1579,16 +1521,8 @@ impl Kernel {
             .map_err(KernelError::Unavailable)?;
         let now = self.inner.clock.now();
         let bots = self.inner.storage.list_bots()?;
-        {
-            let mut registry = self
-                .inner
-                .registry
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            for bot in &bots {
-                registry.bots.insert(bot.id().clone(), bot.clone());
-            }
-        }
+        let threads = self.inner.storage.list_all_threads()?;
+        self.inner.bots().restore_from_records(&bots, &threads);
         for bot in &bots {
             match self.inner.scheduler.register_bot(RegisterBotCommand {
                 bot_id: bot.id().clone(),
@@ -1598,7 +1532,6 @@ impl Kernel {
                 Err(error) => return Err(map_scheduler_error(error)),
             }
         }
-        let threads = self.inner.storage.list_all_threads()?;
         let ordered = order_threads_parent_first(&threads);
         let mut registered: HashSet<ThreadId> = HashSet::new();
         let mut restored: Vec<(Arc<Thread>, DomainThread)> = Vec::new();
@@ -1623,6 +1556,7 @@ impl Kernel {
                     .insert(entity.id().clone(), Arc::clone(&thread));
                 thread
             };
+            self.inner.bots().register_thread(&thread.entity()?);
             if entity.status() == ThreadStatus::Active {
                 let register: Result<(), SchedulerError> =
                     if let Some(parent_id) = entity.parent_thread_id() {
@@ -1658,12 +1592,8 @@ impl Kernel {
         }
         // Converge active orphans under persisted tombstones before recovery so
         // doomed descendants never receive recovery/resume events first.
-        let convergence_plan = self.tombstone_convergence_plan();
-        let converge_ids: HashSet<ThreadId> = convergence_plan
-            .iter()
-            .map(|(id, _, _)| id.clone())
-            .collect();
-        self.converge_plan(convergence_plan);
+        let convergence = self.inner.bots().converge_tombstone_descendants();
+        let converge_ids: HashSet<ThreadId> = convergence.planned_thread_ids.into_iter().collect();
         let mut report = RestartRecoveryReport::default();
         let mut runnable_ids = Vec::new();
         for (thread, entity) in &restored {
@@ -1742,131 +1672,6 @@ impl Kernel {
     ) -> Result<RestartRecoveryReport, KernelError> {
         self.recover_startup(max_restart_resume_attempts)
     }
-
-    fn tombstone_convergence_plan(&self) -> Vec<(ThreadId, CloseOperation, TombstoneCausePayload)> {
-        let registry_snapshot: Vec<(ThreadId, DomainThread)> = {
-            let registry = self
-                .inner
-                .registry
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            registry
-                .threads
-                .iter()
-                .filter_map(|(id, thread)| thread.entity().ok().map(|entity| (id.clone(), entity)))
-                .collect()
-        };
-        let bots: BTreeMap<BotId, Bot> = {
-            let registry = self
-                .inner
-                .registry
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            registry.bots.clone()
-        };
-        let by_id: HashMap<ThreadId, DomainThread> = registry_snapshot.iter().cloned().collect();
-        let mut required: Vec<(ThreadId, CloseOperation, TombstoneCausePayload)> = Vec::new();
-        for (_, entity) in &registry_snapshot {
-            if entity.status() != ThreadStatus::Active {
-                continue;
-            }
-            let mut cursor = entity.parent_thread_id().cloned();
-            let mut required_op: Option<(CloseOperation, TombstoneCausePayload)> = None;
-            let bot = bots.get(entity.bot_id());
-            if bot.is_some_and(|bot| bot.status() == BotStatus::Deleted) {
-                required_op = Some((
-                    CloseOperation::Delete,
-                    TombstoneCausePayload {
-                        kind: TombstoneCauseKindPayload::BotDelete,
-                        root_thread_id: None,
-                        bot_id: Some(entity.bot_id().to_string()),
-                    },
-                ));
-            }
-            while required_op.is_none() {
-                let Some(parent_id) = cursor else {
-                    break;
-                };
-                let Some(parent) = by_id.get(&parent_id) else {
-                    break;
-                };
-                match parent.status() {
-                    ThreadStatus::Deleted => {
-                        required_op = Some((
-                            CloseOperation::Delete,
-                            TombstoneCausePayload {
-                                kind: TombstoneCauseKindPayload::ThreadDelete,
-                                root_thread_id: Some(parent_id.to_string()),
-                                bot_id: None,
-                            },
-                        ));
-                        break;
-                    }
-                    ThreadStatus::Terminated => {
-                        required_op = Some((
-                            CloseOperation::Terminate,
-                            TombstoneCausePayload {
-                                kind: TombstoneCauseKindPayload::ThreadTerminate,
-                                root_thread_id: Some(parent_id.to_string()),
-                                bot_id: None,
-                            },
-                        ));
-                        break;
-                    }
-                    ThreadStatus::Active => cursor = parent.parent_thread_id().cloned(),
-                }
-            }
-            if let Some((operation, cause)) = required_op {
-                required.push((entity.id().clone(), operation, cause));
-            }
-        }
-        // Deterministic forest preorder: roots sorted by thread_id, then children
-        // sorted by thread_id, parents before children.
-        let mut children: HashMap<ThreadId, Vec<ThreadId>> = HashMap::new();
-        let mut roots = Vec::new();
-        for (id, entity) in &registry_snapshot {
-            if let Some(parent) = entity.parent_thread_id()
-                && by_id.contains_key(parent)
-            {
-                children.entry(parent.clone()).or_default().push(id.clone());
-            } else {
-                roots.push(id.clone());
-            }
-        }
-        roots.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-        for list in children.values_mut() {
-            list.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-        }
-        let mut order = Vec::new();
-        fn visit(
-            id: &ThreadId,
-            children: &HashMap<ThreadId, Vec<ThreadId>>,
-            order: &mut Vec<ThreadId>,
-        ) {
-            order.push(id.clone());
-            if let Some(kids) = children.get(id) {
-                for kid in kids {
-                    visit(kid, children, order);
-                }
-            }
-        }
-        for root in roots {
-            visit(&root, &children, &mut order);
-        }
-        let position: HashMap<ThreadId, usize> = order
-            .into_iter()
-            .enumerate()
-            .map(|(index, id)| (id, index))
-            .collect();
-        required.sort_by_key(|(id, _, _)| position.get(id).copied().unwrap_or(usize::MAX));
-        required
-    }
-
-    fn converge_plan(&self, plan: Vec<(ThreadId, CloseOperation, TombstoneCausePayload)>) {
-        for (id, operation, cause) in plan {
-            let _ = self.close_subtree(&id, operation, cause, None);
-        }
-    }
 }
 
 fn restore_input_from_snapshot(
@@ -1943,33 +1748,6 @@ fn thread_tool_record_from_storage(record: &agos_storage::ToolCallRecord) -> Too
         started_at: record.started_at,
         finished_at: record.finished_at,
     }
-}
-
-fn order_threads_parent_first(threads: &[DomainThread]) -> Vec<DomainThread> {
-    let mut remaining: Vec<DomainThread> = threads.to_vec();
-    let mut ordered = Vec::with_capacity(remaining.len());
-    let mut seen: HashSet<ThreadId> = HashSet::new();
-    loop {
-        let before = remaining.len();
-        let mut next_remaining = Vec::new();
-        for thread in remaining {
-            let ready = thread
-                .parent_thread_id()
-                .is_none_or(|parent| seen.contains(parent));
-            if ready {
-                seen.insert(thread.id().clone());
-                ordered.push(thread);
-            } else {
-                next_remaining.push(thread);
-            }
-        }
-        remaining = next_remaining;
-        if remaining.is_empty() || remaining.len() == before {
-            ordered.extend(remaining);
-            break;
-        }
-    }
-    ordered
 }
 
 fn recovery_event_from_envelope(event: &EventEnvelope) -> RecoveryEvent {

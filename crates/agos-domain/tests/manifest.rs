@@ -3,9 +3,9 @@
 //! Spec: docs/architecture/repository.md
 //!
 //! The guard validates all current workspace crates, including the split
-//! whitelists (`agos-thread`, `agos-storage`, and `agos-tools` are present;
-//! `agos-bot` and `agos-model-rig` are guarded by their target dependency
-//! boundaries as later split work lands).
+//! whitelists (`agos-thread`, `agos-storage`, `agos-tools`, and `agos-bot` are
+//! present; `agos-model-rig` is guarded by its target dependency boundary as
+//! later split work lands).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -348,6 +348,7 @@ fn inv_repo_7_kernel_and_server_avoid_provider_tokio_and_uds_dependencies() {
     let kernel = read_manifest("agos-kernel");
     for (kind, names) in parse_manifest_dependencies(&kernel) {
         let mut allowed = vec![
+            "agos-bot",
             "agos-domain",
             "agos-model",
             "agos-scheduler",
@@ -513,6 +514,7 @@ fn inv_repo_5_all_workspace_crates_are_unpublished() {
         seen.insert(name);
     }
     for expected in [
+        "agos-bot",
         "agos-client",
         "agos-cli",
         "agos-domain",
@@ -825,10 +827,159 @@ fn inv_repo_9_tools_dependency_whitelist_no_forbidden_types_or_production_fake()
 }
 
 #[test]
+fn inv_repo_9_bot_dependency_whitelist_no_forbidden_types_or_memory_storage() {
+    // INV-REPO-9: agos-bot depends only on domain/thread/model/serde/
+    // serde_json, never storage/tools/scheduler/kernel/server/protocol/
+    // rusqlite/rig/tokio; only agos-kernel may depend on agos-bot, thread never
+    // depends on bot, and bot source stays pure in-memory with no SQL/file/
+    // OS-thread/real-clock/sleep/memory-storage implementation in M2.
+    let manifest = read_manifest("agos-bot");
+    let all = parse_manifest_dependencies(&manifest);
+    assert_subset(
+        "agos-bot",
+        "dependencies",
+        &deps(&manifest, "dependencies"),
+        &[
+            "agos-domain",
+            "agos-thread",
+            "agos-model",
+            "serde",
+            "serde_json",
+        ],
+    );
+    assert!(deps(&manifest, "build-dependencies").is_empty());
+    for (kind, names) in &all {
+        assert_no_forbidden(
+            "agos-bot",
+            kind,
+            names,
+            &[
+                "agos-storage",
+                "agos-tools",
+                "agos-scheduler",
+                "agos-kernel",
+                "agos-server",
+                "agos-protocol",
+                "agos-memory",
+                "agos-model-rig",
+                "agos-testkit",
+                "rusqlite",
+                "rig-core",
+                "tokio",
+                "reqwest",
+                "hyper",
+            ],
+        );
+    }
+    let mut dependents = BTreeSet::new();
+    for entry in fs::read_dir(workspace_root().join("crates")).expect("crates dir") {
+        let path = entry.expect("crate entry").path();
+        let Some(name) = path
+            .file_name()
+            .map(|value| value.to_string_lossy().into_owned())
+        else {
+            continue;
+        };
+        if !path.join("Cargo.toml").is_file() {
+            continue;
+        }
+        let parsed = parse_manifest_dependencies(
+            &fs::read_to_string(path.join("Cargo.toml")).expect("manifest"),
+        );
+        for names in parsed.values() {
+            if names.contains("agos-bot") {
+                dependents.insert(name.clone());
+            }
+        }
+    }
+    assert_eq!(
+        dependents,
+        BTreeSet::from(["agos-kernel".to_owned()]),
+        "only agos-kernel may depend on agos-bot"
+    );
+    let thread_manifest = read_manifest("agos-thread");
+    for (kind, names) in parse_manifest_dependencies(&thread_manifest) {
+        assert_no_forbidden("agos-thread", &kind, &names, &["agos-bot"]);
+    }
+    let kernel = read_manifest("agos-kernel");
+    assert!(
+        deps(&kernel, "dependencies").contains("agos-bot"),
+        "kernel must wire agos-bot"
+    );
+
+    let src_dir = workspace_root().join("crates/agos-bot/src");
+    let mut scanned = 0_usize;
+    scanned += scan_rust_sources(&src_dir, &mut |path, source| {
+        for forbidden in [
+            "agos_storage",
+            "agos_kernel",
+            "agos_server",
+            "agos_protocol",
+            "agos_tools",
+            "agos_scheduler",
+            "agos_memory",
+            "agos_testkit",
+            "rusqlite",
+            "rig_core",
+            "rig-core",
+            "tokio::",
+            "std::thread",
+            "thread::spawn",
+            "std::fs",
+            "std::net",
+            "std::time",
+            "std::process",
+            "SystemTime",
+            "Instant::now",
+            ".sleep(",
+            "SELECT ",
+            "INSERT ",
+            "UPDATE ",
+            "DELETE ",
+            "TcpStream",
+            "UdpSocket",
+            "fake_shell",
+            "fake_subagent",
+            "fake_echo",
+            "fake_gate",
+            "memory_store",
+            "MemoryStore",
+            "MemoryRevision",
+            "MemoryChangeBlock",
+            "MemoryNamespace",
+            "File::",
+            "PathBuf",
+        ] {
+            assert!(
+                !source.contains(forbidden),
+                "agos-bot source {} must stay pure in-memory without SQL/file/thread/clock/memory storage token: {forbidden}",
+                path.display()
+            );
+        }
+    });
+    assert!(
+        scanned >= 8,
+        "agos-bot manifest guard must recursively scan all src files (scanned {scanned})"
+    );
+    let memory_mod = src_dir.join("memory/mod.rs");
+    assert!(
+        memory_mod.is_file(),
+        "agos-bot must keep the M3 memory boundary module"
+    );
+    let memory_source = fs::read_to_string(&memory_mod).expect("memory module");
+    assert!(
+        memory_source.contains(concat!("TODO(M", "3)")),
+        "memory placeholder must document the remaining M3 work"
+    );
+}
+
+#[test]
 fn inv_repo_9_kernel_has_no_concrete_tools_jobs_or_old_adapter_remnants() {
     // INV-REPO-7, INV-REPO-9, INV-TOOL-1: kernel carries no concrete tool/Job/
     // wait/subagent implementation, no old temporary tools.rs/fake.rs adapter,
-    // and no S4 transition marker remnants; tools hooks live in agos-tools.
+    // and no S4/S5 transition marker remnants or duplicated Bot ownership/
+    // cascade business; tools hooks live in agos-tools and Bot orchestration
+    // lives in agos-bot.
     let kernel_src = workspace_root().join("crates/agos-kernel/src");
     assert!(!kernel_src.join("tools.rs").exists());
     assert!(!kernel_src.join("fake.rs").exists());
@@ -844,12 +995,20 @@ fn inv_repo_9_kernel_has_no_concrete_tools_jobs_or_old_adapter_remnants() {
             "JobWaitConsumedPayload",
             "JobBackgroundedPayload",
             concat!("TODO(S", "4)"),
+            concat!("TODO(S", "5)"),
+            "BotCreatedPayload",
+            "BotDeletedPayload",
+            "TombstoneCausePayload",
+            "TombstoneCauseKindPayload",
+            "close_subtree",
+            "bot_forest_preorder",
+            "tombstone_convergence_plan",
             "tools.rs",
             "fake.rs",
         ] {
             assert!(
                 !source.contains(forbidden),
-                "agos-kernel source {} must not contain concrete tool/Job/old adapter token: {forbidden}",
+                "agos-kernel source {} must not contain concrete tool/Job/old adapter/Bot ownership token: {forbidden}",
                 path.display()
             );
         }
@@ -868,6 +1027,8 @@ fn inv_repo_9_kernel_has_no_concrete_tools_jobs_or_old_adapter_remnants() {
         "repository.md",
         "threads.md",
         "persistence.md",
+        "memory-store.md",
+        "memory-retrieval.md",
         "glossary.md",
     ] {
         let path = docs_dir.join(name);
@@ -878,10 +1039,30 @@ fn inv_repo_9_kernel_has_no_concrete_tools_jobs_or_old_adapter_remnants() {
                 "{} must not contain S4 transition notes",
                 path.display()
             );
+            assert!(
+                !doc.contains(concat!("TODO(S", "5)")),
+                "{} must not contain S5 transition notes",
+                path.display()
+            );
+        }
+    }
+    for entry in fs::read_dir(&docs_dir).expect("architecture docs dir") {
+        let path = entry.expect("doc entry").path();
+        if path.extension().and_then(|ext| ext.to_str()) == Some("md") {
+            let doc = fs::read_to_string(&path).expect("architecture doc");
+            assert!(
+                !doc.contains(concat!("TODO(S", "5)")),
+                "{} must not contain S5 transition notes",
+                path.display()
+            );
         }
     }
     let roadmap = fs::read_to_string(workspace_root().join("docs/roadmap.md")).expect("roadmap");
     assert!(!roadmap.contains(concat!("TODO(S", "4)")));
+    assert!(!roadmap.contains(concat!("TODO(S", "5)")));
+    let glossary = fs::read_to_string(workspace_root().join("docs/glossary.md")).expect("glossary");
+    assert!(!glossary.contains(concat!("TODO(S", "5)")));
     let tools_doc = fs::read_to_string(docs_dir.join("tools.md")).expect("tools doc");
     assert!(tools_doc.contains("agos-tools"));
+    assert!(tools_doc.contains("agos-bot"));
 }
