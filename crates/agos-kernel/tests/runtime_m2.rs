@@ -25,8 +25,8 @@ use agos_kernel::{
     SchedulerConfig, SendMessageRequest, TimerMode,
 };
 use agos_model::{
-    MockDriver, MockOutcome, MockScript, MockStep, ModelDriver, ModelError, ModelEvent,
-    ModelRequest, ModelStream, ToolCallDelta,
+    MockDriver, MockOutcome, MockScript, MockStep, ModelDriver, ModelError, ModelEvent, ModelInput,
+    ModelStream, ToolCallDelta,
 };
 use agos_storage::{EventQuery, Storage};
 use agos_thread::{HookHost, ThreadTimerKey, ToolHook, ToolStartContext, ToolWaitability};
@@ -461,7 +461,7 @@ use std::collections::VecDeque;
 
 struct QueueDriver {
     steps: Mutex<VecDeque<Vec<ModelEvent>>>,
-    requests: Mutex<Vec<ModelRequest>>,
+    requests: Mutex<Vec<ModelInput>>,
 }
 
 impl QueueDriver {
@@ -480,7 +480,7 @@ impl QueueDriver {
     fn push_tools(&self, calls: Vec<(&str, Value)>) {
         self.push(tool_events(calls));
     }
-    fn requests(&self) -> Vec<ModelRequest> {
+    fn requests(&self) -> Vec<ModelInput> {
         lock(&self.requests).clone()
     }
 }
@@ -502,7 +502,7 @@ impl ModelDriver for QueueDriver {
     fn model_name(&self) -> &str {
         "queue-model"
     }
-    fn stream(&self, request: ModelRequest) -> Result<Box<dyn ModelStream>, ModelError> {
+    fn stream(&self, request: ModelInput) -> Result<Box<dyn ModelStream>, ModelError> {
         lock(&self.requests).push(request.clone());
         let events = lock(&self.steps)
             .pop_front()
@@ -545,7 +545,7 @@ fn error_event(code: &str, message: &str, retryable: bool) -> Vec<ModelEvent> {
     vec![ModelEvent::Error(
         ModelError::failed(message)
             .with_agos_code(code)
-            .with_optional_retryable(Some(retryable)),
+            .with_retryable(retryable),
     )]
 }
 
@@ -1357,24 +1357,24 @@ fn m2_fake_gate_blocks_concurrently_and_interrupt_cancels_without_slot() {
     });
 }
 
-type DriverHandler = dyn Fn(&ModelRequest, &CancellationToken) -> Vec<ModelEvent> + Send + Sync;
+type DriverHandler = dyn Fn(&ModelInput, &CancellationToken) -> Vec<ModelEvent> + Send + Sync;
 
 struct FnDriver {
     handler: Arc<DriverHandler>,
-    requests: Mutex<Vec<ModelRequest>>,
+    requests: Mutex<Vec<ModelInput>>,
 }
 
 impl FnDriver {
     fn new<F>(handler: F) -> Arc<Self>
     where
-        F: Fn(&ModelRequest, &CancellationToken) -> Vec<ModelEvent> + Send + Sync + 'static,
+        F: Fn(&ModelInput, &CancellationToken) -> Vec<ModelEvent> + Send + Sync + 'static,
     {
         Arc::new(Self {
             handler: Arc::new(handler),
             requests: Mutex::new(Vec::new()),
         })
     }
-    fn requests(&self) -> Vec<ModelRequest> {
+    fn requests(&self) -> Vec<ModelInput> {
         lock(&self.requests).clone()
     }
 }
@@ -1386,7 +1386,7 @@ impl ModelDriver for FnDriver {
     fn model_name(&self) -> &str {
         "fn-model"
     }
-    fn stream(&self, request: ModelRequest) -> Result<Box<dyn ModelStream>, ModelError> {
+    fn stream(&self, request: ModelInput) -> Result<Box<dyn ModelStream>, ModelError> {
         lock(&self.requests).push(request.clone());
         let events = (self.handler)(&request, request.cancellation());
         Ok(Box::new(VecStream {
@@ -1847,7 +1847,7 @@ fn m2_fork_thread_copies_prefix_and_does_not_copy_background_jobs() {
     });
     let requests = driver.requests();
     assert_eq!(requests.len(), 2);
-    let source_projection = ModelRequest::new(source_history.clone()).normalized_json();
+    let source_projection = ModelInput::new(source_history.clone()).normalized_json();
     let fork_projection = requests[1].normalized_json();
     let source_messages = source_projection["messages"].as_array().expect("messages");
     let fork_messages = fork_projection["messages"].as_array().expect("messages");
@@ -2104,7 +2104,7 @@ impl ModelDriver for InterruptDriver {
     fn model_name(&self) -> &str {
         "interrupt-model"
     }
-    fn stream(&self, _request: ModelRequest) -> Result<Box<dyn ModelStream>, ModelError> {
+    fn stream(&self, _request: ModelInput) -> Result<Box<dyn ModelStream>, ModelError> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
         if call == 1 {
             if let Some(tx) = lock(&self.entered_tx).take() {
@@ -2328,7 +2328,7 @@ impl ModelDriver for TerminateDriver {
     fn model_name(&self) -> &str {
         "terminate-model"
     }
-    fn stream(&self, _request: ModelRequest) -> Result<Box<dyn ModelStream>, ModelError> {
+    fn stream(&self, _request: ModelInput) -> Result<Box<dyn ModelStream>, ModelError> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
         if call == 0 {
             if let Some(tx) = lock(&self.entered_tx).take() {
@@ -4952,7 +4952,7 @@ impl ModelDriver for PanicDriver {
     fn model_name(&self) -> &str {
         "panic-model"
     }
-    fn stream(&self, _request: ModelRequest) -> Result<Box<dyn ModelStream>, ModelError> {
+    fn stream(&self, _request: ModelInput) -> Result<Box<dyn ModelStream>, ModelError> {
         if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
             panic!("driver panic");
         }
@@ -7143,7 +7143,7 @@ impl ModelDriver for BlockingDriver {
     fn model_name(&self) -> &str {
         "blocking-model"
     }
-    fn stream(&self, request: ModelRequest) -> Result<Box<dyn ModelStream>, ModelError> {
+    fn stream(&self, request: ModelInput) -> Result<Box<dyn ModelStream>, ModelError> {
         *lock(&self.requests) += 1;
         Ok(Box::new(BlockingStream {
             token: request.cancellation().clone(),
@@ -7744,7 +7744,7 @@ impl ModelDriver for WaitCancelDriver {
     fn model_name(&self) -> &str {
         "wait-cancel"
     }
-    fn stream(&self, request: ModelRequest) -> Result<Box<dyn ModelStream>, ModelError> {
+    fn stream(&self, request: ModelInput) -> Result<Box<dyn ModelStream>, ModelError> {
         Ok(Box::new(WaitCancelStream {
             token: request.cancellation().clone(),
         }))

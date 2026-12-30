@@ -3,9 +3,8 @@
 //! Spec: docs/architecture/repository.md
 //!
 //! The guard validates all current workspace crates, including the split
-//! whitelists (`agos-thread`, `agos-storage`, `agos-tools`, and `agos-bot` are
-//! present; `agos-model-rig` is guarded by its target dependency boundary as
-//! later split work lands).
+//! whitelists (`agos-thread`, `agos-storage`, `agos-tools`, `agos-bot`, and the
+//! L2-only `agos-model-rig` adapter crate).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -211,6 +210,7 @@ fn inv_repo_2_domain_depends_only_on_serde_and_owns_shared_event_types() {
                 "rig-core",
                 "reqwest",
                 "hyper",
+                "http",
             ],
         );
         assert_subset("agos-domain", kind, names, &["serde"]);
@@ -333,6 +333,7 @@ fn inv_repo_4_model_depends_only_on_domain_serde_and_serde_json() {
                 "tokio",
                 "reqwest",
                 "hyper",
+                "http",
                 "agos-storage",
                 "agos-protocol",
                 "agos-kernel",
@@ -380,6 +381,7 @@ fn inv_repo_6_protocol_depends_only_on_domain_serde_and_serde_json() {
                 "agos-model-rig",
                 "agos-testkit",
                 "tokio",
+                "http",
             ],
         );
     }
@@ -634,6 +636,7 @@ fn inv_repo_5_all_workspace_crates_are_unpublished() {
         "agos-domain",
         "agos-kernel",
         "agos-model",
+        "agos-model-rig",
         "agos-protocol",
         "agos-scheduler",
         "agos-server",
@@ -684,6 +687,7 @@ fn inv_repo_9_thread_dependency_whitelist_and_no_concrete_tools() {
                 "rusqlite",
                 "rig-core",
                 "tokio",
+                "http",
                 "agos-testkit",
             ],
         );
@@ -820,6 +824,7 @@ fn inv_repo_9_tools_dependency_whitelist_no_forbidden_types_or_production_fake()
                 "rusqlite",
                 "rig-core",
                 "tokio",
+                "http",
             ],
         );
     }
@@ -1001,6 +1006,7 @@ fn inv_repo_9_bot_dependency_whitelist_no_forbidden_types_or_memory_storage() {
                 "tokio",
                 "reqwest",
                 "hyper",
+                "http",
             ],
         );
     }
@@ -1205,6 +1211,11 @@ fn inv_repo_9_kernel_has_no_concrete_tools_jobs_or_old_adapter_remnants() {
                 "{} must not contain S5 transition notes",
                 path.display()
             );
+            assert!(
+                !doc.contains(concat!("TODO(S", "6)")),
+                "{} must not contain S6 transition notes",
+                path.display()
+            );
         }
     }
     for entry in fs::read_dir(&docs_dir).expect("architecture docs dir") {
@@ -1216,13 +1227,20 @@ fn inv_repo_9_kernel_has_no_concrete_tools_jobs_or_old_adapter_remnants() {
                 "{} must not contain S5 transition notes",
                 path.display()
             );
+            assert!(
+                !doc.contains(concat!("TODO(S", "6)")),
+                "{} must not contain S6 transition notes",
+                path.display()
+            );
         }
     }
     let roadmap = fs::read_to_string(workspace_root().join("docs/roadmap.md")).expect("roadmap");
     assert!(!roadmap.contains(concat!("TODO(S", "4)")));
     assert!(!roadmap.contains(concat!("TODO(S", "5)")));
+    assert!(!roadmap.contains(concat!("TODO(S", "6)")));
     let glossary = fs::read_to_string(workspace_root().join("docs/glossary.md")).expect("glossary");
     assert!(!glossary.contains(concat!("TODO(S", "5)")));
+    assert!(!glossary.contains(concat!("TODO(S", "6)")));
     let tools_doc = fs::read_to_string(docs_dir.join("tools.md")).expect("tools doc");
     assert!(tools_doc.contains("agos-tools"));
     assert!(tools_doc.contains("agos-bot"));
@@ -1230,9 +1248,13 @@ fn inv_repo_9_kernel_has_no_concrete_tools_jobs_or_old_adapter_remnants() {
 
 #[test]
 fn inv_repo_4_9_only_model_rig_may_use_rig_tokio_or_http_and_never_from_l0_l1() {
-    // INV-REPO-4, INV-REPO-9, INV-REPO-10: S6 has not landed, so no crate may
-    // pull rig-core/tokio/HTTP; when agos-model-rig exists it is L2 and may only
-    // depend on L0 agos-model (never kernel/bot/tools/storage/thread).
+    // INV-REPO-4, INV-REPO-9, INV-REPO-10: agos-model-rig (L2) is the only
+    // crate that may pull rig-core/tokio/HTTP; it may depend only on the L0
+    // agos-model workspace crate (plus external rig/HTTP/tokio implementation
+    // deps) and must not be depended on by any L0/L1 or other L2 concrete crate
+    // except the agos-server composition root.
+    let mut saw_model_rig = false;
+    let mut model_rig_dependents = BTreeSet::new();
     for entry in fs::read_dir(workspace_root().join("crates")).expect("crates dir") {
         let path = entry.expect("crate entry").path();
         let Some(name) = path
@@ -1245,13 +1267,39 @@ fn inv_repo_4_9_only_model_rig_may_use_rig_tokio_or_http_and_never_from_l0_l1() 
             continue;
         }
         let manifest = fs::read_to_string(path.join("Cargo.toml")).expect("manifest");
-        for (kind, names) in parse_manifest_dependencies(&manifest) {
+        if name == "agos-model-rig" {
+            saw_model_rig = true;
+            assert!(
+                manifest.contains("version = \"=0.47.2\""),
+                "agos-model-rig must pin rig-core 0.47.2"
+            );
+        }
+        let parsed = parse_manifest_dependencies(&manifest);
+        for (kind, names) in &parsed {
+            if names.contains("agos-model-rig") && name != "agos-model-rig" {
+                model_rig_dependents.insert(name.clone());
+            }
             if name == "agos-model-rig" && kind == "dependencies" {
-                assert_subset("agos-model-rig", &kind, &names, &["agos-model"]);
+                let workspace_crates: Vec<String> = names
+                    .iter()
+                    .filter(|dep| dep.starts_with("agos-"))
+                    .cloned()
+                    .collect();
+                assert_eq!(
+                    workspace_crates,
+                    vec!["agos-model".to_owned()],
+                    "agos-model-rig may only depend on workspace crate agos-model"
+                );
+                assert_subset(
+                    "agos-model-rig",
+                    kind,
+                    names,
+                    &["agos-model", "futures", "http", "rig-core", "tokio"],
+                );
                 assert_no_forbidden(
                     "agos-model-rig",
-                    &kind,
-                    &names,
+                    kind,
+                    names,
                     &[
                         "agos-domain",
                         "agos-kernel",
@@ -1266,13 +1314,17 @@ fn inv_repo_4_9_only_model_rig_may_use_rig_tokio_or_http_and_never_from_l0_l1() 
                         "agos-cli",
                     ],
                 );
+                assert!(
+                    names.contains("rig-core"),
+                    "agos-model-rig must depend on rig-core"
+                );
                 continue;
             }
             if name == "agos-model-rig" {
                 assert_no_forbidden(
                     "agos-model-rig",
-                    &kind,
-                    &names,
+                    kind,
+                    names,
                     &[
                         "agos-domain",
                         "agos-kernel",
@@ -1291,21 +1343,66 @@ fn inv_repo_4_9_only_model_rig_may_use_rig_tokio_or_http_and_never_from_l0_l1() 
             }
             assert_no_forbidden(
                 &name,
-                &kind,
-                &names,
+                kind,
+                names,
                 &[
                     "rig-core",
                     "tokio",
                     "reqwest",
                     "hyper",
                     "ureq",
+                    "http",
                     "interprocess",
                 ],
             );
         }
     }
+    assert!(saw_model_rig, "agos-model-rig crate must exist");
+    assert_eq!(
+        model_rig_dependents,
+        BTreeSet::from(["agos-server".to_owned()]),
+        "only agos-server L2 composition root may depend on agos-model-rig"
+    );
+    let model_rig_src = workspace_root().join("crates/agos-model-rig/src");
+    let mut scanned = 0_usize;
+    scanned += scan_rust_sources(&model_rig_src, &mut |path, source| {
+        for forbidden in [
+            "agos_thread",
+            "agos_storage",
+            "agos_kernel",
+            "agos_bot",
+            "agos_tools",
+            "agos_server",
+            "agos_protocol",
+            "agos_client",
+            "agos_cli",
+            "rusqlite",
+            "std::fs",
+            "std::net",
+            "std::process",
+        ] {
+            assert!(
+                !source.contains(forbidden),
+                "agos-model-rig source {} must not contain forbidden dependency token: {forbidden}",
+                path.display()
+            );
+        }
+    });
+    assert!(
+        scanned >= 4,
+        "agos-model-rig guard must scan all source files (scanned {scanned})"
+    );
+    let src_dir = workspace_root().join("crates/agos-model/src");
+    scan_rust_sources(&src_dir, &mut |path, source| {
+        for forbidden in ["rig_core::", "tokio::", "reqwest::", "hyper::"] {
+            assert!(
+                !source.contains(forbidden),
+                "agos-model source {} must stay provider-neutral: {forbidden}",
+                path.display()
+            );
+        }
+    });
 }
-
 #[test]
 fn inv_repo_10_l0_l1_l2_layering_and_normal_dev_dependency_separation() {
     // INV-REPO-10 (and INV-REPO-7/9): L0 crates are pure capability libraries
@@ -1409,6 +1506,7 @@ fn inv_repo_10_l0_l1_l2_layering_and_normal_dev_dependency_separation() {
     let server_deps = deps(&server, "dependencies");
     assert!(server_deps.contains("agos-kernel"));
     assert!(server_deps.contains("agos-tools"));
+    assert!(server_deps.contains("agos-model-rig"));
     assert_no_forbidden(
         "agos-server",
         "dependencies",
@@ -1451,4 +1549,91 @@ fn inv_repo_10_l0_l1_l2_layering_and_normal_dev_dependency_separation() {
     assert!(server_composition.contains("ToolRegistry::new()"));
     assert!(server_composition.contains("impl ToolIdempotencyGuard for StorageIdempotencyGuard"));
     assert!(server_composition.contains("impl HookLedgerSource for StorageHookLedgerSource"));
+    assert!(server_composition.contains("RigModelDriver"));
+    assert!(server_composition.contains("pub fn build_model_driver"));
+    let server_source =
+        fs::read_to_string(workspace_root().join("crates/agos-server/src/server.rs"))
+            .expect("server source");
+    assert!(server_source.contains("composition::mock_model_driver"));
+    for forbidden in ["rig_core", "tokio::", "reqwest::"] {
+        assert!(
+            !server_source.contains(forbidden) && !server_composition.contains(forbidden),
+            "server must only access rig via agos-model-rig, found {forbidden}"
+        );
+    }
+}
+
+#[test]
+fn inv_repo_4_10_global_http_tokio_rig_guard_and_server_model_driver_injection() {
+    // INV-REPO-4, INV-REPO-10: `http` is treated as a globally forbidden
+    // dependency token like rig/tokio/reqwest; only L2 agos-model-rig may pull
+    // them (external implementation deps only, workspace only agos-model), and
+    // only agos-server composes/injects it into the kernel.
+    let forbidden = [
+        "rig-core",
+        "tokio",
+        "reqwest",
+        "hyper",
+        "ureq",
+        "http",
+        "interprocess",
+    ];
+    let mut model_rig_seen = false;
+    for entry in fs::read_dir(workspace_root().join("crates")).expect("crates dir") {
+        let path = entry.expect("crate entry").path();
+        let Some(name) = path
+            .file_name()
+            .map(|value| value.to_string_lossy().into_owned())
+        else {
+            continue;
+        };
+        if !path.join("Cargo.toml").is_file() {
+            continue;
+        }
+        let manifest = fs::read_to_string(path.join("Cargo.toml")).expect("manifest");
+        if name == "agos-model-rig" {
+            model_rig_seen = true;
+            let parsed = parse_manifest_dependencies(&manifest);
+            let normal = parsed.get("dependencies").cloned().unwrap_or_default();
+            assert!(normal.contains("agos-model"));
+            assert!(normal.contains("rig-core"));
+            assert!(manifest.contains("=0.47.2"));
+            let workspace_internal: Vec<String> = normal
+                .iter()
+                .filter(|dep| dep.starts_with("agos-"))
+                .cloned()
+                .collect();
+            assert_eq!(workspace_internal, vec!["agos-model".to_owned()]);
+            continue;
+        }
+        for (kind, names) in parse_manifest_dependencies(&manifest) {
+            assert_no_forbidden(&name, &kind, &names, &forbidden);
+        }
+    }
+    assert!(model_rig_seen, "agos-model-rig must exist");
+
+    let xtask_manifest =
+        fs::read_to_string(workspace_root().join("xtask/Cargo.toml")).expect("xtask manifest");
+    for (kind, names) in parse_manifest_dependencies(&xtask_manifest) {
+        assert_no_forbidden("xtask", &kind, &names, &forbidden);
+    }
+
+    let server = read_manifest("agos-server");
+    let server_deps = deps(&server, "dependencies");
+    assert!(server_deps.contains("agos-model-rig"));
+    assert_no_forbidden("agos-server", "dependencies", &server_deps, &forbidden);
+    let composition =
+        fs::read_to_string(workspace_root().join("crates/agos-server/src/composition.rs"))
+            .expect("composition source");
+    assert!(composition.contains("ModelDriverConfig"));
+    assert!(composition.contains("RigModelDriver::new"));
+    assert!(composition.contains("MockDriver::new"));
+    let server = fs::read_to_string(workspace_root().join("crates/agos-server/src/server.rs"))
+        .expect("server source");
+    assert!(server.contains("composition::mock_model_driver"));
+    assert!(server.contains("with_model_driver"));
+    let kernel = read_manifest("agos-kernel");
+    let kernel_deps = deps(&kernel, "dependencies");
+    assert!(!kernel_deps.contains("agos-model-rig"));
+    assert_no_forbidden("agos-kernel", "dependencies", &kernel_deps, &forbidden);
 }

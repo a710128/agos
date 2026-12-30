@@ -11,6 +11,13 @@ documentation wrap-up are still in progress. The authoritative design lives in
 [`docs/architecture/repository.md`](docs/architecture/repository.md), and
 [`docs/roadmap.md`](docs/roadmap.md).
 
+## Toolchain
+
+The workspace minimum supported Rust version is **1.97.1** (set by
+`rust-version` in the root `Cargo.toml`); local and CI verification use Rust
+1.101.0. The root `Cargo.lock` pins `rig-core` 0.47.2 for the L2
+`agos-model-rig` adapter.
+
 ## Repository checks
 
 ```sh

@@ -22,7 +22,7 @@ use agos_domain::{
     SubscribeOptions, ThreadEventDelivery, ThreadId, ThreadStatus, ThreadSubscriber, Timestamp,
     ToolCallId, ToolCallStatus, TurnId,
 };
-use agos_model::{ModelDriver, ModelError, ModelEvent, ModelRequest, ModelStream};
+use agos_model::{ModelDriver, ModelError, ModelEvent, ModelInput, ModelStream};
 use agos_scheduler::types::{BackgroundOutcome, EnqueuedOutcome, InterruptOutcome};
 use agos_scheduler::{
     ApplyLifecycleCommand, BackgroundForegroundToolCommand, BeginChildWaitCommand,
@@ -311,7 +311,7 @@ impl ModelDriver for BlockingDriver {
     fn model_name(&self) -> &str {
         "blocking"
     }
-    fn stream(&self, _request: ModelRequest) -> Result<Box<dyn ModelStream>, ModelError> {
+    fn stream(&self, _request: ModelInput) -> Result<Box<dyn ModelStream>, ModelError> {
         if let Some(tx) = self
             .entered_tx
             .lock()
@@ -336,7 +336,7 @@ impl ModelDriver for BlockingDriver {
 
 struct ScriptedDriver {
     steps: Mutex<VecDeque<Vec<ModelEvent>>>,
-    requests: Mutex<Vec<ModelRequest>>,
+    requests: Mutex<Vec<ModelInput>>,
 }
 
 impl ScriptedDriver {
@@ -363,7 +363,7 @@ impl ModelDriver for ScriptedDriver {
     fn model_name(&self) -> &str {
         "scripted"
     }
-    fn stream(&self, request: ModelRequest) -> Result<Box<dyn ModelStream>, ModelError> {
+    fn stream(&self, request: ModelInput) -> Result<Box<dyn ModelStream>, ModelError> {
         self.requests
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1020,7 +1020,8 @@ fn inv_tool_3_missing_tool_notice_is_projection_only_and_classification_change_i
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let request = requests.first().expect("request");
-        let last = request.messages().last().expect("last projected message");
+        let projected = request.projected_messages();
+        let last = projected.last().expect("last projected message");
         let last_text = last
             .content()
             .iter()

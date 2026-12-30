@@ -12,7 +12,7 @@ use agos_domain::{
     IdGenerator, Message, MessageId, MessageSource, Provenance, ThreadId, Timestamp, ToolCallId,
     TurnId,
 };
-use agos_model::{ModelDriver, ModelError, ModelEvent, ModelRequest, ModelStream, ToolCallDelta};
+use agos_model::{ModelDriver, ModelError, ModelEvent, ModelInput, ModelStream, ToolCallDelta};
 use agos_scheduler::types::{BackgroundOutcome, EnqueuedOutcome, InterruptOutcome};
 use agos_scheduler::{
     ApplyLifecycleCommand, BackgroundForegroundToolCommand, BeginChildWaitCommand,
@@ -297,7 +297,7 @@ pub enum Reply {
 
 pub struct QueueDriver {
     steps: Mutex<VecDeque<Vec<ModelEvent>>>,
-    requests: Mutex<Vec<ModelRequest>>,
+    requests: Mutex<Vec<ModelInput>>,
 }
 
 impl QueueDriver {
@@ -323,7 +323,7 @@ impl QueueDriver {
         self.push(tool_events(calls));
     }
 
-    pub fn requests(&self) -> Vec<ModelRequest> {
+    pub fn requests(&self) -> Vec<ModelInput> {
         self.requests
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -350,7 +350,7 @@ impl ModelDriver for QueueDriver {
         "queue-model"
     }
 
-    fn stream(&self, request: ModelRequest) -> Result<Box<dyn ModelStream>, ModelError> {
+    fn stream(&self, request: ModelInput) -> Result<Box<dyn ModelStream>, ModelError> {
         self.requests
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

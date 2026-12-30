@@ -1,17 +1,25 @@
-//! L2 composition-root wiring for `agos-tools` and read-only storage adapters.
+//! L2 composition-root wiring for model drivers, `agos-tools`, and read-only
+//! storage adapters.
 //!
-//! Spec: docs/architecture/kernel.md, docs/architecture/tools.md,
-//! docs/architecture/repository.md
+//! Spec: docs/architecture/kernel.md, docs/architecture/models.md,
+//! docs/architecture/tools.md, docs/architecture/repository.md
 //!
-//! `agos-tools` never touches storage; the composition root adapts read-only
-//! storage queries to the tool idempotency port and the generic extension
-//! ledger port, then injects the runtime/hooks into the L1 kernel via its
-//! public builder API.
+//! The composition root uniquely constructs the neutral `ModelDriver`
+//! (`ModelDriverConfig::Mock` from the M2 script or `ModelDriverConfig::Rig`
+//! from programmatic `RigModelConfig`) and injects it through the kernel
+//! public `KernelConfig`/server ports path into `ThreadDeps`; Mock and Rig
+//! share that same injection path, while real provider network calls remain an
+//! M4 boundary. `agos-tools` never touches storage; the composition root also
+//! adapts read-only storage queries to the tool idempotency port and the
+//! generic extension ledger port, then injects the runtime/hooks into the L1
+//! kernel via its public builder API.
 
 use std::sync::Arc;
 
 use agos_domain::{BotId, ThreadId, ToolCallId};
 use agos_kernel::{HookLedgerRow, HookLedgerSource};
+use agos_model::{MockDriver, MockScript, ModelDriver};
+use agos_model_rig::{RigConfigError, RigModelConfig, RigModelDriver};
 use agos_storage::{BackgroundJobQuery, BackgroundJobRecord, Storage};
 use agos_tools::{
     IdempotencyCheck, JobLedgerRecord, PersistedToolCall, ToolIdempotencyGuard, ToolRegistry,
@@ -120,6 +128,42 @@ fn job_ledger_from_storage(record: &BackgroundJobRecord) -> JobLedgerRecord {
         started_at: record.started_at,
         completed_at: record.completed_at,
     }
+}
+
+/// Model driver selection owned by the L2 composition root.
+///
+/// M2 server configuration always selects the deterministic Mock script.
+/// Real provider configuration remains an M4 boundary: callers may construct
+/// a [`ModelDriverConfig::Rig`] programmatically through
+/// [`build_model_driver`] and inject the returned driver via the kernel public
+/// builder or the server's injected ports without adding new config keys.
+#[derive(Debug, Clone)]
+pub enum ModelDriverConfig {
+    /// Deterministic strict Mock driver from a parsed Mock script.
+    Mock {
+        /// Parsed Mock script consumed by the driver.
+        script: MockScript,
+    },
+    /// Rig-backed real provider driver configuration.
+    Rig(RigModelConfig),
+}
+
+/// Construct the concrete `ModelDriver` in the L2 composition root.
+pub fn build_model_driver(
+    config: ModelDriverConfig,
+) -> Result<Arc<dyn ModelDriver>, RigConfigError> {
+    match config {
+        ModelDriverConfig::Mock { script } => Ok(Arc::new(MockDriver::new(script))),
+        ModelDriverConfig::Rig(config) => {
+            Ok(Arc::new(RigModelDriver::new(config)?) as Arc<dyn ModelDriver>)
+        }
+    }
+}
+
+/// Construct the production Mock driver for server startup.
+pub(crate) fn mock_model_driver(script: MockScript) -> Arc<dyn ModelDriver> {
+    build_model_driver(ModelDriverConfig::Mock { script })
+        .expect("constructing the deterministic Mock driver cannot fail")
 }
 
 /// Construct the production tool runtime with the empty default registry.

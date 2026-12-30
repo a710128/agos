@@ -7,7 +7,7 @@
 | Agos | 本项目的 Agent OS 内核及其服务端实现，替代传统 Agent 框架。 |
 | Kernel（内核） | 必须在内核中实现的最小系统能力集合；实现上 `agos-kernel` 是 L1 运行时外壳（facade/注册表/宿主线程/定时线程/执行池/subscribe 接线/恢复装配/通用 HookHost 端口/Bot 编排接线），见 [`architecture/kernel.md`](architecture/kernel.md)。 |
 | L0 / L1 / L2 分层 | L0 纯能力库（`agos-domain`/`agos-model`/`agos-scheduler`/`agos-thread`/`agos-storage`，无进程级宿主线程/全局时间线程/执行池/注册表，不依赖 L1/L2）；L1 运行时外壳（`agos-kernel` + `agos-bot`，kernel normal 依赖仅 L0+`agos-bot`）；L2 应用/扩展与组合根（`agos-server`/`agos-protocol`/`agos-client`/`agos-cli`/`agos-tools`/`agos-model-rig`/plugins/`agos-testkit` 仅测试），见 [`architecture/repository.md`](architecture/repository.md) 与 ADR-0026。 |
-| Composition root（组合根） | L2 的具体装配入口：`agos-server` 构造 `agos-tools` runtime/hooks、storage 只读适配器与 Mock/未来 `agos-model-rig` `ModelDriver`，经 kernel 公开 builder/注册 API 注入；L0/L1 不反向依赖具体 L2 crate。 |
+| Composition root（组合根） | L2 的具体装配入口：`agos-server` 通过 `ModelDriverConfig`/`build_model_driver` 构造 Mock 或 `agos-model-rig` `ModelDriver`，并构造 `agos-tools` runtime/hooks 与 storage 只读适配器，经 kernel 公开 builder/注册 API 注入；L0/L1 不反向依赖具体 L2 crate。 |
 | Userland（用户态） | 内核之外的功能，以客户端或独立进程形式运行。 |
 | Server（服务端） | 长期运行、持有全部持久状态的 Agos 内核进程；所有外部交互经客户端连接它完成。 |
 | Client（客户端） | 连接 Server 的外部程序，例如 CLI、渠道适配器、MCP 适配器。 |

@@ -2,7 +2,7 @@
 //!
 //! Spec: docs/architecture/models.md
 
-use crate::request::ModelRequest;
+use crate::input::ModelInput;
 use agos_domain::FinishReason;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -50,9 +50,6 @@ impl ToolCallDelta {
 }
 
 /// Coarse failure category for model request errors.
-///
-/// Provider-specific error classification (timeout, rate limit, retryability)
-/// remains open in `Q-MODEL-3`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ModelErrorKind {
@@ -60,7 +57,7 @@ pub enum ModelErrorKind {
     Cancelled,
     /// The model call failed without producing a valid completion response.
     Failed,
-    /// Driver-side hard error such as an invalid or mismatched script.
+    /// Driver-side hard error such as invalid input or a mismatched script.
     Driver,
 }
 
@@ -74,20 +71,24 @@ impl fmt::Display for ModelErrorKind {
     }
 }
 
-/// Error produced by a model call or driver invocation.
+/// Neutral error produced by a model call or driver invocation.
 ///
-/// Diagnostic provider details are kept only on this internal error type and
-/// are not a wire value. Retryability is left unclassified while `Q-MODEL-3`
-/// is open. `agos_code` is an optional machine-readable failure code supplied
-/// by the driver (for example the Mock script `error.agos_code`); when present
-/// the kernel maps it to `turn.failed.error.agos_code` instead of the coarse
-/// [`ModelErrorKind`] string.
+/// All classifications are final before the error leaves the driver:
+/// `retryable` is a boolean defaulting to `false` for unknown/unclassified
+/// errors. Diagnostic provider details live only on this internal type and
+/// are not wire values. `agos_code` is an optional machine-readable failure
+/// code supplied by the driver (for example the Mock script
+/// `error.agos_code` or a driver classification such as `rate_limited`);
+/// when absent the kernel falls back to the coarse [`ModelErrorKind`] string.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelError {
     kind: ModelErrorKind,
     message: String,
-    retryable: Option<bool>,
+    retryable: bool,
     agos_code: Option<String>,
+    retry_after_ms: Option<u64>,
+    http_status: Option<u16>,
+    provider_code: Option<String>,
     timeout: bool,
     diagnostic: Option<String>,
 }
@@ -97,30 +98,34 @@ impl ModelError {
         Self {
             kind,
             message: message.into(),
-            retryable: None,
+            retryable: false,
             agos_code: None,
+            retry_after_ms: None,
+            http_status: None,
+            provider_code: None,
             timeout: false,
             diagnostic: None,
         }
     }
 
-    /// Construct a cancellation error.
+    /// Construct a non-retryable cancellation error.
     pub fn cancelled() -> Self {
         Self::new(ModelErrorKind::Cancelled, "model request cancelled")
     }
 
-    /// Construct a model call failure error.
+    /// Construct a non-retryable model-call failure; unknown failures default
+    /// to non-retryable until a driver classifies them.
     pub fn failed(message: impl Into<String>) -> Self {
         Self::new(ModelErrorKind::Failed, message)
     }
 
-    /// Construct a hard driver error.
+    /// Construct a non-retryable hard driver error.
     pub fn driver(message: impl Into<String>) -> Self {
         Self::new(ModelErrorKind::Driver, message)
     }
 
-    /// Attach a retryability classification when one is available.
-    pub fn with_optional_retryable(mut self, retryable: Option<bool>) -> Self {
+    /// Set the final retryability classification.
+    pub fn with_retryable(mut self, retryable: bool) -> Self {
         self.retryable = retryable;
         self
     }
@@ -131,9 +136,21 @@ impl ModelError {
         self
     }
 
-    /// Attach an optional machine-readable failure code.
-    pub fn with_optional_agos_code(mut self, agos_code: Option<String>) -> Self {
-        self.agos_code = agos_code;
+    /// Attach a provider's retry-after hint in milliseconds.
+    pub fn with_retry_after_ms(mut self, retry_after_ms: Option<u64>) -> Self {
+        self.retry_after_ms = retry_after_ms;
+        self
+    }
+
+    /// Attach an HTTP status when the failure carried one.
+    pub fn with_http_status(mut self, http_status: Option<u16>) -> Self {
+        self.http_status = http_status;
+        self
+    }
+
+    /// Attach a provider-specific machine code.
+    pub fn with_provider_code(mut self, provider_code: Option<String>) -> Self {
+        self.provider_code = provider_code;
         self
     }
 
@@ -159,8 +176,8 @@ impl ModelError {
         &self.message
     }
 
-    /// Retryability when classified, otherwise `None` while `Q-MODEL-3` is open.
-    pub fn retryable(&self) -> Option<bool> {
+    /// Final retryability classification; unknown errors default to `false`.
+    pub fn retryable(&self) -> bool {
         self.retryable
     }
 
@@ -169,20 +186,41 @@ impl ModelError {
         self.agos_code.as_deref()
     }
 
+    /// Provider retry-after hint in milliseconds when provided.
+    pub fn retry_after_ms(&self) -> Option<u64> {
+        self.retry_after_ms
+    }
+
+    /// HTTP status when the failure carried one.
+    pub fn http_status(&self) -> Option<u16> {
+        self.http_status
+    }
+
+    /// Provider-specific machine code when available.
+    pub fn provider_code(&self) -> Option<&str> {
+        self.provider_code.as_deref()
+    }
+
     /// Whether this error is a timeout-class failure subject to
     /// `retry.max_timeout_retries`.
     pub fn is_timeout(&self) -> bool {
         self.timeout
-            || self.agos_code().is_some_and(|code| {
-                let lowered = code.to_ascii_lowercase();
-                lowered.contains("timeout") || lowered.contains("timed_out")
-            })
+            || self.agos_code.as_deref().is_some_and(contains_timeout_hint)
+            || self
+                .provider_code
+                .as_deref()
+                .is_some_and(contains_timeout_hint)
     }
 
     /// Internal provider diagnostic detail, if any.
     pub fn diagnostic(&self) -> Option<&str> {
         self.diagnostic.as_deref()
     }
+}
+
+fn contains_timeout_hint(value: &str) -> bool {
+    let lowered = value.to_ascii_lowercase();
+    lowered.contains("timeout") || lowered.contains("timed_out")
 }
 
 impl fmt::Display for ModelError {
@@ -216,7 +254,7 @@ pub enum ModelEvent {
     Completed {
         /// Normalized closed finish reason.
         finish_reason: FinishReason,
-        /// Optional opaque usage JSON; M1 does not interpret its fields.
+        /// Optional opaque usage JSON; the kernel does not interpret its fields.
         usage: Option<Value>,
     },
     /// Terminal error when no valid completion response was produced.
@@ -232,9 +270,9 @@ impl ModelEvent {
 
 /// Provider-neutral model driver boundary.
 ///
-/// Implementations convert canonical requests into a provider protocol and
-/// normalize provider output into [`ModelEvent`] values. Provider SDKs and wire
-/// types stay inside implementations (INV-MODEL-1, INV-MODEL-2).
+/// Implementations convert canonical [`ModelInput`] values into a provider
+/// protocol and normalize provider output into [`ModelEvent`] values. Provider
+/// SDKs and wire types stay inside implementations (INV-MODEL-1, INV-MODEL-2).
 pub trait ModelDriver: Send + Sync {
     /// Stable driver identifier used for diagnostics and provenance.
     fn driver_name(&self) -> &str;
@@ -247,12 +285,12 @@ pub trait ModelDriver: Send + Sync {
         self.driver_name()
     }
 
-    /// Start one model request and return its normalized event stream.
+    /// Start one model input and return its normalized event stream.
     ///
     /// Hard driver errors (for example Mock script mismatches or exhaustion)
     /// are returned as `Err`; failures represented by the model as an error
     /// outcome without a valid completion are yielded as [`ModelEvent::Error`].
-    fn stream(&self, request: ModelRequest) -> Result<Box<dyn ModelStream>, ModelError>;
+    fn stream(&self, input: ModelInput) -> Result<Box<dyn ModelStream>, ModelError>;
 }
 
 /// Pull-based stream of normalized model events.

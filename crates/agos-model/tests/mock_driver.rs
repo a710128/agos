@@ -7,7 +7,7 @@ use agos_domain::{
 };
 use agos_model::{
     CancellationToken, MOCK_DRIVER_NAME, MockDriver, MockOutcome, MockScript, MockStep,
-    ModelDriver, ModelErrorKind, ModelEvent, ModelOptions, ModelRequest, ModelStream,
+    ModelDriver, ModelErrorKind, ModelEvent, ModelInput, ModelOptions, ModelStream,
     RequestExpectation, ToolCallDelta, ToolDefinition,
 };
 use serde_json::{Value, json};
@@ -39,8 +39,8 @@ fn user_message(index: usize, text: &str) -> Message {
     )
 }
 
-fn request_with_texts(texts: &[&str]) -> ModelRequest {
-    ModelRequest::new(
+fn request_with_texts(texts: &[&str]) -> ModelInput {
+    ModelInput::new(
         texts
             .iter()
             .enumerate()
@@ -519,7 +519,7 @@ fn fingerprint_expectation_matches_exact_request_fingerprint() {
 
     // INV-MODEL-2: the fingerprint ignores ephemeral message fields and keeps
     // covering the canonical model-relevant projection.
-    let same_projection = ModelRequest::new(vec![user_message(1, "hello")]);
+    let same_projection = ModelInput::new(vec![user_message(1, "hello")]);
     assert_eq!(fingerprint, same_projection.fingerprint());
 
     let driver = MockDriver::new(MockScript::new(vec![
@@ -605,7 +605,7 @@ fn error_outcome_is_terminal_and_preserves_agos_code_and_retryable() {
             assert_eq!(error.kind(), ModelErrorKind::Failed);
             assert_eq!(error.message(), "upstream unavailable");
             assert_eq!(error.agos_code(), Some("model_unavailable"));
-            assert_eq!(error.retryable(), Some(false));
+            assert!(!error.retryable());
             assert_eq!(error.diagnostic(), None);
         }
         other => panic!("expected terminal error event, got {other:?}"),
@@ -622,7 +622,7 @@ fn error_outcome_is_terminal_and_preserves_agos_code_and_retryable() {
             assert_eq!(error.kind(), ModelErrorKind::Failed);
             assert_eq!(error.message(), "rate limited");
             assert_eq!(error.agos_code(), Some("rate_limited"));
-            assert_eq!(error.retryable(), Some(true));
+            assert!(error.retryable());
             assert_eq!(error.diagnostic(), None);
         }
         other => panic!("expected error event, got {other:?}"),
@@ -670,7 +670,7 @@ fn script_json_error_shape_requires_agos_code_message_and_retryable() {
             assert_eq!(error.kind(), ModelErrorKind::Failed);
             assert_eq!(error.message(), "boom");
             assert_eq!(error.agos_code(), Some("model_unavailable"));
-            assert_eq!(error.retryable(), Some(true));
+            assert!(error.retryable());
             assert_eq!(error.diagnostic(), None);
         }
         other => panic!("expected error event, got {other:?}"),
@@ -763,7 +763,7 @@ fn cancellation_mid_stream_emits_cancelled_error_and_drops_pending_events() {
     match cancelled {
         ModelEvent::Error(error) => {
             assert_eq!(error.kind(), ModelErrorKind::Cancelled);
-            assert_eq!(error.retryable(), None);
+            assert!(!error.retryable());
             assert_eq!(error.agos_code(), None);
         }
         other => panic!("expected cancelled error, got {other:?}"),
@@ -922,7 +922,7 @@ fn fixture_script_loads_serializes_and_replays_deterministically() {
             assert_eq!(error.kind(), ModelErrorKind::Failed);
             assert_eq!(error.message(), "upstream unavailable");
             assert_eq!(error.agos_code(), Some("model_unavailable"));
-            assert_eq!(error.retryable(), Some(true));
+            assert!(error.retryable());
             assert_eq!(error.diagnostic(), None);
         }
         other => panic!("expected error event, got {other:?}"),

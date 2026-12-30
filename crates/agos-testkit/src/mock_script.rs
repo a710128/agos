@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 /// Request expectation attached to a Mock script step.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MockExpectation {
-    /// Exact match against `ModelRequest::fingerprint()`.
+    /// Exact match against `ModelInput::fingerprint()`.
     Fingerprint(String),
     /// Recursive subset match against the normalized model request JSON.
     Subset(Value),
