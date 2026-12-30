@@ -758,7 +758,7 @@ fn inv_proto_7_finish_reason_is_closed_and_usage_is_opaque() {
         "message": {
             "id": "msg_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d",
             "thread_id": "thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c",
-        "item_type": null,
+            "item_type": null,
             "source": {"kind": "model"},
             "content": [{"type": "text", "text": "x", "provenance": {"kind": "system"}}],
             "wake": true,

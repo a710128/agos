@@ -1996,6 +1996,142 @@ fn m2_inbox_steer_batch_queue_fifo_controls_and_cancel() {
 }
 
 #[test]
+fn m2_inbox_steer_then_queue_during_active_turn_does_not_wake_and_recovers_blocked() {
+    // INV-THREAD-3, INV-PERSIST-3: queue control after a steer control clears
+    // the forced-steer wake flag for a wake=false item; the item is neither
+    // delivered when the active turn ends nor waking after restart recovery.
+    let db = TempDb::new("steer-then-queue");
+    let path = db.path();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let driver = Arc::new(InterruptDriver {
+        calls: AtomicU64::new(0),
+        entered_tx: Mutex::new(Some(entered_tx)),
+        release_rx: Mutex::new(Some(release_rx)),
+    });
+    let (clock, _now) = ManualClock::new(1_700_000_003_000);
+    let kernel = new_test_kernel(
+        KernelConfig::new(
+            Storage::open(&path).expect("storage"),
+            driver.clone(),
+            Arc::new(clock),
+            Box::new(DeterministicIdGenerator::new(1_700_000_003_000)),
+        )
+        .with_timer_mode(TimerMode::Manual),
+    );
+    let (_bot, thread) = setup_thread(&kernel);
+    send_text(&kernel, thread.id(), "active turn", true);
+    entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("model entered");
+    let pending = send_text_with(
+        &kernel,
+        thread.id(),
+        "queued-wake-false",
+        DeliveryMode::Queue,
+        false,
+    );
+    kernel
+        .steer_inbox(thread.id(), pending.id())
+        .expect("steer during active turn");
+    assert_eq!(
+        kernel.thread_inbox(thread.id()).expect("inbox")[0]
+            .item
+            .delivery,
+        DeliveryMode::Steer
+    );
+    kernel
+        .queue_inbox(thread.id(), pending.id())
+        .expect("queue back");
+    let inbox = kernel.thread_inbox(thread.id()).expect("inbox");
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].item.id, *pending.id());
+    assert_eq!(inbox[0].item.delivery, DeliveryMode::Queue);
+
+    release_tx.send(()).expect("release active model");
+    wait_until(Duration::from_secs(3), "active turn completes", || {
+        kernel.thread_history(thread.id()).expect("history").len() == 2
+    });
+    wait_until(Duration::from_secs(3), "thread becomes blocked", || {
+        kernel
+            .scheduler_thread_snapshot(thread.id())
+            .expect("snapshot")
+            .and_then(|snapshot| snapshot.phase)
+            == Some(agos_kernel::ThreadPhase::Blocked)
+    });
+    assert_eq!(driver.calls.load(Ordering::SeqCst), 1);
+    let history = kernel.thread_history(thread.id()).expect("history");
+    assert_eq!(history.len(), 2);
+    assert!(history.iter().all(|message| {
+        message
+            .content()
+            .iter()
+            .all(|block| block.text_content() != Some("queued-wake-false"))
+    }));
+    let inbox = kernel.thread_inbox(thread.id()).expect("inbox after turn");
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].item.id, *pending.id());
+    assert_eq!(inbox[0].item.delivery, DeliveryMode::Queue);
+    wait_until(
+        Duration::from_secs(3),
+        "steer/queue delivery events persisted",
+        || {
+            kernel
+                .read_events(&EventQuery {
+                    thread_id: Some(thread.id().clone()),
+                    ..EventQuery::default()
+                })
+                .is_ok_and(|events| {
+                    events
+                        .iter()
+                        .filter(|event| event.kind == EventKind::InboxDeliveryChanged)
+                        .count()
+                        == 2
+                })
+        },
+    );
+    drop(kernel);
+
+    let recovered_driver = QueueDriver::new();
+    recovered_driver.push_text("must not run");
+    let (clock, _now) = ManualClock::new(1_700_000_004_000);
+    let recovered = new_test_kernel(
+        KernelConfig::new(
+            Storage::open(&path).expect("reopen storage"),
+            recovered_driver.clone(),
+            Arc::new(clock),
+            Box::new(DeterministicIdGenerator::new(1_700_000_004_000)),
+        )
+        .with_timer_mode(TimerMode::Manual),
+    );
+    let report = recovered.recover_startup(10).expect("recover");
+    assert!(report.resumed.is_empty());
+    assert!(report.exhausted.is_empty());
+    assert_eq!(
+        recovered
+            .scheduler_thread_snapshot(thread.id())
+            .expect("snapshot")
+            .and_then(|snapshot| snapshot.phase),
+        Some(agos_kernel::ThreadPhase::Blocked)
+    );
+    assert!(recovered_driver.requests().is_empty());
+    let inbox = recovered
+        .thread_inbox(thread.id())
+        .expect("recovered inbox");
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].item.id, *pending.id());
+    assert_eq!(inbox[0].item.delivery, DeliveryMode::Queue);
+    let history = recovered.thread_history(thread.id()).expect("history");
+    assert_eq!(history.len(), 2);
+    assert!(history.iter().all(|message| {
+        message
+            .content()
+            .iter()
+            .all(|block| block.text_content() != Some("queued-wake-false"))
+    }));
+}
+
+#[test]
 fn m2_error_context_is_injected_only_into_next_user_model_projection() {
     // INV-THREAD-2, INV-THREAD-8, INV-MODEL-3: terminal errors annotate only the
     // next user message projection; persisted history and earlier prefix stay stable.

@@ -552,25 +552,36 @@ impl Parser {
     }
 
     fn parse_thread_inbox(&mut self) -> Result<Parsed, String> {
-        match self.peek().and_then(OsStr::to_str) {
-            Some("cancel") => {
-                self.index += 1;
-                self.parse_thread_inbox_control(ThreadInboxAction::Cancel)
+        loop {
+            match self.consume_global()? {
+                GlobalOutcome::Done(parsed) => return Ok(parsed),
+                GlobalOutcome::Consumed => continue,
+                GlobalOutcome::NotOption => {}
             }
-            Some("steer") => {
-                self.index += 1;
-                self.parse_thread_inbox_control(ThreadInboxAction::Steer)
+            match self.peek().and_then(OsStr::to_str) {
+                Some("cancel") => {
+                    self.index += 1;
+                    return self.parse_thread_inbox_control(ThreadInboxAction::Cancel);
+                }
+                Some("steer") => {
+                    self.index += 1;
+                    return self.parse_thread_inbox_control(ThreadInboxAction::Steer);
+                }
+                Some("queue") => {
+                    self.index += 1;
+                    return self.parse_thread_inbox_control(ThreadInboxAction::Queue);
+                }
+                _ => {
+                    return match self.parse_positionals("thread inbox", 1, "THREAD_ID")? {
+                        PositionalOutcome::Help(parsed) => Ok(parsed),
+                        PositionalOutcome::Values(values) => {
+                            Ok(self.finish(Command::ThreadInbox {
+                                thread_id: values[0].clone(),
+                            }))
+                        }
+                    };
+                }
             }
-            Some("queue") => {
-                self.index += 1;
-                self.parse_thread_inbox_control(ThreadInboxAction::Queue)
-            }
-            _ => match self.parse_positionals("thread inbox", 1, "THREAD_ID")? {
-                PositionalOutcome::Help(parsed) => Ok(parsed),
-                PositionalOutcome::Values(values) => Ok(self.finish(Command::ThreadInbox {
-                    thread_id: values[0].clone(),
-                })),
-            },
         }
     }
 

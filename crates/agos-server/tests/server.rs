@@ -3020,11 +3020,17 @@ impl agos_model::ModelDriver for GatedModelDriver {
 
 struct ReleaseOnDrop(Option<std::sync::mpsc::Sender<()>>);
 
-impl Drop for ReleaseOnDrop {
-    fn drop(&mut self) {
+impl ReleaseOnDrop {
+    fn release(&mut self) {
         if let Some(tx) = self.0.take() {
             let _ = tx.send(());
         }
+    }
+}
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -3416,4 +3422,165 @@ fn server_background_and_scheduler_metrics_shapes_and_restart_reset() {
     assert_eq!(restarted.interrupt_count, 0);
     assert_eq!(restarted.retry_count, 0);
     drop(client2);
+}
+
+#[test]
+fn server_inbox_steer_then_queue_in_active_turn_does_not_wake_and_restart_stays_blocked() {
+    // INV-THREAD-3, INV-PERSIST-3, INV-PROTO-4: a wake=false queue item that is
+    // steered then queued back during an active turn must not be delivered when
+    // that turn ends, must not start a new turn, and must not wake after restart.
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let driver = Arc::new(GatedModelDriver {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        entered: entered_tx,
+        release: std::sync::Mutex::new(Some(release_rx)),
+    });
+    let temp = TempDir::with_prefix("server-steer-queue");
+    let home = temp.join("home");
+    let (_script_guard, config) = config_for(
+        &home,
+        &mock_response_script("steer-queue-unused", &["unused"]),
+    );
+    let server = Server::start_with_ports(config, test_ports().with_model_driver(driver.clone()))
+        .expect("start");
+    let mut release_guard = ReleaseOnDrop(Some(release_tx));
+    let client = connect(&server);
+    let (_bot_id, thread_id) = create_bot_thread(&client);
+
+    send_text(&client, &thread_id, "active turn", Some(true), None);
+    let first_call = entered_rx
+        .recv_timeout(TIMEOUT)
+        .expect("model call entered");
+    assert_eq!(first_call, 0);
+    let pending = client
+        .thread_send(&agos_client::ThreadSendParams {
+            thread_id: thread_id.clone(),
+            content: vec![ContentBlockDto::Text {
+                text: "queued-wake-false".to_owned(),
+                provenance: None,
+            }],
+            delivery: Some(agos_client::DeliveryModeDto::Queue),
+            wake: Some(false),
+            dedup_key: Some("queued-wake-false".to_owned()),
+        })
+        .expect("send queue wake=false");
+    client
+        .inbox_steer(&agos_client::ThreadInboxSteerParams {
+            thread_id: thread_id.clone(),
+            inbox_id: pending.message.id.clone(),
+        })
+        .expect("steer during active turn");
+    client
+        .inbox_queue(&agos_client::ThreadInboxQueueParams {
+            thread_id: thread_id.clone(),
+            inbox_id: pending.message.id.clone(),
+        })
+        .expect("queue back");
+    let inbox = client
+        .thread_inbox(&agos_client::ThreadInboxParams {
+            thread_id: thread_id.clone(),
+        })
+        .expect("inbox while active");
+    assert_eq!(inbox.items.len(), 1);
+    assert_eq!(inbox.items[0].id, pending.message.id);
+    assert_eq!(inbox.items[0].delivery, agos_client::DeliveryModeDto::Queue);
+    assert!(!inbox.items[0].wake);
+
+    release_guard.release();
+    wait_until(TIMEOUT, "active turn completes", || {
+        client
+            .thread_get(&ThreadGetParams {
+                thread_id: thread_id.clone(),
+            })
+            .is_ok_and(|snapshot| snapshot.messages.len() == 2)
+    });
+    wait_until(TIMEOUT, "thread becomes blocked without new turn", || {
+        client
+            .scheduler_metrics()
+            .is_ok_and(|metrics| metrics.threads.blocked == 1)
+    });
+    assert_eq!(driver.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let history = client
+        .thread_get(&ThreadGetParams {
+            thread_id: thread_id.clone(),
+        })
+        .expect("history");
+    assert_eq!(history.messages.len(), 2);
+    assert!(history.messages.iter().all(|message| {
+        message.content.iter().all(|block| {
+            !matches!(block, ContentBlockDto::Text { text, .. } if text == "queued-wake-false")
+        })
+    }));
+    let inbox = client
+        .thread_inbox(&agos_client::ThreadInboxParams {
+            thread_id: thread_id.clone(),
+        })
+        .expect("inbox after turn");
+    assert_eq!(inbox.items.len(), 1);
+    assert_eq!(inbox.items[0].id, pending.message.id);
+    assert_eq!(inbox.items[0].delivery, agos_client::DeliveryModeDto::Queue);
+
+    // Wait for async best-effort persistence before restarting.
+    let parsed_thread: ThreadId = thread_id.parse().expect("thread id");
+    wait_until(TIMEOUT, "steer/queue and pending inbox persisted", || {
+        let Ok(storage) = Storage::open(home.join("data/agos.db")) else {
+            return false;
+        };
+        let events_changed = storage
+            .read_events(&EventQuery {
+                thread_id: Some(parsed_thread.clone()),
+                ..EventQuery::default()
+            })
+            .is_ok_and(|events| {
+                events
+                    .iter()
+                    .filter(|event| event.kind == EventKind::InboxDeliveryChanged)
+                    .count()
+                    == 2
+            });
+        let pending_id = MessageId::parse(&pending.message.id).expect("pending message id");
+        let pending_ok = storage.inbox_pending(&parsed_thread).is_ok_and(|entries| {
+            entries.len() == 1
+                && entries[0].item.id == pending_id
+                && entries[0].item.delivery == agos_domain::DeliveryMode::Queue
+        });
+        events_changed && pending_ok
+    });
+    drop(inbox);
+    drop(history);
+    drop(client);
+    drop(server);
+
+    let (_restart_script_guard, restart_config) = config_for(
+        &home,
+        &mock_response_script("steer-queue-restart", &["must not run"]),
+    );
+    let restarted = start_config(restart_config);
+    let restarted_client = connect(&restarted);
+    wait_until(TIMEOUT, "restarted thread stays blocked", || {
+        restarted_client
+            .scheduler_metrics()
+            .is_ok_and(|metrics| metrics.threads.blocked == 1)
+    });
+    let history = restarted_client
+        .thread_get(&ThreadGetParams {
+            thread_id: thread_id.clone(),
+        })
+        .expect("restart history");
+    assert_eq!(history.messages.len(), 2);
+    assert!(history.messages.iter().all(|message| {
+        message.content.iter().all(|block| {
+            !matches!(block, ContentBlockDto::Text { text, .. } if text == "queued-wake-false")
+        })
+    }));
+    let inbox = restarted_client
+        .thread_inbox(&agos_client::ThreadInboxParams {
+            thread_id: thread_id.clone(),
+        })
+        .expect("restart inbox");
+    assert_eq!(inbox.items.len(), 1);
+    assert_eq!(inbox.items[0].id, pending.message.id);
+    assert_eq!(inbox.items[0].delivery, agos_client::DeliveryModeDto::Queue);
+    drop(restarted_client);
 }

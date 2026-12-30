@@ -1080,7 +1080,7 @@ fn lifecycle_interrupt_background_inbox_and_metrics_commands_output_result_json(
     let inbox_out = run_cli(&["--socket", s, "thread", "inbox", THREAD_ID], &[], None);
     let cancel_out = run_cli(
         &[
-            "--socket", s, "thread", "inbox", "cancel", THREAD_ID, MESSAGE_ID,
+            "thread", "inbox", "--socket", s, "cancel", THREAD_ID, MESSAGE_ID,
         ],
         &[],
         None,
