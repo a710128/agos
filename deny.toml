@@ -9,7 +9,18 @@ multiple-versions = "warn"
 
 [licenses]
 version = 2
-allow = ["Apache-2.0", "MIT", "Unicode-3.0"]
+# Core permissive licenses plus transitive licenses required by the rig-core
+# 0.47.2 / reqwest / tokio / rustls stack (verified via cargo metadata).
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "Unicode-3.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "CDLA-Permissive-2.0",
+]
 
 [licenses.private]
 ignore = true

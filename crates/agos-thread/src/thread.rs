@@ -34,8 +34,8 @@ use agos_domain::{
     ThreadSubscriber, Timestamp, ToolCallId, ToolCallStatus, TurnId,
 };
 use agos_model::{
-    CancellationToken, ModelDriver, ModelError, ModelErrorKind, ModelEvent, ModelRequest,
-    ToolCallDelta, ToolDefinition,
+    CancellationToken, ModelAnnotation, ModelDriver, ModelError, ModelErrorKind, ModelEvent,
+    ModelInput, ToolCallDelta, ToolDefinition,
 };
 use agos_scheduler::{
     ApplyLifecycleCommand, EnqueueTurnCommand, FinishToolCallCommand, LifecycleOperation,
@@ -62,7 +62,6 @@ use crate::subscribe::SubscriberRegistry;
 const RESTART_NOTICE_TEXT: &str = "The server restarted while you were working. Continue from where you left off without repeating completed work.";
 const RESUME_EXHAUSTED_MESSAGE: &str =
     "Execution was interrupted repeatedly and will not be resumed automatically.";
-const TOOL_UNAVAILABLE_MESSAGE: &str = "Some tools referenced in conversation history are unavailable in the current tool registry and cannot be called.";
 
 /// Shared hook registry alias.
 pub type SharedHookRegistry = Arc<RwLock<HookRegistry>>;
@@ -3120,7 +3119,7 @@ impl ThreadInner {
                     state_meta.context_contributions = meta.context_contributions.clone();
                 }
             }
-            let context = build_projection(tx, &meta.context_contributions)?;
+            let context = build_model_input(tx, &meta.context_contributions)?;
             let turn_started = TurnStartedPayload {
                 turn_id: turn_id.to_string(),
                 trigger_message_id: meta.trigger_message_id.to_string(),
@@ -3163,11 +3162,11 @@ impl ThreadInner {
             );
             Ok(Some((meta, context, token)))
         })?;
-        let Some((meta, projected_messages, token)) = prepared else {
+        let Some((meta, model_input, token)) = prepared else {
             return Ok(());
         };
         let tools = self.model_tool_definitions();
-        let request = ModelRequest::new(projected_messages)
+        let request = model_input
             .with_tools(tools)
             .with_cancellation(token.clone());
         let driver = Arc::clone(&self.deps.driver);
@@ -3476,7 +3475,7 @@ impl ThreadInner {
                         None => {
                             let kind = error.kind();
                             let retryable = kind != ModelErrorKind::Cancelled
-                                && error.retryable() == Some(true)
+                                && error.retryable()
                                 && error.agos_code() != Some("cancelled");
                             let agos_code = error
                                 .agos_code()
@@ -3488,7 +3487,7 @@ impl ThreadInner {
                                         agos_code: agos_code.clone(),
                                         message: error.message().to_owned(),
                                     },
-                                    retry_after_ms: None,
+                                    retry_after_ms: error.retry_after_ms(),
                                     is_timeout: error.is_timeout(),
                                 };
                                 let now_ms = tx.now.as_unix_millis();
@@ -4131,37 +4130,23 @@ fn find_unconsumed_delivered_trigger(
     None
 }
 
-fn build_projection(
+fn build_model_input(
     tx: &ThreadTxn<'_>,
     context_contributions: &[Message],
-) -> Result<Vec<Message>, ThreadError> {
-    let mut projected = tx.state.messages.clone();
+) -> Result<ModelInput, ThreadError> {
+    let mut messages = tx.state.messages.clone();
+    messages.extend(context_contributions.iter().cloned());
+    let mut annotations = Vec::new();
     if let Some(terminal) = &tx.state.terminal_error
         && let Some(target) = &terminal.target_message_id
-        && let Some(message) = projected.iter_mut().find(|message| message.id() == target)
+        && messages.iter().any(|message| message.id() == target)
     {
-        let mut content = message.content().to_vec();
-        content.push(ContentBlock::text(
-            render_error_context(&terminal.error),
-            Provenance::System,
+        annotations.push(ModelAnnotation::error_context(
+            target.clone(),
+            terminal.error.agos_code.clone(),
+            terminal.error.message.clone(),
         ));
-        let mut cloned = Message::from_parts(
-            message.id().clone(),
-            message.thread_id().clone(),
-            message.item_type(),
-            message.source().clone(),
-            content,
-            message.wake(),
-            message.dedup_key().to_owned(),
-            message.metadata().map(str::to_owned),
-            message.created_at(),
-        );
-        if message.metadata().is_none() {
-            cloned = cloned.with_metadata(None);
-        }
-        *message = cloned;
     }
-    projected.extend(context_contributions.iter().cloned());
     let hooks = tx
         .inner
         .deps
@@ -4194,35 +4179,9 @@ fn build_projection(
         .filter(|name| !specs.contains_key(name))
         .collect();
     if !missing.is_empty() {
-        let body = serde_json::to_string(&json!({
-            "message": TOOL_UNAVAILABLE_MESSAGE,
-            "tools": missing,
-        }))
-        .expect("serializing tool unavailable notice cannot fail");
-        let text = format!("<agos_tool_unavailable>{body}</agos_tool_unavailable>");
-        let id = MessageId::parse("msg_00000000-0000-7000-8000-000000000001")
-            .expect("fixed projection message id is valid");
-        projected.push(Message::new(
-            id,
-            tx.inner.id.clone(),
-            MessageSource::System,
-            vec![ContentBlock::text(text, Provenance::System)],
-            false,
-            "agos_tool_unavailable",
-            tx.now,
-        ));
+        annotations.push(ModelAnnotation::tool_unavailable(missing));
     }
-    Ok(projected)
-}
-
-fn render_error_context(error: &ErrorInfo) -> String {
-    let body = serde_json::to_string(&json!({
-        "agos_code": error.agos_code,
-        "message": error.message,
-        "retryable": false,
-    }))
-    .expect("serializing error context cannot fail");
-    format!("<agos_error_context>{body}</agos_error_context>")
+    Ok(ModelInput::new(messages).with_annotations(annotations))
 }
 
 #[derive(Default)]
@@ -4253,7 +4212,7 @@ enum ModelWorkerOutcome {
 fn run_model_worker(
     thread: Thread,
     driver: Arc<dyn ModelDriver>,
-    request: ModelRequest,
+    request: ModelInput,
     request_id: RequestId,
     turn_id: TurnId,
     token: CancellationToken,

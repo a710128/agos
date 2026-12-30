@@ -335,9 +335,7 @@ mod tests {
     use super::*;
     use agos_domain::{ContentBlock, DeterministicIdGenerator, MessageSource, Provenance};
     use agos_kernel::{KernelConfig, SendMessageRequest, SystemClock};
-    use agos_model::{
-        FinishReason, ModelDriver, ModelError, ModelEvent, ModelRequest, ModelStream,
-    };
+    use agos_model::{FinishReason, ModelDriver, ModelError, ModelEvent, ModelInput, ModelStream};
     use agos_storage::Storage;
     use serde_json::Value;
     use std::sync::mpsc::{self, Receiver};
@@ -367,7 +365,7 @@ mod tests {
             "gate"
         }
 
-        fn stream(&self, _request: ModelRequest) -> Result<Box<dyn ModelStream>, ModelError> {
+        fn stream(&self, _request: ModelInput) -> Result<Box<dyn ModelStream>, ModelError> {
             if let Some(entered) = self
                 .entered
                 .lock()

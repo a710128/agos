@@ -116,7 +116,13 @@ v0 至少支持三类驱动，共用同一 `ModelDriver` 接口：
 - **Rig**（`rig-core` v0.47.2，已选定）：统一 20+ 模型供应商，带流式、typed tools 等能力；Agos 只使用其模型供应商/流式层，`agos-model-rig` 做内部类型 ↔ rig 类型转换/投影与错误归一化，不采用其 agent loop/记忆编排。其 MSRV 要求 Rust **1.97.1**；本地/CI 使用 1.101.0 验证。
 - **genai**（v0.7.7，曾对比未选）：多协议接入贴近“只做模型接入”，但不作为本决策依赖。
 - **外部 LLM 网关**（LiteLLM、Bifrost 等）：可作运维层选项，不作为内核硬依赖。
-- **MSRV/工具链**：根 `Cargo.toml` `rust-version` 在 WP-S6 从当前值升至 `1.97.1`（最低支持），`rust-toolchain.toml`/CI/文档同步说明支持 1.97.1+、本地/CI stable 1.101.0；`deny.toml` 核对 rig/tokio/reqwest 传递依赖许可。manifest 守卫必须断言 L2 `agos-model-rig` 是唯一依赖 rig-core/HTTP/tokio 的 crate、只依赖 `agos-model` 且不被 L0/L1 或其他具体扩展 crate 依赖（S6 前无 crate 含 rig/tokio）；`agos-model` 禁 SDK/tokio 守卫保留。
+- **MSRV/工具链**：根 `Cargo.toml` `rust-version = "1.97.1"`（最低支持），本地/CI 使用 Rust 1.101.0 验证；`deny.toml` 核对 rig/tokio/reqwest 传递依赖许可。manifest 守卫断言 L2 `agos-model-rig` 是唯一依赖 rig-core/HTTP/tokio 的 crate、只依赖 workspace `agos-model`、且仅 `agos-server` 组合根可依赖它，不被 L0/L1 或其他具体扩展 crate 依赖；`agos-model` 保持仅 domain/serde/serde_json 与禁 SDK/tokio/HTTP 守卫。
+
+## 实现状态
+
+- **`agos-model`（L0）**：已实现 `ModelInput`（canonical `messages`、`ToolDefinition`、`annotations`（错误上下文/记忆块/synthetic/系统注记关联）、`ModelOptions`、`CancellationToken`）、`ModelDriver` trait（`driver_name`/`model_name`/`stream`）、`ModelEvent`/`ModelStream`、中性 `ModelError`（最终 `retryable: bool`、可选 `agos_code`/`retry_after_ms`/`http_status`/`provider_code`、`timeout`/`is_timeout`）、纯 std `CancellationToken`（AtomicBool + 一次性回调通知，无线程/tokio/sleep，取消非阻塞）、纯投影 helper（错误上下文/记忆块/synthetic 标记/工具失效注记渲染与消息投影规则）及确定性 Mock 驱动（严格脚本回放、错误分类、取消不消费步骤）；旧请求类型已删除，不保留兼容别名。
+- **`agos-model-rig`（L2）**：已实现 `RigModelDriver`、`RigModelConfig`/`RigProvider`（OpenAI、OpenAI-compatible、Anthropic、Gemini，支持 provider/model/base_url/api_key）与 `ModelDriver`：`ModelInput` 经纯投影 helper 转换为 rig 请求（消息/工具 schema/选项/系统与注记），rig stream 归一化为中性 `ModelEvent`（文本/推理/工具调用增量、Completed/usage、封闭 `FinishReason`），rig/SDK/HTTP 错误映射为中性 `ModelError`（最终可重试分类、agos_code、retry_after_ms、http_status、provider_code、timeout/cancelled 等；未知默认不可重试），支持 `CancellationToken`/drop 取消并丢弃迟到事件；不做自动重试、不持久化、不写 Thread 状态/存储/kernel。默认测试离线、不访问真实网络。
+- **组合根与真实驱动边界**：`agos-server`（L2）通过 `ModelDriverConfig`/`build_model_driver` 唯一构造 Mock 或 Rig 驱动并经 kernel 公开 builder/`ServerPorts` 注入；M2 默认由 `mock_script` 选择 Mock，真实 provider 配置键、provider 网络联调与录制回放属 M4，不新增未确认的 `config.toml` 配置键。`rig-core` 锁定 v0.47.2；`agos-model-rig` 仅依赖 workspace `agos-model`，外部依赖限于 rig/HTTP/tokio 实现所需 crate，由 manifest 守卫与 `cargo tree` 验证。
 
 ## 约束
 

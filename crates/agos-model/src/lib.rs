@@ -4,16 +4,29 @@
 
 #![forbid(unsafe_code)]
 
+pub mod cancel;
 pub mod event;
+pub mod input;
 pub mod mock;
-pub mod request;
+pub mod projection;
 
-pub use agos_domain::FinishReason;
+pub use agos_domain::{
+    ContentBlock, FinishReason, Message, MessageId, MessageSource, Provenance, ThreadId, Timestamp,
+    ToolCallId,
+};
+pub use cancel::CancellationToken;
 pub use event::{ModelDriver, ModelError, ModelErrorKind, ModelEvent, ModelStream, ToolCallDelta};
+pub use input::{ModelInput, ModelOptions, ToolDefinition};
 pub use mock::{
     MOCK_DRIVER_NAME, MockDriver, MockOutcome, MockScript, MockStep, RequestExpectation,
 };
-pub use request::{CancellationToken, ModelOptions, ModelRequest, ToolDefinition};
+pub use projection::{
+    ERROR_CONTEXT_CLOSE_TAG, ERROR_CONTEXT_OPEN_TAG, MEMORY_CHANGE_CLOSE_TAG,
+    MEMORY_CHANGE_OPEN_TAG, MEMORY_CONTEXT_CLOSE_TAG, MEMORY_CONTEXT_OPEN_TAG, ModelAnnotation,
+    SyntheticMarker, TOOL_UNAVAILABLE_CLOSE_TAG, TOOL_UNAVAILABLE_MESSAGE,
+    TOOL_UNAVAILABLE_OPEN_TAG, project_messages, render_error_context, render_memory_change,
+    render_memory_context, render_synthetic_marker, render_tool_unavailable_notice,
+};
 
 #[cfg(test)]
 mod manifest_tests {

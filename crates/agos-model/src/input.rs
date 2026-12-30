@@ -1,40 +1,15 @@
-//! Provider-neutral model request types assembled from canonical domain messages.
+//! Provider-neutral model input types assembled from canonical domain messages.
 //!
 //! Spec: docs/architecture/models.md
 
+use crate::cancel::CancellationToken;
+use crate::projection::{ModelAnnotation, project_messages};
 use agos_domain::{ContentBlock, Message, MessageSource, Provenance};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Cooperative cancellation token shared by a caller and an in-flight model request.
-///
-/// Cancellation is deterministic and does not read the clock or spawn tasks.
-#[derive(Debug, Clone, Default)]
-pub struct CancellationToken {
-    cancelled: Arc<AtomicBool>,
-}
-
-impl CancellationToken {
-    /// Create a fresh, uncancelled token.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Request cancellation; all clones observe the cancelled state.
-    pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
-    }
-
-    /// Whether cancellation has been requested.
-    pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::SeqCst)
-    }
-}
-
-/// Provider-neutral tool definition passed in a model request.
+/// Provider-neutral tool definition passed in a model input.
 ///
 /// The interpretation of `parameters` as a tool schema is intentionally left
 /// opaque until `Q-TOOL-1` is resolved.
@@ -137,44 +112,60 @@ impl ModelOptions {
     }
 }
 
-/// Provider-neutral model request assembled from canonical Agos domain messages.
+/// Provider-neutral model input assembled from canonical Agos domain messages.
 ///
-/// The request carries canonical [`Message`] values with their content blocks,
-/// provenance, tool definitions, options, and a cancellation token. Conversion
-/// of those canonical blocks into a provider protocol belongs to the
-/// [`ModelDriver`](crate::ModelDriver) implementation.
+/// Input carries canonical [`Message`] values with their content blocks and
+/// provenance, neutral tool definitions, projection annotations, options, and
+/// a cancellation token. Thread assembles canonical input only; conversion of
+/// canonical blocks and annotations into a provider protocol belongs to the
+/// [`ModelDriver`](crate::ModelDriver) implementation and the pure projection
+/// helpers in [`crate::projection`].
 #[derive(Debug, Clone)]
-pub struct ModelRequest {
+pub struct ModelInput {
     messages: Vec<Message>,
     tools: Vec<ToolDefinition>,
+    annotations: Vec<ModelAnnotation>,
     options: ModelOptions,
     cancellation: CancellationToken,
 }
 
-impl ModelRequest {
-    /// Construct a request from canonical messages with no tools or options.
+impl ModelInput {
+    /// Construct input from canonical messages with no tools, annotations, or options.
     pub fn new(messages: Vec<Message>) -> Self {
         Self {
             messages,
             tools: Vec::new(),
+            annotations: Vec::new(),
             options: ModelOptions::new(),
             cancellation: CancellationToken::new(),
         }
     }
 
-    /// Replace the request's tool definitions.
+    /// Replace the input's tool definitions.
     pub fn with_tools(mut self, tools: Vec<ToolDefinition>) -> Self {
         self.tools = tools;
         self
     }
 
-    /// Replace the request's model options.
+    /// Replace the input's projection annotations.
+    pub fn with_annotations(mut self, annotations: Vec<ModelAnnotation>) -> Self {
+        self.annotations = annotations;
+        self
+    }
+
+    /// Append one projection annotation.
+    pub fn with_annotation(mut self, annotation: ModelAnnotation) -> Self {
+        self.annotations.push(annotation);
+        self
+    }
+
+    /// Replace the input's model options.
     pub fn with_options(mut self, options: ModelOptions) -> Self {
         self.options = options;
         self
     }
 
-    /// Attach a cancellation token to the request.
+    /// Attach a cancellation token to the input.
     pub fn with_cancellation(mut self, cancellation: CancellationToken) -> Self {
         self.cancellation = cancellation;
         self
@@ -185,22 +176,27 @@ impl ModelRequest {
         &self.messages
     }
 
-    /// Tool definitions supplied for this request.
+    /// Tool definitions supplied for this input.
     pub fn tools(&self) -> &[ToolDefinition] {
         &self.tools
     }
 
-    /// Model options for this request.
+    /// Projection annotations associated with this input.
+    pub fn annotations(&self) -> &[ModelAnnotation] {
+        &self.annotations
+    }
+
+    /// Model options for this input.
     pub fn options(&self) -> &ModelOptions {
         &self.options
     }
 
-    /// Cancellation token for this request.
+    /// Cancellation token for this input.
     pub fn cancellation(&self) -> &CancellationToken {
         &self.cancellation
     }
 
-    /// Normalized text of each message (all text content blocks concatenated in order).
+    /// Normalized text of each canonical message (all text content blocks concatenated in order).
     pub fn message_texts(&self) -> Vec<String> {
         self.messages
             .iter()
@@ -214,24 +210,33 @@ impl ModelRequest {
             .collect()
     }
 
-    /// Tool names in request order.
+    /// Tool names in input order.
     pub fn tool_names(&self) -> Vec<String> {
         self.tools.iter().map(|tool| tool.name.clone()).collect()
     }
 
-    /// Deterministic JSON projection of the model-relevant request content.
+    /// Deterministic projected messages with annotations rendered.
+    ///
+    /// Canonical `messages()` are never mutated. Drivers invoke this pure
+    /// helper (or [`crate::projection::project_messages`]) to obtain the model
+    /// message projection.
+    pub fn projected_messages(&self) -> Vec<Message> {
+        project_messages(&self.messages, &self.annotations)
+    }
+
+    /// Deterministic JSON projection of the model-relevant input content.
     ///
     /// The projection carries `messages` (each with `source` and `content`
-    /// blocks including `type`, `text` or future block fields, and
-    /// `provenance`), `tools` (name, optional description, and parameters),
-    /// and `options`. `source` and `provenance` use the kind-tagged JSON shape
-    /// documented in `protocol.md`. Message IDs, thread IDs, timestamps, wake
-    /// flags, deduplication keys, and cancellation state are excluded so the
+    /// blocks including `type`, `text` or tool fields, and `provenance`),
+    /// `tools` (name, optional description, and parameters), and `options`.
+    /// Annotations are rendered into the message projection through the pure
+    /// projection helper. Message IDs, thread IDs, timestamps, wake flags,
+    /// deduplication keys, and cancellation state are excluded so the
     /// projection stays deterministic and suitable for Mock `subset`
     /// assertions.
     pub fn normalized_json(&self) -> Value {
         let messages = self
-            .messages
+            .projected_messages()
             .iter()
             .map(|message| {
                 json!({
@@ -264,17 +269,18 @@ impl ModelRequest {
         })
     }
 
-    /// Stable deterministic fingerprint of the model-relevant request projection.
+    /// Stable deterministic fingerprint of the model-relevant input projection.
     ///
-    /// The fingerprint covers message sources, content block provenance and
-    /// text, tools, and options; it excludes message IDs, timestamps, wake
-    /// flags, deduplication keys, and cancellation state. Options and tool
-    /// schema hashing uses deterministic JSON serialization.
+    /// The fingerprint covers the projected message sources, content block
+    /// provenance and text, tools, and options; it excludes message IDs,
+    /// timestamps, wake flags, deduplication keys, and cancellation state.
+    /// Options and tool schema hashing uses deterministic JSON serialization.
     pub fn fingerprint(&self) -> String {
+        let projected = self.projected_messages();
         let mut hasher = Fnv1a::new();
         hasher.write_str("agos-model-request-v1");
-        hasher.write_u64(self.messages.len() as u64);
-        for message in &self.messages {
+        hasher.write_u64(projected.len() as u64);
+        for message in &projected {
             hasher.write_str(&source_key(message.source()));
             hasher.write_u64(message.content().len() as u64);
             for block in message.content() {
@@ -471,6 +477,7 @@ impl Fnv1a {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::projection::render_error_context;
     use agos_domain::{MessageId, MessageSource, ThreadId, Timestamp};
 
     fn thread_id() -> ThreadId {
@@ -491,7 +498,7 @@ mod tests {
 
     #[test]
     fn fingerprint_is_deterministic_and_tracks_model_relevant_projection() {
-        let base = ModelRequest::new(vec![message(
+        let base = ModelInput::new(vec![message(
             "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c",
             MessageSource::User,
             "hello",
@@ -503,7 +510,7 @@ mod tests {
         assert_eq!(base.fingerprint(), same.fingerprint());
         assert_eq!(base.message_texts(), vec!["hello".to_owned()]);
 
-        let changed_text = ModelRequest::new(vec![message(
+        let changed_text = ModelInput::new(vec![message(
             "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c",
             MessageSource::User,
             "hello!",
@@ -513,7 +520,7 @@ mod tests {
         )]);
         assert_ne!(base.fingerprint(), changed_text.fingerprint());
 
-        let changed_source = ModelRequest::new(vec![message(
+        let changed_source = ModelInput::new(vec![message(
             "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c",
             MessageSource::Model,
             "hello",
@@ -542,9 +549,9 @@ mod tests {
 
     #[test]
     fn normalized_json_projects_model_relevant_fields_deterministically() {
-        // INV-MODEL-2: the normalized request projection stays provider-neutral
+        // INV-MODEL-2: the normalized input projection stays provider-neutral
         // and carries canonical messages with source, content, and provenance.
-        let request = ModelRequest::new(vec![message(
+        let input = ModelInput::new(vec![message(
             "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c",
             MessageSource::Client {
                 client_id: "cli".to_owned(),
@@ -562,7 +569,7 @@ mod tests {
         .with_options(ModelOptions::new().with("temperature", 0));
 
         assert_eq!(
-            request.normalized_json(),
+            input.normalized_json(),
             json!({
                 "messages": [{
                     "source": {"kind": "client", "client_id": "cli"},
@@ -589,7 +596,7 @@ mod tests {
 
         // Ephemeral message fields and cancellation state are excluded from the
         // deterministic projection.
-        let same_projection_with_other_ephemeral_fields = ModelRequest::new(vec![Message::new(
+        let same_projection_with_other_ephemeral_fields = ModelInput::new(vec![Message::new(
             MessageId::parse("msg_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a9f").expect("message id"),
             thread_id(),
             MessageSource::Client {
@@ -613,15 +620,60 @@ mod tests {
         .with_options(ModelOptions::new().with("temperature", 0))
         .with_cancellation(CancellationToken::new());
         assert_eq!(
-            request.normalized_json(),
+            input.normalized_json(),
             same_projection_with_other_ephemeral_fields.normalized_json()
         );
     }
 
     #[test]
-    fn request_preserves_canonical_messages_and_cancellation() {
+    fn inv_model_3_annotations_project_into_normalized_json_without_mutating_canonical_messages() {
+        // INV-MODEL-3: error context and tool-unavailable annotations are
+        // rendered deterministically through projection helpers; canonical
+        // messages loaded into ModelInput remain untouched.
+        let user_id =
+            MessageId::parse("msg_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c").expect("message id");
+        let input = ModelInput::new(vec![message(
+            "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c",
+            MessageSource::User,
+            "second",
+            Provenance::User,
+        )])
+        .with_annotations(vec![
+            ModelAnnotation::error_context(user_id.clone(), "bad_request", "boom"),
+            ModelAnnotation::tool_unavailable(["old_b", "old_a"]),
+        ]);
+        let projected = input.projected_messages();
+        assert_eq!(projected.len(), 2);
+        assert_eq!(input.messages().len(), 1);
+        assert_eq!(input.messages()[0].content().len(), 1);
+        let normalized = input.normalized_json();
+        let blocks = normalized["messages"][0]["content"]
+            .as_array()
+            .expect("blocks");
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(
+            blocks[1]["text"],
+            json!(render_error_context("bad_request", "boom"))
+        );
+        assert_eq!(blocks[1]["provenance"], json!({"kind": "system"}));
+        assert_eq!(
+            normalized["messages"][1]["source"],
+            json!({"kind": "system"})
+        );
+        assert!(
+            normalized["messages"][1]["content"][0]["text"]
+                .as_str()
+                .expect("tail text")
+                .contains("\"tools\":[\"old_a\",\"old_b\"]")
+        );
+        let changed = ModelInput::new(input.messages().to_vec());
+        assert_ne!(input.fingerprint(), changed.fingerprint());
+    }
+
+    #[test]
+    fn input_preserves_canonical_messages_and_cancellation() {
         let token = CancellationToken::new();
-        let request = ModelRequest::new(vec![message(
+        let input = ModelInput::new(vec![message(
             "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c",
             MessageSource::User,
             "hello",
@@ -629,14 +681,14 @@ mod tests {
         )])
         .with_cancellation(token.clone());
 
-        assert_eq!(request.messages().len(), 1);
-        assert_eq!(request.messages()[0].source(), &MessageSource::User);
+        assert_eq!(input.messages().len(), 1);
+        assert_eq!(input.messages()[0].source(), &MessageSource::User);
         assert_eq!(
-            request.messages()[0].content()[0].provenance(),
+            input.messages()[0].content()[0].provenance(),
             &Provenance::System
         );
-        assert!(!request.cancellation().is_cancelled());
+        assert!(!input.cancellation().is_cancelled());
         token.cancel();
-        assert!(request.cancellation().is_cancelled());
+        assert!(input.cancellation().is_cancelled());
     }
 }

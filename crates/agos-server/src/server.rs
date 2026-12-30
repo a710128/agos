@@ -11,7 +11,7 @@ use crate::logging::Logger;
 use crate::outbound::{WriterMessage, WriterSender};
 use agos_domain::{BotId, IdGenerator, MessageId, MessageSource, Provenance, ThreadId, Timestamp};
 use agos_kernel::{Clock, ExtensionRuntime, Kernel, KernelConfig, SendMessageRequest, SystemClock};
-use agos_model::MockDriver;
+use agos_model::ModelDriver;
 use agos_protocol::{
     BotCreateParams, BotCreateResult, BotDto, BotGetParams, BotGetResult, CodecError,
     INTERNAL_ERROR, INVALID_REQUEST, JsonRpcResponse, METHOD_BOT_CREATE, METHOD_BOT_GET,
@@ -86,6 +86,7 @@ impl Drop for SocketGuard {
 pub struct ServerPorts {
     clock: Arc<dyn Clock>,
     id_generator: Box<dyn IdGenerator + Send>,
+    model_driver: Option<Arc<dyn ModelDriver>>,
 }
 
 impl ServerPorts {
@@ -94,6 +95,7 @@ impl ServerPorts {
         Self {
             clock: Arc::new(SystemClock),
             id_generator: Box::new(SystemIdGenerator::new()),
+            model_driver: None,
         }
     }
 
@@ -102,7 +104,15 @@ impl ServerPorts {
         Self {
             clock,
             id_generator,
+            model_driver: None,
         }
+    }
+
+    /// Inject a concrete model driver constructed by the composition root,
+    /// replacing the default Mock driver selected from server configuration.
+    pub fn with_model_driver(mut self, model_driver: Arc<dyn ModelDriver>) -> Self {
+        self.model_driver = Some(model_driver);
+        self
     }
 }
 
@@ -171,6 +181,7 @@ impl Server {
         let ServerPorts {
             clock,
             id_generator,
+            model_driver,
         } = ports;
         let logger = Logger::new(config.log_level);
         logger.debug(format!(
@@ -207,7 +218,8 @@ impl Server {
         })?;
         enforce_db_permissions(&data_dir)?;
 
-        let driver = Arc::new(MockDriver::new(config.mock_script.clone()));
+        let driver = model_driver
+            .unwrap_or_else(|| crate::composition::mock_model_driver(config.mock_script.clone()));
         let tool_runtime = crate::composition::tool_runtime(&storage);
         let extension_runtime: Arc<dyn ExtensionRuntime> = Arc::new(tool_runtime.clone());
         let ledger_source = crate::composition::ledger_source(&storage);

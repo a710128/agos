@@ -353,7 +353,8 @@ fn inv_tool_3_and_thread_8_unavailable_notice_missing_rename_and_classification_
         });
         let requests = env.driver.requests();
         let request = requests.first().expect("request");
-        let last = request.messages().last().expect("last message");
+        let projected = request.projected_messages();
+        let last = projected.last().expect("last message");
         let last_text = last
             .content()
             .iter()

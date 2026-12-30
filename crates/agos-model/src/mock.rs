@@ -3,7 +3,7 @@
 //! Spec: docs/architecture/models.md
 
 use crate::event::{ModelDriver, ModelError, ModelEvent, ModelStream, ToolCallDelta};
-use crate::request::ModelRequest;
+use crate::input::ModelInput;
 use agos_domain::FinishReason;
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -17,10 +17,10 @@ pub const MOCK_DRIVER_NAME: &str = "mock";
 /// Assertion checked against a normalized model request.
 ///
 /// A step expectation is exactly one of an exact request fingerprint or a
-/// recursive JSON subset match against [`ModelRequest::normalized_json`].
+/// recursive JSON subset match against [`ModelInput::normalized_json`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum RequestExpectation {
-    /// Compare [`ModelRequest::fingerprint`] against this exact string.
+    /// Compare [`ModelInput::fingerprint`] against this exact string.
     Fingerprint(String),
     /// Recursively match the normalized request JSON against this subset.
     Subset(Value),
@@ -37,7 +37,7 @@ impl RequestExpectation {
         Self::Subset(subset)
     }
 
-    fn mismatch(&self, request: &ModelRequest) -> Option<String> {
+    fn mismatch(&self, request: &ModelInput) -> Option<String> {
         match self {
             Self::Fingerprint(expected) => {
                 let actual = request.fingerprint();
@@ -539,7 +539,7 @@ impl ModelDriver for MockDriver {
         self.script.name.as_deref().unwrap_or(MOCK_DRIVER_NAME)
     }
 
-    fn stream(&self, request: ModelRequest) -> Result<Box<dyn ModelStream>, ModelError> {
+    fn stream(&self, request: ModelInput) -> Result<Box<dyn ModelStream>, ModelError> {
         if request.cancellation().is_cancelled() {
             return Ok(Box::new(MockModelStream::new(
                 VecDeque::from([ModelEvent::Error(ModelError::cancelled())]),
@@ -606,7 +606,7 @@ fn build_events(outcome: &MockOutcome) -> VecDeque<ModelEvent> {
         } => {
             let error = ModelError::failed(message.clone())
                 .with_agos_code(agos_code.clone())
-                .with_optional_retryable(Some(*retryable))
+                .with_retryable(*retryable)
                 .with_timeout({
                     let lowered = agos_code.to_ascii_lowercase();
                     lowered.contains("timeout") || lowered.contains("timed_out")
@@ -619,12 +619,12 @@ fn build_events(outcome: &MockOutcome) -> VecDeque<ModelEvent> {
 
 struct MockModelStream {
     events: VecDeque<ModelEvent>,
-    cancellation: crate::request::CancellationToken,
+    cancellation: crate::cancel::CancellationToken,
     finished: bool,
 }
 
 impl MockModelStream {
-    fn new(events: VecDeque<ModelEvent>, cancellation: crate::request::CancellationToken) -> Self {
+    fn new(events: VecDeque<ModelEvent>, cancellation: crate::cancel::CancellationToken) -> Self {
         Self {
             events,
             cancellation,

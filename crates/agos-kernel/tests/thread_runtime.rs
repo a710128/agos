@@ -14,7 +14,7 @@ use agos_domain::{
     MessageSource, Provenance, ThreadEventDelivery, ThreadSubscriber, Timestamp,
 };
 use agos_kernel::{Clock, Kernel, KernelConfig, SendMessageRequest, TimerMode};
-use agos_model::{ModelDriver, ModelError, ModelEvent, ModelRequest, ModelStream};
+use agos_model::{ModelDriver, ModelError, ModelEvent, ModelInput, ModelStream};
 use agos_storage::{EventQuery, Storage};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -88,7 +88,7 @@ impl ModelDriver for CountingDriver {
     fn model_name(&self) -> &str {
         "counting"
     }
-    fn stream(&self, _request: ModelRequest) -> Result<Box<dyn ModelStream>, ModelError> {
+    fn stream(&self, _request: ModelInput) -> Result<Box<dyn ModelStream>, ModelError> {
         *self.requests.lock().unwrap_or_else(PoisonError::into_inner) += 1;
         Ok(Box::new(VecStream(
             vec![
