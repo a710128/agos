@@ -9,7 +9,7 @@
 | Userland（用户态） | 内核之外的功能，以客户端或独立进程形式运行。 |
 | Server（服务端） | 长期运行、持有全部持久状态的 Agos 内核进程；所有外部交互经客户端连接它完成。 |
 | Client（客户端） | 连接 Server 的外部程序，例如 CLI、渠道适配器、MCP 适配器。 |
-| Bot | Agent 进程：拥有独立身份、Bot 级记忆边界、Thread 树与数字优先级的执行主体；v0 无 Bot 并发配额。 |
+| Bot | Agent 进程：拥有独立身份、Bot 级记忆边界、Thread 树与数字优先级的执行主体；v0 无 Bot 并发配额。Bot 聚合/生命周期与 Thread 所有权/级联编排归 `agos-bot`。 |
 | Thread（线程） | Bot 内的长期并发执行单元，拥有私有工作上下文、持久 inbox 与 base priority；生命周期状态为 active/terminated/deleted（见 ADR-0019）。 |
 | Subthread（子线程） | 由某个 Thread 通过 `parent_thread_id` 创建并归其管理的 Thread。 |
 | Fork（派生线程） | 以源 Thread 在同一提交点的完整已确定历史快照创建 Subthread（不含待交付 inbox/未交付通知）；运行中工具在末尾补取消结果，不复制源后台 Job 与子线程，Bot 记忆不受影响。fork 出的 Thread 是完整普通 Thread（无专门 fork-of-fork 规则）；当前完整复制较重，后续迭代可优化为更轻量 fork。 |
@@ -22,7 +22,7 @@
 | 入队 / 准入（admit / admission） | 将输入写入持久 inbox 并执行幂等核对/容量准入控制；同 id/thread/type 重复入队返回既有项；`max_queued_turns` 仅限制调度就绪队列，不计重试等待。 |
 | Message（消息） | 内核统一投递给 Thread 的内容信封；交付后的 canonical 消息保留 `item_type`、`source`、`provenance`、可选 `metadata`。 |
 | Wake（唤醒） | 控制 inbox 输入是否立即唤醒执行的标志（对应 opencode `resume` 语义），不影响持久性；唤醒序号是调度器确定性分配的先到先服务序号。 |
-| Memory（记忆） | Bot 级长期共享的文本存储，由 `agos-bot` 包内 memory 模块以普通 Markdown 文件直接读写管理，按 Bot 逻辑隔离；文件本身是记忆内容的事实来源（不是事件日志派生视图），不依赖 storage/SQLite。 |
+| Memory（记忆） | Bot 级长期共享的文本存储，由 `agos-bot` 包内 memory 模块以普通 Markdown 文件直接读写管理，按 Bot 逻辑隔离；文件本身是记忆内容的事实来源（不是事件日志派生视图），不依赖 storage/SQLite。M2 仅保留该模块的边界占位（无实际记忆行为），实现属 M3。 |
 | Memory namespace | 每个 Bot 独占的逻辑记忆命名空间；真实磁盘位置不是公开接口。 |
 | Memory maintainer | 每个 Bot 有且只有一个的记忆维护线程，是记忆的唯一写者。 |
 | Memory revision | Bot 级单调递增的记忆修订号；每次记忆文件写入完成/校验通过时由 `agos-bot` memory 模块原子推进（与修订历史一并维护，不依赖 storage/SQLite 事务）。 |
@@ -87,4 +87,4 @@
 | Thread hook / HookHost | Thread 的通用扩展点（`ContextHook`/`ToolHook`/`LifecycleHook` 等）与 kernel 提供的能力端口（命令路由/执行池/定时器/子线程工厂/只读扩展 ledger 端口 `extension_ledger`）；工具/Job/wait/subagent 扩展由 `agos-tools` 实现（fake 仅 `test-support`），memory 扩展归 `agos-bot`，一律经 hook 注入，不写进 Thread 本体。 |
 | Waitability | 工具分为 `Waitable`（可后台/可等待/跨 Step 存活）与 `NonWaitable`（Step 内完成）的抽象；**不持久化**，工具能否等待只看当前注册的工具并按工具名匹配；已持久历史引用工具缺失/改名时按 [`architecture/tools.md`](architecture/tools.md) 在模型投影尾部输出 `<agos_tool_unavailable>` 注记；同名分类变化不触发注记且按当前分类用于后续快照/注入、已有 Job 不迁移/取消；恢复/fork/compact 未终态一律取消不重跑、已终态历史不改写（见 `INV-TOOL-3`）。 |
 | 最佳努力持久化（Best-effort persistence） | Thread 状态更新/事件发布后立即返回，不等待 storage 确认；storage 作为单订阅者单飞有序的普通订阅者异步按批次尽力落盘、不重试/不重交付、不依赖事件级/线程级序号幂等键；不做 storage ack 水位、不等待提交响应、不做事务失败回滚/失败重载/跨 Thread 单事务；意外重启丢失未落盘尾部事件可接受，恢复仅基于已持久内容。 |
-| 无错终止收敛 | `terminate`/`delete`/`bot.delete` 由 kernel 调用受影响 Thread，合法参数下无错误返回（不存在/已终态幂等空列表）、并发安全、总能收敛到终态；确定性级联顺序、异步持久化、重启对已持久 tombstone 拥有者下存活后代继续收敛。 |
+| 无错终止收敛 | `terminate`/`delete`/`bot.delete` 由 `agos-bot` 经注入端口调用受影响 Thread（kernel 只做薄接线/清理），合法参数下无错误返回（不存在/已终态幂等空列表）、并发安全、总能收敛到终态；确定性级联顺序、异步持久化、重启从持久记录重建所有权并对已持久 tombstone 拥有者下存活后代继续收敛。 |

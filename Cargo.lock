@@ -3,6 +3,15 @@
 version = 4
 
 [[package]]
+name = "agos-bot"
+version = "0.0.0"
+dependencies = [
+ "agos-domain",
+ "agos-thread",
+ "serde_json",
+]
+
+[[package]]
 name = "agos-cli"
 version = "0.0.0"
 dependencies = [
@@ -29,6 +38,7 @@ dependencies = [
 name = "agos-kernel"
 version = "0.0.0"
 dependencies = [
+ "agos-bot",
  "agos-domain",
  "agos-kernel",
  "agos-model",
