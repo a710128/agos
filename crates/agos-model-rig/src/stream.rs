@@ -437,6 +437,27 @@ mod tests {
     }
 
     #[test]
+    fn inv_model_1_truncated_stream_maps_to_retryable_neutral_error() {
+        // INV-MODEL-1: an in-band truncated rig stream maps to a retryable
+        // neutral transport error and terminates the stream once.
+        use rig_core::error::ProviderError;
+        let items: BoxedItemStream =
+            Box::new(futures::stream::iter(vec![Err(ProviderError::Truncated)]));
+        let mut stream =
+            RigModelStream::for_test(items, Ok(complete_meta()), CancellationToken::new());
+        match stream.next_event() {
+            Some(ModelEvent::Error(error)) => {
+                assert_eq!(error.kind(), agos_model::ModelErrorKind::Failed);
+                assert!(error.retryable());
+                assert_eq!(error.http_status(), None);
+                assert_eq!(error.agos_code(), Some("transport_error"));
+            }
+            other => panic!("expected mapped truncated stream error, got {other:?}"),
+        }
+        assert_eq!(stream.next_event(), None);
+    }
+
+    #[test]
     fn inv_model_5_dropping_stream_drops_inflight_rig_source() {
         // INV-MODEL-5: dropping the neutral stream cancels/drops the underlying
         // provider stream instead of leaking it.

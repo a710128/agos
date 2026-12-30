@@ -44,6 +44,9 @@ fn inv_tool_1_and_thread_5_lifecycle_close_event_order_is_deterministic() {
             None,
         )
         .expect("close thread");
+    env.wait_for_event("thread terminated event", |event| {
+        event.kind == EventKind::ThreadTerminated
+    });
     let events = env.collector.events();
     let index = |kind: EventKind| {
         events

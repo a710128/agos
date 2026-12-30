@@ -22,6 +22,8 @@ use agos_testkit::{
     BOT_ID, ChildGuard, MESSAGE_ID, SUBSCRIPTION_ID, THREAD_ID, TURN_ID, TempDir,
     mock_error_script, mock_response_script, thread_send_params, wait_until, write_file,
 };
+use agos_tools::FreshIdempotencyGuard;
+use agos_tools::fake::{self, FAKE_SHELL, FAKE_SUBAGENT};
 use common::events::{
     append_bot_created, append_inbox_delivered, append_inbox_enqueued, append_model_requested,
     append_thread_created,
@@ -3426,7 +3428,7 @@ fn server_background_and_scheduler_metrics_shapes_and_restart_reset() {
 
 #[test]
 fn server_inbox_steer_then_queue_in_active_turn_does_not_wake_and_restart_stays_blocked() {
-    // INV-THREAD-3, INV-PERSIST-3, INV-PROTO-4: a wake=false queue item that is
+    // INV-THREAD-3, INV-PERSIST-3: a wake=false queue item that is
     // steered then queued back during an active turn must not be delivered when
     // that turn ends, must not start a new turn, and must not wake after restart.
     let (entered_tx, entered_rx) = std::sync::mpsc::channel();
@@ -3583,4 +3585,642 @@ fn server_inbox_steer_then_queue_in_active_turn_does_not_wake_and_restart_stays_
     assert_eq!(inbox.items[0].id, pending.message.id);
     assert_eq!(inbox.items[0].delivery, agos_client::DeliveryModeDto::Queue);
     drop(restarted_client);
+}
+
+#[test]
+fn server_foreground_tool_background_conversion_publishes_atomic_lane_batch() {
+    // INV-TOOL-1, INV-THREAD-5, INV-SCHED-2, INV-PERSIST-1: a real socket
+    // thread.background call converts a running foreground fake_shell job via
+    // the injected L2 test runtime, returns its job id, publishes the
+    // conversion batch in lane order, and later delivers the synthetic
+    // completion notification. Production default registry stays empty.
+    let script = r#"{
+        "name": "server-background-conversion",
+        "steps": [
+            {
+                "tool_call_deltas": [{
+                    "index": 0,
+                    "call_id": "provider-bg",
+                    "name": "fake_shell",
+                    "arguments_delta": "{\"command\":\"block\",\"gate_id\":\"srv-bg\"}"
+                }],
+                "text_chunks": [],
+                "finish_reason": "tool_calls"
+            },
+            {"text_chunks": ["continued after background"], "finish_reason": "stop"},
+            {"text_chunks": ["notification turn"], "finish_reason": "stop"}
+        ]
+    }"#;
+    let (runtime, controller) = fake::test_runtime(Arc::new(FreshIdempotencyGuard));
+    let temp = TempDir::with_prefix("server-bg-convert");
+    let home = temp.join("home");
+    let (_script_guard, config) = config_for(&home, script);
+    let server =
+        Server::start_with_ports(config, test_ports().with_tool_runtime(runtime)).expect("start");
+    let client = connect(&server);
+    let (_bot_id, thread_id) = create_bot_thread(&client);
+    let sub = subscribe_live(&client, &thread_id);
+    send_text(
+        &client,
+        &thread_id,
+        "start foreground shell",
+        Some(true),
+        None,
+    );
+
+    let job_id = loop {
+        let params = next_event_params(&sub);
+        if params.event.event_type() != "job.started" {
+            continue;
+        }
+        let ThreadEventDto::Raw(value) = &params.event else {
+            panic!("job.started must be a raw event");
+        };
+        assert_eq!(value["tool_name"], json!(FAKE_SHELL));
+        assert_eq!(value["background"], json!(false));
+        break value["job_id"].as_str().expect("job id").to_owned();
+    };
+    let converted = client
+        .thread_background(&agos_client::ThreadBackgroundParams {
+            thread_id: thread_id.clone(),
+        })
+        .expect("thread.background");
+    assert_eq!(converted.backgrounded_job_ids, vec![job_id.clone()]);
+
+    // Read the lane batch up to the synthetic background reminder.
+    let mut batch: Vec<(String, Value)> = Vec::new();
+    loop {
+        let params = next_event_params(&sub);
+        let kind = params.event.event_type().to_owned();
+        let raw = match &params.event {
+            ThreadEventDto::Raw(value) => value.clone(),
+            _ => json!({}),
+        };
+        batch.push((kind, raw));
+        if batch.last().is_some_and(|(kind, raw)| {
+            kind == "inbox.enqueued" && raw["item"]["metadata"]["kind"] == json!("backgrounded")
+        }) {
+            break;
+        }
+    }
+    let position = |kind: &str| {
+        batch
+            .iter()
+            .position(|(event_kind, _)| event_kind == kind)
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing {kind} in conversion batch: {:?}",
+                    batch.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>()
+                )
+            })
+    };
+    assert!(position("job.backgrounded") < position("tool.call.completed"));
+    assert!(position("tool.call.completed") < position("message.appended"));
+    assert!(position("message.appended") < position("inbox.enqueued"));
+    let (_, backgrounded) = &batch[position("job.backgrounded")];
+    assert_eq!(backgrounded["job_id"], json!(job_id));
+    assert!(backgrounded["notification_id"].as_str().is_some());
+    let (_, completed) = &batch[position("tool.call.completed")];
+    assert_eq!(completed["call_id"], json!(job_id));
+    assert_eq!(completed["status"], json!("ok"));
+    assert_eq!(completed["result"]["status"], json!("running"));
+    assert!(
+        completed["result"]["output"]
+            .as_str()
+            .is_some_and(|text| text.contains("Command moved to the background"))
+    );
+    let (_, reminder) = &batch[position("inbox.enqueued")];
+    assert_eq!(reminder["item"]["type"], json!("synthetic"));
+    assert_eq!(reminder["item"]["metadata"]["job_id"], json!(job_id));
+
+    // Repeating background conversion while already background is an empty
+    // idempotent no-op (no second job.backgrounded event is produced).
+    assert!(
+        client
+            .thread_background(&agos_client::ThreadBackgroundParams {
+                thread_id: thread_id.clone(),
+            })
+            .expect("repeat background")
+            .backgrounded_job_ids
+            .is_empty()
+    );
+    wait_until(TIMEOUT, "continuation after background", || {
+        client
+            .thread_get(&ThreadGetParams {
+                thread_id: thread_id.clone(),
+            })
+            .is_ok_and(|history| {
+                history.messages.iter().any(|message| {
+                    message.content.iter().any(
+                        |block| matches!(block, ContentBlockDto::Text { text, .. } if text == "continued after background"),
+                    )
+                })
+            })
+    });
+    assert!(controller.release_job("srv-bg"));
+    wait_until(TIMEOUT, "notification turn after job completion", || {
+        client
+            .thread_get(&ThreadGetParams {
+                thread_id: thread_id.clone(),
+            })
+            .is_ok_and(|history| {
+                history.messages.iter().any(|message| {
+                    message.content.iter().any(
+                        |block| matches!(block, ContentBlockDto::Text { text, .. } if text == "notification turn"),
+                    )
+                })
+            })
+    });
+    // The job completion batch must publish job.completed(completed) before a
+    // synthetic notification inbox.enqueued (<shell> marker).
+    let mut saw_completed = false;
+    let mut saw_notification = false;
+    while !(saw_completed && saw_notification) {
+        let params = next_event_params(&sub);
+        let ThreadEventDto::Raw(value) = &params.event else {
+            continue;
+        };
+        match value["type"].as_str() {
+            Some("job.completed") if value["status"] == json!("completed") => {
+                assert_eq!(value["job_id"], json!(job_id));
+                saw_completed = true;
+            }
+            Some("inbox.enqueued") if saw_completed => {
+                assert_eq!(value["item"]["type"], json!("synthetic"));
+                saw_notification = true;
+            }
+            _ => {}
+        }
+    }
+    drop(sub);
+    drop(client);
+}
+
+struct OrderProbeDriver {
+    calls: std::sync::atomic::AtomicUsize,
+    entered: std::sync::mpsc::Sender<usize>,
+    release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    thread_ids: std::sync::Mutex<Vec<ThreadId>>,
+}
+
+impl agos_model::ModelDriver for OrderProbeDriver {
+    fn driver_name(&self) -> &str {
+        "order-probe"
+    }
+
+    fn model_name(&self) -> &str {
+        "order-probe"
+    }
+
+    fn stream(
+        &self,
+        request: agos_model::ModelInput,
+    ) -> Result<Box<dyn agos_model::ModelStream>, agos_model::ModelError> {
+        let thread_id = request
+            .messages()
+            .first()
+            .map(|message| message.thread_id().clone())
+            .expect("model request has messages");
+        self.thread_ids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(thread_id);
+        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _ = self.entered.send(call);
+        if call == 0 {
+            let release = self
+                .release
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+                .expect("blocker release receiver");
+            let _ = release.recv();
+        }
+        Ok(Box::new(VecModelStream(std::collections::VecDeque::from(
+            [
+                agos_model::ModelEvent::TextDelta {
+                    delta: "ok".to_owned(),
+                },
+                agos_model::ModelEvent::Completed {
+                    finish_reason: FinishReason::Stop,
+                    usage: None,
+                },
+            ],
+        ))))
+    }
+}
+
+struct VecModelStream(std::collections::VecDeque<agos_model::ModelEvent>);
+
+impl agos_model::ModelStream for VecModelStream {
+    fn next_event(&mut self) -> Option<agos_model::ModelEvent> {
+        self.0.pop_front()
+    }
+}
+
+fn text_stream(text: &str) -> Box<dyn agos_model::ModelStream> {
+    Box::new(VecModelStream(std::collections::VecDeque::from([
+        agos_model::ModelEvent::TextDelta {
+            delta: text.to_owned(),
+        },
+        agos_model::ModelEvent::Completed {
+            finish_reason: FinishReason::Stop,
+            usage: None,
+        },
+    ])))
+}
+
+fn tool_call_stream(name: &str, input: Value) -> Box<dyn agos_model::ModelStream> {
+    Box::new(VecModelStream(std::collections::VecDeque::from([
+        agos_model::ModelEvent::ToolCallDelta(
+            agos_model::ToolCallDelta::new(0, input.to_string())
+                .with_call_id("provider-subagent")
+                .with_name(name),
+        ),
+        agos_model::ModelEvent::Completed {
+            finish_reason: FinishReason::ToolCalls,
+            usage: None,
+        },
+    ])))
+}
+
+#[test]
+fn server_bot_priority_from_rpc_enters_real_scheduler_queue_and_dispatch_order() {
+    // INV-SCHED-3, INV-SCHED-5, INV-PROTO-4: bot.create priority reaches the
+    // real server scheduler; queued ready turns are ordered by effective
+    // priority and dispatched in that order after the slot frees.
+    let temp = TempDir::with_prefix("server-priority");
+    let home = temp.join("home");
+    std::fs::create_dir_all(&home).expect("home dir");
+    write_file(
+        &home.join("config.toml"),
+        "[scheduler]\nmax_concurrent_requests = 1\n",
+    );
+    let (_script_guard, config) =
+        config_for(&home, &mock_response_script("priority-unused", &["unused"]));
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let driver = Arc::new(OrderProbeDriver {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        entered: entered_tx,
+        release: std::sync::Mutex::new(Some(release_rx)),
+        thread_ids: std::sync::Mutex::new(Vec::new()),
+    });
+    let server = Server::start_with_ports(config, test_ports().with_model_driver(driver.clone()))
+        .expect("start");
+    let client = connect(&server);
+    let blocker_bot = client
+        .bot_create(&BotCreateParams {
+            priority: None,
+            name: Some("blocker".to_owned()),
+        })
+        .expect("blocker bot")
+        .bot;
+    let blocker_thread = client
+        .thread_create(&ThreadCreateParams {
+            bot_id: blocker_bot.id,
+            title: Some("blocker".to_owned()),
+        })
+        .expect("blocker thread")
+        .thread;
+    let high_bot = client
+        .bot_create(&BotCreateParams {
+            priority: Some(10),
+            name: Some("high".to_owned()),
+        })
+        .expect("high bot")
+        .bot;
+    let high_thread = client
+        .thread_create(&ThreadCreateParams {
+            bot_id: high_bot.id,
+            title: Some("high".to_owned()),
+        })
+        .expect("high thread")
+        .thread;
+    let low_bot = client
+        .bot_create(&BotCreateParams {
+            priority: Some(200),
+            name: Some("low".to_owned()),
+        })
+        .expect("low bot")
+        .bot;
+    let low_thread = client
+        .thread_create(&ThreadCreateParams {
+            bot_id: low_bot.id,
+            title: Some("low".to_owned()),
+        })
+        .expect("low thread")
+        .thread;
+
+    send_text(&client, &blocker_thread.id, "blocker", Some(true), None);
+    assert_eq!(
+        entered_rx.recv_timeout(TIMEOUT).expect("blocker entered"),
+        0
+    );
+    send_text(&client, &low_thread.id, "low", Some(true), None);
+    send_text(&client, &high_thread.id, "high", Some(true), None);
+    wait_until(TIMEOUT, "low/high queued at their priorities", || {
+        client.scheduler_metrics().is_ok_and(|metrics| {
+            let priorities: Vec<u8> = metrics
+                .queues
+                .by_priority
+                .iter()
+                .map(|entry| entry.priority)
+                .collect();
+            let queued: u64 = metrics
+                .queues
+                .by_priority
+                .iter()
+                .map(|entry| entry.ready + entry.queued_for_slot + entry.retry_wait)
+                .sum();
+            priorities == vec![10, 200] && queued == 2
+        })
+    });
+    release_tx.send(()).expect("release blocker");
+    assert_eq!(
+        entered_rx.recv_timeout(TIMEOUT).expect("second model call"),
+        1
+    );
+    let high_id: ThreadId = high_thread.id.parse().expect("high thread id");
+    let low_id: ThreadId = low_thread.id.parse().expect("low thread id");
+    let seen = driver
+        .thread_ids
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    assert_eq!(seen[1], high_id, "higher priority (10) must dispatch first");
+    assert_eq!(
+        entered_rx.recv_timeout(TIMEOUT).expect("third model call"),
+        2
+    );
+    let seen = driver
+        .thread_ids
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    assert_eq!(
+        seen[2], low_id,
+        "lower priority (200) dispatches after high"
+    );
+    for thread in [&blocker_thread.id, &high_thread.id, &low_thread.id] {
+        wait_until(TIMEOUT, "priority reply committed", || {
+            client
+                .thread_get(&ThreadGetParams {
+                    thread_id: thread.clone(),
+                })
+                .is_ok_and(|history| history.messages.len() == 2)
+        });
+    }
+    drop(client);
+    drop(server);
+}
+
+struct SubagentTestDriver;
+
+impl agos_model::ModelDriver for SubagentTestDriver {
+    fn driver_name(&self) -> &str {
+        "subagent-test"
+    }
+
+    fn model_name(&self) -> &str {
+        "subagent-test"
+    }
+
+    fn stream(
+        &self,
+        request: agos_model::ModelInput,
+    ) -> Result<Box<dyn agos_model::ModelStream>, agos_model::ModelError> {
+        let last = request.messages().last();
+        if last.is_some_and(|message| {
+            matches!(message.source(), MessageSource::Tool { name } if name == FAKE_SUBAGENT)
+        }) {
+            return Ok(text_stream("parent continued"));
+        }
+        let text = last
+            .map(|message| {
+                message
+                    .content()
+                    .iter()
+                    .filter_map(ContentBlock::text_content)
+                    .collect::<String>()
+            })
+            .unwrap_or_default();
+        if text.contains("child work") {
+            return Ok(text_stream("child done"));
+        }
+        if text.contains("start child") {
+            return Ok(tool_call_stream(
+                FAKE_SUBAGENT,
+                json!({
+                    "description": "server child",
+                    "prompt": "child work",
+                    "background": true
+                }),
+            ));
+        }
+        Ok(text_stream("parent continued"))
+    }
+}
+
+#[test]
+fn server_subthread_cascade_terminate_delete_and_repeat_are_idempotent() {
+    // INV-THREAD-6, INV-THREAD-9, INV-PERSIST-5, INV-PROTO-4: a subthread
+    // created by fake_subagent through the real socket server is cascaded by
+    // parent terminate/delete in deterministic preorder; repeated calls are
+    // infallible idempotent no-ops with no further events; tombstones are
+    // delivered as final stream events and remain readable.
+    let (runtime, _controller) = fake::test_runtime(Arc::new(FreshIdempotencyGuard));
+    let temp = TempDir::with_prefix("server-subthread-cascade");
+    let home = temp.join("home");
+    let (_script_guard, config) =
+        config_for(&home, &mock_response_script("subagent-unused", &["unused"]));
+    let server = Server::start_with_ports(
+        config,
+        test_ports()
+            .with_tool_runtime(runtime)
+            .with_model_driver(Arc::new(SubagentTestDriver)),
+    )
+    .expect("start");
+    let client = connect(&server);
+    let (bot_id, thread_id) = create_bot_thread(&client);
+    let parent_sub = subscribe_live(&client, &thread_id);
+    send_text(&client, &thread_id, "start child", Some(true), None);
+
+    let child_id = loop {
+        let params = next_event_params(&parent_sub);
+        if params.event.event_type() != "job.started" {
+            continue;
+        }
+        let ThreadEventDto::Raw(value) = &params.event else {
+            panic!("job.started must be raw");
+        };
+        assert_eq!(value["tool_name"], json!(FAKE_SUBAGENT));
+        assert_eq!(value["background"], json!(true));
+        break value["child_thread_id"]
+            .as_str()
+            .expect("child_thread_id")
+            .to_owned();
+    };
+    wait_until(TIMEOUT, "child thread readable", || {
+        client
+            .thread_get(&ThreadGetParams {
+                thread_id: child_id.clone(),
+            })
+            .is_ok_and(|snapshot| snapshot.thread.status == agos_client::ThreadStatusDto::Active)
+    });
+    let child_sub = subscribe_live(&client, &child_id);
+
+    let terminated = client
+        .thread_terminate(&agos_client::ThreadTerminateParams {
+            thread_id: thread_id.clone(),
+        })
+        .expect("terminate parent");
+    assert_eq!(
+        terminated.affected_thread_ids,
+        vec![thread_id.clone(), child_id.clone()]
+    );
+    let parent_terminated = drain_to_event(&parent_sub, "thread.terminated");
+    let child_terminated = drain_to_event(&child_sub, "thread.terminated");
+    for (value, root) in [
+        (parent_terminated, thread_id.clone()),
+        (child_terminated, thread_id.clone()),
+    ] {
+        let ThreadEventDto::Raw(value) = value else {
+            panic!("terminated must be raw");
+        };
+        assert_eq!(value["operation"], json!("terminate"));
+        assert_eq!(value["caused_by"]["kind"], json!("thread_terminate"));
+        assert_eq!(value["caused_by"]["root_thread_id"], json!(root));
+    }
+    assert!(
+        parent_sub
+            .try_next_event()
+            .expect("no event after tombstone")
+            .is_none()
+    );
+    assert!(
+        child_sub
+            .try_next_event()
+            .expect("no event after tombstone")
+            .is_none()
+    );
+    assert!(
+        client
+            .thread_terminate(&agos_client::ThreadTerminateParams {
+                thread_id: thread_id.clone(),
+            })
+            .expect("repeat terminate")
+            .affected_thread_ids
+            .is_empty()
+    );
+    assert!(
+        parent_sub
+            .try_next_event()
+            .expect("no repeat event")
+            .is_none()
+    );
+    assert_eq!(
+        client
+            .thread_get(&ThreadGetParams {
+                thread_id: child_id.clone(),
+            })
+            .expect("child get terminated")
+            .thread
+            .status,
+        agos_client::ThreadStatusDto::Terminated
+    );
+
+    let deleted = client
+        .thread_delete(&agos_client::ThreadDeleteParams {
+            thread_id: thread_id.clone(),
+        })
+        .expect("delete parent upgrades subtree");
+    assert_eq!(
+        deleted.affected_thread_ids,
+        vec![thread_id.clone(), child_id.clone()]
+    );
+    let parent_deleted = drain_to_event(&parent_sub, "thread.deleted");
+    let child_deleted = drain_to_event(&child_sub, "thread.deleted");
+    for (value, root) in [
+        (parent_deleted, thread_id.clone()),
+        (child_deleted, thread_id.clone()),
+    ] {
+        let ThreadEventDto::Raw(value) = value else {
+            panic!("deleted must be raw");
+        };
+        assert_eq!(value["operation"], json!("delete"));
+        assert_eq!(value["caused_by"]["kind"], json!("thread_delete"));
+        assert_eq!(value["caused_by"]["root_thread_id"], json!(root));
+    }
+    assert!(
+        parent_sub
+            .try_next_event()
+            .expect("no event after delete")
+            .is_none()
+    );
+    assert!(
+        child_sub
+            .try_next_event()
+            .expect("no event after delete")
+            .is_none()
+    );
+    for id in [&thread_id, &child_id] {
+        let snapshot = client
+            .thread_get(&ThreadGetParams {
+                thread_id: id.clone(),
+            })
+            .expect("tombstone get");
+        assert_eq!(
+            snapshot.thread.status,
+            agos_client::ThreadStatusDto::Deleted
+        );
+        assert!(
+            client
+                .thread_delete(&agos_client::ThreadDeleteParams {
+                    thread_id: id.clone(),
+                })
+                .expect("repeat delete")
+                .affected_thread_ids
+                .is_empty()
+        );
+        assert!(
+            client
+                .thread_terminate(&agos_client::ThreadTerminateParams {
+                    thread_id: id.clone(),
+                })
+                .expect("terminate deleted")
+                .affected_thread_ids
+                .is_empty()
+        );
+    }
+    assert!(
+        client
+            .bot_delete(&agos_client::BotDeleteParams { bot_id })
+            .expect("bot delete already deleted subtree")
+            .affected_thread_ids
+            .is_empty()
+    );
+    assert!(
+        parent_sub
+            .try_next_event()
+            .expect("no bot delete event")
+            .is_none()
+    );
+    drop(parent_sub);
+    drop(child_sub);
+    drop(client);
+}
+
+fn drain_to_event(sub: &Subscription, wanted: &str) -> ThreadEventDto {
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for event {wanted}"
+        );
+        let params = next_event_params(sub);
+        if params.event.event_type() == wanted {
+            return params.event;
+        }
+    }
 }

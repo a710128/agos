@@ -32,6 +32,7 @@ use agos_protocol::{
 };
 
 use agos_storage::Storage;
+use agos_tools::ToolRuntime;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -97,6 +98,7 @@ pub struct ServerPorts {
     clock: Arc<dyn Clock>,
     id_generator: Box<dyn IdGenerator + Send>,
     model_driver: Option<Arc<dyn ModelDriver>>,
+    tool_runtime: Option<ToolRuntime>,
 }
 
 impl ServerPorts {
@@ -106,6 +108,7 @@ impl ServerPorts {
             clock: Arc::new(SystemClock),
             id_generator: Box::new(SystemIdGenerator::new()),
             model_driver: None,
+            tool_runtime: None,
         }
     }
 
@@ -115,6 +118,7 @@ impl ServerPorts {
             clock,
             id_generator,
             model_driver: None,
+            tool_runtime: None,
         }
     }
 
@@ -122,6 +126,17 @@ impl ServerPorts {
     /// replacing the default Mock driver selected from server configuration.
     pub fn with_model_driver(mut self, model_driver: Arc<dyn ModelDriver>) -> Self {
         self.model_driver = Some(model_driver);
+        self
+    }
+
+    /// Override the L2 composition-root `agos-tools` runtime.
+    ///
+    /// Production startup constructs the runtime with an empty registry and no
+    /// `test-support` feature; tests may inject an `agos-tools/test-support`
+    /// runtime through this composition-root seam without adding test logic to
+    /// production code or the default registry.
+    pub fn with_tool_runtime(mut self, tool_runtime: ToolRuntime) -> Self {
+        self.tool_runtime = Some(tool_runtime);
         self
     }
 }
@@ -192,6 +207,7 @@ impl Server {
             clock,
             id_generator,
             model_driver,
+            tool_runtime,
         } = ports;
         let logger = Logger::new(config.log_level);
         logger.debug(format!(
@@ -230,7 +246,8 @@ impl Server {
 
         let driver = model_driver
             .unwrap_or_else(|| crate::composition::mock_model_driver(config.mock_script.clone()));
-        let tool_runtime = crate::composition::tool_runtime(&storage);
+        let tool_runtime =
+            tool_runtime.unwrap_or_else(|| crate::composition::tool_runtime(&storage));
         let extension_runtime: Arc<dyn ExtensionRuntime> = Arc::new(tool_runtime.clone());
         let ledger_source = crate::composition::ledger_source(&storage);
         let shared_ids = Arc::new(Mutex::new(id_generator));

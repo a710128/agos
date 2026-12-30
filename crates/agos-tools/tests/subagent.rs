@@ -90,10 +90,12 @@ fn inv_thread_5_and_sched_4_and_tool_1_subagent_foreground_wait_edge_continue_an
     assert!(history_has_text(&child, "do child work"));
     assert!(history_has_text(&child, "child reply"));
     assert_eq!(env.scheduler.wait_edge_count(), 0);
-    assert!(env.collector.events().iter().any(|event| matches!(
-        event.payload,
-        EventPayload::JobCompleted(ref p) if p.status == JobCompletedStatusPayload::Completed
-    )));
+    env.wait_for_event("subagent completed event", |event| {
+        matches!(
+            event.payload,
+            EventPayload::JobCompleted(ref p) if p.status == JobCompletedStatusPayload::Completed
+        )
+    });
 
     // Continue the existing child thread through the parent's subagent tool.
     env.driver.push_tools(vec![(
@@ -319,13 +321,12 @@ fn inv_tool_1_subagent_background_notification_and_lifecycle_cleanup() {
                     .is_some_and(|error| error.agos_code == "cancelled")
         })
     });
-    let cancelled_job = env.collector.events().into_iter().any(|event| {
+    env.wait_for_event("subagent cancelled job event", |event| {
         matches!(
             event.payload,
             EventPayload::JobCompleted(ref p) if p.status == JobCompletedStatusPayload::Cancelled
         )
     });
-    assert!(cancelled_job);
     assert!(
         !env.thread
             .history()
@@ -383,11 +384,14 @@ fn inv_tool_1_subagent_background_notification_and_lifecycle_cleanup() {
             record.tool_name == FAKE_SUBAGENT && record.status == ToolCallStatus::Failed
         })
     });
-    assert!(env.collector.events().iter().any(|event| matches!(
-        event.payload,
-        EventPayload::JobCompleted(ref p)
-            if p.status == JobCompletedStatusPayload::Cancelled && p.notification_suppressed_by_wait.is_none()
-    )));
+    env.wait_for_event("converged parent job event", |event| {
+        matches!(
+            event.payload,
+            EventPayload::JobCompleted(ref p)
+                if p.status == JobCompletedStatusPayload::Cancelled
+                    && p.notification_suppressed_by_wait.is_none()
+        )
+    });
 }
 
 #[test]

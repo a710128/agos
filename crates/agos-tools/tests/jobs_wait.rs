@@ -83,14 +83,13 @@ fn inv_tool_1_fake_gate_blocks_concurrently_in_a_step_and_cancels() {
                     .is_some_and(|error| error.agos_code == "cancelled")
         })
     });
-    let failed_event = env.collector.events().into_iter().any(|event| {
+    env.wait_for_event("gate cancelled event", |event| {
         matches!(
             event.payload,
             EventPayload::ToolCallFailed(ref payload)
                 if payload.error.agos_code == "cancelled"
         )
     });
-    assert!(failed_event);
 }
 
 #[test]
@@ -178,15 +177,12 @@ fn inv_tool_1_fake_shell_background_and_thread_background_conversion() {
             .expect("output")
             .contains("Command moved to the background")
     );
-    let events = env.collector.events();
-    assert!(
-        events
-            .iter()
-            .any(|event| matches!(event.payload, EventPayload::JobBackgrounded(_)))
-    );
-    assert!(events
-        .iter()
-        .any(|event| matches!(event.payload, EventPayload::InboxEnqueued(ref p) if p.item.metadata.is_some())));
+    env.wait_for_event("job backgrounded event", |event| {
+        matches!(event.payload, EventPayload::JobBackgrounded(_))
+    });
+    env.wait_for_event("background reminder event", |event| {
+        matches!(event.payload, EventPayload::InboxEnqueued(ref p) if p.item.metadata.is_some())
+    });
     assert!(env.fake.as_ref().expect("fake").release_job("conv"));
     env.wait_until("synthetic completion notification", || {
         env.thread
@@ -200,13 +196,12 @@ fn inv_tool_1_fake_shell_background_and_thread_background_conversion() {
                     .any(|block| block.text_content().is_some_and(|t| t.contains("<shell")))
             })
     });
-    let job_completed = env.collector.events().into_iter().find(|event| {
+    env.wait_for_event("job completed event", |event| {
         matches!(
             event.payload,
             EventPayload::JobCompleted(ref p) if p.status == JobCompletedStatusPayload::Completed
         )
     });
-    assert!(job_completed.is_some());
 
     // background=true returns running immediately and registers a notification.
     let env = env_with_fake_tools();
@@ -288,7 +283,7 @@ fn inv_tool_1_wait_success_error_and_notification_suppression() {
     let result = wait_call.result.as_ref().expect("wait result");
     assert_eq!(result["status"], json!("completed"));
     assert_eq!(result["output"], json!("block completed"));
-    let suppressed = env.collector.events().into_iter().any(|event| {
+    env.wait_for_event("wait suppressed notification event", |event| {
         matches!(
             event.payload,
             EventPayload::JobCompleted(ref p)
@@ -296,7 +291,6 @@ fn inv_tool_1_wait_success_error_and_notification_suppression() {
                     && p.notification_suppressed_by_wait == Some(true)
         )
     });
-    assert!(suppressed);
     assert!(
         !env.thread
             .history()
@@ -416,6 +410,13 @@ fn inv_tool_1_wait_rejects_invalid_ownership_foreground_and_terminated_child() {
     for wait in &waits {
         assert_eq!(wait.status, ToolCallStatus::Completed);
         assert!(wait.error.is_some());
+        let call_id = wait.call_id.to_string();
+        env.wait_for_event("wait completion event", |event| {
+            matches!(
+                event.payload,
+                EventPayload::ToolCallCompleted(ref payload) if payload.call_id == call_id
+            )
+        });
         let duration_ms = env
             .collector
             .events()
@@ -703,13 +704,12 @@ fn inv_thread_5_and_sched_4_concurrent_waits_share_edge_and_record_sorted_wait_c
             .is_none()
     );
     assert_eq!(env.scheduler.wait_edge_count(), 0);
-    let suppressed = env.collector.events().into_iter().any(|event| {
+    env.wait_for_event("suppressed notification event", |event| {
         matches!(
             event.payload,
             EventPayload::JobCompleted(ref p) if p.notification_suppressed_by_wait == Some(true)
         )
     });
-    assert!(suppressed);
 }
 
 #[test]
@@ -778,6 +778,9 @@ fn inv_tool_1_and_persist_2_concurrent_terminal_waits_record_sorted_wait_call_id
             json!("terminal output")
         );
     }
+    env.wait_for_event("wait consumed event", |event| {
+        matches!(event.payload, EventPayload::JobWaitConsumed(_))
+    });
     let consumed: Vec<_> = env
         .collector
         .events()
@@ -830,6 +833,12 @@ fn inv_tool_1_and_persist_4_wait_call_cancelled_on_tombstone_without_late_notice
                     .as_ref()
                     .is_some_and(|error| error.agos_code == "cancelled")
         })
+    });
+    env.wait_for_event("job cancelled event", |event| {
+        matches!(
+            event.payload,
+            EventPayload::JobCompleted(ref p) if p.status == JobCompletedStatusPayload::Cancelled
+        )
     });
     let events = env.collector.events();
     let job_cancelled = events.iter().position(|event| {
