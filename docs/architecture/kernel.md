@@ -119,7 +119,7 @@
 
 ## 约束
 
-- **INV-KERNEL-1**：内核不得包含 UI、渠道接入或具体业务逻辑；`agos-kernel` 只做薄胶水（facade/注册表/宿主/定时器/执行池/subscribe 接线/恢复装配/终止级联），不承载 Thread 状态机、工具/Job/记忆语义或调度策略。
+- **INV-KERNEL-1**：内核不得包含 UI、渠道接入或具体业务逻辑；`agos-kernel` 只做薄胶水（facade/注册表/宿主/定时器/执行池/subscribe 接线/恢复装配/Bot 端口调用与注册表/调度清理接线），不承载 Thread 状态机、工具/Job/记忆语义或调度策略；Bot 所有权/级联计划与顺序归 `agos-bot`。
 - **INV-KERNEL-2**：所有外部状态变更与事件订阅必须经 client 协议进入 Server，不存在绕过内核直接操作内核状态的合规路径。
 - **INV-KERNEL-3**：Bot 间记忆隔离由内核（`agos-bot` memory 模块与内核身份校验）强制实施，任何 Bot 不得通过内核提供的接口读取另一个 Bot 的记忆。
 - **INV-KERNEL-4**：内核通过中性 `ModelDriver` 接口调用模型，不直接依赖任何模型供应商 SDK 类型，见 [`models.md`](models.md)；`agos-model-rig` 由 Server 组合根注入。

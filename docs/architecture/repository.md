@@ -25,7 +25,7 @@ v0 目标布局如下；创建阶段指该 crate 首次落地里程碑（M2 的 
 | `agos-protocol` | JSON-RPC 2.0 DTO 与 NDJSON 编解码；独立 wire DTO 与 domain 显式互转 | M1 |
 | `agos-storage` | SQLite WAL、迁移、事件信封落库 schema、严格校验与投影、storage 内部落库全局 `seq`（非 domain 信封字段，用于排序/查询/投影重建；不保存/分配/合成事件级或线程级实时序号，也不将其用于幂等键/恢复输入）、投影/查询/重建、按 Thread 恢复快照读取；只做持久化，不做业务决策 | M1 |
 | `agos-model` | 中性 `ModelDriver` trait、`ModelInput`、流式事件、中性 `ModelError`、取消令牌、纯投影 helper、确定性 Mock 驱动 | M1 |
-| `agos-kernel` | 薄胶水：facade、注册表、Scheduler 宿主与全局定时线程、共享执行线程池、subscribe 接线、启动恢复装配、终止/级联编排 | M1 |
+| `agos-kernel` | 薄胶水：facade、注册表、Scheduler 宿主与全局定时线程、共享执行线程池、subscribe 接线、启动恢复装配、Bot 端口调用与注册表/调度清理接线（Bot 所有权/级联计划与顺序归 `agos-bot`） | M1 |
 | `agos-server` | `agos-server` 二进制；薄组合根、UDS 监听、配置与启动、构造并注入 `agos-model-rig` 驱动 | M1 |
 | `agos-client` | 客户端协议实现 | M1 |
 | `agos-cli` | `agos` 二进制，只依赖 `agos-client` | M1 |

@@ -10,6 +10,7 @@
 //! hooks live in `agos-tools`.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
@@ -267,6 +268,15 @@ struct Registry {
     threads: HashMap<ThreadId, Arc<Thread>>,
 }
 
+/// Kernel-side FIFO async best-effort storage writer shared by Bot global
+/// events and Thread durable storage batches.
+///
+/// The queue is intentionally unbounded: storage lag/failure may accumulate
+/// queued closures in memory rather than applying backpressure to Thread lanes
+/// or RPC callers (an accepted best-effort tradeoff). Tasks run one at a time
+/// in enqueue order; each task panic is isolated with catch_unwind, and a drop
+/// guard resets the draining flag (rescheduling remaining work) if the drain
+/// task itself ever unwinds so later writes cannot be permanently stalled.
 #[derive(Clone)]
 struct OrderedStorageWriter {
     inner: Arc<OrderedStorageInner>,
@@ -293,6 +303,8 @@ impl OrderedStorageWriter {
         }
     }
 
+    /// Enqueue a storage submission without blocking the caller (RPC/Thread
+    /// lane or async Thread subscription drain worker).
     fn submit(&self, task: Box<dyn FnOnce() + Send + 'static>) {
         let should_spawn = {
             let mut state = self
@@ -309,16 +321,54 @@ impl OrderedStorageWriter {
             }
         };
         if should_spawn {
-            let inner = Arc::clone(&self.inner);
-            self.inner.executor.spawn(
-                "agos-storage-writer".to_owned(),
-                Box::new(move || drain_ordered_storage(inner)),
-            );
+            spawn_ordered_storage_drain(Arc::clone(&self.inner));
         }
     }
 }
 
-fn drain_ordered_storage(inner: Arc<OrderedStorageInner>) {
+fn spawn_ordered_storage_drain(inner: Arc<OrderedStorageInner>) {
+    let executor = inner.executor.clone();
+    executor.spawn(
+        "agos-storage-writer".to_owned(),
+        Box::new(move || run_ordered_storage_drain(inner)),
+    );
+}
+
+struct DrainResetGuard {
+    inner: Arc<OrderedStorageInner>,
+    armed: bool,
+}
+
+impl Drop for DrainResetGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let restart = {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            state.draining = false;
+            if state.queue.is_empty() {
+                false
+            } else {
+                state.draining = true;
+                true
+            }
+        };
+        if restart {
+            spawn_ordered_storage_drain(Arc::clone(&self.inner));
+        }
+    }
+}
+
+fn run_ordered_storage_drain(inner: Arc<OrderedStorageInner>) {
+    let mut guard = DrainResetGuard {
+        inner: Arc::clone(&inner),
+        armed: true,
+    };
     loop {
         let task = {
             let mut state = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -333,8 +383,9 @@ fn drain_ordered_storage(inner: Arc<OrderedStorageInner>) {
         let Some(task) = task else {
             break;
         };
-        task();
+        let _ = catch_unwind(AssertUnwindSafe(task));
     }
+    guard.armed = false;
 }
 
 struct KernelStorageSubscriber {
@@ -1842,5 +1893,28 @@ impl Drop for Kernel {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         registry.threads.clear();
+    }
+}
+
+#[cfg(test)]
+mod ordered_storage_writer_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn ordered_storage_writer_isolates_task_panics_and_keeps_draining() {
+        let executor = SharedExecutor::new();
+        let writer = OrderedStorageWriter::new(executor.clone());
+        writer.submit(Box::new(|| panic!("expected storage writer task panic")));
+        let (tx, rx) = mpsc::channel();
+        writer.submit(Box::new(move || {
+            let _ = tx.send("continued");
+        }));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(3))
+                .expect("writer must continue draining after a task panic"),
+            "continued"
+        );
+        executor.shutdown();
     }
 }

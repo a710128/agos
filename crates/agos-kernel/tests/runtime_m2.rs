@@ -584,8 +584,10 @@ fn m2_retry_backoff_zero_persistence_and_retry_exhausted() {
         },
     );
     let events = kernel.read_events(&EventQuery::default()).expect("events");
-    // Global bot.created and Thread batches have no cross-topic total landing
-    // order; only the Thread-local event sequence is deterministic.
+    // Bot global events and Thread durable batches share one FIFO async
+    // best-effort storage writer, so bot.created lands before later
+    // thread.created while Thread-local event order remains deterministic;
+    // storage is still not awaited and no transaction/ack guarantee applies.
     let thread_kinds: Vec<EventKind> = events
         .iter()
         .filter(|e| e.kind != EventKind::BotCreated)
@@ -5376,6 +5378,16 @@ fn m2_priority_equal_lower_higher_and_recovery_restore() {
         kernel.create_subthread(parent.id(), Some("higher".to_owned()), Some(119)),
         Err(KernelError::InvalidInput(_))
     ));
+    wait_until(
+        Duration::from_secs(3),
+        "priority setup threads persisted",
+        || {
+            kernel
+                .storage()
+                .list_all_threads()
+                .is_ok_and(|threads| threads.len() == 3)
+        },
+    );
     assert_eq!(
         kernel.storage().list_all_threads().expect("threads").len(),
         3
@@ -5392,6 +5404,16 @@ fn m2_priority_equal_lower_higher_and_recovery_restore() {
         kernel.fork_thread(parent.id(), Some("fork-higher".to_owned()), Some(119)),
         Err(KernelError::InvalidInput(_))
     ));
+    wait_until(
+        Duration::from_secs(3),
+        "forked priority threads persisted",
+        || {
+            kernel
+                .storage()
+                .list_all_threads()
+                .is_ok_and(|threads| threads.len() == 5)
+        },
+    );
     assert_eq!(
         kernel.storage().list_all_threads().expect("threads").len(),
         5
@@ -7993,6 +8015,113 @@ fn m2_bot_global_events_are_async_best_effort_without_storage_error_paths() {
             .status(),
         agos_domain::BotStatus::Deleted
     );
+}
+
+#[test]
+fn m2_ordered_storage_writer_persists_bot_events_before_thread_batches() {
+    // INV-PERSIST-1, INV-PERSIST-5, INV-THREAD-6: Bot global events and Thread
+    // durable batches enter the same FIFO async best-effort storage writer, so
+    // bot.created lands before later thread.created and bot.deleted lands
+    // before its cascade close batches without waiting for storage acks.
+    let (kernel, _now) = make_kernel(
+        Storage::open_in_memory().expect("storage"),
+        QueueDriver::new(),
+    );
+    let bot = kernel
+        .create_bot(Some("ordered".to_owned()))
+        .expect("create bot");
+    let root = kernel
+        .create_thread(bot.id(), Some("root".to_owned()))
+        .expect("create root thread");
+    let child = kernel
+        .create_subthread(root.id(), Some("child".to_owned()), None)
+        .expect("create child thread");
+    let thread_created_persisted = |events: &[agos_storage::StoredEvent]| {
+        events
+            .iter()
+            .any(|event| event.kind == EventKind::BotCreated && event.bot_id == *bot.id())
+            && [root.id(), child.id()].iter().all(|thread_id| {
+                events.iter().any(|event| {
+                    event.kind == EventKind::ThreadCreated
+                        && event.thread_id.as_ref() == Some(*thread_id)
+                })
+            })
+    };
+    wait_until(
+        Duration::from_secs(3),
+        "bot and thread creates persisted",
+        || {
+            kernel
+                .read_events(&EventQuery::default())
+                .is_ok_and(|events| thread_created_persisted(&events))
+        },
+    );
+    let events = kernel.read_events(&EventQuery::default()).expect("events");
+    let bot_created = events
+        .iter()
+        .find(|event| event.kind == EventKind::BotCreated && event.bot_id == *bot.id())
+        .expect("bot.created persisted");
+    for thread_id in [root.id(), child.id()] {
+        let thread_created = events
+            .iter()
+            .find(|event| {
+                event.kind == EventKind::ThreadCreated
+                    && event.thread_id.as_ref() == Some(thread_id)
+            })
+            .expect("thread.created persisted");
+        assert!(
+            bot_created.seq < thread_created.seq,
+            "bot.created seq {} must precede thread.created seq {}",
+            bot_created.seq,
+            thread_created.seq
+        );
+    }
+
+    let deleted = kernel.delete_bot(bot.id()).expect("delete bot");
+    assert_eq!(
+        deleted.affected_thread_ids,
+        vec![root.id().clone(), child.id().clone()]
+    );
+    let delete_persisted = |events: &[agos_storage::StoredEvent]| {
+        events
+            .iter()
+            .any(|event| event.kind == EventKind::BotDeleted && event.bot_id == *bot.id())
+            && [root.id(), child.id()].iter().all(|thread_id| {
+                events.iter().any(|event| {
+                    event.kind == EventKind::ThreadDeleted
+                        && event.thread_id.as_ref() == Some(*thread_id)
+                })
+            })
+    };
+    wait_until(
+        Duration::from_secs(3),
+        "bot delete batches persisted",
+        || {
+            kernel
+                .read_events(&EventQuery::default())
+                .is_ok_and(|events| delete_persisted(&events))
+        },
+    );
+    let events = kernel.read_events(&EventQuery::default()).expect("events");
+    let bot_deleted = events
+        .iter()
+        .find(|event| event.kind == EventKind::BotDeleted && event.bot_id == *bot.id())
+        .expect("bot.deleted persisted");
+    for thread_id in [root.id(), child.id()] {
+        let thread_deleted = events
+            .iter()
+            .find(|event| {
+                event.kind == EventKind::ThreadDeleted
+                    && event.thread_id.as_ref() == Some(thread_id)
+            })
+            .expect("thread.deleted persisted");
+        assert!(
+            bot_deleted.seq < thread_deleted.seq,
+            "bot.deleted seq {} must precede thread.deleted seq {}",
+            bot_deleted.seq,
+            thread_deleted.seq
+        );
+    }
 }
 
 #[test]
