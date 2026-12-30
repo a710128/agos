@@ -11,12 +11,12 @@
 ## Thread 抽象与 `agos-tools` 归属
 
 - **`agos-thread` 只保留抽象**：`ToolWaitability { Waitable, NonWaitable }`、`ToolSpec { name, description?, parameters, waitability }`、通用 `ToolCallRecord`（`call_id`/turn/`reply_message_id`/`tool_name`/input/`idempotency_key`/通用状态 `Started|Completed|Failed`；**不含 waitability 字段**）、通用 `tool.call.*` 生命周期与消息/事件管理、通用依赖等待接口（hook 请求时转调 `SchedulerApi` 的等待命令）、hook 调用点。`agos-thread` 不认识 memory 术语或具体工具名（`fake_*`/`wait`/`shell`/`subagent`/MCP/记忆工具等均由扩展包与归属文档定义），不解释 Job/后台/子线程业务语义。
-- **`agos-tools` 是 Thread 的扩展包（WP-S4 已落地）**（依赖方向见 [`repository.md`](repository.md)）：实现 `ToolHook`/`LifecycleHook` 及 fork/compact 相关 `ContextHook` 扩展端口（`ToolsContextHook` 当前为 M3/M4 压缩快照占位，M2 不实现上下文压缩），由 kernel 按固定顺序注入；模块划分：
+- **`agos-tools` 是 L2 Thread 扩展包（WP-S4 已落地）**（依赖方向见 [`repository.md`](repository.md) 与 ADR-0026）：实现 `ToolHook`/`LifecycleHook` 及 fork/compact 相关 `ContextHook` 扩展端口（`ToolsContextHook` 当前为 M3/M4 压缩快照占位，M2 不实现上下文压缩），实现 L0 `ExtensionRuntime` 端口；由 L2 组合根 `agos-server` 构造 `ToolRuntime` 与 hooks，经 kernel 公开 builder 注入并按固定注册顺序（kernel 内部 context hook → 注入 context hooks → tool hooks → lifecycle hooks）接入；kernel 不依赖 `agos-tools`；模块划分：
   - `tools/`：工具注册表、`ToolSpec`/waitability 声明、模型工具定义的中性 JSON schema、执行端口（`ToolInvoker` 等）、执行结果归类、幂等守卫与通用 `tool.call.*` 事件生成、非 waitable 工具 Step 内并发执行；
   - `jobs/`：waitable 工具 Job 运行时（`job_id=call_id`）、`job.started/backgrounded/completed/wait_consumed` 语义、后台转换、超时、通知 ID/抑制、活跃 Job 查询（经注入只读 ledger 端口）；
   - `wait/`：计算型 `wait` 工具（非 waitable 但属工具扩展）的校验/所有权/结果/超时语义；`subagent/`：通用 subagent 工具契约与子线程运行时（经 `HookHost::create_child_thread/fork_thread` 创建/继续/fork 子线程；父子等待引用；结果通知；重启不恢复；生产默认不注册工具）；`jobs/` 提供通用 shell/subagent Job、ledger/通知/超时/后台转换运行时（生产默认 registry 为空、不注册具体工具）；`fake/`：仅在 `test-support` feature 编译，注册 `fake_echo`/`lookup`/`gate`/`shell`/`subagent` 与 `wait` 工具定义、可控 gate/Job 与 `FakeToolController`（生产默认不编译/不暴露 fake 与 controller）；`mcp/`：M4 通过 `agos-mcp` 实现工具来源/执行器（wire 类型只在 `agos-mcp`）。
-  - 依赖只允许 `agos-domain`/`agos-thread`/`agos-scheduler`/`agos-model`/`serde_json`（可选 `serde`）；不依赖 storage/kernel/server/protocol/rig/tokio；异步执行经 `TaskExecutor`/`HookHost` 端口，不创建 OS 线程/真实时钟/sleep。
-- **kernel 不承载工具逻辑**：只装配 `agos-tools` hooks（固定顺序：context → tool → lifecycle）、实现 `HookHost`（线程路由/命令目标、共享执行池、定时器、子线程工厂、只读 ledger 查询端口→storage 查询、clock/ids），并在 `tools_host` 提供只读 storage 幂等/ledger 适配给 `agos-tools` 端口；`agos-kernel` 的 `test-support` feature 仅在测试构建启用 `agos-tools/test-support`，生产默认构建不编译/不暴露 fake 工具与 fake controller；storage 只做事件校验/投影与只读查询（见 [`persistence.md`](persistence.md)）。
+  - 依赖只允许 L0 crate `agos-domain`/`agos-thread`/`agos-scheduler`/`agos-model` 与纯 `serde_json`；不依赖 storage/kernel/bot/server/protocol/rig/tokio 或任何 L1/其他 L2 具体 crate；异步执行经 `TaskExecutor`/`HookHost` 端口，不创建 OS 线程/真实时钟/sleep。
+- **kernel 不承载工具逻辑**：`agos-kernel`（L1）只实现通用 `HookHost`（线程路由/命令目标、共享执行池、定时器、子线程工厂、只读 ledger 查询端口 `extension_ledger`、clock/ids）与 `ExtensionRuntime` 委托，不 import/依赖 `agos-tools`、不含工具/Job 语义或 `tools_host` 工具存储适配；L2 组合根 `agos-server` 构造 `agos-tools` hooks/runtime、storage 只读 `ToolIdempotencyGuard` 与 `HookLedgerSource`（Job ledger 序列化）并经 kernel 公开注入 API 传入；tools 不接触 storage，storage 只做事件校验/投影与只读查询（见 [`persistence.md`](persistence.md)）。`agos-tools` 的 fake 仅在 `test-support` feature 编译；kernel 集成测试用 `[dev-dependencies]` 的 `agos-tools/test-support` 在夹具构造并注入，`agos-server` 生产默认空 registry 且不编译/暴露 fake。
 - **记忆工具归属**：记忆读写/检索工具归 `agos-bot` memory 模块（M3）作为 `ToolHook`/工具定义注入，按 Bot 身份强制隔离（`INV-TOOL-2`）；Thread 只按通用工具调用处理。
 
 ## 工具执行模型与 opencode 最新实现对齐
@@ -28,7 +28,7 @@
 - 工具执行不持有模型并发槽（`INV-SCHED-2`）；`RunningTools`/WaitingChild/后台 Job 不占槽，期间其他模型请求可使用槽位；同一 Thread 同一时刻只跑一个 turn/命令，不同 Thread 并行，Step 内工具调用并行（见 [`threads.md`](threads.md) 的并发模型）。
 - 工具失败语义对齐 opencode 最新实现：工具级失败（ToolFailure）、未知工具、参数/输入校验错误、执行异常/执行缺陷都作为**模型可见的工具失败结果**给模型，模型继续、不杀 Thread（opencode 最新实现的 permission decline 中断整个 Step/drain 属权限模型，M4 引入；M2 无权限拒绝）。每个 `call_id` 至多一个终态事件；迟到的取消/租约结果丢弃。
 - **Agos 扩展（与 opencode 最新实现差异）**：保留独立工具调用事件命名/wire 事件、`call_<uuidv7>` 规范 ID + 可选 `provider_call_id`、`idempotency_key` 与 `(bot_id, idempotency_key)` 唯一 ledger/结果缓存、`tool.call.completed(status="error")` 与 `tool.call.failed` 区分、独立 `tool` 来源工具结果 Message、Job 状态经事件日志/派生 ledger（opencode 最新实现使用独立持久键值标记）以及递归 `thread.interrupt`。opencode 最新实现的 Tool 结果内嵌 assistant content、Tool 事件身份为 `(assistantMessageID, id)`、无独立 ledger/idempotency_key。
-- **阶段边界**：M2 已在 `agos-tools`（WP-S4）提供 fake 工具、Job/wait/subagent 运行时、通用工具事件/ledger/幂等守卫/协议事件（配合 `agos-thread` 通用抽象与 `agos-storage` 纯持久化），不创建真实工具执行/MCP；M4 实现真实执行器、MCP client（`agos-mcp` 接入 `tools::ToolInvoker` 端口）与完整工具循环，复用本节冻结的契约与 opencode 最新实现参考限制。`agos-bot` 最小包与 Thread 所有权/级联编排已在 WP-S5 落地（`memory` 模块仍为 M3 占位边界）；剩余 WP4 为协议路由接线、M3 为文件式记忆/hooks/maintainer、M4 为真实工具/MCP。
+- **阶段边界**：M2 已在 L2 `agos-tools`（WP-S4）提供 fake 工具、Job/wait/subagent 运行时、通用工具事件/ledger/幂等守卫/协议事件（配合 L0 `agos-thread` 通用抽象与 `agos-storage` 纯持久化），WP-S5b 起由 L2 `agos-server` 组合根注入 kernel，不创建真实工具执行/MCP；M4 实现真实执行器、MCP client（`agos-mcp` 接入 `tools::ToolInvoker` 端口）与完整工具循环，复用本节冻结的契约与 opencode 最新实现参考限制。`agos-bot`（L1）最小包与 Thread 所有权/级联编排已在 WP-S5 落地（`memory` 模块仍为 M3 占位边界，M3 hooks 在 bot 内实现并经 kernel 注入）；剩余 WP4 为协议路由接线、M3 为文件式记忆/hooks/maintainer 与压缩、M4 为真实工具/MCP，S6 为 L2 `agos-model-rig` 注入。
 
 ## Waitability 不持久化与当前注册表匹配
 
@@ -48,7 +48,7 @@
 
 ## M2 测试用 fake 工具契约（`agos-tools` test-support）
 
-fake 工具是测试支持（`test-support` feature，仅 `agos-tools`/`agos-kernel` 的 dev-dependency 与测试 feature 启用；生产默认构建不编译/不暴露 `fake/` 与 `FakeToolController`，生产空 registry 不注册 fake_shell/fake_subagent/fake_echo/fake_gate/lookup/wait 工具；`jobs/`/`subagent/` 只保留通用运行时且错误消息使用调用工具名而非具体 fake 名称），供确定性测试覆盖工具/Job/中断/恢复；M4 真实工具在 `agos-tools` 替换执行器。所有工具结果返回冻结字段契约：`{"text"}`/`{"key"}` 等 schema 与 opencode 最新实现参考一致；M2 fake 不必照搬数值限制，但冻结字段/截断/错误/timeout 形状：
+fake 工具是测试支持（`test-support` feature，仅 `agos-tools` 自身测试与 kernel 集成测试的 `[dev-dependencies]` 启用；生产默认构建及 `agos-server` normal 构建不编译/不暴露 `fake/` 与 `FakeToolController`，生产空 registry 不注册 fake_shell/fake_subagent/fake_echo/fake_gate/lookup/wait 工具；`jobs/`/`subagent/` 只保留通用运行时且错误消息使用调用工具名而非具体 fake 名称），供确定性测试覆盖工具/Job/中断/恢复；M4 真实工具在 `agos-tools` 替换执行器。所有工具结果返回冻结字段契约：`{"text"}`/`{"key"}` 等 schema 与 opencode 最新实现参考一致；M2 fake 不必照搬数值限制，但冻结字段/截断/错误/timeout 形状：
 
 1. **`fake_echo` / `lookup`**：确定性普通并发工具，固定 input schema（如 `{text}` / `{key}`），确定性 `output`/`content`/`metadata`；覆盖成功、工具级错误结果（`ToolFailure`，`tool.call.completed(status="error")`，工具结果 `is_error=true`）、执行缺陷/异常（`tool.call.failed`，默认 `agos_code="tool_execution_failed"`）与输出截断（`metadata.truncated=true` + 确定性截断标记，`truncated`/`outputPath?`，M2 fake 可配小阈值）。
 2. **`fake_gate`**：可控阻塞/完成/失败/取消的普通并发工具，用于验证 Step 内并发工具执行的并发、工具失败结果、`thread.interrupt` 取消（`tool.call.failed(cancelled)` + `is_error=true` 工具结果）、重启过期未完成清理（统一 `cancelled` 不重跑）。
@@ -78,7 +78,7 @@ fake 工具是测试支持（`test-support` feature，仅 `agos-tools`/`agos-ker
   - 同 key 但规范参数不同：返回不可重试冲突 `agos_code="idempotency_conflict"`、`retryable=false`，不得执行或覆盖。
   - 同 key 且记录仍为 `started`（尚未终态）：视为不可复用状态，返回 `idempotency_conflict` 且不得再次执行；恢复先按策略关闭未终态调用。
 - `attempt` 在 `tool.call.started` 中为 u32，M2 恒为 `1`；M2/v0 幂等策略固定 `at_most_once`。M4 可对显式声明幂等的工具扩展 `idempotency_mode`（`at_most_once` 默认 / `at_least_once` 预留），在本契约上增量演进。
-- 幂等检查/结果缓存由 `agos-tools` 的幂等守卫经 kernel 注入的只读 storage 查询端口读取事件投影 ledger 完成；Thread 只处理通用调用生命周期与事件，不依赖 storage。
+- 幂等检查/结果缓存由 `agos-tools` 的幂等守卫经 L2 组合根注入的只读 storage 查询适配器（实现 `ToolIdempotencyGuard`，由 `agos-server` 构造）读取事件投影 ledger 完成；kernel 与 tools 均不直接接触 storage 连接，Thread 只处理通用调用生命周期与事件，不依赖 storage。
 
 ## 事件、ledger 与恢复
 
@@ -92,8 +92,9 @@ fake 工具是测试支持（`test-support` feature，仅 `agos-tools`/`agos-ker
 ## 端口
 
 - `ToolInvoker`：`agos-tools` 执行端口（`tools/`），接收工具调用（`call_id`、`tool_name`、`input`、取消令牌等）并返回执行结果或执行异常；`ToolRegistry` 默认生产为空，M2 只提供 `fake/` 实现（`test-support`），真实执行器由 M4 `agos-tools`/MCP 实现。可后台工具通过 Job 运行时（`jobs/`）执行，Job 状态经 `job.*` 事件发布/持久化。
-- `ToolIdempotencyGuard`：`agos-tools` 幂等守卫端口（`tools/`），经 kernel 注入的只读 storage 幂等检查适配器（`agos-kernel` 的 `tools_host`）工作：按 `(bot_id, idempotency_key)` 与规范 JSON 参数检查已有终态同参数返回缓存、参数不同/不可重试用 `idempotency_conflict`、仍 `started` 不可复用；当前调用的自身 started 记录被忽略，不存在则由 Thread 同批发布 `tool.call.started` 后再执行；`finish` 由 Thread 在 lane 内同批发布 `tool.call.completed`/`tool.call.failed` 与工具结果消息，storage 只校验并投影终态；panic/异常不得写伪完成，由恢复按未终态处理。
-- `HookHost::extension_ledger`：`agos-thread` 的通用只读扩展 ledger 端口，由 kernel 实现 `HookHost` 时经 storage 只读查询填充（返回 opaque `HookLedgerRow { kind, payload }`，不含 storage 类型/SQL）；`agos-tools` 的 `jobs/`/`wait/` 通过它查询活跃/终态 Job 事实。
+- `ToolIdempotencyGuard`：`agos-tools` 幂等守卫端口（`tools/`），经 L2 组合根（`agos-server`）构造并注入 `ToolRuntime` 的只读 storage 幂等检查适配器工作（kernel 不持有该 tools 专属适配器）：按 `(bot_id, idempotency_key)` 与规范 JSON 参数检查已有终态同参数返回缓存、参数不同/不可重试用 `idempotency_conflict`、仍 `started` 不可复用；当前调用的自身 started 记录被忽略，不存在则由 Thread 同批发布 `tool.call.started` 后再执行；`finish` 由 Thread 在 lane 内同批发布 `tool.call.completed`/`tool.call.failed` 与工具结果消息，storage 只校验并投影终态；panic/异常不得写伪完成，由恢复按未终态处理。
+- `HookHost::extension_ledger`：`agos-thread`（L0）的通用只读扩展 ledger 端口，由 kernel（L1）实现 `HookHost` 并委托组合根注入的通用 `HookLedgerSource`（返回 opaque `HookLedgerRow { kind, payload }`，不含 storage 类型/SQL）；L2 存储适配器负责把 storage 只读查询映射为 `agos-tools` ledger 行，kernel 不解析 Job/工具字段；`agos-tools` 的 `jobs/`/`wait/` 通过该端口查询活跃/终态 Job 事实，tools 不接触 storage。
+- `ExtensionRuntime`：`agos-thread`（L0）的通用扩展运行时端口，由 `agos-tools::ToolRuntime` 实现并经 kernel 注入，供 kernel 在启动恢复前加载扩展状态（`restore_thread` 经 `HookHost::extension_ledger` 读取）、回报调度指标工作计数（`work_counts`）、关闭线程后收敛跨边界任务（`converge_closed_threads`）与 shutdown 取消在途 token（`shutdown`）；端口不含具体工具/Job 字段，kernel 不依赖 tools crate。
 - `agos-tools` 编排负责 `RunningTools`/`WaitingChild`、Job 事件/ledger 与 synthetic 通知、事件推送；HookHost 提供线程路由/执行池/定时器/只读 ledger/子线程工厂；`agos-mcp` 仅 M4 创建（见 [`repository.md`](repository.md)）。
 
 ## 工具来源与 v0 权限边界
@@ -115,7 +116,7 @@ fake 工具是测试支持（`test-support` feature，仅 `agos-tools`/`agos-ker
 ## 实现入口
 
 - `crates/agos-tools/src/`（`Spec: docs/architecture/tools.md`）：`tools/`（`ToolRegistry`/`ToolSpec`/`ToolInvoker`/`ToolIdempotencyGuard`/`ToolRuntime`/`ToolsToolHook`/`ToolsLifecycleHook`/通用事件与结果归类）、`jobs/`（Job ledger/通知/超时/`shell` 运行时）、`wait/`（计算型 `wait`）、`subagent/`（子代理契约）、`fake/`（`test-support` only：fake 工具与 `FakeToolController`）、`mcp/`（M4 预留端口）；`ToolsContextHook` 为 M3/M4 压缩快照占位。
-- 测试：`crates/agos-tools/tests/`（`contracts`/`jobs_wait`/`subagent`/`hooks`）覆盖 fake 契约、gate/shell/timeout/background、wait 所有权/超时/共享边/wait_call_ids/ledger、subagent 创建/继续/fork/后台/终止/重启不恢复、幂等守卫、hook 事件顺序与 `<agos_tool_unavailable>`；`crates/agos-kernel/tests/runtime_m2.rs` 通过 `agos-tools/test-support` 运行完整 kernel 集成行为，`crates/agos-thread/tests/thread_core.rs` 保留通用 Thread/投影测试。
+- 测试：`crates/agos-tools/tests/`（`contracts`/`jobs_wait`/`subagent`/`hooks`）覆盖 fake 契约、gate/shell/timeout/background、wait 所有权/超时/共享边/wait_call_ids/ledger、subagent 创建/继续/fork/后台/终止/重启不恢复、幂等守卫、hook 事件顺序与 `<agos_tool_unavailable>`；`crates/agos-kernel/tests/runtime_m2.rs` 通过 `[dev-dependencies]` 的 `agos-tools/test-support` 在夹具构造并注入 hooks/controller 运行完整 kernel 集成行为（kernel normal 依赖不含 `agos-tools`），`crates/agos-thread/tests/thread_core.rs` 保留通用 Thread/投影测试；`crates/agos-server/tests/server.rs` 验证 L2 组合根注入的 tools hooks 在生产空 registry 下产生未知工具错误结果并续接。
 
 ## 已解决历史问题
 

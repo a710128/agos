@@ -1,0 +1,134 @@
+//! L2 composition-root wiring for `agos-tools` and read-only storage adapters.
+//!
+//! Spec: docs/architecture/kernel.md, docs/architecture/tools.md,
+//! docs/architecture/repository.md
+//!
+//! `agos-tools` never touches storage; the composition root adapts read-only
+//! storage queries to the tool idempotency port and the generic extension
+//! ledger port, then injects the runtime/hooks into the L1 kernel via its
+//! public builder API.
+
+use std::sync::Arc;
+
+use agos_domain::{BotId, ThreadId, ToolCallId};
+use agos_kernel::{HookLedgerRow, HookLedgerSource};
+use agos_storage::{BackgroundJobQuery, BackgroundJobRecord, Storage};
+use agos_tools::{
+    IdempotencyCheck, JobLedgerRecord, PersistedToolCall, ToolIdempotencyGuard, ToolRegistry,
+    ToolRuntime, evaluate_idempotency,
+};
+use serde_json::Value;
+
+/// Read-only storage adapter for the `agos-tools` idempotency guard.
+struct StorageIdempotencyGuard {
+    storage: Arc<Storage>,
+}
+
+impl StorageIdempotencyGuard {
+    fn new(storage: Arc<Storage>) -> Self {
+        Self { storage }
+    }
+}
+
+impl ToolIdempotencyGuard for StorageIdempotencyGuard {
+    fn prepare(
+        &self,
+        call_id: &ToolCallId,
+        bot_id: &BotId,
+        idempotency_key: &str,
+        tool_name: &str,
+        input: &Value,
+    ) -> IdempotencyCheck {
+        let record = match self
+            .storage
+            .find_tool_call_by_idempotency(bot_id, idempotency_key)
+        {
+            Ok(record) => record,
+            Err(error) => {
+                return IdempotencyCheck::Conflict(format!("idempotency check failed: {error}"));
+            }
+        };
+        let Some(record) = record else {
+            return IdempotencyCheck::Fresh;
+        };
+        // The current call's own `tool.call.started` row may already be
+        // persisted asynchronously; it must not conflict with itself.
+        if record.call_id == *call_id {
+            return IdempotencyCheck::Fresh;
+        }
+        let parsed_input = record.input().unwrap_or(Value::Null);
+        let persisted = PersistedToolCall {
+            call_id: record.call_id.clone(),
+            tool_name: record.tool_name.clone(),
+            input: parsed_input,
+            status: record.status,
+            result: record.result().ok().flatten(),
+            error: record.error().ok().flatten(),
+        };
+        evaluate_idempotency(Some(&persisted), tool_name, input)
+    }
+}
+
+/// Read-only storage adapter for the generic extension ledger port.
+struct StorageHookLedgerSource {
+    storage: Arc<Storage>,
+}
+
+impl StorageHookLedgerSource {
+    fn new(storage: Arc<Storage>) -> Self {
+        Self { storage }
+    }
+}
+
+impl HookLedgerSource for StorageHookLedgerSource {
+    fn ledger_rows(&self, thread_id: &ThreadId) -> Vec<HookLedgerRow> {
+        let query = BackgroundJobQuery {
+            thread_id: Some(thread_id.clone()),
+            ..BackgroundJobQuery::default()
+        };
+        self.storage
+            .background_jobs(&query)
+            .unwrap_or_default()
+            .iter()
+            .map(|record| job_ledger_from_storage(record).to_ledger_row())
+            .collect()
+    }
+}
+
+fn job_ledger_from_storage(record: &BackgroundJobRecord) -> JobLedgerRecord {
+    JobLedgerRecord {
+        job_id: record.job_id.clone(),
+        bot_id: record.bot_id.clone(),
+        thread_id: record.thread_id.clone(),
+        call_id: record.call_id.clone(),
+        turn_id: record.turn_id.clone(),
+        reply_message_id: record.reply_message_id.clone(),
+        job_started_seq: record.job_started_seq,
+        tool_name: record.tool_name.clone(),
+        job_type: record.job_type,
+        description: record.description.clone(),
+        input_json: record.input_json.clone(),
+        child_thread_id: record.child_thread_id.clone(),
+        status: record.status,
+        background: record.background,
+        notification_id: record.notification_id.clone(),
+        notification_state: record.notification_state,
+        result_json: record.result_json.clone(),
+        output_json: record.output_json.clone(),
+        error_json: record.error_json.clone(),
+        timeout: record.timeout,
+        started_at: record.started_at,
+        completed_at: record.completed_at,
+    }
+}
+
+/// Construct the production tool runtime with the empty default registry.
+pub(crate) fn tool_runtime(storage: &Storage) -> ToolRuntime {
+    let guard = Arc::new(StorageIdempotencyGuard::new(Arc::new(storage.clone())));
+    ToolRuntime::new(ToolRegistry::new(), guard)
+}
+
+/// Construct the read-only extension ledger source over storage.
+pub(crate) fn ledger_source(storage: &Storage) -> Arc<dyn HookLedgerSource> {
+    Arc::new(StorageHookLedgerSource::new(Arc::new(storage.clone())))
+}

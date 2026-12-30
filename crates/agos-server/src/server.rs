@@ -10,7 +10,7 @@ use crate::id::{SharedIdGenerator, SystemIdGenerator};
 use crate::logging::Logger;
 use crate::outbound::{WriterMessage, WriterSender};
 use agos_domain::{BotId, IdGenerator, MessageId, MessageSource, Provenance, ThreadId, Timestamp};
-use agos_kernel::{Clock, Kernel, KernelConfig, SendMessageRequest, SystemClock};
+use agos_kernel::{Clock, ExtensionRuntime, Kernel, KernelConfig, SendMessageRequest, SystemClock};
 use agos_model::MockDriver;
 use agos_protocol::{
     BotCreateParams, BotCreateResult, BotDto, BotGetParams, BotGetResult, CodecError,
@@ -208,6 +208,9 @@ impl Server {
         enforce_db_permissions(&data_dir)?;
 
         let driver = Arc::new(MockDriver::new(config.mock_script.clone()));
+        let tool_runtime = crate::composition::tool_runtime(&storage);
+        let extension_runtime: Arc<dyn ExtensionRuntime> = Arc::new(tool_runtime.clone());
+        let ledger_source = crate::composition::ledger_source(&storage);
         let shared_ids = Arc::new(Mutex::new(id_generator));
         let hub = Arc::new(EventHub::with_logger(logger));
         let kernel = Arc::new(Kernel::new(
@@ -217,7 +220,12 @@ impl Server {
                 clock,
                 Box::new(SharedIdGenerator::new(Arc::clone(&shared_ids))),
             )
-            .with_scheduler_config(config.scheduler.clone()),
+            .with_scheduler_config(config.scheduler.clone())
+            .with_extension_runtime(extension_runtime)
+            .with_context_hook(tool_runtime.context_hook())
+            .with_tool_hook(tool_runtime.tool_hook())
+            .with_lifecycle_hook(tool_runtime.lifecycle_hook())
+            .with_ledger_source(ledger_source),
         ));
         kernel
             .recover_startup(config.recovery_max_restart_resume_attempts)

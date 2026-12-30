@@ -11,7 +11,7 @@
 ## 归属与持久化模型
 
 - 记忆子系统位于 **`agos-bot` 包内的 `memory` 模块**（`store`/`retrieval`/`maintainer`/`hooks` 等子模块）；`agos-bot` 与 `agos-thread` 平级并单向依赖 `agos-thread`，`agos-thread` 不依赖 `agos-bot`、不认识 memory 术语或存储。不存在独立 `agos-memory` crate。**M2 状态**：WP-S5 只落地最小 `agos-bot` 包与 `crates/agos-bot/src/memory/` 边界占位（`files`/`paths`/`hooks`/`maintainer` 文档与 `TODO(M3)` 标记、Bot 删除后命名空间不可访问的状态 gate），不提供记忆工具、文件读写、hooks、唯一 maintainer、修订号或命名空间访问；以上实际行为全部留待 M3 在此包内实现。
-- 记忆由 `agos-bot` 通过 `ContextHook`/`ToolHook`/`LifecycleHook` 注入 Thread（记忆变更同步、事前检索注入、记忆读写/检索工具定义），Thread 只把它们当通用 hook/工具使用；kernel 只装配 Bot 与 hooks 并注入 `HookHost`。
+- 记忆由 L1 `agos-bot` 构造 `ContextHook`/`ToolHook`/`LifecycleHook`（记忆变更同步、事前检索注入、记忆读写/检索工具定义）并经 kernel 公开注入 API 按固定顺序注册到 Thread，Thread 只把它们当通用 hook/工具使用；kernel 实现通用 `HookHost` 并注入 hooks，不依赖具体 memory 实现。
 - **持久化直接使用普通文件**：每个 Bot 拥有一个专属记忆目录（真实路径不是公开接口），记忆是若干普通 Markdown 文本文件；`agos-bot` 的 memory 模块**直接以文件系统 API 读取/写入这些文件**，不依赖 `agos-storage`、事件日志或事务性持久化端口。记忆文件本身是记忆内容的事实来源；存储/事件日志只可能保留 best-effort 审计扩展事件（如 `memory.*` domain 事件），恢复不从事件日志重建记忆文件。
 - **参考实现事实（Orca，2026-12-29 本机只读调研）**：Orca 的 Bot home 为 `~/.orca/bots/<bot>/`，创建时以独占方式写入 `SOUL.md`/`MEMORY.md` 并创建 `memory/` 目录；`MEMORY.md` 是普通 Markdown 事实索引（一行一条、新事实在前、建议约 60 行，读取时约 200 行上限），细节放 `memory/<topic>.md`，移除/过期事实归档到 `memory/archive.md`，状态/进度类内容放 `memory/journal/`；`orca bot memory forget --fact` 直接改 `MEMORY.md` 并移除对应行；Orca 读取文件内容与外部变更提示注入对话上下文（检测到聊天外修改时注入当前文件文本/变更提示）；定时 tidy-up 由模型回复结构化变更，Orca 解析并校验后**由 Orca 自己写入文件**（模型不允许直接编辑文件；限制行数/变更比例/主题名，保留日期与来源标记，归档替换行）。全程由普通文件承载记忆读写。Agos M3 可借鉴此文件式、直接读写、变更检测与受控整理模式，并保留 Agos 的 Bot 隔离、唯一 maintainer、修订号/变更块语义；具体目录/schema 见 Q-MEM-1。
 - 文件写入的并发与崩溃一致性由 `agos-bot` memory 模块负责（单 maintainer 串行写，其他 Thread 只读）；具体原子写/重命名/元数据格式见 Q-MEM-8 与 Q-MEM-1。

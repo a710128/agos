@@ -85,7 +85,7 @@ effective_priority(t) = min(
 
 ## 调度器策略核心、SchedulerApi 与宿主位置
 
-- `agos-scheduler` 是**纯策略库**，只依赖 `agos-domain` 与 `std`：不访问 SQLite/文件/网络，不依赖或调用 storage/ModelDriver/工具执行器/协议/Server，不启动线程、不调用 sleep、不读取或等待真实时间、不创建定时线程，不持有跨 I/O 的锁，不在命令处理中执行阻塞的存储查询、模型请求、工具执行、同步通道等待或阻塞锁获取；调度核心线程空闲时仅阻塞等待内核提供的事件队列（不轮询、不 sleep、不创建定时线程）；时钟与 ID 由内核注入，确定性可测。依赖边界见 [`repository.md`](repository.md)。
+- `agos-scheduler` 是 L0 **纯策略库**，只依赖 `agos-domain` 与 `std`：不访问 SQLite/文件/网络，不依赖或调用 storage/ModelDriver/工具执行器/协议/Server 或任何 L1/L2 crate，不启动线程、不调用 sleep、不读取或等待真实时间、不创建定时线程，不持有跨 I/O 的锁，不在命令处理中执行阻塞的存储查询、模型请求、工具执行、同步通道等待或阻塞锁获取；调度核心线程空闲时仅阻塞等待内核提供的事件队列（不轮询、不 sleep、不创建定时线程）；时钟与 ID 由内核注入，确定性可测。依赖边界见 [`repository.md`](repository.md) 与 ADR-0026。
 - **直接依赖与 `SchedulerApi`**：`agos-scheduler` 定义纯接口 trait `SchedulerApi` 与命令/结果类型（注册 Bot/根 Thread/子线程、入队 turn、派发结果、模型成功/终态失败/可重试失败/槽位释放、tick、工具阶段结束、父子等待 begin/end/timeout、后台转换、子线程完成通知、interrupt、生命周期 apply/delete_bot、指标/快照查询等；具体命名实现可调整）；`agos-thread` 直接依赖并持有 `Arc<dyn SchedulerApi>` 调用调度，不经过 kernel 类型翻译层；`agos-scheduler` 不反向依赖 thread。调度核心实现为**单线程串行命令循环状态机**（crate 不创建线程，由 kernel 的 `SchedulerHost` 宿主线程按内部命令队列串行驱动）：一次只处理一个命令，命令内原子更新内存状态并返回非阻塞派发指令/结果；宿主线程只执行纯策略命令并转发派发/定时结果，**绝不直接回调 Thread**，派发/完成/定时事件通过非阻塞命令投递到目标 Thread lane（由 kernel 命令路由分发）。线程池/定时器属于 kernel：**唯一全局基于时间的事件触发线程**位于 scheduler 线程之外，统一处理等待超时、重试到期等定时事件，按真实时钟（测试可注入/可控时钟）把事件/命令投递到 kernel 调度事件队列/目标 Thread 命令通道，取消/清理后的定时项移除不再触发；共享执行线程池承载模型/工具阻塞工作。调度核心不被模型/工具/存储 I/O 阻塞；多 Thread 由各自串行 lane 并行驱动。锁序：kernel 资源表短锁 + 单个 Thread lane 串行；终止/删除等涉及多个 Thread 的操作由 `agos-bot` 按确定顺序（树前序/同层 `thread_id` 升序）生成所有权/级联计划并经 kernel 端口逐 Thread 分别调用执行，不引入跨 Thread 原子多事件窗口；持有 lane/调度锁/资源表锁时不得做 I/O 或同步等待另一 Thread，避免死锁。
 - **等待边与完成/超时的调度命令原子处理**：所有等待开始/结束/超时、并发引用增减、子线程完成/失败、后台转换、interrupt、terminate/delete 清理与有效优先级重算均作为调度核心单线程串行命令处理，命令内原子更新等待边 `wait_call_ids`、`WaitingChild` 阶段、子线程优先级与队列排序并返回结果/派发指令，不把中间状态暴露给其他调度命令。有序规则：子线程先完成 → 等待命令发现已终态，直接返回结果、不建边、不提升优先级；等待注册后子线程完成 → 完成命令在同一命令处理中原子结束该等待、形成结果、仅当最后引用移除时删边并还原优先级；`timeout` 与完成同刻按事件/命令串行顺序且先检查 Job 终态，已终态返回结果不误报 `timed_out`；并发等待共享边以引用计数，任一结束只移除自身引用，最后引用结束才删边/还原；后台转换/interrupt/terminate 清理命令按同规则只移除对应引用（必要时删边/还原）；重启不携带任何内存等待边，不自动提升无活跃等待引用的子线程优先级。
 
@@ -112,7 +112,7 @@ effective_priority(t) = min(
 }
 ```
 
-- `by_priority` 仅列出当前计数非零的优先级，按 `priority` 升序；`pools` 按配置声明顺序列出全部池，`limit=0` 表示不限制。`threads` 按互斥派生阶段统计当前 Thread 数（存在前台子线程等待时只计入 `waiting_child`，否则计入 `running_tools` 等）；`jobs` 统计当前 running 的后台 Job 数与已转后台观察的 Job 数（kernel/tools 从 Job ledger/状态回报，不持久化）。
+- `by_priority` 仅列出当前计数非零的优先级，按 `priority` 升序；`pools` 按配置声明顺序列出全部池，`limit=0` 表示不限制。`threads` 按互斥派生阶段统计当前 Thread 数（存在前台子线程等待时只计入 `waiting_child`，否则计入 `running_tools` 等）；`jobs` 统计当前 running 的后台 Job 数与已转后台观察的 Job 数（kernel 经注入的通用 `ExtensionRuntime::work_counts` 端口回报，具体 Job 状态由 L2 `agos-tools` 运行时拥有，不持久化）。
 - `wait_ms` 使用注入时钟：`total` 为自启动以来已获槽 turn 从进入 `Ready` 到取得槽位的等待毫秒累计和，`max` 为其中最大值，`current_max` 为快照时仍排队 turn 的最长当前等待毫秒（无排队为 `0`）。`cancel_count` 为因生命周期强制终止而被取消的 turn 数累计；`interrupt_count` 为因 `thread.interrupt` 被取消的 turn 数累计；`retry_count` 为可重试失败转入重试等待队列的次数累计；`admission_rejected` 为因 `max_queued_turns` 拒绝 `thread.send` 的次数累计。
 
 ## 测试计划（后续 WP 实现时引用）

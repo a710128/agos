@@ -31,8 +31,9 @@ use agos_model::{
 use agos_storage::{EventQuery, Storage};
 use agos_thread::{HookHost, ThreadTimerKey, ToolHook, ToolStartContext, ToolWaitability};
 use common::{
-    SeedToolCall, ToolOkStatus, append_events, event, seed_inbox_delivered, seed_inbox_enqueued,
-    seed_model_failed, seed_model_requested, seed_model_responded, seed_tool_completed,
+    SeedToolCall, ToolOkStatus, append_events, event, new_test_kernel, new_test_kernel_with_fake,
+    seed_inbox_delivered, seed_inbox_enqueued, seed_model_failed, seed_model_requested,
+    seed_model_responded, seed_tool_completed,
 };
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -75,7 +76,7 @@ fn make_kernel_with_config(
     scheduler: SchedulerConfig,
 ) -> (Kernel, Arc<AtomicU64>) {
     let (clock, now) = ManualClock::new(1_700_000_000_000);
-    let kernel = Kernel::new(
+    let kernel = new_test_kernel(
         KernelConfig::new(
             storage,
             driver,
@@ -86,6 +87,23 @@ fn make_kernel_with_config(
         .with_timer_mode(TimerMode::Manual),
     );
     (kernel, now)
+}
+
+fn make_kernel_with_fake(
+    storage: Storage,
+    driver: Arc<dyn ModelDriver>,
+) -> (Kernel, Arc<AtomicU64>, Arc<agos_tools::FakeToolController>) {
+    let (clock, now) = ManualClock::new(1_700_000_000_000);
+    let (kernel, controller) = new_test_kernel_with_fake(
+        KernelConfig::new(
+            storage,
+            driver,
+            Arc::new(clock),
+            Box::new(DeterministicIdGenerator::new(1_700_000_000_000)),
+        )
+        .with_timer_mode(TimerMode::Manual),
+    );
+    (kernel, now, controller)
 }
 
 fn wait_until(timeout: Duration, what: &str, mut check: impl FnMut() -> bool) {
@@ -741,7 +759,8 @@ fn m2_wait_background_shell_suppresses_notification_and_returns_result() {
         json!({"command": "block", "background": true}),
     )]);
     driver.push_text("background started");
-    let (kernel, _now) = make_kernel(Storage::open_in_memory().expect("storage"), driver.clone());
+    let (kernel, _now, fake_tools) =
+        make_kernel_with_fake(Storage::open_in_memory().expect("storage"), driver.clone());
     let (_bot, thread) = setup_thread(&kernel);
     send_text(&kernel, thread.id(), "run", true);
     wait_until(Duration::from_secs(3), "background shell started", || {
@@ -796,7 +815,7 @@ fn m2_wait_background_shell_suppresses_notification_and_returns_result() {
         .find(|c| c.tool_name == "wait")
         .expect("wait");
     assert_eq!(wait_call.status, agos_domain::ToolCallStatus::Started);
-    kernel.fake_tools().release_job(job_id.as_str());
+    fake_tools.release_job(job_id.as_str());
     wait_until(Duration::from_secs(3), "wait result", || {
         let calls = kernel
             .storage()
@@ -854,7 +873,8 @@ fn m2_wait_timeout_returns_success_and_keeps_job_running() {
         json!({"command": "block", "background": true}),
     )]);
     driver.push_text("bg");
-    let (kernel, now) = make_kernel(Storage::open_in_memory().expect("storage"), driver.clone());
+    let (kernel, now, fake_tools) =
+        make_kernel_with_fake(Storage::open_in_memory().expect("storage"), driver.clone());
     let (_bot, thread) = setup_thread(&kernel);
     send_text(&kernel, thread.id(), "run", true);
     wait_until(Duration::from_secs(3), "bg started", || {
@@ -936,7 +956,7 @@ fn m2_wait_timeout_returns_success_and_keeps_job_running() {
     });
     // After timeout, the job still completes and delivers a synthetic notification.
     driver.push_text("notification handled");
-    kernel.fake_tools().release_job(job_id.as_str());
+    fake_tools.release_job(job_id.as_str());
     wait_until(Duration::from_secs(3), "job completed", || {
         kernel
             .storage()
@@ -1012,7 +1032,8 @@ fn m2_fake_shell_foreground_block_and_thread_background_conversion() {
     let driver = QueueDriver::new();
     driver.push_tools(vec![("fake_shell", json!({"command": "block"}))]);
     driver.push_text("continued");
-    let (kernel, _now) = make_kernel(Storage::open_in_memory().expect("storage"), driver.clone());
+    let (kernel, _now, fake_tools) =
+        make_kernel_with_fake(Storage::open_in_memory().expect("storage"), driver.clone());
     let (_bot, thread) = setup_thread(&kernel);
     send_text(&kernel, thread.id(), "run", true);
     wait_until(
@@ -1135,7 +1156,7 @@ fn m2_fake_shell_foreground_block_and_thread_background_conversion() {
     );
     // Reminder and later completion notification are delivered as synthetic input.
     driver.push_text("notified");
-    kernel.fake_tools().release_job(job_id.as_str());
+    fake_tools.release_job(job_id.as_str());
     wait_until(Duration::from_secs(3), "background job complete", || {
         kernel
             .storage()
@@ -2834,7 +2855,7 @@ fn create_thread_and_drop_kernel(
 ) -> (agos_domain::Bot, agos_domain::Thread) {
     let driver = QueueDriver::new();
     let (clock, _now) = ManualClock::new(1_700_000_000_000);
-    let kernel = Kernel::new(
+    let kernel = new_test_kernel(
         KernelConfig::new(
             Storage::open(path).expect("storage"),
             driver,
@@ -3015,7 +3036,7 @@ fn m2_startup_recovery_resumes_top_level_open_turn_and_bounds_attempts() {
     // First recovery with attempt cap 0 exhausts instead of calling model.
     let exhaust_driver = QueueDriver::new();
     let (clock, _now) = ManualClock::new(1_700_000_000_800);
-    let exhaust_kernel = Kernel::new(
+    let exhaust_kernel = new_test_kernel(
         KernelConfig::new(
             Storage::open(&path).expect("storage"),
             exhaust_driver.clone(),
@@ -3119,7 +3140,7 @@ fn m2_startup_recovery_resumes_top_level_open_turn_and_bounds_attempts() {
     let driver = QueueDriver::new();
     driver.push_text("after restart resume");
     let (clock, _now) = ManualClock::new(1_700_000_001_300);
-    let kernel = Kernel::new(
+    let kernel = new_test_kernel(
         KernelConfig::new(
             Storage::open(&path2).expect("storage"),
             driver.clone(),
@@ -3261,7 +3282,7 @@ fn m2_startup_recovery_does_not_resume_interrupted_threads_and_preserves_pending
     let driver = QueueDriver::new();
     driver.push_text("new turn reply");
     let (clock, _now) = ManualClock::new(1_700_000_002_500);
-    let kernel = Kernel::new(
+    let kernel = new_test_kernel(
         KernelConfig::new(
             Storage::open(&path).expect("storage"),
             driver.clone(),
@@ -3381,7 +3402,7 @@ fn m2_startup_recovery_uses_event_order_and_identities_for_interrupt_and_message
     let driver = QueueDriver::new();
     driver.push_text("resumed after interrupt");
     let (clock, _now) = ManualClock::new(1_700_000_003_400);
-    let kernel = Kernel::new(
+    let kernel = new_test_kernel(
         KernelConfig::new(
             Storage::open(&path).expect("storage"),
             driver.clone(),
@@ -3426,7 +3447,7 @@ fn m2_startup_recovery_cancels_running_background_jobs_and_cleans_children_witho
     )]);
     driver.push_text("bg started");
     let (clock, now) = ManualClock::new(1_700_000_003_000);
-    let kernel = Kernel::new(
+    let kernel = new_test_kernel(
         KernelConfig::new(
             Storage::open(&path).expect("storage"),
             driver.clone(),
@@ -3480,7 +3501,7 @@ fn m2_startup_recovery_cancels_running_background_jobs_and_cleans_children_witho
     let _ = now;
     let new_driver = QueueDriver::new();
     let (clock2, _now2) = ManualClock::new(1_700_000_004_000);
-    let kernel2 = Kernel::new(
+    let kernel2 = new_test_kernel(
         KernelConfig::new(
             Storage::open(&path).expect("storage2"),
             new_driver.clone(),
@@ -3597,7 +3618,7 @@ fn m2_startup_recovery_cleans_running_background_subagent_without_resuming_child
     let db = TempDb::new("bg-subagent");
     let path = db.path();
     let (clock, _now) = ManualClock::new(1_700_000_005_000);
-    let kernel = Kernel::new(
+    let kernel = new_test_kernel(
         KernelConfig::new(
             Storage::open(&path).expect("storage"),
             driver,
@@ -3668,7 +3689,7 @@ fn m2_startup_recovery_cleans_running_background_subagent_without_resuming_child
 
     let new_driver = QueueDriver::new();
     let (clock2, _now2) = ManualClock::new(1_700_000_006_000);
-    let kernel2 = Kernel::new(
+    let kernel2 = new_test_kernel(
         KernelConfig::new(
             Storage::open(&path).expect("storage2"),
             new_driver.clone(),
@@ -3765,7 +3786,7 @@ fn m2_retry_state_resets_on_restart_from_last_checkpoint() {
     let driver1 = QueueDriver::new();
     driver1.push(error_event("transient", "retry me", true));
     let (clock, _now) = ManualClock::new(1_700_000_007_000);
-    let kernel1 = Kernel::new(
+    let kernel1 = new_test_kernel(
         KernelConfig::new(
             Storage::open(&path).expect("storage"),
             driver1.clone(),
@@ -3807,7 +3828,7 @@ fn m2_retry_state_resets_on_restart_from_last_checkpoint() {
     let driver2 = QueueDriver::new();
     driver2.push_text("reset and succeeded");
     let (clock2, _now2) = ManualClock::new(1_700_000_008_000);
-    let kernel2 = Kernel::new(
+    let kernel2 = new_test_kernel(
         KernelConfig::new(
             Storage::open(&path).expect("storage2"),
             driver2.clone(),
@@ -4335,7 +4356,8 @@ fn m2_wait_on_error_job_returns_tool_error_and_consumes_notification() {
         json!({"command": "block", "background": true}),
     )]);
     driver.push_text("started");
-    let (kernel, _now) = make_kernel(Storage::open_in_memory().expect("storage"), driver.clone());
+    let (kernel, _now, fake_tools) =
+        make_kernel_with_fake(Storage::open_in_memory().expect("storage"), driver.clone());
     let (_bot, thread) = setup_thread(&kernel);
     send_text(&kernel, thread.id(), "start", true);
     wait_until(Duration::from_secs(3), "job running", || {
@@ -4369,9 +4391,7 @@ fn m2_wait_on_error_job_returns_tool_error_and_consumes_notification() {
             .iter()
             .any(|c| c.tool_name == "wait" && c.status == agos_domain::ToolCallStatus::Started)
     });
-    kernel
-        .fake_tools()
-        .fail_job(job_id.as_str(), "command exploded");
+    fake_tools.fail_job(job_id.as_str(), "command exploded");
     wait_until(Duration::from_secs(3), "wait error completion", || {
         kernel
             .storage()
@@ -4433,7 +4453,8 @@ fn m2_wait_timeout_is_cancelled_when_job_completes_first_and_invalid_timeouts_er
         json!({"command": "block", "background": true}),
     )]);
     driver.push_text("started");
-    let (kernel, now) = make_kernel(Storage::open_in_memory().expect("storage"), driver.clone());
+    let (kernel, now, fake_tools) =
+        make_kernel_with_fake(Storage::open_in_memory().expect("storage"), driver.clone());
     let (_bot, thread) = setup_thread(&kernel);
     send_text(&kernel, thread.id(), "start", true);
     wait_until(Duration::from_secs(3), "job running", || {
@@ -4477,7 +4498,7 @@ fn m2_wait_timeout_is_cancelled_when_job_completes_first_and_invalid_timeouts_er
         .into_iter()
         .find(|c| c.tool_name == "wait")
         .expect("wait");
-    kernel.fake_tools().release_job(job_id.as_str());
+    fake_tools.release_job(job_id.as_str());
     wait_until(Duration::from_secs(3), "wait got result", || {
         kernel
             .storage()
@@ -4646,7 +4667,7 @@ fn m2_real_timer_thread_fires_retry_deadline() {
         retry,
         ..SchedulerConfig::default()
     };
-    let kernel = Kernel::new(
+    let kernel = new_test_kernel(
         KernelConfig::new(
             Storage::open_in_memory().expect("storage"),
             driver.clone(),
@@ -5292,7 +5313,7 @@ fn m2_pre_retrieval_hook_runs_after_delivery_before_model_request() {
         sequence: Arc::clone(&sequence),
     });
     let (clock, _now) = ManualClock::new(1_700_000_010_000);
-    let kernel = Kernel::new(
+    let kernel = new_test_kernel(
         KernelConfig::new(
             Storage::open_in_memory().expect("storage"),
             driver,
@@ -5537,7 +5558,7 @@ fn m2_recovery_enqueues_all_runnable_work_before_priority_and_wake_dispatch() {
         ..SchedulerConfig::default()
     })
     .with_timer_mode(TimerMode::Manual);
-    let kernel = Kernel::new(config);
+    let kernel = new_test_kernel(config);
     let report = kernel.recover_startup(10).expect("recover");
     assert_eq!(report.runnable_thread_ids.len(), 4);
     wait_until(
@@ -5628,7 +5649,7 @@ fn m2_startup_recovery_resumes_continuation_after_tool_checkpoint() {
     let driver = QueueDriver::new();
     driver.push_text("continued after crash");
     let (clock, _now2) = ManualClock::new(1_700_000_030_500);
-    let kernel = Kernel::new(
+    let kernel = new_test_kernel(
         KernelConfig::new(
             Storage::open(&path).expect("storage2"),
             driver.clone(),
@@ -6412,7 +6433,7 @@ fn m2_real_timer_mode_ignores_manual_advance() {
     )]);
     driver.push_text("bg");
     let (clock, now) = ManualClock::new(1_700_000_040_000);
-    let kernel = Kernel::new(
+    let kernel = new_test_kernel(
         KernelConfig::new(
             Storage::open_in_memory().expect("storage"),
             driver,
@@ -6628,7 +6649,8 @@ fn m2_foreground_origin_completion_fault_keeps_completion_and_recovers() {
         json!({"command": "block", "gate_id": "fg-rollback"}),
     )]);
     driver.push_text("continued after completion persistence fault");
-    let (kernel, _now) = make_kernel(Storage::open_in_memory().expect("storage"), driver);
+    let (kernel, _now, fake_tools) =
+        make_kernel_with_fake(Storage::open_in_memory().expect("storage"), driver);
     let (_bot, thread) = setup_thread(&kernel);
     send_text(&kernel, thread.id(), "run", true);
     wait_until(
@@ -6657,7 +6679,7 @@ fn m2_foreground_origin_completion_fault_keeps_completion_and_recovers() {
         .expect("shell call")
         .call_id;
     kernel.storage().inject_fault("append_domain_batch");
-    assert!(kernel.fake_tools().release_gate("fg-rollback"));
+    assert!(fake_tools.release_gate("fg-rollback"));
     wait_until(
         Duration::from_secs(3),
         "continuation after completion fault",
@@ -6908,7 +6930,7 @@ fn m2_background_conversion_crash_then_continuation_recovery() {
         ..SchedulerConfig::default()
     })
     .with_timer_mode(TimerMode::Manual);
-    let kernel = Kernel::new(config);
+    let kernel = new_test_kernel(config);
     let bot = kernel
         .create_bot(Some("assistant".to_owned()))
         .expect("bot");
@@ -6980,7 +7002,7 @@ fn m2_background_conversion_crash_then_continuation_recovery() {
     let recovery_driver = QueueDriver::new();
     recovery_driver.push_text("continued after conversion");
     let (clock2, _now2) = ManualClock::new(1_700_000_070_500);
-    let recovered = Kernel::new(
+    let recovered = new_test_kernel(
         KernelConfig::new(
             Storage::open(&path).expect("storage2"),
             recovery_driver.clone(),
@@ -7131,7 +7153,7 @@ impl ModelDriver for BlockingDriver {
 
 fn write_continuation_fixture(path: &std::path::Path, seed: u64) -> (ThreadId, MessageId) {
     let (clock, _now) = ManualClock::new(seed);
-    let seed_kernel = Kernel::new(
+    let seed_kernel = new_test_kernel(
         KernelConfig::new(
             Storage::open(path).expect("storage"),
             QueueDriver::new(),
@@ -7250,7 +7272,7 @@ fn m2_kernel_continuation_recovery_exhausts_resume_budget_once() {
     for attempt in 1..=10u32 {
         let driver = Arc::new(BlockingDriver::default());
         let (clock, _now) = ManualClock::new(1_700_000_080_000 + u64::from(attempt) * 100);
-        let kernel = Kernel::new(
+        let kernel = new_test_kernel(
             KernelConfig::new(
                 Storage::open(&path).expect("storage"),
                 driver.clone(),
@@ -7288,7 +7310,7 @@ fn m2_kernel_continuation_recovery_exhausts_resume_budget_once() {
 
     let driver = Arc::new(BlockingDriver::default());
     let (clock, _now) = ManualClock::new(1_700_000_082_000);
-    let kernel = Kernel::new(
+    let kernel = new_test_kernel(
         KernelConfig::new(
             Storage::open(&path).expect("storage"),
             driver.clone(),
@@ -7430,7 +7452,8 @@ fn m2_fork_tail_cancels_open_tool_and_snapshots_background_job() {
             text_events("done")
         }
     });
-    let (kernel, _now) = make_kernel(Storage::open_in_memory().expect("storage"), driver);
+    let (kernel, _now, fake_tools) =
+        make_kernel_with_fake(Storage::open_in_memory().expect("storage"), driver);
     let (_bot, source) = setup_thread(&kernel);
     send_text(&kernel, source.id(), "start fork tail", true);
     wait_until(
@@ -7578,8 +7601,8 @@ fn m2_fork_tail_cancels_open_tool_and_snapshots_background_job() {
             })
     );
     // Release both source workers and verify source completes normally (not cancelled).
-    kernel.fake_tools().release_gate("fork-gate");
-    kernel.fake_tools().release_gate("fork-bg");
+    fake_tools.release_gate("fork-gate");
+    fake_tools.release_gate("fork-bg");
     wait_until(Duration::from_secs(3), "source gate completes", || {
         kernel
             .thread_history(source.id())
@@ -8416,7 +8439,8 @@ fn m2_fork_copies_error_context_and_isolates_source_job_notifications_and_new_jo
     driver.push_text("fork bg ready");
     driver.push_text("source notified job");
     driver.push_text("fork notified job");
-    let (kernel, _now) = make_kernel(Storage::open_in_memory().expect("storage"), driver.clone());
+    let (kernel, _now, fake_tools) =
+        make_kernel_with_fake(Storage::open_in_memory().expect("storage"), driver.clone());
     let (_bot, source) = setup_thread(&kernel);
     send_text(&kernel, source.id(), "start source job", true);
     wait_until(Duration::from_secs(3), "source job ready", || {
@@ -8603,7 +8627,7 @@ fn m2_fork_copies_error_context_and_isolates_source_job_notifications_and_new_jo
     assert_eq!(fork_user_history.content().len(), 1);
 
     // Complete the source job after fork: notification belongs to source only.
-    kernel.fake_tools().release_job(source_job_id.as_str());
+    fake_tools.release_job(source_job_id.as_str());
     wait_until(Duration::from_secs(3), "source job completed", || {
         kernel
             .storage()
@@ -8655,7 +8679,7 @@ fn m2_fork_copies_error_context_and_isolates_source_job_notifications_and_new_jo
     );
 
     // Cleanup: release fork job and wait for completion.
-    kernel.fake_tools().release_job(fork_job.job_id.as_str());
+    fake_tools.release_job(fork_job.job_id.as_str());
     wait_until(Duration::from_secs(3), "fork job completed", || {
         kernel
             .storage()
@@ -8739,7 +8763,7 @@ fn m2_fork_while_source_has_open_turn_closes_fork_turn_and_source_resumes() {
         text_events("other")
     });
     let (clock, _now2) = ManualClock::new(1_700_000_020_500);
-    let kernel = Kernel::new(
+    let kernel = new_test_kernel(
         KernelConfig::new(
             Storage::open(&path).expect("storage2"),
             driver,
@@ -8862,7 +8886,7 @@ fn m2_fork_while_source_has_open_turn_closes_fork_turn_and_source_resumes() {
         .expect("seq");
     let driver2 = QueueDriver::new();
     let (clock2, _now3) = ManualClock::new(1_700_000_021_000);
-    let kernel2 = Kernel::new(
+    let kernel2 = new_test_kernel(
         KernelConfig::new(
             Storage::open(&path).expect("storage3"),
             driver2.clone(),
@@ -8938,7 +8962,8 @@ fn m2_concurrent_terminal_waits_record_sorted_wait_call_ids_in_one_event() {
             text_events("unused")
         })
     };
-    let (kernel, _now) = make_kernel(Storage::open_in_memory().expect("storage"), driver);
+    let (kernel, _now, fake_tools) =
+        make_kernel_with_fake(Storage::open_in_memory().expect("storage"), driver);
     let (_bot, parent) = setup_thread(&kernel);
     send_text(&kernel, parent.id(), "start wait bg", true);
     wait_until(Duration::from_secs(3), "background shell ready", || {
@@ -8978,7 +9003,7 @@ fn m2_concurrent_terminal_waits_record_sorted_wait_call_ids_in_one_event() {
     entered_rx
         .recv_timeout(Duration::from_secs(3))
         .expect("model entered");
-    kernel.fake_tools().release_job(job_id.as_str());
+    fake_tools.release_job(job_id.as_str());
     wait_until(
         Duration::from_secs(3),
         "job terminal before waits start",
@@ -9360,7 +9385,7 @@ fn m2_startup_recovery_skips_completed_or_terminal_continuations() {
 
     let driver = QueueDriver::new();
     let (clock, _now2) = ManualClock::new(1_700_000_040_500);
-    let kernel = Kernel::new(
+    let kernel = new_test_kernel(
         KernelConfig::new(
             Storage::open(&path).expect("storage2"),
             driver.clone(),
@@ -9393,7 +9418,7 @@ fn m2_startup_recovery_skips_completed_or_terminal_continuations() {
     }
     let driver_two = QueueDriver::new();
     let (clock_two, _now3) = ManualClock::new(1_700_000_041_000);
-    let kernel_two = Kernel::new(
+    let kernel_two = new_test_kernel(
         KernelConfig::new(
             Storage::open(&path).expect("storage4"),
             driver_two.clone(),

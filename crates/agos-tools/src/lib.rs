@@ -3,11 +3,13 @@
 //!
 //! Spec: docs/architecture/tools.md, docs/architecture/repository.md
 //!
-//! `agos-tools` only depends on `agos-domain`, `agos-model`, `agos-scheduler`,
-//! `agos-thread`, and `serde_json`. It never performs I/O, creates OS threads,
-//! reads a real clock, or depends on persistence/transport/provider crates.
-//! Asynchronous execution, timers, child Thread creation, and read-only ledger
-//! queries are injected through `agos_thread::HookHost` and its ports.
+//! L2 extension package: it only depends on L0 `agos-domain`, `agos-model`,
+//! `agos-scheduler`, `agos-thread`, and `serde_json`. It never performs I/O,
+//! creates OS threads, reads a real clock, touches storage, or depends on
+//! kernel/bot/transport/provider crates. The L2 composition root constructs
+//! `ToolRuntime`/hooks/idempotency adapter and injects them into the kernel;
+//! asynchronous execution, timers, child Thread creation, and read-only ledger
+//! queries flow through `agos_thread::HookHost` and its ports.
 
 #![forbid(unsafe_code)]
 

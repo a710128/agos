@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use crate::tools::runtime::ToolRuntime;
 use crate::tools::{error_to_payload, value_to_json};
 
-/// Ledger row kind label used by the kernel's read-only extension ledger port.
+/// Ledger row kind label used by the read-only extension ledger port.
 pub const JOB_LEDGER_KIND: &str = "job";
 
 /// Extension timer kind label for backgroundable tool execution timeouts.
@@ -52,7 +52,8 @@ pub(crate) struct JobRecord {
     pub(crate) wait_consumed: bool,
 }
 
-/// Storage-neutral Job ledger row passed from the kernel into `agos-tools`.
+/// Storage-neutral Job ledger row passed through the read-only extension
+/// ledger port into `agos-tools`.
 #[derive(Debug, Clone)]
 pub struct JobLedgerRecord {
     /// Job identifier (equals call_id in M2).
@@ -102,7 +103,39 @@ pub struct JobLedgerRecord {
 }
 
 impl JobLedgerRecord {
-    /// Parse a kernel-supplied read-only ledger row payload.
+    /// Serialize this record into the opaque read-only extension ledger row
+    /// consumed by [`JobLedgerRecord::from_ledger_row`].
+    pub fn to_ledger_row(&self) -> HookLedgerRow {
+        HookLedgerRow {
+            kind: JOB_LEDGER_KIND.to_owned(),
+            payload: json!({
+                "job_id": self.job_id.to_string(),
+                "bot_id": self.bot_id.to_string(),
+                "thread_id": self.thread_id.to_string(),
+                "call_id": self.call_id.to_string(),
+                "turn_id": self.turn_id.to_string(),
+                "reply_message_id": self.reply_message_id.to_string(),
+                "job_started_seq": self.job_started_seq,
+                "tool_name": self.tool_name,
+                "job_type": self.job_type.as_str(),
+                "description": self.description,
+                "input_json": self.input_json,
+                "child_thread_id": self.child_thread_id.as_ref().map(ToString::to_string),
+                "status": self.status.as_str(),
+                "background": self.background,
+                "notification_id": self.notification_id.as_ref().map(ToString::to_string),
+                "notification_state": self.notification_state.as_str(),
+                "result_json": self.result_json,
+                "output_json": self.output_json,
+                "error_json": self.error_json,
+                "timeout": self.timeout,
+                "started_at": self.started_at.as_unix_millis(),
+                "completed_at": self.completed_at.map(|ts| ts.as_unix_millis()),
+            }),
+        }
+    }
+
+    /// Parse a read-only extension ledger row payload.
     pub fn from_ledger_row(row: &HookLedgerRow) -> Option<Self> {
         if row.kind != JOB_LEDGER_KIND {
             return None;
@@ -300,6 +333,21 @@ pub(crate) fn restore_jobs(runtime: &ToolRuntime, records: Vec<JobLedgerRecord>)
         state.next_job_seq = state.next_job_seq.max(job.job_started_seq);
         state.jobs.insert(job.job_id.clone(), job);
     }
+}
+
+/// Restore persisted Job ledger rows for one Thread through the injected
+/// read-only `HookHost::extension_ledger` port.
+pub(crate) fn restore_thread_jobs(
+    runtime: &ToolRuntime,
+    host: &dyn HookHost,
+    thread_id: &ThreadId,
+) {
+    let records = host
+        .extension_ledger(thread_id)
+        .iter()
+        .filter_map(JobLedgerRecord::from_ledger_row)
+        .collect();
+    restore_jobs(runtime, records);
 }
 
 pub(crate) fn job_counts(runtime: &ToolRuntime) -> (usize, usize) {

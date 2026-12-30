@@ -13,15 +13,10 @@ agos-model = { path = "../agos-model" }
 agos-scheduler = { path = "../agos-scheduler" }
 agos-storage = { path = "../agos-storage" }
 agos-thread = { path = "../agos-thread" }
-agos-tools = { path = "../agos-tools" }
-serde_json = { workspace = true }
-
-[features]
-default = []
-test-support = ["agos-tools/test-support"]
 
 [dev-dependencies]
-agos-kernel = { path = ".", features = ["test-support"] }
+agos-tools = { path = "../agos-tools", features = ["test-support"] }
+serde_json = { workspace = true }
 
 [lints]
 workspace = true

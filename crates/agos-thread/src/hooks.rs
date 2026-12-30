@@ -3,10 +3,10 @@
 //! Spec: docs/architecture/threads.md, docs/architecture/tools.md
 //!
 //! `agos-thread` only defines generic extension points. Concrete extension
-//! runtimes and hooks are injected by the kernel (temporarily) and later by
-//! the dedicated extension crates.
+//! hooks/runtimes are constructed by the L2 composition root (or L1 memory
+//! hooks) and injected into the kernel registry.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
@@ -394,6 +394,58 @@ pub trait HookHost: Send + Sync {
         Vec::new()
     }
 }
+
+/// Generic extension work counts reported to the kernel scheduler metrics.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExtensionWorkCounts {
+    /// Currently running background extension work units.
+    pub running: usize,
+    /// Currently background-observed extension work units.
+    pub backgrounded: usize,
+}
+
+/// Generic extension runtime port injected into the kernel by L2 composition.
+///
+/// `agos-thread` owns only this neutral contract; concrete extension runtimes
+/// implement it without exposing tool/Job semantics to the kernel.
+pub trait ExtensionRuntime: Send + Sync {
+    /// Restore extension-owned state for one Thread before `Thread::restore`.
+    fn restore_thread(&self, _thread_id: &ThreadId, _host: &dyn HookHost) {}
+
+    /// Current generic extension work counts for scheduler metrics.
+    fn work_counts(&self) -> ExtensionWorkCounts {
+        ExtensionWorkCounts::default()
+    }
+
+    /// Converge extension work whose child Threads were closed elsewhere.
+    fn converge_closed_threads(&self, _host: &dyn HookHost, _affected: &HashSet<ThreadId>) {}
+
+    /// Cancel all in-flight extension work on kernel shutdown.
+    fn shutdown(&self) {}
+}
+
+/// No-op extension runtime used when no extension runtime is injected.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoopExtensionRuntime;
+
+impl ExtensionRuntime for NoopExtensionRuntime {}
+
+/// Read-only extension ledger source injected into the kernel by L2 composition.
+///
+/// The source returns opaque rows; the kernel forwards them through
+/// `HookHost::extension_ledger` without interpreting tool/Job fields.
+pub trait HookLedgerSource: Send + Sync {
+    /// Read-only ledger rows for one Thread.
+    fn ledger_rows(&self, _thread_id: &ThreadId) -> Vec<HookLedgerRow> {
+        Vec::new()
+    }
+}
+
+/// No-op read-only ledger source returning no rows.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoopHookLedgerSource;
+
+impl HookLedgerSource for NoopHookLedgerSource {}
 
 /// Context hook extension point invoked in fixed registration order.
 pub trait ContextHook: Send + Sync {

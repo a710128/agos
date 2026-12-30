@@ -13,7 +13,7 @@ pub trait Clock: Send + Sync {
 /// Shared deterministic identifier source.
 ///
 /// `agos_domain::IdGenerator` is mutable; Threads share one generator behind a
-/// short-lived mutex owned by the kernel composition root.
+/// short-lived mutex owned by the L1 kernel runtime shell.
 #[derive(Clone)]
 pub struct IdSource {
     inner: std::sync::Arc<std::sync::Mutex<Box<dyn agos_domain::IdGenerator + Send>>>,
