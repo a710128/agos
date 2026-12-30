@@ -63,6 +63,7 @@ fn inv_model_1_inv_repo_10_composition_root_constructs_and_injects_drivers() {
     let rig_client = connect(&rig_server);
     let bot = rig_client
         .bot_create(&BotCreateParams {
+            priority: None,
             name: Some("rig-injected".to_owned()),
         })
         .expect("bot.create")
@@ -97,6 +98,7 @@ fn inv_model_1_inv_repo_10_composition_root_constructs_and_injects_drivers() {
     let client = connect(&server);
     let bot = client
         .bot_create(&BotCreateParams {
+            priority: None,
             name: Some("mock-injected".to_owned()),
         })
         .expect("bot.create")

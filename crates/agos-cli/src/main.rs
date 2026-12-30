@@ -7,9 +7,11 @@
 mod args;
 
 use agos_client::{
-    BotCreateParams, BotGetParams, Client, ClientError, ContentBlockDto, PathEnv,
-    ThreadCreateParams, ThreadGetParams, ThreadSendParams, ThreadSubscribeParams, encode_line,
-    resolve_socket_path,
+    BotCreateParams, BotDeleteParams, BotGetParams, Client, ClientError, ContentBlockDto,
+    DeliveryModeDto, PathEnv, SchedulerMetricsParams, ThreadBackgroundParams, ThreadCreateParams,
+    ThreadDeleteParams, ThreadGetParams, ThreadInboxCancelParams, ThreadInboxParams,
+    ThreadInboxQueueParams, ThreadInboxSteerParams, ThreadInterruptParams, ThreadSendParams,
+    ThreadSubscribeParams, ThreadTerminateParams, encode_line, resolve_socket_path,
 };
 use args::{Command, Parsed, parse_args};
 use std::ffi::OsString;
@@ -38,12 +40,22 @@ Global options:
   --version           Show version
 
 Commands:
-  bot create [--name N]
+  bot create [--name N] [--priority P]
   bot get BOT_ID
+  bot delete BOT_ID
   thread create BOT_ID [--title T]
   thread get THREAD_ID
-  thread send THREAD_ID --text TEXT [--text TEXT ...] [--no-wake] [--dedup-key K]
+  thread send THREAD_ID --text TEXT [--text TEXT ...] [--delivery steer|queue] [--no-wake] [--dedup-key K]
+  thread terminate THREAD_ID
+  thread delete THREAD_ID
+  thread interrupt THREAD_ID [--resume]
+  thread background THREAD_ID
+  thread inbox THREAD_ID
+  thread inbox cancel THREAD_ID MESSAGE_ID
+  thread inbox steer THREAD_ID MESSAGE_ID
+  thread inbox queue THREAD_ID MESSAGE_ID
   thread subscribe THREAD_ID [--follow]
+  scheduler metrics
 
 Environment:
   AGOS_SOCKET         Unix domain socket path used when --socket is not given
@@ -116,15 +128,21 @@ fn execute(
         .map_err(|error| format!("failed to resolve socket path: {error}"))?;
     let client = Client::connect(&socket_path).map_err(|error| format_client_error(&error))?;
     match command {
-        Command::BotCreate { name } => {
+        Command::BotCreate { name, priority } => {
             let result = client
-                .bot_create(&BotCreateParams { name })
+                .bot_create(&BotCreateParams { name, priority })
                 .map_err(|error| format_client_error(&error))?;
             emit_json!(out, &result);
         }
         Command::BotGet { bot_id } => {
             let result = client
                 .bot_get(&BotGetParams { bot_id })
+                .map_err(|error| format_client_error(&error))?;
+            emit_json!(out, &result);
+        }
+        Command::BotDelete { bot_id } => {
+            let result = client
+                .bot_delete(&BotDeleteParams { bot_id })
                 .map_err(|error| format_client_error(&error))?;
             emit_json!(out, &result);
         }
@@ -143,6 +161,7 @@ fn execute(
         Command::ThreadSend {
             thread_id,
             texts,
+            delivery,
             wake,
             dedup_key,
         } => {
@@ -153,13 +172,93 @@ fn execute(
                     provenance: None,
                 })
                 .collect();
+            let delivery = delivery.map(|value| match value.as_str() {
+                "queue" => DeliveryModeDto::Queue,
+                _ => DeliveryModeDto::Steer,
+            });
             let result = client
                 .thread_send(&ThreadSendParams {
                     thread_id,
                     content,
+                    delivery,
                     wake: Some(wake),
                     dedup_key,
                 })
+                .map_err(|error| format_client_error(&error))?;
+            emit_json!(out, &result);
+        }
+        Command::ThreadTerminate { thread_id } => {
+            let result = client
+                .thread_terminate(&ThreadTerminateParams { thread_id })
+                .map_err(|error| format_client_error(&error))?;
+            emit_json!(out, &result);
+        }
+        Command::ThreadDelete { thread_id } => {
+            let result = client
+                .thread_delete(&ThreadDeleteParams { thread_id })
+                .map_err(|error| format_client_error(&error))?;
+            emit_json!(out, &result);
+        }
+        Command::ThreadInterrupt { thread_id, resume } => {
+            let result = client
+                .thread_interrupt(&ThreadInterruptParams {
+                    thread_id,
+                    resume: Some(resume),
+                })
+                .map_err(|error| format_client_error(&error))?;
+            emit_json!(out, &result);
+        }
+        Command::ThreadBackground { thread_id } => {
+            let result = client
+                .thread_background(&ThreadBackgroundParams { thread_id })
+                .map_err(|error| format_client_error(&error))?;
+            emit_json!(out, &result);
+        }
+        Command::ThreadInbox { thread_id } => {
+            let result = client
+                .thread_inbox(&ThreadInboxParams { thread_id })
+                .map_err(|error| format_client_error(&error))?;
+            emit_json!(out, &result);
+        }
+        Command::ThreadInboxCancel {
+            thread_id,
+            message_id,
+        } => {
+            let result = client
+                .inbox_cancel(&ThreadInboxCancelParams {
+                    thread_id,
+                    inbox_id: message_id,
+                })
+                .map_err(|error| format_client_error(&error))?;
+            emit_json!(out, &result);
+        }
+        Command::ThreadInboxSteer {
+            thread_id,
+            message_id,
+        } => {
+            let result = client
+                .inbox_steer(&ThreadInboxSteerParams {
+                    thread_id,
+                    inbox_id: message_id,
+                })
+                .map_err(|error| format_client_error(&error))?;
+            emit_json!(out, &result);
+        }
+        Command::ThreadInboxQueue {
+            thread_id,
+            message_id,
+        } => {
+            let result = client
+                .inbox_queue(&ThreadInboxQueueParams {
+                    thread_id,
+                    inbox_id: message_id,
+                })
+                .map_err(|error| format_client_error(&error))?;
+            emit_json!(out, &result);
+        }
+        Command::SchedulerMetrics => {
+            let result = client
+                .scheduler_metrics_with_params(&SchedulerMetricsParams {})
                 .map_err(|error| format_client_error(&error))?;
             emit_json!(out, &result);
         }

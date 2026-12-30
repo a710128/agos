@@ -9,7 +9,7 @@ use agos_client::{
     ThreadSendParams, ThreadSubscribeParams, default_home_dir, encode_line, socket_path_for_home,
 };
 use agos_testkit::{
-    BOT_ID, ChildGuard, FakeUdsServer as Server, SUBSCRIPTION_ID, THREAD_ID, TempDir,
+    BOT_ID, ChildGuard, FakeUdsServer as Server, MESSAGE_ID, SUBSCRIPTION_ID, THREAD_ID, TempDir,
     bot_create_result, bot_get_result, content_text, thread_create_result, thread_get_result,
     thread_send_result, thread_subscribe_result, turn_started_params, wait_until, write_file,
 };
@@ -181,9 +181,22 @@ fn help_version_and_usage_errors_use_exit_codes() {
     assert_eq!(help.status.code(), Some(0));
     assert!(stdout(&help).starts_with("agos - "));
     assert!(stdout(&help).contains("bot create"));
+    assert!(stdout(&help).contains("bot delete"));
     assert!(stdout(&help).contains("thread subscribe"));
+    assert!(stdout(&help).contains("thread terminate"));
+    assert!(stdout(&help).contains("thread delete"));
+    assert!(stdout(&help).contains("thread interrupt"));
+    assert!(stdout(&help).contains("thread background"));
+    assert!(stdout(&help).contains("thread inbox"));
+    assert!(stdout(&help).contains("thread inbox cancel"));
+    assert!(stdout(&help).contains("scheduler metrics"));
+    assert!(stdout(&help).contains("--priority"));
+    assert!(stdout(&help).contains("--delivery"));
+    assert!(stdout(&help).contains("--resume"));
     assert!(stdout(&help).contains("--socket"));
     assert!(stdout(&help).contains("--home"));
+    assert!(!stdout(&help).contains("after-seq"));
+    assert!(!stdout(&help).contains("unsubscribe"));
     assert_eq!(stderr(&help), "");
 
     let sub_help = run_cli(&["bot", "create", "--help"], &[], None);
@@ -216,6 +229,50 @@ fn help_version_and_usage_errors_use_exit_codes() {
             "requires at least one --text",
         ),
         (&["thread", "send", THREAD_ID, "--text"], "requires a value"),
+        (
+            &[
+                "thread",
+                "send",
+                THREAD_ID,
+                "--text",
+                "x",
+                "--delivery",
+                "later",
+            ],
+            "invalid value 'later' for --delivery",
+        ),
+        (
+            &["bot", "create", "--priority", "256"],
+            "invalid value '256' for --priority",
+        ),
+        (
+            &["bot", "create", "--priority", "-1"],
+            "invalid value '-1' for --priority",
+        ),
+        (&["bot", "delete"], "requires BOT_ID"),
+        (&["thread", "terminate"], "requires THREAD_ID"),
+        (&["thread", "delete"], "requires THREAD_ID"),
+        (&["thread", "interrupt"], "requires THREAD_ID"),
+        (&["thread", "background"], "requires THREAD_ID"),
+        (&["thread", "inbox"], "requires THREAD_ID"),
+        (
+            &["thread", "inbox", "cancel", THREAD_ID],
+            "requires THREAD_ID MESSAGE_ID",
+        ),
+        (
+            &["thread", "inbox", "steer"],
+            "requires THREAD_ID MESSAGE_ID",
+        ),
+        (
+            &["thread", "inbox", "queue", THREAD_ID],
+            "requires THREAD_ID MESSAGE_ID",
+        ),
+        (&["scheduler"], "missing scheduler subcommand"),
+        (&["scheduler", "unknown"], "unknown scheduler subcommand"),
+        (
+            &["scheduler", "metrics", "extra"],
+            "unexpected argument 'extra'",
+        ),
         (&["thread", "subscribe"], "requires THREAD_ID"),
         (
             &["thread", "subscribe", THREAD_ID, "--after-seq", "0"],
@@ -826,4 +883,307 @@ fn socket_resolution_follows_cli_env_home_and_cwd_precedence() {
         "stderr: {}",
         stderr(&output)
     );
+}
+
+#[test]
+fn lifecycle_interrupt_background_inbox_and_metrics_commands_output_result_json() {
+    let dir = TempDir::new();
+    let socket = dir.join("s.sock");
+
+    let bot_delete = agos_client::BotDeleteResult {
+        affected_thread_ids: vec![THREAD_ID.to_owned()],
+    };
+    let terminate = agos_client::ThreadTerminateResult {
+        affected_thread_ids: vec![THREAD_ID.to_owned()],
+    };
+    let delete = agos_client::ThreadDeleteResult {
+        affected_thread_ids: vec![],
+    };
+    let interrupt = agos_client::ThreadInterruptResult { interrupted: true };
+    let background = agos_client::ThreadBackgroundResult {
+        backgrounded_job_ids: vec!["call_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d".to_owned()],
+    };
+    let inbox_item = agos_client::InboxItemDto {
+        id: MESSAGE_ID.to_owned(),
+        thread_id: THREAD_ID.to_owned(),
+        item_type: agos_client::InboxItemTypeDto::Synthetic,
+        delivery: agos_client::DeliveryModeDto::Queue,
+        wake: false,
+        source: agos_client::MessageSourceDto::System,
+        content: vec![agos_client::ContentBlockDto::Text {
+            text: "queued".to_owned(),
+            provenance: Some(agos_client::ProvenanceDto::System),
+        }],
+        dedup_key: "k".to_owned(),
+        created_at: 12,
+        metadata: None,
+    };
+    let inbox = agos_client::ThreadInboxResult {
+        items: vec![inbox_item],
+    };
+    let cancel_result = agos_client::ThreadInboxCancelResult::default();
+    let steer_result = agos_client::ThreadInboxSteerResult::default();
+    let queue_result = agos_client::ThreadInboxQueueResult::default();
+    let mut metrics = agos_client::SchedulerMetricsDto::default();
+    metrics.queues.ready = 2;
+    metrics.slots.global.used = 1;
+    metrics.slots.pools.push(agos_client::PoolSlotMetricsDto {
+        name: "mock".to_owned(),
+        used: 1,
+        limit: 0,
+    });
+    metrics.threads.running_model = 1;
+    metrics.jobs.running = 1;
+    metrics.wait_ms.total = 5;
+    metrics.interrupt_count = 1;
+    metrics.admission_rejected = 2;
+
+    let server_bot_delete = bot_delete.clone();
+    let server_terminate = terminate.clone();
+    let server_delete = delete.clone();
+    let server_interrupt = interrupt.clone();
+    let server_background = background.clone();
+    let server_inbox = inbox.clone();
+    let server_cancel = cancel_result;
+    let server_steer = steer_result;
+    let server_queue = queue_result;
+    let server_metrics = metrics.clone();
+    let server = Server::start_at(&socket, 10, move |mut peer, index| {
+        let request = peer.read_request();
+        match index {
+            0 => {
+                assert_eq!(request.method, agos_client::METHOD_BOT_DELETE);
+                let params: agos_client::BotDeleteParams =
+                    request.params_as().expect("bot.delete params");
+                assert_eq!(params.bot_id, BOT_ID);
+                peer.write_response(
+                    &JsonRpcResponse::success_typed(request.id.clone(), &server_bot_delete)
+                        .expect("response"),
+                );
+            }
+            1 => {
+                assert_eq!(request.method, agos_client::METHOD_THREAD_TERMINATE);
+                let params: agos_client::ThreadTerminateParams =
+                    request.params_as().expect("thread.terminate params");
+                assert_eq!(params.thread_id, THREAD_ID);
+                peer.write_response(
+                    &JsonRpcResponse::success_typed(request.id.clone(), &server_terminate)
+                        .expect("response"),
+                );
+            }
+            2 => {
+                assert_eq!(request.method, agos_client::METHOD_THREAD_DELETE);
+                let params: agos_client::ThreadDeleteParams =
+                    request.params_as().expect("thread.delete params");
+                assert_eq!(params.thread_id, THREAD_ID);
+                peer.write_response(
+                    &JsonRpcResponse::success_typed(request.id.clone(), &server_delete)
+                        .expect("response"),
+                );
+            }
+            3 => {
+                assert_eq!(request.method, agos_client::METHOD_THREAD_INTERRUPT);
+                let params: agos_client::ThreadInterruptParams =
+                    request.params_as().expect("thread.interrupt params");
+                assert_eq!(params.thread_id, THREAD_ID);
+                assert!(params.resume());
+                peer.write_response(
+                    &JsonRpcResponse::success_typed(request.id.clone(), &server_interrupt)
+                        .expect("response"),
+                );
+            }
+            4 => {
+                assert_eq!(request.method, agos_client::METHOD_THREAD_BACKGROUND);
+                let params: agos_client::ThreadBackgroundParams =
+                    request.params_as().expect("thread.background params");
+                assert_eq!(params.thread_id, THREAD_ID);
+                peer.write_response(
+                    &JsonRpcResponse::success_typed(request.id.clone(), &server_background)
+                        .expect("response"),
+                );
+            }
+            5 => {
+                assert_eq!(request.method, agos_client::METHOD_THREAD_INBOX);
+                let params: agos_client::ThreadInboxParams =
+                    request.params_as().expect("thread.inbox params");
+                assert_eq!(params.thread_id, THREAD_ID);
+                peer.write_response(
+                    &JsonRpcResponse::success_typed(request.id.clone(), &server_inbox)
+                        .expect("response"),
+                );
+            }
+            6 => {
+                assert_eq!(request.method, agos_client::METHOD_THREAD_INBOX_CANCEL);
+                let params: agos_client::ThreadInboxCancelParams =
+                    request.params_as().expect("inbox.cancel params");
+                assert_eq!(params.thread_id, THREAD_ID);
+                assert_eq!(params.inbox_id, MESSAGE_ID);
+                peer.write_response(
+                    &JsonRpcResponse::success_typed(request.id.clone(), &server_cancel)
+                        .expect("response"),
+                );
+            }
+            7 => {
+                assert_eq!(request.method, agos_client::METHOD_THREAD_INBOX_STEER);
+                let params: agos_client::ThreadInboxSteerParams =
+                    request.params_as().expect("inbox.steer params");
+                assert_eq!(params.thread_id, THREAD_ID);
+                assert_eq!(params.inbox_id, MESSAGE_ID);
+                peer.write_response(
+                    &JsonRpcResponse::success_typed(request.id.clone(), &server_steer)
+                        .expect("response"),
+                );
+            }
+            8 => {
+                assert_eq!(request.method, agos_client::METHOD_THREAD_INBOX_QUEUE);
+                let params: agos_client::ThreadInboxQueueParams =
+                    request.params_as().expect("inbox.queue params");
+                assert_eq!(params.thread_id, THREAD_ID);
+                assert_eq!(params.inbox_id, MESSAGE_ID);
+                peer.write_response(
+                    &JsonRpcResponse::success_typed(request.id.clone(), &server_queue)
+                        .expect("response"),
+                );
+            }
+            9 => {
+                assert_eq!(request.method, agos_client::METHOD_SCHEDULER_METRICS);
+                let _: agos_client::SchedulerMetricsParams =
+                    request.params_as().expect("scheduler.metrics params");
+                peer.write_response(
+                    &JsonRpcResponse::success_typed(request.id.clone(), &server_metrics)
+                        .expect("response"),
+                );
+            }
+            other => panic!("unexpected connection index {other}"),
+        }
+        peer.wait_for_eof();
+    });
+
+    let s = path_str(&socket);
+    let bot_delete_out = run_cli(&["--socket", s, "bot", "delete", BOT_ID], &[], None);
+    let terminate_out = run_cli(
+        &["--socket", s, "thread", "terminate", THREAD_ID],
+        &[],
+        None,
+    );
+    let delete_out = run_cli(&["--socket", s, "thread", "delete", THREAD_ID], &[], None);
+    let interrupt_out = run_cli(
+        &["--socket", s, "thread", "interrupt", THREAD_ID, "--resume"],
+        &[],
+        None,
+    );
+    let background_out = run_cli(
+        &["--socket", s, "thread", "background", THREAD_ID],
+        &[],
+        None,
+    );
+    let inbox_out = run_cli(&["--socket", s, "thread", "inbox", THREAD_ID], &[], None);
+    let cancel_out = run_cli(
+        &[
+            "thread", "inbox", "--socket", s, "cancel", THREAD_ID, MESSAGE_ID,
+        ],
+        &[],
+        None,
+    );
+    let steer_out = run_cli(
+        &[
+            "--socket", s, "thread", "inbox", "steer", THREAD_ID, MESSAGE_ID,
+        ],
+        &[],
+        None,
+    );
+    let queue_out = run_cli(
+        &[
+            "--socket", s, "thread", "inbox", "queue", THREAD_ID, MESSAGE_ID,
+        ],
+        &[],
+        None,
+    );
+    let metrics_out = run_cli(&["--socket", s, "scheduler", "metrics"], &[], None);
+    server.finish();
+
+    assert_success(&bot_delete_out, &json_line!(&bot_delete));
+    assert_success(&terminate_out, &json_line!(&terminate));
+    assert_success(&delete_out, &json_line!(&delete));
+    assert_success(&interrupt_out, &json_line!(&interrupt));
+    assert_success(&background_out, &json_line!(&background));
+    assert_success(&inbox_out, &json_line!(&inbox));
+    assert_success(&cancel_out, "{}\n");
+    assert_success(&steer_out, "{}\n");
+    assert_success(&queue_out, "{}\n");
+    assert_success(&metrics_out, &json_line!(&metrics));
+    // scheduler metrics prints the pure result object, not a named wrapper.
+    assert!(stdout(&metrics_out).starts_with("{\"queues\":"));
+}
+
+#[test]
+fn bot_create_priority_and_thread_send_delivery_map_to_wire_params() {
+    let dir = TempDir::new();
+    let socket = dir.join("s.sock");
+    let bot_result = bot_create_result();
+    let send_result = thread_send_result();
+    let server_bot = bot_result.clone();
+    let server_send = send_result.clone();
+    let server = Server::start_at(&socket, 2, move |mut peer, index| {
+        let request = peer.read_request();
+        match index {
+            0 => {
+                assert_eq!(request.method, METHOD_BOT_CREATE);
+                let params: BotCreateParams = request.params_as().expect("bot.create params");
+                assert_eq!(params.name.as_deref(), Some("priority-bot"));
+                assert_eq!(params.priority, Some(7));
+                peer.write_response(
+                    &JsonRpcResponse::success_typed(request.id.clone(), &server_bot)
+                        .expect("response"),
+                );
+            }
+            1 => {
+                assert_eq!(request.method, METHOD_THREAD_SEND);
+                let params: ThreadSendParams = request.params_as().expect("thread.send params");
+                assert_eq!(params.delivery, Some(agos_client::DeliveryModeDto::Queue));
+                assert_eq!(params.wake, Some(true));
+                peer.write_response(
+                    &JsonRpcResponse::success_typed(request.id.clone(), &server_send)
+                        .expect("response"),
+                );
+            }
+            other => panic!("unexpected connection index {other}"),
+        }
+        peer.wait_for_eof();
+    });
+
+    let s = path_str(&socket);
+    let bot_out = run_cli(
+        &[
+            "--socket",
+            s,
+            "bot",
+            "create",
+            "--name",
+            "priority-bot",
+            "--priority",
+            "7",
+        ],
+        &[],
+        None,
+    );
+    let send_out = run_cli(
+        &[
+            "--socket",
+            s,
+            "thread",
+            "send",
+            THREAD_ID,
+            "--text",
+            "hello",
+            "--delivery",
+            "queue",
+        ],
+        &[],
+        None,
+    );
+    server.finish();
+
+    assert_success(&bot_out, &json_line!(&bot_result));
+    assert_success(&send_out, &json_line!(&send_result));
 }

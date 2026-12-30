@@ -382,7 +382,11 @@ impl ThreadState {
         }
         self.pending_inbox
             .iter()
-            .filter(|item| item.wake || self.steer_changed.contains(&item.id))
+            .filter(|item| {
+                item.wake
+                    || (item.delivery == DeliveryMode::Steer
+                        && self.steer_changed.contains(&item.id))
+            })
             .collect()
     }
 
@@ -681,6 +685,8 @@ impl<'a> ThreadTxn<'a> {
         if delivery == DeliveryMode::Steer {
             self.state.steer_changed.insert(inbox_id.clone());
             self.state.interrupted_suspended = false;
+        } else {
+            self.state.steer_changed.remove(inbox_id);
         }
         let payload = EventPayload::InboxDeliveryChanged(InboxDeliveryChangedPayload {
             inbox_id: inbox_id.to_string(),

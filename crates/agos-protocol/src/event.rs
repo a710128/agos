@@ -24,7 +24,7 @@ pub struct TurnFailedErrorDto {
 
 /// Content block type discriminator used by `turn.block.started`.
 ///
-/// Values match ContentBlock JSON `type` values. M1 defines `text`; unknown
+/// Values match ContentBlock JSON `type` values. M2 streams `text`; unknown
 /// future values are preserved so clients can tolerate additive block types.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum BlockTypeDto {
@@ -43,7 +43,7 @@ impl BlockTypeDto {
         }
     }
 
-    /// Whether this is the M1 text block type.
+    /// Whether this is the text block type.
     pub fn is_text(&self) -> bool {
         matches!(self, Self::Text)
     }
@@ -262,7 +262,7 @@ impl TurnStreamValidator {
 /// all other persistent/extension Thread events (inbox/tool/job/lifecycle and
 /// future additive events) are preserved as raw JSON objects carrying their
 /// domain `type` discriminator and fields.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum ThreadEventDto {
     /// A wake turn started.
@@ -619,7 +619,7 @@ impl<'de> Deserialize<'de> for ThreadEventDto {
 }
 
 /// Parameters of a `v0.thread.event` notification.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ThreadEventParams {
     /// Connection-level `subscription_` identifier that produced this event.
     pub subscription_id: String,

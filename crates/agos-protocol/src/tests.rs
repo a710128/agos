@@ -16,20 +16,30 @@ use crate::event::{
     TurnStreamValidator,
 };
 use crate::methods::{
-    BotCreateParams, BotCreateResult, BotGetParams, BotGetResult, METHOD_BOT_CREATE,
-    METHOD_BOT_GET, METHOD_THREAD_CREATE, METHOD_THREAD_EVENT, METHOD_THREAD_GET,
-    METHOD_THREAD_SEND, METHOD_THREAD_SUBSCRIBE, METHOD_THREAD_UNSUBSCRIBE, ThreadCreateParams,
-    ThreadCreateResult, ThreadGetParams, ThreadGetResult, ThreadSendParams, ThreadSendResult,
-    ThreadSubscribeParams, ThreadSubscribeResult, ThreadUnsubscribeParams, ThreadUnsubscribeResult,
-    send_result_message,
+    BotCreateParams, BotCreateResult, BotDeleteParams, BotDeleteResult, BotGetParams, BotGetResult,
+    METHOD_BOT_CREATE, METHOD_BOT_DELETE, METHOD_BOT_GET, METHOD_SCHEDULER_METRICS,
+    METHOD_THREAD_BACKGROUND, METHOD_THREAD_CREATE, METHOD_THREAD_DELETE, METHOD_THREAD_EVENT,
+    METHOD_THREAD_GET, METHOD_THREAD_INBOX, METHOD_THREAD_INBOX_CANCEL, METHOD_THREAD_INBOX_QUEUE,
+    METHOD_THREAD_INBOX_STEER, METHOD_THREAD_INTERRUPT, METHOD_THREAD_SEND,
+    METHOD_THREAD_SUBSCRIBE, METHOD_THREAD_TERMINATE, METHOD_THREAD_UNSUBSCRIBE,
+    SchedulerMetricsParams, ThreadBackgroundParams, ThreadBackgroundResult, ThreadCreateParams,
+    ThreadCreateResult, ThreadDeleteParams, ThreadDeleteResult, ThreadGetParams, ThreadGetResult,
+    ThreadInboxCancelParams, ThreadInboxCancelResult, ThreadInboxParams, ThreadInboxQueueParams,
+    ThreadInboxQueueResult, ThreadInboxResult, ThreadInboxSteerParams, ThreadInboxSteerResult,
+    ThreadInterruptParams, ThreadInterruptResult, ThreadSendParams, ThreadSendResult,
+    ThreadSubscribeParams, ThreadSubscribeResult, ThreadTerminateParams, ThreadTerminateResult,
+    ThreadUnsubscribeParams, ThreadUnsubscribeResult, send_result_message,
 };
 use crate::wire::{
-    BotDto, ContentBlockDto, ConversionError, MessageDto, MessageSourceDto, ProvenanceDto,
-    ThreadDto,
+    BotDto, BotStatusDto, ContentBlockDto, ConversionError, DeliveryModeDto, InboxItemTypeDto,
+    JobMetricsDto, MessageDto, MessageItemTypeDto, MessageSourceDto, PoolSlotMetricsDto,
+    PriorityQueueMetricsDto, ProvenanceDto, QueueMetricsDto, SchedulerMetricsDto,
+    SlotLimitMetricsDto, SlotMetricsDto, ThreadDto, ThreadMetricsDto, ThreadStatusDto,
+    WaitMetricsDto,
 };
 use agos_domain::{
-    Bot, BotId, ContentBlock, FinishReason, Message, MessageId, MessageSource, Provenance,
-    SubscriptionId, Thread, ThreadId, Timestamp,
+    Bot, BotId, ContentBlock, DeliveryMode, FinishReason, Message, MessageId, MessageSource,
+    Provenance, SubscriptionId, Thread, ThreadId, Timestamp,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -209,6 +219,7 @@ fn method_params_and_results_round_trip_golden_fixtures() {
     let bot_dto = BotDto {
         id: BOT_ID.to_owned(),
         name: Some("assistant".to_owned()),
+        status: BotStatusDto::Active,
         created_at: 1_700_000_000_000,
     };
     let bot_create = BotCreateResult {
@@ -216,27 +227,37 @@ fn method_params_and_results_round_trip_golden_fixtures() {
     };
     assert_eq!(
         to_json(&BotCreateParams {
-            name: Some("assistant".to_owned())
+            name: Some("assistant".to_owned()),
+            priority: None,
         }),
         json(r#"{"name":"assistant"}"#)
     );
-    assert_eq!(to_json(&BotCreateParams { name: None }), json(r#"{}"#));
+    assert_eq!(
+        to_json(&BotCreateParams {
+            name: None,
+            priority: None
+        }),
+        json(r#"{}"#)
+    );
     let unnamed_params: BotCreateParams = from_json(json(r#"{"name":null}"#));
     assert_eq!(unnamed_params.name, None);
     assert_eq!(
         to_json(&bot_create),
         json(
-            r#"{"bot":{"id":"bot_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b","name":"assistant","created_at":1700000000000}}"#
+            r#"{"bot":{"id":"bot_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b","name":"assistant","status":"active","created_at":1700000000000}}"#
         )
     );
     let unnamed_bot = BotDto {
         id: BOT_ID.to_owned(),
         name: None,
+        status: BotStatusDto::Active,
         created_at: 1_700_000_000_000,
     };
     assert_eq!(
         to_json(&unnamed_bot),
-        json(r#"{"id":"bot_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b","created_at":1700000000000}"#)
+        json(
+            r#"{"id":"bot_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b","status":"active","created_at":1700000000000}"#
+        )
     );
     let get: BotGetParams = from_json(json(
         r#"{"bot_id":"bot_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"}"#,
@@ -249,6 +270,7 @@ fn method_params_and_results_round_trip_golden_fixtures() {
         id: THREAD_ID.to_owned(),
         bot_id: BOT_ID.to_owned(),
         title: Some("main".to_owned()),
+        status: ThreadStatusDto::Active,
         created_at: 1_700_000_000_001,
     };
     assert_eq!(
@@ -736,6 +758,7 @@ fn inv_proto_7_finish_reason_is_closed_and_usage_is_opaque() {
         "message": {
             "id": "msg_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d",
             "thread_id": "thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c",
+            "item_type": null,
             "source": {"kind": "model"},
             "content": [{"type": "text", "text": "x", "provenance": {"kind": "system"}}],
             "wake": true,
@@ -1026,6 +1049,7 @@ fn documented_wire_shapes_reject_old_discriminators_and_missing_fields() {
     let old_discriminator_message = r#"{
         "id": "msg_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d",
         "thread_id": "thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c",
+        "item_type": null,
         "source": {"type": "model"},
         "content": [{"type": "text", "text": "x", "provenance": {"kind": "system"}}],
         "wake": true,
@@ -1049,7 +1073,7 @@ fn documented_wire_shapes_reject_old_discriminators_and_missing_fields() {
     )
     .is_err());
     assert!(from_str::<ThreadEventDto>(
-        r#"{"type":"turn.completed","turn_id":"turn_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e","reply_message_id":"msg_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5f","message":{"id":"msg_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d","thread_id":"thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c","source":{"kind":"model"},"content":[{"type":"text","text":"x","provenance":{"kind":"system"}}],"wake":true,"dedup_key":"","created_at":1}}"#
+        r#"{"type":"turn.completed","turn_id":"turn_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e","reply_message_id":"msg_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5f","message":{"id":"msg_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d","thread_id":"thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c","item_type":null,"source":{"kind":"model"},"content":[{"type":"text","text":"x","provenance":{"kind":"system"}}],"wake":true,"dedup_key":"","created_at":1}}"#
     )
     .is_err());
 }
@@ -1216,6 +1240,7 @@ fn inv_proto_2_wire_uses_agos_internal_semantics() {
             "created_at",
             "dedup_key",
             "id",
+            "item_type",
             "source",
             "thread_id",
             "wake"
@@ -1253,6 +1278,7 @@ fn message_dto_round_trips_and_tolerates_unknown_fields() {
             r#"{
             "id": "msg_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d",
             "thread_id": "thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c",
+            "item_type": null,
             "source": {"kind": "model"},
             "content": [{
                 "type": "text",
@@ -1272,6 +1298,7 @@ fn message_dto_round_trips_and_tolerates_unknown_fields() {
         r#"{
         "id": "msg_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d",
         "thread_id": "thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c",
+        "item_type": null,
         "source": {"kind": "model", "future_source_field": 1},
         "content": [{
             "type": "text",
@@ -1294,11 +1321,12 @@ fn message_dto_round_trips_and_tolerates_unknown_fields() {
 #[test]
 fn inv_thread_7_server_messages_require_provenance_and_client_blocks_forbid_it() {
     // INV-THREAD-7: every content block carries provenance and every Message
-    // carries source; M1 accepts only text blocks.
+    // carries source; client thread.send accepts only text blocks without provenance.
     let missing_provenance: MessageDto = from_json(json(
         r#"{
         "id": "msg_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d",
         "thread_id": "thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c",
+        "item_type": null,
         "source": {"kind": "model"},
         "content": [
             {"type": "text", "text": "first", "provenance": {"kind": "system"}},
@@ -1318,6 +1346,7 @@ fn inv_thread_7_server_messages_require_provenance_and_client_blocks_forbid_it()
         r#"{
         "id": "msg_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d",
         "thread_id": "thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c",
+        "item_type": null,
         "content": [{"type": "text", "text": "x", "provenance": {"kind": "system"}}],
         "wake": true,
         "dedup_key": "",
@@ -1330,6 +1359,7 @@ fn inv_thread_7_server_messages_require_provenance_and_client_blocks_forbid_it()
         r#"{
         "id": "msg_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d",
         "thread_id": "thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c",
+        "item_type": null,
         "source": {"kind": "user"},
         "content": [{"type": "image", "url": "file:///x"}],
         "wake": true,
@@ -1500,6 +1530,7 @@ fn source_and_provenance_dto_conversions_cover_every_variant() {
         MessageSource::Subthread {
             thread_id: thread_id.clone(),
         },
+        MessageSource::System,
     ];
     for source in sources {
         let dto = MessageSourceDto::from(&source);
@@ -1831,6 +1862,7 @@ fn convert_block_propagates_nested_invalid_ids() {
         r#"{
         "id": "msg_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d",
         "thread_id": "thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c",
+        "item_type": null,
         "source": {"kind": "model"},
         "content": [{
             "type": "text",
@@ -1878,6 +1910,7 @@ fn convert_block_propagates_nested_invalid_ids() {
         r#"{
         "id": "msg_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d",
         "thread_id": "thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c",
+        "item_type": null,
         "source": {
             "kind": "subthread",
             "thread_id": "msg_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d"
@@ -1908,12 +1941,17 @@ fn param_conversions_validate_ids_without_defaulting() {
 
     let bot = BotCreateParams {
         name: Some("assistant".to_owned()),
+        priority: None,
     }
     .into_domain(bot_id.clone(), created);
     assert_eq!(bot.id(), &bot_id);
     assert_eq!(bot.name(), Some("assistant"));
     assert_eq!(bot.created_at(), created);
-    let unnamed_bot = BotCreateParams { name: None }.into_domain(bot_id.clone(), created);
+    let unnamed_bot = BotCreateParams {
+        name: None,
+        priority: None,
+    }
+    .into_domain(bot_id.clone(), created);
     assert_eq!(unnamed_bot.name(), None);
 
     assert_eq!(
@@ -2048,6 +2086,7 @@ fn missing_or_null_required_fields_and_spoofing_are_rejected() {
         r#"{
         "id": "msg_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d",
         "thread_id": "thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c",
+        "item_type": null,
         "source": {"kind": "model"},
         "content": [{"type": "text", "text": "x", "provenance": {"kind": "system"}}],
         "wake": true,
@@ -2079,9 +2118,10 @@ fn missing_or_null_required_fields_and_spoofing_are_rejected() {
     }
     assert!(from_str::<ContentBlockDto>(r#"{"type":"text"}"#).is_err());
 
-    let base_bot =
-        json(r#"{"id":"bot_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b","name":"a","created_at":1}"#);
-    for field in ["id", "created_at"] {
+    let base_bot = json(
+        r#"{"id":"bot_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b","name":"a","status":"active","created_at":1}"#,
+    );
+    for field in ["id", "status", "created_at"] {
         let mut missing = base_bot.as_object().expect("object").clone();
         missing.remove(field);
         assert!(from_value::<BotDto>(Value::Object(missing)).is_err());
@@ -2107,9 +2147,9 @@ fn missing_or_null_required_fields_and_spoofing_are_rejected() {
     );
 
     let base_thread = json(
-        r#"{"id":"thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c","bot_id":"bot_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b","title":"t","created_at":1}"#,
+        r#"{"id":"thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c","bot_id":"bot_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b","title":"t","status":"active","created_at":1}"#,
     );
-    for field in ["id", "bot_id", "created_at"] {
+    for field in ["id", "bot_id", "status", "created_at"] {
         let mut missing = base_thread.as_object().expect("object").clone();
         missing.remove(field);
         assert!(from_value::<ThreadDto>(Value::Object(missing)).is_err());
@@ -2211,6 +2251,7 @@ fn missing_or_null_required_fields_and_spoofing_are_rejected() {
         r#"{
         "id": "msg_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d",
         "thread_id": "thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c",
+        "item_type": null,
         "source": {"kind": "model"},
         "content": [{"type": "text", "text": "x", "provenance": null}],
         "wake": true,
@@ -2240,4 +2281,498 @@ fn missing_or_null_required_fields_and_spoofing_are_rejected() {
         )
         .expect("unknown field ignored");
     assert_eq!(message.content()[0].text_content(), Some("hello"));
+}
+
+#[test]
+fn new_lifecycle_control_and_metrics_methods_round_trip_wire_shapes() {
+    // Methods table constants are stable.
+    assert_eq!(METHOD_BOT_DELETE, "v0.bot.delete");
+    assert_eq!(METHOD_THREAD_TERMINATE, "v0.thread.terminate");
+    assert_eq!(METHOD_THREAD_DELETE, "v0.thread.delete");
+    assert_eq!(METHOD_THREAD_INTERRUPT, "v0.thread.interrupt");
+    assert_eq!(METHOD_THREAD_BACKGROUND, "v0.thread.background");
+    assert_eq!(METHOD_THREAD_INBOX, "v0.thread.inbox");
+    assert_eq!(METHOD_THREAD_INBOX_CANCEL, "v0.thread.inbox.cancel");
+    assert_eq!(METHOD_THREAD_INBOX_STEER, "v0.thread.inbox.steer");
+    assert_eq!(METHOD_THREAD_INBOX_QUEUE, "v0.thread.inbox.queue");
+    assert_eq!(METHOD_SCHEDULER_METRICS, "v0.scheduler.metrics");
+
+    let bot_id = BotId::parse(BOT_ID).expect("bot id");
+    let delete_bot = BotDeleteParams {
+        bot_id: BOT_ID.to_owned(),
+    };
+    assert_eq!(
+        to_json(&delete_bot),
+        json(r#"{"bot_id":"bot_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"}"#)
+    );
+    assert_eq!(delete_bot.clone().into_domain(), Ok(bot_id));
+    assert_eq!(
+        BotDeleteParams {
+            bot_id: THREAD_ID.to_owned()
+        }
+        .into_domain(),
+        Err(ConversionError::InvalidId {
+            field: "params.bot_id"
+        })
+    );
+    assert_eq!(
+        to_json(&BotDeleteResult {
+            affected_thread_ids: vec![THREAD_ID.to_owned()]
+        }),
+        json(r#"{"affected_thread_ids":["thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"]}"#)
+    );
+    assert_eq!(
+        to_json(&BotDeleteResult {
+            affected_thread_ids: vec![]
+        }),
+        json(r#"{"affected_thread_ids":[]}"#)
+    );
+    let unknown: BotDeleteResult =
+        from_json(json(r#"{"affected_thread_ids":[],"future_field":true}"#));
+    assert!(unknown.affected_thread_ids.is_empty());
+
+    let thread_id = ThreadId::parse(THREAD_ID).expect("thread id");
+    assert_eq!(
+        ThreadTerminateParams {
+            thread_id: THREAD_ID.to_owned()
+        }
+        .into_domain(),
+        Ok(thread_id.clone())
+    );
+    assert_eq!(
+        ThreadDeleteParams {
+            thread_id: BOT_ID.to_owned()
+        }
+        .into_domain(),
+        Err(ConversionError::InvalidId {
+            field: "params.thread_id"
+        })
+    );
+    assert_eq!(
+        to_json(&ThreadTerminateResult {
+            affected_thread_ids: vec![THREAD_ID.to_owned()]
+        }),
+        json(r#"{"affected_thread_ids":["thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"]}"#)
+    );
+    assert_eq!(
+        to_json(&ThreadDeleteResult {
+            affected_thread_ids: vec![]
+        }),
+        json(r#"{"affected_thread_ids":[]}"#)
+    );
+
+    let interrupt_default: ThreadInterruptParams = from_json(json(
+        r#"{"thread_id":"thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"}"#,
+    ));
+    assert!(!interrupt_default.resume());
+    assert_eq!(
+        to_json(&interrupt_default),
+        json(r#"{"thread_id":"thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"}"#)
+    );
+    let interrupt_resume: ThreadInterruptParams = from_json(json(
+        r#"{"thread_id":"thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c","resume":true,"future":1}"#,
+    ));
+    assert!(interrupt_resume.resume());
+    assert_eq!(
+        interrupt_resume.into_domain(),
+        Ok(ThreadId::parse(THREAD_ID).expect("thread id"))
+    );
+    assert_eq!(
+        to_json(&ThreadInterruptResult { interrupted: true }),
+        json(r#"{"interrupted":true}"#)
+    );
+    assert_eq!(
+        to_json(&ThreadInterruptResult { interrupted: false }),
+        json(r#"{"interrupted":false}"#)
+    );
+
+    let background: ThreadBackgroundParams = from_json(json(
+        r#"{"thread_id":"thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c","future_field":true}"#,
+    ));
+    assert_eq!(
+        background.into_domain(),
+        Ok(ThreadId::parse(THREAD_ID).expect("thread id"))
+    );
+    assert_eq!(
+        to_json(&ThreadBackgroundResult {
+            backgrounded_job_ids: vec!["call_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d".to_owned()]
+        }),
+        json(r#"{"backgrounded_job_ids":["call_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d"]}"#)
+    );
+
+    // Inbox query item shape includes required type/delivery/source/content and
+    // tolerates unknown future item types without treating them as user.
+    let inbox: ThreadInboxResult = from_json(json(&format!(
+        r#"{{
+            "items": [
+                {{
+                    "id": "{MESSAGE_ID}",
+                    "thread_id": "{THREAD_ID}",
+                    "type": "synthetic",
+                    "delivery": "queue",
+                    "wake": false,
+                    "source": {{"kind": "system"}},
+                    "content": [{{"type": "text", "text": "note", "provenance": {{"kind": "system"}}}}],
+                    "dedup_key": "k",
+                    "created_at": 5,
+                    "metadata": {{"n": 1}},
+                    "future_field": true
+                }},
+                {{
+                    "id": "{MESSAGE_ID}",
+                    "thread_id": "{THREAD_ID}",
+                    "type": "future_control",
+                    "delivery": "steer",
+                    "wake": true,
+                    "source": {{"kind": "user"}},
+                    "content": [],
+                    "dedup_key": "",
+                    "created_at": 6
+                }}
+            ],
+            "future_field": true
+        }}"#
+    )));
+    assert_eq!(inbox.items.len(), 2);
+    assert_eq!(inbox.items[0].item_type, InboxItemTypeDto::Synthetic);
+    assert_eq!(inbox.items[0].delivery, DeliveryModeDto::Queue);
+    assert_eq!(inbox.items[0].metadata, Some(json(r#"{"n":1}"#)));
+    assert_eq!(
+        inbox.items[1].item_type,
+        InboxItemTypeDto::Other("future_control".to_owned())
+    );
+    assert_ne!(inbox.items[1].item_type, InboxItemTypeDto::User);
+    let inbox_json = to_json(&inbox);
+    assert_eq!(
+        inbox_json["items"][0]["type"],
+        serde_json::json!("synthetic")
+    );
+    assert_eq!(
+        inbox_json["items"][1]["type"],
+        serde_json::json!("future_control")
+    );
+
+    for (thread, inbox_id, field) in [
+        (THREAD_ID, BOT_ID, "params.inbox_id"),
+        (BOT_ID, MESSAGE_ID, "params.thread_id"),
+    ] {
+        assert_eq!(
+            ThreadInboxCancelParams {
+                thread_id: thread.to_owned(),
+                inbox_id: inbox_id.to_owned(),
+            }
+            .into_domain(),
+            Err(ConversionError::InvalidId { field })
+        );
+        assert_eq!(
+            ThreadInboxSteerParams {
+                thread_id: thread.to_owned(),
+                inbox_id: inbox_id.to_owned(),
+            }
+            .into_domain(),
+            Err(ConversionError::InvalidId { field })
+        );
+        assert_eq!(
+            ThreadInboxQueueParams {
+                thread_id: thread.to_owned(),
+                inbox_id: inbox_id.to_owned(),
+            }
+            .into_domain(),
+            Err(ConversionError::InvalidId { field })
+        );
+    }
+    assert_eq!(
+        ThreadInboxCancelParams {
+            thread_id: THREAD_ID.to_owned(),
+            inbox_id: MESSAGE_ID.to_owned(),
+        }
+        .into_domain(),
+        Ok((
+            ThreadId::parse(THREAD_ID).expect("thread id"),
+            MessageId::parse(MESSAGE_ID).expect("message id")
+        ))
+    );
+    assert_eq!(to_json(&ThreadInboxCancelResult::default()), json(r#"{}"#));
+    assert_eq!(to_json(&ThreadInboxSteerResult::default()), json(r#"{}"#));
+    assert_eq!(to_json(&ThreadInboxQueueResult::default()), json(r#"{}"#));
+    assert_eq!(
+        from_json::<ThreadInboxCancelResult>(json(r#"{"future":1}"#)),
+        ThreadInboxCancelResult::default()
+    );
+    let inbox_params: ThreadInboxParams = from_json(json(
+        r#"{"thread_id":"thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c","future":1}"#,
+    ));
+    assert_eq!(
+        inbox_params.into_domain(),
+        Ok(ThreadId::parse(THREAD_ID).expect("thread id"))
+    );
+
+    // Scheduler metrics params/result serialization matches docs fields exactly.
+    assert_eq!(to_json(&SchedulerMetricsParams {}), json(r#"{}"#));
+    assert_eq!(
+        from_json::<SchedulerMetricsParams>(json(r#"{"future":1}"#)),
+        SchedulerMetricsParams {}
+    );
+    let metrics = SchedulerMetricsDto {
+        queues: QueueMetricsDto {
+            ready: 2,
+            queued_for_slot: 1,
+            retry_wait: 0,
+            waiting_child: 1,
+            by_priority: vec![PriorityQueueMetricsDto {
+                priority: 0,
+                ready: 2,
+                queued_for_slot: 1,
+                retry_wait: 0,
+            }],
+        },
+        slots: SlotMetricsDto {
+            global: SlotLimitMetricsDto { used: 1, limit: 4 },
+            pools: vec![PoolSlotMetricsDto {
+                name: "mock".to_owned(),
+                used: 1,
+                limit: 2,
+            }],
+        },
+        threads: ThreadMetricsDto {
+            running_model: 1,
+            running_tools: 0,
+            waiting_child: 1,
+            blocked: 3,
+        },
+        jobs: JobMetricsDto {
+            running: 1,
+            backgrounded: 2,
+        },
+        wait_ms: WaitMetricsDto {
+            total: 10,
+            max: 7,
+            current_max: 3,
+        },
+        cancel_count: 1,
+        interrupt_count: 2,
+        retry_count: 3,
+        admission_rejected: 4,
+    };
+    assert_eq!(
+        to_json(&metrics),
+        json(
+            r#"{
+            "queues": {"ready": 2, "queued_for_slot": 1, "retry_wait": 0, "waiting_child": 1,
+                "by_priority": [{"priority": 0, "ready": 2, "queued_for_slot": 1, "retry_wait": 0}]},
+            "slots": {"global": {"used": 1, "limit": 4}, "pools": [{"name": "mock", "used": 1, "limit": 2}]},
+            "threads": {"running_model": 1, "running_tools": 0, "waiting_child": 1, "blocked": 3},
+            "jobs": {"running": 1, "backgrounded": 2},
+            "wait_ms": {"total": 10, "max": 7, "current_max": 3},
+            "cancel_count": 1, "interrupt_count": 2, "retry_count": 3, "admission_rejected": 4
+        }"#
+        )
+    );
+    assert_eq!(from_json::<SchedulerMetricsDto>(to_json(&metrics)), metrics);
+}
+
+#[test]
+fn status_item_type_metadata_tool_blocks_and_delivery_dtos_are_strict_where_required() {
+    // Bot/Thread status is mandatory on wire and round-trips tombstone states.
+    let fixture_bot = BotDto {
+        id: BOT_ID.to_owned(),
+        name: Some("assistant".to_owned()),
+        status: BotStatusDto::Active,
+        created_at: 1,
+    };
+    let fixture_thread = ThreadDto {
+        id: THREAD_ID.to_owned(),
+        bot_id: BOT_ID.to_owned(),
+        title: Some("main".to_owned()),
+        status: ThreadStatusDto::Active,
+        created_at: 2,
+    };
+    for (status, wire) in [
+        (BotStatusDto::Active, "active"),
+        (BotStatusDto::Deleted, "deleted"),
+    ] {
+        let mut value = to_json(&fixture_bot);
+        value["status"] = serde_json::json!(wire);
+        let decoded: BotDto = from_json(value.clone());
+        assert_eq!(decoded.status, status);
+        let domain = Bot::try_from(decoded).expect("bot conversion");
+        assert_eq!(BotDto::from(&domain).status, status);
+        assert_eq!(
+            serde_json::to_value(&fixture_bot)
+                .expect("json")
+                .get("status")
+                .and_then(Value::as_str),
+            Some("active")
+        );
+        let mut missing = value.as_object().expect("object").clone();
+        missing.remove("status");
+        assert!(from_value::<BotDto>(Value::Object(missing)).is_err());
+        value["status"] = serde_json::json!("future_status");
+        assert!(from_value::<BotDto>(value).is_err());
+    }
+    for (status, wire) in [
+        (ThreadStatusDto::Active, "active"),
+        (ThreadStatusDto::Terminated, "terminated"),
+        (ThreadStatusDto::Deleted, "deleted"),
+    ] {
+        let mut value = to_json(&fixture_thread);
+        value["status"] = serde_json::json!(wire);
+        let decoded: ThreadDto = from_json(value.clone());
+        assert_eq!(decoded.status, status);
+        let thread = Thread::try_from(decoded).expect("thread conversion");
+        assert_eq!(ThreadDto::from(&thread).status, status);
+        let mut missing = value.as_object().expect("object").clone();
+        missing.remove("status");
+        assert!(from_value::<ThreadDto>(Value::Object(missing)).is_err());
+        value["status"] = serde_json::json!("future_status");
+        assert!(from_value::<ThreadDto>(value).is_err());
+    }
+
+    // item_type is required nullable; metadata is optional arbitrary JSON.
+    let base = json(
+        r#"{
+        "id": "msg_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d",
+        "thread_id": "thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c",
+        "item_type": null,
+        "source": {"kind": "model"},
+        "content": [{"type": "text", "text": "x", "provenance": {"kind": "system"}}],
+        "wake": true,
+        "dedup_key": "",
+        "created_at": 1
+    }"#,
+    );
+    let message: MessageDto = from_json(base.clone());
+    assert_eq!(message.item_type, None);
+    assert_eq!(message.metadata, None);
+    let mut missing_item_type = base.as_object().expect("object").clone();
+    missing_item_type.remove("item_type");
+    assert!(from_value::<MessageDto>(Value::Object(missing_item_type)).is_err());
+    for invalid in [
+        serde_json::json!(1),
+        serde_json::json!("future_type"),
+        serde_json::json!({}),
+    ] {
+        let mut value = base.as_object().expect("object").clone();
+        value.insert("item_type".to_owned(), invalid);
+        assert!(from_value::<MessageDto>(Value::Object(value)).is_err());
+    }
+    for (wire, expected) in [
+        ("user", Some(MessageItemTypeDto::User)),
+        ("synthetic", Some(MessageItemTypeDto::Synthetic)),
+    ] {
+        let mut value = base.as_object().expect("object").clone();
+        value.insert("item_type".to_owned(), serde_json::json!(wire));
+        value.insert(
+            "metadata".to_owned(),
+            serde_json::json!({"k": [1, true, null]}),
+        );
+        let decoded: MessageDto = from_value(Value::Object(value)).expect("message");
+        assert_eq!(decoded.item_type, expected);
+        assert_eq!(
+            decoded.metadata,
+            Some(serde_json::json!({"k": [1, true, null]}))
+        );
+        let domain = Message::try_from(decoded.clone()).expect("domain message");
+        assert_eq!(MessageDto::from(&domain), decoded);
+    }
+
+    // Server tool blocks convert to/from domain and require provenance.
+    let call_id = "call_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d";
+    let provenance = Provenance::Tool {
+        name: "lookup".to_owned(),
+    };
+    let tool_call = ContentBlockDto::ToolCall {
+        call_id: call_id.to_owned(),
+        name: "lookup".to_owned(),
+        input: serde_json::json!({"q": "x"}),
+        provenance: Some(ProvenanceDto::Tool {
+            name: "lookup".to_owned(),
+        }),
+    };
+    let domain_call = ContentBlock::try_from(tool_call.clone()).expect("tool call conversion");
+    assert_eq!(ContentBlockDto::from(&domain_call), tool_call);
+    assert_eq!(
+        ContentBlock::try_from(ContentBlockDto::ToolCall {
+            call_id: call_id.to_owned(),
+            name: "lookup".to_owned(),
+            input: serde_json::json!({}),
+            provenance: None,
+        }),
+        Err(ConversionError::MissingProvenance { block_index: 0 })
+    );
+    let tool_result = ContentBlockDto::ToolResult {
+        call_id: call_id.to_owned(),
+        content: "ok".to_owned(),
+        is_error: true,
+        provenance: Some(ProvenanceDto::Tool {
+            name: "lookup".to_owned(),
+        }),
+    };
+    let domain_result = ContentBlock::try_from(tool_result.clone()).expect("tool result");
+    assert_eq!(ContentBlockDto::from(&domain_result), tool_result);
+    assert_eq!(domain_result.provenance(), &provenance);
+
+    // Client thread.send rejects tool blocks and accepts delivery mode/default.
+    let client_tool = ThreadSendParams {
+        thread_id: THREAD_ID.to_owned(),
+        content: vec![tool_call],
+        delivery: None,
+        wake: None,
+        dedup_key: None,
+    };
+    assert_eq!(client_tool.delivery_mode(), DeliveryMode::Steer);
+    assert_eq!(
+        client_tool.into_domain(
+            MessageId::parse(MESSAGE_ID).expect("message id"),
+            MessageSource::User,
+            Provenance::User,
+            Timestamp::from_unix_millis(1),
+        ),
+        Err(ConversionError::UnsupportedContentBlock { block_index: 0 })
+    );
+    let queue_send: ThreadSendParams = from_json(json(
+        r#"{"thread_id":"thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c","content":[{"type":"text","text":"q"}],"delivery":"queue"}"#,
+    ));
+    assert_eq!(queue_send.delivery_mode(), DeliveryMode::Queue);
+    assert_eq!(
+        to_json(&queue_send),
+        json(
+            r#"{"thread_id":"thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c","content":[{"type":"text","text":"q"}],"delivery":"queue"}"#
+        )
+    );
+    assert!(from_str::<ThreadSendParams>(
+        r#"{"thread_id":"thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c","content":[],"delivery":"future"}"#
+    )
+    .is_err());
+
+    // Bot create validates priority range and applies it to domain conversion.
+    assert!(from_str::<BotCreateParams>(r#"{"priority":256}"#).is_err());
+    assert!(from_str::<BotCreateParams>(r#"{"priority":-1}"#).is_err());
+    assert!(from_str::<BotCreateParams>(r#"{"priority":1.5}"#).is_err());
+    let created = BotCreateParams {
+        name: Some("hi".to_owned()),
+        priority: Some(0),
+    }
+    .into_domain(
+        BotId::parse(BOT_ID).expect("bot id"),
+        Timestamp::from_unix_millis(1),
+    );
+    assert_eq!(created.priority(), 0);
+    assert_eq!(
+        BotCreateParams {
+            name: None,
+            priority: None,
+        }
+        .into_domain(
+            BotId::parse(BOT_ID).expect("bot id"),
+            Timestamp::from_unix_millis(1),
+        )
+        .priority(),
+        128
+    );
+    let priority_json = to_json(&BotCreateParams {
+        name: Some("hi".to_owned()),
+        priority: Some(255),
+    });
+    assert_eq!(priority_json, json(r#"{"name":"hi","priority":255}"#));
 }

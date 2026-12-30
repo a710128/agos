@@ -4,9 +4,10 @@
 
 use agos_protocol::{
     BlockTypeDto, BotCreateParams, BotCreateResult, BotDto, BotGetParams, BotGetResult,
-    ContentBlockDto, MessageDto, MessageSourceDto, ProvenanceDto, ThreadCreateParams,
+    BotStatusDto, ContentBlockDto, MessageDto, MessageSourceDto, ProvenanceDto, ThreadCreateParams,
     ThreadCreateResult, ThreadDto, ThreadEventDto, ThreadEventParams, ThreadGetParams,
-    ThreadGetResult, ThreadSendParams, ThreadSendResult, ThreadSubscribeResult, TurnFailedErrorDto,
+    ThreadGetResult, ThreadSendParams, ThreadSendResult, ThreadStatusDto, ThreadSubscribeResult,
+    TurnFailedErrorDto,
 };
 
 /// Deterministic valid `bot_` UUIDv7 identifier.
@@ -33,6 +34,7 @@ pub fn bot_dto() -> BotDto {
     BotDto {
         id: BOT_ID.to_owned(),
         name: Some("assistant".to_owned()),
+        status: BotStatusDto::Active,
         created_at: 1_700_000_000_000,
     }
 }
@@ -43,6 +45,7 @@ pub fn thread_dto() -> ThreadDto {
         id: THREAD_ID.to_owned(),
         bot_id: BOT_ID.to_owned(),
         title: Some("main".to_owned()),
+        status: ThreadStatusDto::Active,
         created_at: 1_700_000_000_001,
     }
 }
@@ -53,6 +56,7 @@ pub fn thread_2_dto() -> ThreadDto {
         id: THREAD_ID_2.to_owned(),
         bot_id: BOT_ID.to_owned(),
         title: Some("other".to_owned()),
+        status: ThreadStatusDto::Active,
         created_at: 1_700_000_000_001,
     }
 }
@@ -62,6 +66,7 @@ pub fn message_dto() -> MessageDto {
     MessageDto {
         id: MESSAGE_ID.to_owned(),
         thread_id: THREAD_ID.to_owned(),
+        item_type: None,
         source: MessageSourceDto::Model,
         content: vec![ContentBlockDto::Text {
             text: "hello from mock".to_owned(),
@@ -73,6 +78,7 @@ pub fn message_dto() -> MessageDto {
         wake: true,
         dedup_key: "dedup-1".to_owned(),
         created_at: 1_700_000_000_123,
+        metadata: None,
     }
 }
 
@@ -96,6 +102,7 @@ pub fn content_text_with_provenance(text: &str, provenance: ProvenanceDto) -> Co
 pub fn bot_create_params() -> BotCreateParams {
     BotCreateParams {
         name: Some("assistant".to_owned()),
+        priority: None,
     }
 }
 
@@ -156,6 +163,7 @@ pub fn thread_send_params(
     ThreadSendParams {
         thread_id: thread_id.to_owned(),
         content: vec![content_text(text)],
+        delivery: None,
         wake,
         dedup_key: dedup_key.map(str::to_owned),
     }

@@ -7,11 +7,19 @@ use crate::error::ClientError;
 use crate::subscription::Subscription;
 use crate::transport::{Shared, spawn_reader};
 use agos_protocol::{
-    BotCreateParams, BotCreateResult, BotGetParams, BotGetResult, JsonRpcRequest, JsonRpcResponse,
-    METHOD_BOT_CREATE, METHOD_BOT_GET, METHOD_THREAD_CREATE, METHOD_THREAD_GET, METHOD_THREAD_SEND,
-    METHOD_THREAD_SUBSCRIBE, METHOD_THREAD_UNSUBSCRIBE, RequestId, ThreadCreateParams,
-    ThreadCreateResult, ThreadGetParams, ThreadGetResult, ThreadSendParams, ThreadSendResult,
-    ThreadSubscribeParams, ThreadSubscribeResult, ThreadUnsubscribeParams, ThreadUnsubscribeResult,
+    BotCreateParams, BotCreateResult, BotDeleteParams, BotDeleteResult, BotGetParams, BotGetResult,
+    JsonRpcRequest, JsonRpcResponse, METHOD_BOT_CREATE, METHOD_BOT_DELETE, METHOD_BOT_GET,
+    METHOD_SCHEDULER_METRICS, METHOD_THREAD_BACKGROUND, METHOD_THREAD_CREATE, METHOD_THREAD_DELETE,
+    METHOD_THREAD_GET, METHOD_THREAD_INBOX, METHOD_THREAD_INBOX_CANCEL, METHOD_THREAD_INBOX_QUEUE,
+    METHOD_THREAD_INBOX_STEER, METHOD_THREAD_INTERRUPT, METHOD_THREAD_SEND,
+    METHOD_THREAD_SUBSCRIBE, METHOD_THREAD_TERMINATE, METHOD_THREAD_UNSUBSCRIBE, RequestId,
+    SchedulerMetricsDto, SchedulerMetricsParams, ThreadBackgroundParams, ThreadBackgroundResult,
+    ThreadCreateParams, ThreadCreateResult, ThreadDeleteParams, ThreadDeleteResult,
+    ThreadGetParams, ThreadGetResult, ThreadInboxCancelParams, ThreadInboxCancelResult,
+    ThreadInboxParams, ThreadInboxQueueParams, ThreadInboxQueueResult, ThreadInboxResult,
+    ThreadInboxSteerParams, ThreadInboxSteerResult, ThreadInterruptParams, ThreadInterruptResult,
+    ThreadSendParams, ThreadSendResult, ThreadSubscribeParams, ThreadSubscribeResult,
+    ThreadTerminateParams, ThreadTerminateResult, ThreadUnsubscribeParams, ThreadUnsubscribeResult,
 };
 use std::fmt;
 use std::os::unix::net::UnixStream;
@@ -151,6 +159,14 @@ impl Client {
         })
     }
 
+    /// Call `v0.bot.delete`.
+    pub fn bot_delete(&self, params: &BotDeleteParams) -> Result<BotDeleteResult, ClientError> {
+        let response = rpc_blocking!(self, METHOD_BOT_DELETE, params)?;
+        response.result_as().map_err(|error| ClientError::Protocol {
+            message: format!("invalid {METHOD_BOT_DELETE} result: {error}"),
+        })
+    }
+
     /// Call `v0.thread.create`.
     pub fn thread_create(
         &self,
@@ -175,6 +191,110 @@ impl Client {
         let response = rpc_blocking!(self, METHOD_THREAD_SEND, params)?;
         response.result_as().map_err(|error| ClientError::Protocol {
             message: format!("invalid {METHOD_THREAD_SEND} result: {error}"),
+        })
+    }
+
+    /// Call `v0.thread.terminate`.
+    pub fn thread_terminate(
+        &self,
+        params: &ThreadTerminateParams,
+    ) -> Result<ThreadTerminateResult, ClientError> {
+        let response = rpc_blocking!(self, METHOD_THREAD_TERMINATE, params)?;
+        response.result_as().map_err(|error| ClientError::Protocol {
+            message: format!("invalid {METHOD_THREAD_TERMINATE} result: {error}"),
+        })
+    }
+
+    /// Call `v0.thread.delete`.
+    pub fn thread_delete(
+        &self,
+        params: &ThreadDeleteParams,
+    ) -> Result<ThreadDeleteResult, ClientError> {
+        let response = rpc_blocking!(self, METHOD_THREAD_DELETE, params)?;
+        response.result_as().map_err(|error| ClientError::Protocol {
+            message: format!("invalid {METHOD_THREAD_DELETE} result: {error}"),
+        })
+    }
+
+    /// Call `v0.thread.interrupt`.
+    pub fn thread_interrupt(
+        &self,
+        params: &ThreadInterruptParams,
+    ) -> Result<ThreadInterruptResult, ClientError> {
+        let response = rpc_blocking!(self, METHOD_THREAD_INTERRUPT, params)?;
+        response.result_as().map_err(|error| ClientError::Protocol {
+            message: format!("invalid {METHOD_THREAD_INTERRUPT} result: {error}"),
+        })
+    }
+
+    /// Call `v0.thread.background`.
+    pub fn thread_background(
+        &self,
+        params: &ThreadBackgroundParams,
+    ) -> Result<ThreadBackgroundResult, ClientError> {
+        let response = rpc_blocking!(self, METHOD_THREAD_BACKGROUND, params)?;
+        response.result_as().map_err(|error| ClientError::Protocol {
+            message: format!("invalid {METHOD_THREAD_BACKGROUND} result: {error}"),
+        })
+    }
+
+    /// Call `v0.thread.inbox`.
+    pub fn thread_inbox(
+        &self,
+        params: &ThreadInboxParams,
+    ) -> Result<ThreadInboxResult, ClientError> {
+        let response = rpc_blocking!(self, METHOD_THREAD_INBOX, params)?;
+        response.result_as().map_err(|error| ClientError::Protocol {
+            message: format!("invalid {METHOD_THREAD_INBOX} result: {error}"),
+        })
+    }
+
+    /// Call `v0.thread.inbox.cancel`.
+    pub fn inbox_cancel(
+        &self,
+        params: &ThreadInboxCancelParams,
+    ) -> Result<ThreadInboxCancelResult, ClientError> {
+        let response = rpc_blocking!(self, METHOD_THREAD_INBOX_CANCEL, params)?;
+        response.result_as().map_err(|error| ClientError::Protocol {
+            message: format!("invalid {METHOD_THREAD_INBOX_CANCEL} result: {error}"),
+        })
+    }
+
+    /// Call `v0.thread.inbox.steer`.
+    pub fn inbox_steer(
+        &self,
+        params: &ThreadInboxSteerParams,
+    ) -> Result<ThreadInboxSteerResult, ClientError> {
+        let response = rpc_blocking!(self, METHOD_THREAD_INBOX_STEER, params)?;
+        response.result_as().map_err(|error| ClientError::Protocol {
+            message: format!("invalid {METHOD_THREAD_INBOX_STEER} result: {error}"),
+        })
+    }
+
+    /// Call `v0.thread.inbox.queue`.
+    pub fn inbox_queue(
+        &self,
+        params: &ThreadInboxQueueParams,
+    ) -> Result<ThreadInboxQueueResult, ClientError> {
+        let response = rpc_blocking!(self, METHOD_THREAD_INBOX_QUEUE, params)?;
+        response.result_as().map_err(|error| ClientError::Protocol {
+            message: format!("invalid {METHOD_THREAD_INBOX_QUEUE} result: {error}"),
+        })
+    }
+
+    /// Call `v0.scheduler.metrics` with `{}` params.
+    pub fn scheduler_metrics(&self) -> Result<SchedulerMetricsDto, ClientError> {
+        self.scheduler_metrics_with_params(&SchedulerMetricsParams {})
+    }
+
+    /// Call `v0.scheduler.metrics` with explicit params.
+    pub fn scheduler_metrics_with_params(
+        &self,
+        params: &SchedulerMetricsParams,
+    ) -> Result<SchedulerMetricsDto, ClientError> {
+        let response = rpc_blocking!(self, METHOD_SCHEDULER_METRICS, params)?;
+        response.result_as().map_err(|error| ClientError::Protocol {
+            message: format!("invalid {METHOD_SCHEDULER_METRICS} result: {error}"),
         })
     }
 

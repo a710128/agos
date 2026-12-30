@@ -286,7 +286,7 @@ fn protocol_fixtures_round_trip_through_wire_json() {
     let bot = bot_dto();
     assert_eq!(
         serde_json::to_value(&bot).expect("bot JSON"),
-        json!({"id": BOT_ID, "name": "assistant", "created_at": 1_700_000_000_000_u64})
+        json!({"id": BOT_ID, "name": "assistant", "status": "active", "created_at": 1_700_000_000_000_u64})
     );
     let bot_round: agos_protocol::BotDto =
         serde_json::from_value(serde_json::to_value(&bot).expect("bot JSON")).expect("bot decode");
@@ -304,6 +304,7 @@ fn protocol_fixtures_round_trip_through_wire_json() {
             "id": THREAD_ID,
             "bot_id": BOT_ID,
             "title": "main",
+            "status": "active",
             "created_at": 1_700_000_000_001_u64
         })
     );
