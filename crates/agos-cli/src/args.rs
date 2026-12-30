@@ -22,8 +22,12 @@ pub(crate) enum Parsed {
 pub(crate) enum Command {
     BotCreate {
         name: Option<String>,
+        priority: Option<u8>,
     },
     BotGet {
+        bot_id: String,
+    },
+    BotDelete {
         bot_id: String,
     },
     ThreadCreate {
@@ -36,19 +40,60 @@ pub(crate) enum Command {
     ThreadSend {
         thread_id: String,
         texts: Vec<String>,
+        delivery: Option<String>,
         wake: bool,
         dedup_key: Option<String>,
+    },
+    ThreadTerminate {
+        thread_id: String,
+    },
+    ThreadDelete {
+        thread_id: String,
+    },
+    ThreadInterrupt {
+        thread_id: String,
+        resume: bool,
+    },
+    ThreadBackground {
+        thread_id: String,
+    },
+    ThreadInbox {
+        thread_id: String,
+    },
+    ThreadInboxCancel {
+        thread_id: String,
+        message_id: String,
+    },
+    ThreadInboxSteer {
+        thread_id: String,
+        message_id: String,
+    },
+    ThreadInboxQueue {
+        thread_id: String,
+        message_id: String,
     },
     ThreadSubscribe {
         thread_id: String,
         follow: bool,
     },
+    SchedulerMetrics,
 }
 
 enum GlobalOutcome {
     NotOption,
     Consumed,
     Done(Parsed),
+}
+
+enum PositionalOutcome {
+    Help(Parsed),
+    Values(Vec<String>),
+}
+
+enum ThreadInboxAction {
+    Cancel,
+    Steer,
+    Queue,
 }
 
 struct Parser {
@@ -155,6 +200,10 @@ impl Parser {
                     self.index += 1;
                     return self.parse_bot_get();
                 }
+                "delete" => {
+                    self.index += 1;
+                    return self.parse_bot_delete();
+                }
                 other if other.starts_with('-') => {
                     return Err(format!("unknown option '{other}'"));
                 }
@@ -165,6 +214,7 @@ impl Parser {
 
     fn parse_bot_create(&mut self) -> Result<Parsed, String> {
         let mut name = None;
+        let mut priority = None;
         loop {
             match self.consume_global()? {
                 GlobalOutcome::Done(parsed) => return Ok(parsed),
@@ -179,13 +229,25 @@ impl Parser {
             };
             match word {
                 "--name" => name = Some(self.take_string_value("--name")?),
+                "--priority" => {
+                    let value = self.take_string_value("--priority")?;
+                    let parsed = value.parse::<u16>().map_err(|_| {
+                        format!("invalid value '{value}' for --priority: expected integer 0-255")
+                    })?;
+                    if parsed > 255 {
+                        return Err(format!(
+                            "invalid value '{value}' for --priority: expected integer 0-255"
+                        ));
+                    }
+                    priority = Some(parsed as u8);
+                }
                 other if other.starts_with('-') => {
                     return Err(format!("unknown option '{other}' for bot create"));
                 }
                 other => return Err(format!("unexpected argument '{other}' for bot create")),
             }
         }
-        Ok(self.finish(Command::BotCreate { name }))
+        Ok(self.finish(Command::BotCreate { name, priority }))
     }
 
     fn parse_bot_get(&mut self) -> Result<Parsed, String> {
@@ -214,6 +276,48 @@ impl Parser {
         Ok(self.finish(Command::BotGet { bot_id }))
     }
 
+    fn parse_bot_delete(&mut self) -> Result<Parsed, String> {
+        match self.parse_positionals("bot delete", 1, "BOT_ID")? {
+            PositionalOutcome::Help(parsed) => Ok(parsed),
+            PositionalOutcome::Values(values) => Ok(self.finish(Command::BotDelete {
+                bot_id: values[0].clone(),
+            })),
+        }
+    }
+
+    fn parse_positionals(
+        &mut self,
+        command: &str,
+        expected: usize,
+        required_names: &str,
+    ) -> Result<PositionalOutcome, String> {
+        let mut values = Vec::new();
+        loop {
+            match self.consume_global()? {
+                GlobalOutcome::Done(parsed) => return Ok(PositionalOutcome::Help(parsed)),
+                GlobalOutcome::Consumed => continue,
+                GlobalOutcome::NotOption => {}
+            }
+            let Some(token) = self.next_token() else {
+                break;
+            };
+            let Some(word) = token.to_str() else {
+                return Err("argument must be valid UTF-8".to_owned());
+            };
+            if word.starts_with('-') {
+                return Err(format!("unknown option '{word}' for {command}"));
+            }
+            if values.len() >= expected {
+                return Err(format!("unexpected argument '{word}' for {command}"));
+            }
+            values.push(word.to_owned());
+        }
+        if values.len() != expected {
+            return Err(format!("{command} requires {required_names}"));
+        }
+        Ok(PositionalOutcome::Values(values))
+    }
+
     fn parse_thread(&mut self) -> Result<Parsed, String> {
         loop {
             match self.consume_global()? {
@@ -239,6 +343,26 @@ impl Parser {
                 "send" => {
                     self.index += 1;
                     return self.parse_thread_send();
+                }
+                "terminate" => {
+                    self.index += 1;
+                    return self.parse_thread_terminate();
+                }
+                "delete" => {
+                    self.index += 1;
+                    return self.parse_thread_delete();
+                }
+                "interrupt" => {
+                    self.index += 1;
+                    return self.parse_thread_interrupt();
+                }
+                "background" => {
+                    self.index += 1;
+                    return self.parse_thread_background();
+                }
+                "inbox" => {
+                    self.index += 1;
+                    return self.parse_thread_inbox();
                 }
                 "subscribe" => {
                     self.index += 1;
@@ -313,6 +437,7 @@ impl Parser {
     fn parse_thread_send(&mut self) -> Result<Parsed, String> {
         let mut thread_id = None;
         let mut texts = Vec::new();
+        let mut delivery = None;
         let mut wake = true;
         let mut dedup_key = None;
         loop {
@@ -329,6 +454,15 @@ impl Parser {
             };
             match word {
                 "--text" => texts.push(self.take_string_value("--text")?),
+                "--delivery" => {
+                    let value = self.take_string_value("--delivery")?;
+                    if value != "steer" && value != "queue" {
+                        return Err(format!(
+                            "invalid value '{value}' for --delivery: expected steer or queue"
+                        ));
+                    }
+                    delivery = Some(value);
+                }
                 "--no-wake" => wake = false,
                 "--dedup-key" => dedup_key = Some(self.take_string_value("--dedup-key")?),
                 other if other.starts_with('-') => {
@@ -349,9 +483,125 @@ impl Parser {
         Ok(self.finish(Command::ThreadSend {
             thread_id,
             texts,
+            delivery,
             wake,
             dedup_key,
         }))
+    }
+
+    fn parse_thread_terminate(&mut self) -> Result<Parsed, String> {
+        match self.parse_positionals("thread terminate", 1, "THREAD_ID")? {
+            PositionalOutcome::Help(parsed) => Ok(parsed),
+            PositionalOutcome::Values(values) => Ok(self.finish(Command::ThreadTerminate {
+                thread_id: values[0].clone(),
+            })),
+        }
+    }
+
+    fn parse_thread_delete(&mut self) -> Result<Parsed, String> {
+        match self.parse_positionals("thread delete", 1, "THREAD_ID")? {
+            PositionalOutcome::Help(parsed) => Ok(parsed),
+            PositionalOutcome::Values(values) => Ok(self.finish(Command::ThreadDelete {
+                thread_id: values[0].clone(),
+            })),
+        }
+    }
+
+    fn parse_thread_background(&mut self) -> Result<Parsed, String> {
+        match self.parse_positionals("thread background", 1, "THREAD_ID")? {
+            PositionalOutcome::Help(parsed) => Ok(parsed),
+            PositionalOutcome::Values(values) => Ok(self.finish(Command::ThreadBackground {
+                thread_id: values[0].clone(),
+            })),
+        }
+    }
+
+    fn parse_thread_interrupt(&mut self) -> Result<Parsed, String> {
+        let mut thread_id = None;
+        let mut resume = false;
+        loop {
+            match self.consume_global()? {
+                GlobalOutcome::Done(parsed) => return Ok(parsed),
+                GlobalOutcome::Consumed => continue,
+                GlobalOutcome::NotOption => {}
+            }
+            let Some(token) = self.next_token() else {
+                break;
+            };
+            let Some(word) = token.to_str() else {
+                return Err("argument must be valid UTF-8".to_owned());
+            };
+            match word {
+                "--resume" => resume = true,
+                other if other.starts_with('-') => {
+                    return Err(format!("unknown option '{other}' for thread interrupt"));
+                }
+                other => {
+                    if thread_id.is_some() {
+                        return Err(format!(
+                            "unexpected argument '{other}' for thread interrupt"
+                        ));
+                    }
+                    thread_id = Some(other.to_owned());
+                }
+            }
+        }
+        let thread_id =
+            thread_id.ok_or_else(|| "thread interrupt requires THREAD_ID".to_owned())?;
+        Ok(self.finish(Command::ThreadInterrupt { thread_id, resume }))
+    }
+
+    fn parse_thread_inbox(&mut self) -> Result<Parsed, String> {
+        match self.peek().and_then(OsStr::to_str) {
+            Some("cancel") => {
+                self.index += 1;
+                self.parse_thread_inbox_control(ThreadInboxAction::Cancel)
+            }
+            Some("steer") => {
+                self.index += 1;
+                self.parse_thread_inbox_control(ThreadInboxAction::Steer)
+            }
+            Some("queue") => {
+                self.index += 1;
+                self.parse_thread_inbox_control(ThreadInboxAction::Queue)
+            }
+            _ => match self.parse_positionals("thread inbox", 1, "THREAD_ID")? {
+                PositionalOutcome::Help(parsed) => Ok(parsed),
+                PositionalOutcome::Values(values) => Ok(self.finish(Command::ThreadInbox {
+                    thread_id: values[0].clone(),
+                })),
+            },
+        }
+    }
+
+    fn parse_thread_inbox_control(&mut self, action: ThreadInboxAction) -> Result<Parsed, String> {
+        let command = match action {
+            ThreadInboxAction::Cancel => "thread inbox cancel",
+            ThreadInboxAction::Steer => "thread inbox steer",
+            ThreadInboxAction::Queue => "thread inbox queue",
+        };
+        match self.parse_positionals(command, 2, "THREAD_ID MESSAGE_ID")? {
+            PositionalOutcome::Help(parsed) => Ok(parsed),
+            PositionalOutcome::Values(values) => {
+                let thread_id = values[0].clone();
+                let message_id = values[1].clone();
+                let command = match action {
+                    ThreadInboxAction::Cancel => Command::ThreadInboxCancel {
+                        thread_id,
+                        message_id,
+                    },
+                    ThreadInboxAction::Steer => Command::ThreadInboxSteer {
+                        thread_id,
+                        message_id,
+                    },
+                    ThreadInboxAction::Queue => Command::ThreadInboxQueue {
+                        thread_id,
+                        message_id,
+                    },
+                };
+                Ok(self.finish(command))
+            }
+        }
     }
 
     fn parse_thread_subscribe(&mut self) -> Result<Parsed, String> {
@@ -388,6 +638,55 @@ impl Parser {
             thread_id.ok_or_else(|| "thread subscribe requires THREAD_ID".to_owned())?;
         Ok(self.finish(Command::ThreadSubscribe { thread_id, follow }))
     }
+
+    fn parse_scheduler(&mut self) -> Result<Parsed, String> {
+        loop {
+            match self.consume_global()? {
+                GlobalOutcome::Done(parsed) => return Ok(parsed),
+                GlobalOutcome::Consumed => continue,
+                GlobalOutcome::NotOption => {}
+            }
+            let Some(token) = self.peek().map(OsStr::to_os_string) else {
+                return Err("missing scheduler subcommand".to_owned());
+            };
+            let Some(word) = token.to_str() else {
+                return Err("scheduler subcommand must be valid UTF-8".to_owned());
+            };
+            match word {
+                "metrics" => {
+                    self.index += 1;
+                    return self.parse_scheduler_metrics();
+                }
+                other if other.starts_with('-') => {
+                    return Err(format!("unknown option '{other}'"));
+                }
+                other => return Err(format!("unknown scheduler subcommand '{other}'")),
+            }
+        }
+    }
+
+    fn parse_scheduler_metrics(&mut self) -> Result<Parsed, String> {
+        loop {
+            match self.consume_global()? {
+                GlobalOutcome::Done(parsed) => return Ok(parsed),
+                GlobalOutcome::Consumed => continue,
+                GlobalOutcome::NotOption => {}
+            }
+            let Some(token) = self.next_token() else {
+                break;
+            };
+            let Some(word) = token.to_str() else {
+                return Err("argument must be valid UTF-8".to_owned());
+            };
+            if word.starts_with('-') {
+                return Err(format!("unknown option '{word}' for scheduler metrics"));
+            }
+            return Err(format!(
+                "unexpected argument '{word}' for scheduler metrics"
+            ));
+        }
+        Ok(self.finish(Command::SchedulerMetrics))
+    }
 }
 
 /// Parse process arguments (without the binary name).
@@ -413,6 +712,10 @@ pub(crate) fn parse_args(args: Vec<OsString>) -> Result<Parsed, String> {
             "thread" => {
                 parser.index += 1;
                 return parser.parse_thread();
+            }
+            "scheduler" => {
+                parser.index += 1;
+                return parser.parse_scheduler();
             }
             other if other.starts_with('-') => return Err(format!("unknown option '{other}'")),
             other => return Err(format!("unknown command '{other}'")),

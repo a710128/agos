@@ -13,14 +13,24 @@ use agos_domain::{BotId, IdGenerator, MessageId, MessageSource, Provenance, Thre
 use agos_kernel::{Clock, ExtensionRuntime, Kernel, KernelConfig, SendMessageRequest, SystemClock};
 use agos_model::ModelDriver;
 use agos_protocol::{
-    BotCreateParams, BotCreateResult, BotDto, BotGetParams, BotGetResult, CodecError,
-    INTERNAL_ERROR, INVALID_REQUEST, JsonRpcResponse, METHOD_BOT_CREATE, METHOD_BOT_GET,
-    METHOD_NOT_FOUND, METHOD_THREAD_CREATE, METHOD_THREAD_GET, METHOD_THREAD_SEND,
-    METHOD_THREAD_SUBSCRIBE, METHOD_THREAD_UNSUBSCRIBE, PARSE_ERROR, RequestId, RpcError,
-    ThreadCreateParams, ThreadCreateResult, ThreadDto, ThreadGetParams, ThreadGetResult,
-    ThreadSendParams, ThreadSendResult, ThreadSubscribeParams, ThreadUnsubscribeParams,
-    ThreadUnsubscribeResult, encode_line,
+    BotCreateParams, BotCreateResult, BotDeleteParams, BotDeleteResult, BotDto, BotGetParams,
+    BotGetResult, CodecError, INTERNAL_ERROR, INVALID_REQUEST, InboxItemDto, JobMetricsDto,
+    JsonRpcResponse, METHOD_BOT_CREATE, METHOD_BOT_DELETE, METHOD_BOT_GET, METHOD_NOT_FOUND,
+    METHOD_SCHEDULER_METRICS, METHOD_THREAD_BACKGROUND, METHOD_THREAD_CREATE, METHOD_THREAD_DELETE,
+    METHOD_THREAD_GET, METHOD_THREAD_INBOX, METHOD_THREAD_INBOX_CANCEL, METHOD_THREAD_INBOX_QUEUE,
+    METHOD_THREAD_INBOX_STEER, METHOD_THREAD_INTERRUPT, METHOD_THREAD_SEND,
+    METHOD_THREAD_SUBSCRIBE, METHOD_THREAD_TERMINATE, METHOD_THREAD_UNSUBSCRIBE, PARSE_ERROR,
+    PoolSlotMetricsDto, PriorityQueueMetricsDto, QueueMetricsDto, RequestId, RpcError,
+    SchedulerMetricsDto, SchedulerMetricsParams, SlotLimitMetricsDto, SlotMetricsDto,
+    ThreadBackgroundParams, ThreadBackgroundResult, ThreadCreateParams, ThreadCreateResult,
+    ThreadDeleteParams, ThreadDeleteResult, ThreadDto, ThreadGetParams, ThreadGetResult,
+    ThreadInboxCancelParams, ThreadInboxCancelResult, ThreadInboxParams, ThreadInboxQueueParams,
+    ThreadInboxQueueResult, ThreadInboxResult, ThreadInboxSteerParams, ThreadInboxSteerResult,
+    ThreadInterruptParams, ThreadInterruptResult, ThreadMetricsDto, ThreadSendParams,
+    ThreadSendResult, ThreadSubscribeParams, ThreadTerminateParams, ThreadTerminateResult,
+    ThreadUnsubscribeParams, ThreadUnsubscribeResult, WaitMetricsDto, encode_line,
 };
+
 use agos_storage::Storage;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -685,7 +695,7 @@ fn dispatch(
             let params: BotCreateParams = parse_params(params)?;
             let bot = shared
                 .kernel
-                .create_bot(params.name)
+                .create_bot_with_priority(params.name, params.priority)
                 .map_err(map_kernel_error)?;
             let result = BotCreateResult {
                 bot: BotDto::from(bot),
@@ -704,6 +714,24 @@ fn dispatch(
                 .ok_or_else(|| not_found("bot_not_found", format!("bot not found: {bot_id}")))?;
             let result = BotGetResult {
                 bot: BotDto::from(bot),
+            };
+            success_response(request_id, &result)
+        }
+        METHOD_BOT_DELETE => {
+            let params: BotDeleteParams = parse_params(params)?;
+            let bot_id = params
+                .into_domain()
+                .map_err(|error| invalid_params(format!("invalid params: {error}")))?;
+            let outcome = shared
+                .kernel
+                .delete_bot(&bot_id)
+                .map_err(map_kernel_error)?;
+            let result = BotDeleteResult {
+                affected_thread_ids: outcome
+                    .affected_thread_ids
+                    .into_iter()
+                    .map(|id| id.to_string())
+                    .collect(),
             };
             success_response(request_id, &result)
         }
@@ -742,6 +770,7 @@ fn dispatch(
             let params: ThreadSendParams = parse_params(params)?;
             let thread_id = ThreadId::parse(&params.thread_id)
                 .map_err(|error| invalid_params(format!("invalid params.thread_id: {error}")))?;
+            let delivery = params.delivery_mode();
             let wake = params.wake.unwrap_or(true);
             let dedup_key = params.dedup_key.clone();
             let placeholder =
@@ -759,8 +788,9 @@ fn dispatch(
                 .map_err(|error| invalid_params(error.to_string()))?;
             let content = validated.content().to_vec();
             let source = validated.source().clone();
-            let mut request =
-                SendMessageRequest::new(thread_id.clone(), source, content).with_wake(wake);
+            let mut request = SendMessageRequest::new(thread_id.clone(), source, content)
+                .with_delivery(delivery)
+                .with_wake(wake);
             if let Some(key) = dedup_key {
                 request = request.with_dedup_key(key);
             }
@@ -787,6 +817,130 @@ fn dispatch(
                 ));
             }
             Ok(DispatchOutcome::Handled)
+        }
+        METHOD_THREAD_TERMINATE => {
+            let params: ThreadTerminateParams = parse_params(params)?;
+            let thread_id = params
+                .into_domain()
+                .map_err(|error| invalid_params(format!("invalid params: {error}")))?;
+            let outcome = shared
+                .kernel
+                .terminate_thread(&thread_id)
+                .map_err(map_kernel_error)?;
+            let result = ThreadTerminateResult {
+                affected_thread_ids: outcome
+                    .affected_thread_ids
+                    .into_iter()
+                    .map(|id| id.to_string())
+                    .collect(),
+            };
+            success_response(request_id, &result)
+        }
+        METHOD_THREAD_DELETE => {
+            let params: ThreadDeleteParams = parse_params(params)?;
+            let thread_id = params
+                .into_domain()
+                .map_err(|error| invalid_params(format!("invalid params: {error}")))?;
+            let outcome = shared
+                .kernel
+                .delete_thread(&thread_id)
+                .map_err(map_kernel_error)?;
+            let result = ThreadDeleteResult {
+                affected_thread_ids: outcome
+                    .affected_thread_ids
+                    .into_iter()
+                    .map(|id| id.to_string())
+                    .collect(),
+            };
+            success_response(request_id, &result)
+        }
+        METHOD_THREAD_INTERRUPT => {
+            let params: ThreadInterruptParams = parse_params(params)?;
+            let resume = params.resume();
+            let thread_id = params
+                .into_domain()
+                .map_err(|error| invalid_params(format!("invalid params: {error}")))?;
+            let interrupted = shared
+                .kernel
+                .interrupt_thread(&thread_id, resume)
+                .map_err(map_kernel_error)?;
+            let result = ThreadInterruptResult { interrupted };
+            success_response(request_id, &result)
+        }
+        METHOD_THREAD_BACKGROUND => {
+            let params: ThreadBackgroundParams = parse_params(params)?;
+            let thread_id = params
+                .into_domain()
+                .map_err(|error| invalid_params(format!("invalid params: {error}")))?;
+            let job_ids = shared
+                .kernel
+                .background_thread(&thread_id)
+                .map_err(map_kernel_error)?;
+            let result = ThreadBackgroundResult {
+                backgrounded_job_ids: job_ids.into_iter().map(|id| id.to_string()).collect(),
+            };
+            success_response(request_id, &result)
+        }
+        METHOD_THREAD_INBOX => {
+            let params: ThreadInboxParams = parse_params(params)?;
+            let thread_id = params
+                .into_domain()
+                .map_err(|error| invalid_params(format!("invalid params: {error}")))?;
+            let entries = shared
+                .kernel
+                .thread_inbox(&thread_id)
+                .map_err(map_kernel_error)?;
+            let items = entries
+                .into_iter()
+                .map(|entry| InboxItemDto::from_domain(&entry.item, thread_id.as_str()))
+                .collect();
+            let result = ThreadInboxResult { items };
+            success_response(request_id, &result)
+        }
+        METHOD_THREAD_INBOX_CANCEL => {
+            let params: ThreadInboxCancelParams = parse_params(params)?;
+            let (thread_id, inbox_id) = params
+                .into_domain()
+                .map_err(|error| invalid_params(format!("invalid params: {error}")))?;
+            shared
+                .kernel
+                .cancel_inbox(&thread_id, &inbox_id)
+                .map_err(map_kernel_error)?;
+            let result = ThreadInboxCancelResult::default();
+            success_response(request_id, &result)
+        }
+        METHOD_THREAD_INBOX_STEER => {
+            let params: ThreadInboxSteerParams = parse_params(params)?;
+            let (thread_id, inbox_id) = params
+                .into_domain()
+                .map_err(|error| invalid_params(format!("invalid params: {error}")))?;
+            shared
+                .kernel
+                .steer_inbox(&thread_id, &inbox_id)
+                .map_err(map_kernel_error)?;
+            let result = ThreadInboxSteerResult::default();
+            success_response(request_id, &result)
+        }
+        METHOD_THREAD_INBOX_QUEUE => {
+            let params: ThreadInboxQueueParams = parse_params(params)?;
+            let (thread_id, inbox_id) = params
+                .into_domain()
+                .map_err(|error| invalid_params(format!("invalid params: {error}")))?;
+            shared
+                .kernel
+                .queue_inbox(&thread_id, &inbox_id)
+                .map_err(map_kernel_error)?;
+            let result = ThreadInboxQueueResult::default();
+            success_response(request_id, &result)
+        }
+        METHOD_SCHEDULER_METRICS => {
+            let _params: SchedulerMetricsParams = parse_params(params)?;
+            let metrics = shared
+                .kernel
+                .scheduler_metrics()
+                .map_err(map_kernel_error)?;
+            let result = scheduler_metrics_dto(metrics);
+            success_response(request_id, &result)
         }
         METHOD_THREAD_SUBSCRIBE => {
             let params: ThreadSubscribeParams = parse_params(params)?;
@@ -836,6 +990,63 @@ fn dispatch(
             METHOD_NOT_FOUND,
             format!("Method not found: {other}"),
         )),
+    }
+}
+
+fn scheduler_metrics_dto(metrics: agos_kernel::SchedulerMetrics) -> SchedulerMetricsDto {
+    SchedulerMetricsDto {
+        queues: QueueMetricsDto {
+            ready: metrics.queues.ready as u64,
+            queued_for_slot: metrics.queues.queued_for_slot as u64,
+            retry_wait: metrics.queues.retry_wait as u64,
+            waiting_child: metrics.queues.waiting_child as u64,
+            by_priority: metrics
+                .queues
+                .by_priority
+                .into_iter()
+                .map(|entry| PriorityQueueMetricsDto {
+                    priority: entry.priority,
+                    ready: entry.ready as u64,
+                    queued_for_slot: entry.queued_for_slot as u64,
+                    retry_wait: entry.retry_wait as u64,
+                })
+                .collect(),
+        },
+        slots: SlotMetricsDto {
+            global: SlotLimitMetricsDto {
+                used: metrics.slots.global.used as u64,
+                limit: metrics.slots.global.limit as u64,
+            },
+            pools: metrics
+                .slots
+                .pools
+                .into_iter()
+                .map(|pool| PoolSlotMetricsDto {
+                    name: pool.name,
+                    used: pool.used as u64,
+                    limit: pool.limit as u64,
+                })
+                .collect(),
+        },
+        threads: ThreadMetricsDto {
+            running_model: metrics.threads.running_model as u64,
+            running_tools: metrics.threads.running_tools as u64,
+            waiting_child: metrics.threads.waiting_child as u64,
+            blocked: metrics.threads.blocked as u64,
+        },
+        jobs: JobMetricsDto {
+            running: metrics.jobs.running as u64,
+            backgrounded: metrics.jobs.backgrounded as u64,
+        },
+        wait_ms: WaitMetricsDto {
+            total: metrics.wait_ms.total,
+            max: metrics.wait_ms.max,
+            current_max: metrics.wait_ms.current_max,
+        },
+        cancel_count: metrics.cancel_count,
+        interrupt_count: metrics.interrupt_count,
+        retry_count: metrics.retry_count,
+        admission_rejected: metrics.admission_rejected,
     }
 }
 

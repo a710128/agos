@@ -45,6 +45,7 @@ fn connect(server: &Server) -> Client {
 fn create_bot_thread(client: &Client) -> (String, String) {
     let bot = client
         .bot_create(&BotCreateParams {
+            priority: None,
             name: Some("assistant".to_owned()),
         })
         .expect("bot.create")
@@ -175,6 +176,7 @@ fn end_to_end_turn_stream_and_authoritative_history() {
 
     let bot = client
         .bot_create(&BotCreateParams {
+            priority: None,
             name: Some("assistant".to_owned()),
         })
         .expect("bot.create")
@@ -1009,8 +1011,8 @@ fn protocol_errors_request_ids_and_notifications() {
     assert_eq!(raw_error_code(&response), -32600);
     assert_eq!(response.get("id"), Some(&Value::Null));
 
-    // Unknown method including explicitly unimplemented v0.thread.inbox -> -32601.
-    for method in ["v0.thread.inbox", "v0.unknown.method"] {
+    // Unknown methods -> -32601.
+    for method in ["v0.scheduler.unknown", "v0.unknown.method"] {
         raw_send_line(
             &mut stream,
             &json!({"jsonrpc": "2.0", "id": method, "method": method, "params": {}}).to_string(),
@@ -1246,7 +1248,10 @@ fn lifecycle_permissions_single_instance_lock_and_socket_cleanup() {
     // First server remains healthy after failed second start.
     let client = connect(&server);
     client
-        .bot_create(&BotCreateParams { name: None })
+        .bot_create(&BotCreateParams {
+            name: None,
+            priority: None,
+        })
         .expect("first server still works");
     drop(client);
 
@@ -1280,7 +1285,10 @@ fn stale_socket_is_replaced_and_regular_file_is_refused() {
     assert_eq!(server.socket_path(), socket_path);
     let client = connect(&server);
     client
-        .bot_create(&BotCreateParams { name: None })
+        .bot_create(&BotCreateParams {
+            name: None,
+            priority: None,
+        })
         .expect("server works after stale socket replacement");
     drop(client);
     drop(server);
@@ -1744,6 +1752,7 @@ fn abrupt_disconnect_cleans_up_subscriptions() {
     let client = connect(&server);
     client
         .bot_create(&BotCreateParams {
+            priority: None,
             name: Some("after-disconnect".to_owned()),
         })
         .expect("server remains usable");
@@ -2001,6 +2010,7 @@ fn injected_clock_and_id_generator_are_deterministic() {
     let client = connect(&server);
     let bot = client
         .bot_create(&BotCreateParams {
+            priority: None,
             name: Some("deterministic".to_owned()),
         })
         .expect("bot.create")
@@ -2405,8 +2415,8 @@ fn server_composition_root_injects_tools_hooks_with_empty_default_registry() {
         tool_result
             .content
             .iter()
-            .any(|block| matches!(block, ContentBlockDto::Unknown)),
-        "tool result block should be present (mapped to Unknown in M2 wire DTO)"
+            .any(|block| matches!(block, ContentBlockDto::ToolResult { is_error: true, .. })),
+        "tool result block should be present as an authoritative ToolResult block"
     );
     assert!(
         got.messages.iter().any(|message| {
@@ -2438,4 +2448,972 @@ fn server_composition_root_injects_tools_hooks_with_empty_default_registry() {
     );
     drop(client);
     drop(server);
+}
+
+#[test]
+fn server_lifecycle_rpc_is_idempotent_cascades_and_pushes_tombstone_events() {
+    // INV-THREAD-6/9, INV-PROTO-4: lifecycle RPCs are infallible/idempotent,
+    // cascade deterministically, keep tombstone entities readable, and deliver
+    // thread.terminated/thread.deleted as the final subscription events.
+    let temp = TempDir::with_prefix("server-lifecycle");
+    let home = temp.join("home");
+    let script = mock_response_script("lifecycle-script", &["ok"]);
+    let (_script_guard, server) = start_server(&home, &script);
+    let client = connect(&server);
+
+    let bot = client
+        .bot_create(&BotCreateParams {
+            name: Some("lifecycle".to_owned()),
+            priority: None,
+        })
+        .expect("bot.create")
+        .bot;
+    let thread1 = client
+        .thread_create(&ThreadCreateParams {
+            bot_id: bot.id.clone(),
+            title: Some("t1".to_owned()),
+        })
+        .expect("thread.create")
+        .thread;
+    let thread2 = client
+        .thread_create(&ThreadCreateParams {
+            bot_id: bot.id.clone(),
+            title: Some("t2".to_owned()),
+        })
+        .expect("thread.create")
+        .thread;
+
+    let sub1 = subscribe_live(&client, &thread1.id);
+    let sub2 = subscribe_live(&client, &thread2.id);
+
+    // A pending inbox item survives terminate/delete read-only.
+    let pending = client
+        .thread_send(&thread_send_params(
+            &thread1.id,
+            "keep me",
+            Some(false),
+            None,
+        ))
+        .expect("send wake=false");
+    let pending_id = pending.message.id.clone();
+    let queued_event = next_event_params(&sub1);
+    assert_eq!(queued_event.event.event_type(), "inbox.enqueued");
+
+    let terminated = client
+        .thread_terminate(&agos_client::ThreadTerminateParams {
+            thread_id: thread1.id.clone(),
+        })
+        .expect("thread.terminate");
+    assert_eq!(terminated.affected_thread_ids, vec![thread1.id.clone()]);
+    let terminated_event = next_event_params(&sub1);
+    assert_eq!(terminated_event.event.event_type(), "thread.terminated");
+    match &terminated_event.event {
+        ThreadEventDto::Raw(value) => {
+            assert_eq!(value["operation"], json!("terminate"));
+            assert_eq!(value["caused_by"]["kind"], json!("thread_terminate"));
+            assert_eq!(value["reason"], Value::Null);
+        }
+        other => panic!("expected raw thread.terminated, got {other:?}"),
+    }
+    let snapshot = client
+        .thread_get(&ThreadGetParams {
+            thread_id: thread1.id.clone(),
+        })
+        .expect("thread.get terminated");
+    assert_eq!(
+        snapshot.thread.status,
+        agos_client::ThreadStatusDto::Terminated
+    );
+    let inbox = client
+        .thread_inbox(&agos_client::ThreadInboxParams {
+            thread_id: thread1.id.clone(),
+        })
+        .expect("thread.inbox tombstone");
+    assert_eq!(inbox.items.len(), 1);
+    assert_eq!(inbox.items[0].id, pending_id);
+    assert_eq!(inbox.items[0].thread_id, thread1.id);
+    assert_eq!(
+        inbox.items[0].item_type,
+        agos_client::InboxItemTypeDto::User
+    );
+    assert_eq!(inbox.items[0].delivery, agos_client::DeliveryModeDto::Steer);
+    assert!(!inbox.items[0].wake);
+    assert_eq!(
+        inbox.items[0].source,
+        MessageSourceDto::Client {
+            client_id: "cli".to_owned()
+        }
+    );
+
+    // Repeated terminate is an idempotent empty success with no events.
+    let again = client
+        .thread_terminate(&agos_client::ThreadTerminateParams {
+            thread_id: thread1.id.clone(),
+        })
+        .expect("thread.terminate again");
+    assert!(again.affected_thread_ids.is_empty());
+    assert!(sub1.try_next_event().expect("no event").is_none());
+
+    // terminated upgrades to deleted; deleted does not downgrade.
+    let deleted = client
+        .thread_delete(&agos_client::ThreadDeleteParams {
+            thread_id: thread1.id.clone(),
+        })
+        .expect("thread.delete upgrade");
+    assert_eq!(deleted.affected_thread_ids, vec![thread1.id.clone()]);
+    let deleted_event = next_event_params(&sub1);
+    assert_eq!(deleted_event.event.event_type(), "thread.deleted");
+    match &deleted_event.event {
+        ThreadEventDto::Raw(value) => {
+            assert_eq!(value["operation"], json!("delete"));
+            assert_eq!(value["caused_by"]["kind"], json!("thread_delete"));
+        }
+        other => panic!("expected raw thread.deleted, got {other:?}"),
+    }
+    let snapshot = client
+        .thread_get(&ThreadGetParams {
+            thread_id: thread1.id.clone(),
+        })
+        .expect("thread.get deleted");
+    assert_eq!(
+        snapshot.thread.status,
+        agos_client::ThreadStatusDto::Deleted
+    );
+    let inbox = client
+        .thread_inbox(&agos_client::ThreadInboxParams {
+            thread_id: thread1.id.clone(),
+        })
+        .expect("thread.inbox deleted");
+    assert_eq!(inbox.items.len(), 1);
+    assert_eq!(inbox.items[0].id, pending_id);
+    assert!(
+        client
+            .thread_delete(&agos_client::ThreadDeleteParams {
+                thread_id: thread1.id.clone(),
+            })
+            .expect("thread.delete again")
+            .affected_thread_ids
+            .is_empty()
+    );
+    assert!(
+        client
+            .thread_terminate(&agos_client::ThreadTerminateParams {
+                thread_id: thread1.id.clone(),
+            })
+            .expect("terminate deleted")
+            .affected_thread_ids
+            .is_empty()
+    );
+    assert!(sub1.try_next_event().expect("no event").is_none());
+
+    // Missing lifecycle targets and invalid ids.
+    let missing = "thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5f";
+    assert!(
+        client
+            .thread_terminate(&agos_client::ThreadTerminateParams {
+                thread_id: missing.to_owned(),
+            })
+            .expect("terminate missing")
+            .affected_thread_ids
+            .is_empty()
+    );
+    assert!(
+        client
+            .thread_delete(&agos_client::ThreadDeleteParams {
+                thread_id: missing.to_owned(),
+            })
+            .expect("delete missing")
+            .affected_thread_ids
+            .is_empty()
+    );
+    let invalid = client
+        .thread_terminate(&agos_client::ThreadTerminateParams {
+            thread_id: "bad".to_owned(),
+        })
+        .expect_err("invalid id");
+    assert_rpc_error(&invalid, -32602, None, None);
+    let invalid = client
+        .bot_delete(&agos_client::BotDeleteParams {
+            bot_id: "bad".to_owned(),
+        })
+        .expect_err("invalid id");
+    assert_rpc_error(&invalid, -32602, None, None);
+
+    // bot.delete cascades remaining non-deleted threads, marks Bot deleted, and
+    // does not push bot.deleted into Thread streams.
+    let bot_deleted = client
+        .bot_delete(&agos_client::BotDeleteParams {
+            bot_id: bot.id.clone(),
+        })
+        .expect("bot.delete");
+    assert_eq!(bot_deleted.affected_thread_ids, vec![thread2.id.clone()]);
+    let thread2_deleted = next_event_params(&sub2);
+    assert_eq!(thread2_deleted.event.event_type(), "thread.deleted");
+    match &thread2_deleted.event {
+        ThreadEventDto::Raw(value) => {
+            assert_eq!(value["caused_by"]["kind"], json!("bot_delete"));
+            assert_eq!(value["caused_by"]["bot_id"], json!(bot.id));
+        }
+        other => panic!("expected raw thread.deleted, got {other:?}"),
+    }
+    assert!(sub2.try_next_event().expect("no bot.deleted").is_none());
+    let fetched = client
+        .bot_get(&BotGetParams {
+            bot_id: bot.id.clone(),
+        })
+        .expect("bot.get deleted")
+        .bot;
+    assert_eq!(fetched.status, agos_client::BotStatusDto::Deleted);
+    let snapshot = client
+        .thread_get(&ThreadGetParams {
+            thread_id: thread2.id.clone(),
+        })
+        .expect("thread.get bot deleted");
+    assert_eq!(
+        snapshot.thread.status,
+        agos_client::ThreadStatusDto::Deleted
+    );
+    assert!(
+        client
+            .bot_delete(&agos_client::BotDeleteParams {
+                bot_id: bot.id.clone(),
+            })
+            .expect("bot.delete again")
+            .affected_thread_ids
+            .is_empty()
+    );
+    assert!(
+        client
+            .bot_delete(&agos_client::BotDeleteParams {
+                bot_id: BOT_ID.to_owned(),
+            })
+            .expect("bot.delete missing")
+            .affected_thread_ids
+            .is_empty()
+    );
+    let error = client
+        .thread_create(&ThreadCreateParams {
+            bot_id: bot.id.clone(),
+            title: None,
+        })
+        .expect_err("deleted bot create conflict");
+    assert_rpc_error(&error, -32002, Some("conflict"), Some(false));
+    let error = client
+        .thread_send(&thread_send_params(&thread2.id, "blocked", None, None))
+        .expect_err("deleted thread send conflict");
+    assert_rpc_error(&error, -32002, Some("conflict"), Some(false));
+
+    drop(sub1);
+    drop(sub2);
+    drop(client);
+}
+
+#[test]
+fn server_inbox_query_and_controls_follow_delivery_conflict_and_tombstone_rules() {
+    // INV-PROTO-4, INV-THREAD-9: inbox query reflects enqueue order, controls
+    // append inbox.delivery.changed/inbox.cancelled, conflicts return
+    // -32002/inbox_conflict/retryable=false, and tombstones keep read-only inbox.
+    let temp = TempDir::with_prefix("server-inbox");
+    let home = temp.join("home");
+    let script = r#"{
+        "name": "inbox-script",
+        "steps": [{"text_chunks": ["resumed reply"], "finish_reason": "stop"}]
+    }"#;
+    let (_script_guard, server) = start_server(&home, script);
+    let client = connect(&server);
+    let (_bot_id, thread_id) = create_bot_thread(&client);
+    let sub = subscribe_live(&client, &thread_id);
+
+    let first = send_text(&client, &thread_id, "first", Some(false), None);
+    let second = client
+        .thread_send(&agos_client::ThreadSendParams {
+            thread_id: thread_id.clone(),
+            content: vec![ContentBlockDto::Text {
+                text: "second".to_owned(),
+                provenance: None,
+            }],
+            delivery: Some(agos_client::DeliveryModeDto::Queue),
+            wake: Some(false),
+            dedup_key: Some("second".to_owned()),
+        })
+        .expect("send queue");
+    let items = client
+        .thread_inbox(&agos_client::ThreadInboxParams {
+            thread_id: thread_id.clone(),
+        })
+        .expect("thread.inbox");
+    assert_eq!(items.items.len(), 2);
+    assert_eq!(items.items[0].id, first.message.id);
+    assert_eq!(items.items[0].delivery, agos_client::DeliveryModeDto::Steer);
+    assert_eq!(items.items[1].id, second.message.id);
+    assert_eq!(items.items[1].delivery, agos_client::DeliveryModeDto::Queue);
+    assert!(items.items.iter().all(|item| item.thread_id == thread_id));
+    // Drain the two enqueue notifications.
+    for _ in 0..2 {
+        let event = next_event_params(&sub);
+        assert_eq!(event.event.event_type(), "inbox.enqueued");
+    }
+
+    // Same-delivery change is a conflict without events.
+    let error = client
+        .inbox_queue(&agos_client::ThreadInboxQueueParams {
+            thread_id: thread_id.clone(),
+            inbox_id: second.message.id.clone(),
+        })
+        .expect_err("queue -> queue conflict");
+    assert_rpc_error(&error, -32002, Some("inbox_conflict"), Some(false));
+    assert!(sub.try_next_event().expect("no conflict event").is_none());
+
+    // steer -> queue appends inbox.delivery.changed without waking.
+    assert_eq!(
+        client
+            .inbox_queue(&agos_client::ThreadInboxQueueParams {
+                thread_id: thread_id.clone(),
+                inbox_id: first.message.id.clone(),
+            })
+            .expect("steer -> queue"),
+        agos_client::ThreadInboxQueueResult {}
+    );
+    let changed = next_event_params(&sub);
+    assert_eq!(changed.event.event_type(), "inbox.delivery.changed");
+    match &changed.event {
+        ThreadEventDto::Raw(value) => {
+            assert_eq!(value["inbox_id"], json!(first.message.id));
+            assert_eq!(value["delivery"], json!("queue"));
+        }
+        other => panic!("expected raw inbox.delivery.changed, got {other:?}"),
+    }
+    let items = client
+        .thread_inbox(&agos_client::ThreadInboxParams {
+            thread_id: thread_id.clone(),
+        })
+        .expect("thread.inbox after queue");
+    assert_eq!(items.items.len(), 2);
+    assert_eq!(items.items[0].delivery, agos_client::DeliveryModeDto::Queue);
+
+    // queue -> steer appends inbox.delivery.changed and wakes the Thread.
+    client
+        .inbox_steer(&agos_client::ThreadInboxSteerParams {
+            thread_id: thread_id.clone(),
+            inbox_id: first.message.id.clone(),
+        })
+        .expect("queue -> steer");
+    let changed = next_event_params(&sub);
+    assert_eq!(changed.event.event_type(), "inbox.delivery.changed");
+    match &changed.event {
+        ThreadEventDto::Raw(value) => {
+            assert_eq!(value["inbox_id"], json!(first.message.id));
+            assert_eq!(value["delivery"], json!("steer"));
+        }
+        other => panic!("expected raw inbox.delivery.changed, got {other:?}"),
+    }
+    wait_until(TIMEOUT, "steered item delivered and replied", || {
+        client
+            .thread_get(&ThreadGetParams {
+                thread_id: thread_id.clone(),
+            })
+            .is_ok_and(|snapshot| {
+                snapshot.messages.iter().any(|message| {
+                    message.content.iter().any(|block| {
+                        matches!(block, ContentBlockDto::Text { text, .. } if text == "resumed reply")
+                    })
+                })
+            })
+    });
+
+    // Delivered and missing inbox items both conflict.
+    for inbox_id in [first.message.id.clone(), MESSAGE_ID.to_owned()] {
+        let error = client
+            .inbox_cancel(&agos_client::ThreadInboxCancelParams {
+                thread_id: thread_id.clone(),
+                inbox_id,
+            })
+            .expect_err("cancel conflict");
+        assert_rpc_error(&error, -32002, Some("inbox_conflict"), Some(false));
+    }
+
+    // Cancel a pending item writes inbox.cancelled and repeats conflict.
+    let third = send_text(&client, &thread_id, "third", Some(false), None);
+    let items = client
+        .thread_inbox(&agos_client::ThreadInboxParams {
+            thread_id: thread_id.clone(),
+        })
+        .expect("thread.inbox cancel target");
+    assert!(items.items.iter().any(|item| item.id == third.message.id));
+    assert_eq!(
+        client
+            .inbox_cancel(&agos_client::ThreadInboxCancelParams {
+                thread_id: thread_id.clone(),
+                inbox_id: third.message.id.clone(),
+            })
+            .expect("cancel pending"),
+        agos_client::ThreadInboxCancelResult {}
+    );
+    let items = client
+        .thread_inbox(&agos_client::ThreadInboxParams {
+            thread_id: thread_id.clone(),
+        })
+        .expect("thread.inbox after cancel");
+    assert!(items.items.iter().all(|item| item.id != third.message.id));
+    let error = client
+        .inbox_cancel(&agos_client::ThreadInboxCancelParams {
+            thread_id: thread_id.clone(),
+            inbox_id: third.message.id.clone(),
+        })
+        .expect_err("second cancel conflict");
+    assert_rpc_error(&error, -32002, Some("inbox_conflict"), Some(false));
+
+    // Tombstone keeps pending inbox readable and rejects all controls.
+    let tomb_pending = send_text(&client, &thread_id, "tombstone", Some(false), None);
+    client
+        .thread_terminate(&agos_client::ThreadTerminateParams {
+            thread_id: thread_id.clone(),
+        })
+        .expect("terminate");
+    let items = client
+        .thread_inbox(&agos_client::ThreadInboxParams {
+            thread_id: thread_id.clone(),
+        })
+        .expect("inbox tombstone");
+    assert!(
+        items
+            .items
+            .iter()
+            .any(|item| item.id == tomb_pending.message.id)
+    );
+    let error = client
+        .inbox_steer(&agos_client::ThreadInboxSteerParams {
+            thread_id: thread_id.clone(),
+            inbox_id: tomb_pending.message.id.clone(),
+        })
+        .expect_err("tombstone steer conflict");
+    assert_rpc_error(&error, -32002, Some("inbox_conflict"), Some(false));
+    let error = client
+        .inbox_queue(&agos_client::ThreadInboxQueueParams {
+            thread_id: thread_id.clone(),
+            inbox_id: tomb_pending.message.id.clone(),
+        })
+        .expect_err("tombstone queue conflict");
+    assert_rpc_error(&error, -32002, Some("inbox_conflict"), Some(false));
+    let error = client
+        .inbox_cancel(&agos_client::ThreadInboxCancelParams {
+            thread_id: thread_id.clone(),
+            inbox_id: tomb_pending.message.id.clone(),
+        })
+        .expect_err("tombstone cancel conflict");
+    assert_rpc_error(&error, -32002, Some("inbox_conflict"), Some(false));
+
+    // Missing threads / invalid identifiers.
+    let unknown_thread = "thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5f";
+    let error = client
+        .thread_inbox(&agos_client::ThreadInboxParams {
+            thread_id: unknown_thread.to_owned(),
+        })
+        .expect_err("inbox missing thread");
+    assert_rpc_error(&error, -32001, Some("thread_not_found"), Some(false));
+    let error = client
+        .inbox_cancel(&agos_client::ThreadInboxCancelParams {
+            thread_id: unknown_thread.to_owned(),
+            inbox_id: MESSAGE_ID.to_owned(),
+        })
+        .expect_err("inbox control missing thread");
+    assert_rpc_error(&error, -32001, Some("thread_not_found"), Some(false));
+    let error = client
+        .inbox_cancel(&agos_client::ThreadInboxCancelParams {
+            thread_id: thread_id.clone(),
+            inbox_id: "bad".to_owned(),
+        })
+        .expect_err("inbox control invalid inbox id");
+    assert_rpc_error(&error, -32602, None, None);
+
+    drop(sub);
+    drop(client);
+}
+
+struct GatedModelDriver {
+    calls: std::sync::atomic::AtomicUsize,
+    entered: std::sync::mpsc::Sender<usize>,
+    release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+struct GatedModelStream {
+    release: Option<std::sync::mpsc::Receiver<()>>,
+    step: u8,
+}
+
+impl agos_model::ModelStream for GatedModelStream {
+    fn next_event(&mut self) -> Option<agos_model::ModelEvent> {
+        if let Some(release) = self.release.take() {
+            let _ = release.recv();
+        }
+        match self.step {
+            0 => {
+                self.step = 1;
+                Some(agos_model::ModelEvent::TextDelta {
+                    delta: "late".to_owned(),
+                })
+            }
+            1 => {
+                self.step = 2;
+                Some(agos_model::ModelEvent::Completed {
+                    finish_reason: FinishReason::Stop,
+                    usage: None,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+struct ImmediateModelStream {
+    step: u8,
+}
+
+impl agos_model::ModelStream for ImmediateModelStream {
+    fn next_event(&mut self) -> Option<agos_model::ModelEvent> {
+        match self.step {
+            0 => {
+                self.step = 1;
+                Some(agos_model::ModelEvent::TextDelta {
+                    delta: "resumed reply".to_owned(),
+                })
+            }
+            1 => {
+                self.step = 2;
+                Some(agos_model::ModelEvent::Completed {
+                    finish_reason: FinishReason::Stop,
+                    usage: None,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+impl agos_model::ModelDriver for GatedModelDriver {
+    fn driver_name(&self) -> &str {
+        "gated"
+    }
+
+    fn model_name(&self) -> &str {
+        "gated"
+    }
+
+    fn stream(
+        &self,
+        _request: agos_model::ModelInput,
+    ) -> Result<Box<dyn agos_model::ModelStream>, agos_model::ModelError> {
+        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _ = self.entered.send(call);
+        if call == 0 {
+            let release = self
+                .release
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            Ok(Box::new(GatedModelStream { release, step: 0 }))
+        } else {
+            Ok(Box::new(ImmediateModelStream { step: 0 }))
+        }
+    }
+}
+
+struct ReleaseOnDrop(Option<std::sync::mpsc::Sender<()>>);
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+#[test]
+fn server_interrupt_is_immediate_repeat_false_preserves_inbox_and_metrics() {
+    // INV-PROTO-4, INV-SCHED-4, INV-THREAD-9, ADR-0019: interrupt returns
+    // immediately without waiting for model/storage, keeps the Thread active,
+    // preserves inbox/history, and idle/repeat/tombstone/missing are false no-ops.
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let driver = Arc::new(GatedModelDriver {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        entered: entered_tx,
+        release: std::sync::Mutex::new(Some(release_rx)),
+    });
+    let temp = TempDir::with_prefix("server-interrupt");
+    let home = temp.join("home");
+    let (_script_guard, config) = config_for(
+        &home,
+        &mock_response_script("interrupt-unused", &["unused"]),
+    );
+    let server =
+        Server::start_with_ports(config, test_ports().with_model_driver(driver)).expect("start");
+    let _release_guard = ReleaseOnDrop(Some(release_tx));
+    let client = connect(&server);
+    let (_bot_id, thread_id) = create_bot_thread(&client);
+    let sub = subscribe_live(&client, &thread_id);
+
+    send_text(&client, &thread_id, "active", Some(true), None);
+    let first_call = entered_rx
+        .recv_timeout(TIMEOUT)
+        .expect("model call entered");
+    assert_eq!(first_call, 0);
+    let parked = send_text(&client, &thread_id, "parked steer", Some(false), None);
+
+    // The interrupt RPC returns while the model worker is still blocked.
+    let interrupted = client
+        .thread_interrupt(&agos_client::ThreadInterruptParams {
+            thread_id: thread_id.clone(),
+            resume: None,
+        })
+        .expect("thread.interrupt");
+    assert!(interrupted.interrupted);
+
+    let snapshot = client
+        .thread_get(&ThreadGetParams {
+            thread_id: thread_id.clone(),
+        })
+        .expect("thread.get during interrupt");
+    assert_eq!(snapshot.thread.status, agos_client::ThreadStatusDto::Active);
+    let inbox = client
+        .thread_inbox(&agos_client::ThreadInboxParams {
+            thread_id: thread_id.clone(),
+        })
+        .expect("thread.inbox after interrupt");
+    assert!(inbox.items.iter().any(|item| item.id == parked.message.id));
+
+    // Cancellation events arrive in close order with execution.interrupted last.
+    let mut saw_model_failed_cancelled = false;
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for execution.interrupted"
+        );
+        let event = next_event_params(&sub);
+        let event_type = event.event.event_type();
+        if event_type == "model.failed"
+            && let ThreadEventDto::Raw(value) = &event.event
+            && value["error"]["agos_code"] == json!("cancelled")
+        {
+            saw_model_failed_cancelled = true;
+        }
+        if event_type == "execution.interrupted" {
+            assert!(
+                saw_model_failed_cancelled,
+                "model.failed(cancelled) must precede execution.interrupted"
+            );
+            match &event.event {
+                ThreadEventDto::Raw(value) => assert_eq!(value["reason"], json!("user")),
+                _ => panic!("expected raw execution.interrupted"),
+            }
+            break;
+        }
+    }
+
+    // Repeated interrupt on the interrupted (idle) Thread returns false.
+    let idle = client
+        .thread_interrupt(&agos_client::ThreadInterruptParams {
+            thread_id: thread_id.clone(),
+            resume: None,
+        })
+        .expect("idle interrupt");
+    assert!(!idle.interrupted);
+
+    let metrics = client.scheduler_metrics().expect("scheduler.metrics");
+    assert_eq!(metrics.interrupt_count, 1);
+
+    // Missing and tombstoned targets are idempotent false no-ops.
+    let missing = "thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5f";
+    assert!(
+        !client
+            .thread_interrupt(&agos_client::ThreadInterruptParams {
+                thread_id: missing.to_owned(),
+                resume: None,
+            })
+            .expect("missing interrupt")
+            .interrupted
+    );
+    client
+        .thread_terminate(&agos_client::ThreadTerminateParams {
+            thread_id: thread_id.clone(),
+        })
+        .expect("terminate");
+    assert!(
+        !client
+            .thread_interrupt(&agos_client::ThreadInterruptParams {
+                thread_id: thread_id.clone(),
+                resume: Some(true),
+            })
+            .expect("tombstone interrupt")
+            .interrupted
+    );
+    let invalid = client
+        .thread_interrupt(&agos_client::ThreadInterruptParams {
+            thread_id: "bad".to_owned(),
+            resume: None,
+        })
+        .expect_err("invalid interrupt id");
+    assert_rpc_error(&invalid, -32602, None, None);
+
+    drop(sub);
+    drop(client);
+}
+
+#[test]
+fn server_interrupt_resume_wakes_only_pending_steer_and_keeps_history() {
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let driver = Arc::new(GatedModelDriver {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        entered: entered_tx,
+        release: std::sync::Mutex::new(Some(release_rx)),
+    });
+    let temp = TempDir::with_prefix("server-interrupt-resume");
+    let home = temp.join("home");
+    let (_script_guard, config) = config_for(
+        &home,
+        &mock_response_script("interrupt-resume-unused", &["unused"]),
+    );
+    let server =
+        Server::start_with_ports(config, test_ports().with_model_driver(driver)).expect("start");
+    let _release_guard = ReleaseOnDrop(Some(release_tx));
+    let client = connect(&server);
+    let (_bot_id, thread_id) = create_bot_thread(&client);
+
+    send_text(&client, &thread_id, "active", Some(true), None);
+    entered_rx
+        .recv_timeout(TIMEOUT)
+        .expect("model call entered");
+    let parked = send_text(&client, &thread_id, "parked steer", Some(false), None);
+
+    let interrupted = client
+        .thread_interrupt(&agos_client::ThreadInterruptParams {
+            thread_id: thread_id.clone(),
+            resume: Some(true),
+        })
+        .expect("thread.interrupt resume");
+    assert!(interrupted.interrupted);
+
+    // resume=true starts a new turn from the preserved steer input while the
+    // first model worker is still blocked; its late result is discarded.
+    wait_until(TIMEOUT, "resumed turn completed", || {
+        client
+            .thread_get(&ThreadGetParams {
+                thread_id: thread_id.clone(),
+            })
+            .is_ok_and(|snapshot| {
+                snapshot.messages.iter().any(|message| {
+                    message.content.iter().any(|block| {
+                        matches!(block, ContentBlockDto::Text { text, .. } if text == "resumed reply")
+                    })
+                })
+            })
+    });
+    let snapshot = client
+        .thread_get(&ThreadGetParams {
+            thread_id: thread_id.clone(),
+        })
+        .expect("thread.get resumed");
+    assert_eq!(snapshot.thread.status, agos_client::ThreadStatusDto::Active);
+    assert!(
+        snapshot
+            .messages
+            .iter()
+            .any(|message| message.id == parked.message.id)
+    );
+    assert!(snapshot.messages.iter().all(|message| {
+        !message
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlockDto::Text { text, .. } if text == "late"))
+    }));
+    let metrics = client.scheduler_metrics().expect("scheduler.metrics");
+    assert_eq!(metrics.interrupt_count, 1);
+    drop(client);
+}
+
+#[test]
+fn server_background_and_scheduler_metrics_shapes_and_restart_reset() {
+    // INV-SCHED-1/2/4, INV-PROTO-4: background is an idempotent empty result
+    // without blocking tools, and scheduler.metrics is deterministic in-memory
+    // JSON that resets on restart.
+    let temp = TempDir::with_prefix("server-metrics");
+    let home = temp.join("home");
+    std::fs::create_dir_all(&home).expect("home");
+    write_file(
+        &home.join("config.toml"),
+        "[scheduler]\nmax_queued_turns = 0\n",
+    );
+    let script = mock_response_script("metrics-script", &["ok"]);
+    let (_script_guard, config) = config_for(&home, &script);
+    let server = start_config(config);
+    let client = connect(&server);
+    let (_bot_id, thread_id) = create_bot_thread(&client);
+
+    let initial = client.scheduler_metrics().expect("metrics initial");
+    assert_eq!(initial.cancel_count, 0);
+    assert_eq!(initial.interrupt_count, 0);
+    assert_eq!(initial.retry_count, 0);
+    assert_eq!(initial.admission_rejected, 0);
+    assert_eq!(initial.slots.global.used, 0);
+    assert_eq!(initial.slots.global.limit, 0);
+    assert!(initial.slots.pools.is_empty());
+    assert!(initial.queues.by_priority.is_empty());
+
+    // Background on idle/missing/tombstone Threads succeeds empty without events.
+    let sub = subscribe_live(&client, &thread_id);
+    assert!(
+        client
+            .thread_background(&agos_client::ThreadBackgroundParams {
+                thread_id: thread_id.clone(),
+            })
+            .expect("background idle")
+            .backgrounded_job_ids
+            .is_empty()
+    );
+    let missing = "thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5f";
+    assert!(
+        client
+            .thread_background(&agos_client::ThreadBackgroundParams {
+                thread_id: missing.to_owned(),
+            })
+            .expect("background missing")
+            .backgrounded_job_ids
+            .is_empty()
+    );
+    let invalid = client
+        .thread_background(&agos_client::ThreadBackgroundParams {
+            thread_id: "bad".to_owned(),
+        })
+        .expect_err("invalid background id");
+    assert_rpc_error(&invalid, -32602, None, None);
+    assert!(sub.try_next_event().expect("no background event").is_none());
+
+    // quota rejection increments admission_rejected and is exposed in metrics.
+    let error = client
+        .thread_send(&thread_send_params(&thread_id, "quota", Some(true), None))
+        .expect_err("quota rejected");
+    assert_rpc_error(&error, -32004, Some("quota_exceeded"), Some(true));
+    let rejected = client.scheduler_metrics().expect("metrics rejected");
+    assert_eq!(rejected.admission_rejected, 1);
+    assert_eq!(rejected.queues.ready, 0);
+    assert_eq!(rejected.queues.queued_for_slot, 0);
+    assert_eq!(rejected.queues.retry_wait, 0);
+    assert_eq!(rejected.queues.waiting_child, 0);
+    assert_eq!(rejected.threads.blocked, 1);
+
+    // Raw response shape matches the documented deterministic object.
+    let mut stream = raw_connect(&server);
+    raw_send_line(
+        &mut stream,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "metrics",
+            "method": "v0.scheduler.metrics",
+            "params": {},
+            "future_field": true
+        })
+        .to_string(),
+    );
+    let response = raw_read_value(&mut stream);
+    assert_eq!(response.get("id"), Some(&json!("metrics")));
+    let result = response.get("result").expect("metrics result");
+    let mut keys: Vec<&str> = result
+        .as_object()
+        .expect("metrics object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        vec![
+            "admission_rejected",
+            "cancel_count",
+            "interrupt_count",
+            "jobs",
+            "queues",
+            "retry_count",
+            "slots",
+            "threads",
+            "wait_ms"
+        ]
+    );
+    let mut queue_keys: Vec<&str> = result["queues"]
+        .as_object()
+        .expect("queues")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    queue_keys.sort_unstable();
+    assert_eq!(
+        queue_keys,
+        vec![
+            "by_priority",
+            "queued_for_slot",
+            "ready",
+            "retry_wait",
+            "waiting_child"
+        ]
+    );
+    let mut slot_keys: Vec<&str> = result["slots"]
+        .as_object()
+        .expect("slots")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    slot_keys.sort_unstable();
+    assert_eq!(slot_keys, vec!["global", "pools"]);
+    let mut thread_keys: Vec<&str> = result["threads"]
+        .as_object()
+        .expect("threads")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    thread_keys.sort_unstable();
+    assert_eq!(
+        thread_keys,
+        vec!["blocked", "running_model", "running_tools", "waiting_child"]
+    );
+    let mut job_keys: Vec<&str> = result["jobs"]
+        .as_object()
+        .expect("jobs")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    job_keys.sort_unstable();
+    assert_eq!(job_keys, vec!["backgrounded", "running"]);
+    let mut wait_keys: Vec<&str> = result["wait_ms"]
+        .as_object()
+        .expect("wait_ms")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    wait_keys.sort_unstable();
+    assert_eq!(wait_keys, vec!["current_max", "max", "total"]);
+    assert_eq!(result["admission_rejected"], json!(1));
+    drop(stream);
+    // Invalid params shape is rejected.
+    let mut stream = raw_connect(&server);
+    raw_send_line(
+        &mut stream,
+        r#"{"jsonrpc":"2.0","id":"bad","method":"v0.scheduler.metrics","params":[]}"#,
+    );
+    assert_eq!(raw_error_code(&raw_read_value(&mut stream)), -32602);
+    drop(stream);
+    drop(sub);
+    drop(client);
+    drop(server);
+
+    // Restart clears in-memory metrics counters.
+    let (_script_guard2, config2) = config_for(&home, &script);
+    let server2 = start_config(config2);
+    let client2 = connect(&server2);
+    let restarted = client2.scheduler_metrics().expect("metrics restarted");
+    assert_eq!(restarted.admission_rejected, 0);
+    assert_eq!(restarted.cancel_count, 0);
+    assert_eq!(restarted.interrupt_count, 0);
+    assert_eq!(restarted.retry_count, 0);
+    drop(client2);
 }

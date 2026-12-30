@@ -621,6 +621,7 @@ fn oversized_outgoing_request_is_rejected_before_write() {
     let error = client
         .bot_create(&BotCreateParams {
             name: Some("x".repeat(MAX_LINE_BYTES)),
+            priority: None,
         })
         .expect_err("oversized request must fail encoding");
     assert!(
@@ -1265,4 +1266,246 @@ fn connect_to_missing_socket_reports_io_error() {
         "expected connect I/O error, got {error:?}"
     );
     assert!(error.to_string().contains("connect"));
+}
+
+#[test]
+fn new_lifecycle_inbox_and_metrics_wrappers_round_trip_and_propagate_conflicts() {
+    let server = start_server(|mut peer| {
+        let delete_bot = peer.read_request();
+        assert_eq!(delete_bot.method, agos_client::METHOD_BOT_DELETE);
+        let params: agos_client::BotDeleteParams =
+            delete_bot.params_as().expect("bot.delete params");
+        assert_eq!(params.bot_id, BOT_ID);
+        let delete_bot_result = agos_client::BotDeleteResult {
+            affected_thread_ids: vec![THREAD_ID.to_owned()],
+        };
+        peer.write_response(
+            &JsonRpcResponse::success_typed(delete_bot.id.clone(), &delete_bot_result)
+                .expect("response"),
+        );
+
+        let terminate = peer.read_request();
+        assert_eq!(terminate.method, agos_client::METHOD_THREAD_TERMINATE);
+        let params: agos_client::ThreadTerminateParams =
+            terminate.params_as().expect("thread.terminate params");
+        assert_eq!(params.thread_id, THREAD_ID);
+        let terminate_result = agos_client::ThreadTerminateResult {
+            affected_thread_ids: vec![THREAD_ID.to_owned()],
+        };
+        peer.write_response(
+            &JsonRpcResponse::success_typed(terminate.id.clone(), &terminate_result)
+                .expect("response"),
+        );
+
+        let delete_thread = peer.read_request();
+        assert_eq!(delete_thread.method, agos_client::METHOD_THREAD_DELETE);
+        let params: agos_client::ThreadDeleteParams =
+            delete_thread.params_as().expect("thread.delete params");
+        assert_eq!(params.thread_id, THREAD_ID);
+        let delete_thread_result = agos_client::ThreadDeleteResult {
+            affected_thread_ids: vec![],
+        };
+        peer.write_response(
+            &JsonRpcResponse::success_typed(delete_thread.id.clone(), &delete_thread_result)
+                .expect("response"),
+        );
+
+        let interrupt = peer.read_request();
+        assert_eq!(interrupt.method, agos_client::METHOD_THREAD_INTERRUPT);
+        let params: agos_client::ThreadInterruptParams =
+            interrupt.params_as().expect("thread.interrupt params");
+        assert_eq!(params.thread_id, THREAD_ID);
+        assert!(params.resume());
+        let interrupt_result = agos_client::ThreadInterruptResult { interrupted: true };
+        peer.write_response(
+            &JsonRpcResponse::success_typed(interrupt.id.clone(), &interrupt_result)
+                .expect("response"),
+        );
+
+        let background = peer.read_request();
+        assert_eq!(background.method, agos_client::METHOD_THREAD_BACKGROUND);
+        let params: agos_client::ThreadBackgroundParams =
+            background.params_as().expect("thread.background params");
+        assert_eq!(params.thread_id, THREAD_ID);
+        let background_result = agos_client::ThreadBackgroundResult {
+            backgrounded_job_ids: vec!["call_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d".to_owned()],
+        };
+        peer.write_response(
+            &JsonRpcResponse::success_typed(background.id.clone(), &background_result)
+                .expect("response"),
+        );
+
+        let inbox = peer.read_request();
+        assert_eq!(inbox.method, agos_client::METHOD_THREAD_INBOX);
+        let params: agos_client::ThreadInboxParams =
+            inbox.params_as().expect("thread.inbox params");
+        assert_eq!(params.thread_id, THREAD_ID);
+        let inbox_result = agos_client::ThreadInboxResult {
+            items: vec![agos_client::InboxItemDto {
+                id: MESSAGE_ID.to_owned(),
+                thread_id: THREAD_ID.to_owned(),
+                item_type: agos_client::InboxItemTypeDto::User,
+                delivery: agos_client::DeliveryModeDto::Steer,
+                wake: true,
+                source: agos_client::MessageSourceDto::Client {
+                    client_id: "cli".to_owned(),
+                },
+                content: vec![agos_client::ContentBlockDto::Text {
+                    text: "queued".to_owned(),
+                    provenance: Some(agos_client::ProvenanceDto::Client {
+                        client_id: "cli".to_owned(),
+                    }),
+                }],
+                dedup_key: MESSAGE_ID.to_owned(),
+                created_at: 9,
+                metadata: None,
+            }],
+        };
+        peer.write_response(
+            &JsonRpcResponse::success_typed(inbox.id.clone(), &inbox_result).expect("response"),
+        );
+
+        for method in [
+            agos_client::METHOD_THREAD_INBOX_CANCEL,
+            agos_client::METHOD_THREAD_INBOX_STEER,
+            agos_client::METHOD_THREAD_INBOX_QUEUE,
+        ] {
+            let request = peer.read_request();
+            assert_eq!(request.method, method);
+            let params: agos_client::ThreadInboxCancelParams =
+                request.params_as().expect("inbox control params");
+            assert_eq!(params.thread_id, THREAD_ID);
+            assert_eq!(params.inbox_id, MESSAGE_ID);
+            peer.write_response(
+                &JsonRpcResponse::success_typed(
+                    request.id.clone(),
+                    &agos_client::ThreadInboxCancelResult::default(),
+                )
+                .expect("response"),
+            );
+        }
+
+        let metrics = peer.read_request();
+        assert_eq!(metrics.method, agos_client::METHOD_SCHEDULER_METRICS);
+        let _: agos_client::SchedulerMetricsParams =
+            metrics.params_as().expect("scheduler.metrics params");
+        let mut expected_metrics = agos_client::SchedulerMetricsDto::default();
+        expected_metrics.queues.ready = 3;
+        expected_metrics.slots.global.used = 1;
+        expected_metrics.cancel_count = 2;
+        expected_metrics.interrupt_count = 1;
+        expected_metrics.admission_rejected = 4;
+        peer.write_response(
+            &JsonRpcResponse::success_typed(metrics.id.clone(), &expected_metrics)
+                .expect("response"),
+        );
+
+        let conflict = peer.read_request();
+        assert_eq!(conflict.method, agos_client::METHOD_THREAD_INBOX_CANCEL);
+        peer.write_response(&JsonRpcResponse::error(
+            conflict.id.clone(),
+            RpcError::application(
+                agos_client::APP_CONFLICT,
+                "inbox conflict",
+                "inbox_conflict",
+                false,
+            ),
+        ));
+
+        peer.wait_for_eof();
+    });
+
+    let client = Client::connect(server.path()).expect("connect");
+    assert_eq!(
+        client
+            .bot_delete(&agos_client::BotDeleteParams {
+                bot_id: BOT_ID.to_owned()
+            })
+            .expect("bot.delete")
+            .affected_thread_ids,
+        vec![THREAD_ID.to_owned()]
+    );
+    assert_eq!(
+        client
+            .thread_terminate(&agos_client::ThreadTerminateParams {
+                thread_id: THREAD_ID.to_owned()
+            })
+            .expect("thread.terminate")
+            .affected_thread_ids,
+        vec![THREAD_ID.to_owned()]
+    );
+    assert!(
+        client
+            .thread_delete(&agos_client::ThreadDeleteParams {
+                thread_id: THREAD_ID.to_owned()
+            })
+            .expect("thread.delete")
+            .affected_thread_ids
+            .is_empty()
+    );
+    assert!(
+        client
+            .thread_interrupt(&agos_client::ThreadInterruptParams {
+                thread_id: THREAD_ID.to_owned(),
+                resume: Some(true),
+            })
+            .expect("thread.interrupt")
+            .interrupted
+    );
+    assert_eq!(
+        client
+            .thread_background(&agos_client::ThreadBackgroundParams {
+                thread_id: THREAD_ID.to_owned()
+            })
+            .expect("thread.background")
+            .backgrounded_job_ids,
+        vec!["call_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d".to_owned()]
+    );
+    let inbox = client
+        .thread_inbox(&agos_client::ThreadInboxParams {
+            thread_id: THREAD_ID.to_owned(),
+        })
+        .expect("thread.inbox");
+    assert_eq!(inbox.items.len(), 1);
+    assert_eq!(
+        inbox.items[0].item_type,
+        agos_client::InboxItemTypeDto::User
+    );
+    assert_eq!(inbox.items[0].metadata, None);
+    client
+        .inbox_cancel(&agos_client::ThreadInboxCancelParams {
+            thread_id: THREAD_ID.to_owned(),
+            inbox_id: MESSAGE_ID.to_owned(),
+        })
+        .expect("inbox.cancel");
+    client
+        .inbox_steer(&agos_client::ThreadInboxSteerParams {
+            thread_id: THREAD_ID.to_owned(),
+            inbox_id: MESSAGE_ID.to_owned(),
+        })
+        .expect("inbox.steer");
+    client
+        .inbox_queue(&agos_client::ThreadInboxQueueParams {
+            thread_id: THREAD_ID.to_owned(),
+            inbox_id: MESSAGE_ID.to_owned(),
+        })
+        .expect("inbox.queue");
+    let metrics = client.scheduler_metrics().expect("scheduler.metrics");
+    assert_eq!(metrics.queues.ready, 3);
+    assert_eq!(metrics.slots.global.used, 1);
+    assert_eq!(metrics.cancel_count, 2);
+    assert_eq!(metrics.interrupt_count, 1);
+    assert_eq!(metrics.admission_rejected, 4);
+    let error = client
+        .inbox_cancel(&agos_client::ThreadInboxCancelParams {
+            thread_id: THREAD_ID.to_owned(),
+            inbox_id: MESSAGE_ID.to_owned(),
+        })
+        .expect_err("conflict must surface as an error");
+    assert_eq!(error.code(), Some(agos_client::APP_CONFLICT));
+    assert_eq!(error.agos_code(), Some("inbox_conflict"));
+    assert_eq!(error.retryable(), Some(false));
+
+    drop(client);
+    server.finish();
 }

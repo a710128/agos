@@ -1821,3 +1821,213 @@ fn real_binary_restart_rebuilds_views_and_preserves_inbox_history_checkpoints() 
         "post-restart wake must consume the pending inbox message"
     );
 }
+
+#[test]
+fn real_binary_cli_lifecycle_inbox_control_and_scheduler_metrics_e2e() {
+    // INV-PROTO-4, INV-THREAD-9, INV-SCHED-4: real CLI/server lifecycle,
+    // inbox control, interrupt/background, and scheduler.metrics surface.
+    let harness = Harness::new("e2e-ops");
+    let script = json!({
+        "name": "e2e-ops-script",
+        "steps": [
+            {"text_chunks": ["first reply"], "finish_reason": "stop"},
+            {"text_chunks": ["second reply"], "finish_reason": "stop"}
+        ]
+    })
+    .to_string();
+    let script = harness.write_script("ops.json", &script);
+    let mut server = harness.start_server("ops", &script);
+    let home = harness.home_arg();
+    let (_bot, thread, bot_id, thread_id) = create_bot_and_thread(&harness, "ops", "main");
+    assert_eq!(thread["status"], json!("active"));
+    assert_eq!(
+        harness.cli_ok_single(&["--home", home, "bot", "get", &bot_id])["bot"]["status"],
+        json!("active")
+    );
+
+    // Send two non-waking inbox items: default steer and explicit queue.
+    let first = harness.cli_ok_single(&[
+        "--home",
+        home,
+        "thread",
+        "send",
+        &thread_id,
+        "--text",
+        "alpha",
+        "--no-wake",
+        "--dedup-key",
+        "alpha",
+    ]);
+    let second = harness.cli_ok_single(&[
+        "--home",
+        home,
+        "thread",
+        "send",
+        &thread_id,
+        "--text",
+        "beta",
+        "--delivery",
+        "queue",
+        "--no-wake",
+        "--dedup-key",
+        "beta",
+    ]);
+    let first_id = str_value(&first["message"]["id"], "first id").to_owned();
+    let second_id = str_value(&second["message"]["id"], "second id").to_owned();
+
+    let inbox = harness.cli_ok_single(&["--home", home, "thread", "inbox", &thread_id]);
+    assert_plain_result(&inbox, "thread.inbox");
+    let items = inbox["items"].as_array().expect("inbox items");
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["id"], json!(first_id));
+    assert_eq!(items[0]["thread_id"], json!(thread_id));
+    assert_eq!(items[0]["type"], json!("user"));
+    assert_eq!(items[0]["delivery"], json!("steer"));
+    assert_eq!(items[0]["wake"], json!(false));
+    assert_eq!(items[1]["id"], json!(second_id));
+    assert_eq!(items[1]["delivery"], json!("queue"));
+    assert_eq!(
+        items[0]["source"],
+        json!({"kind": "client", "client_id": "cli"})
+    );
+    assert_eq!(
+        items[0]["content"][0]["provenance"],
+        json!({"kind": "client", "client_id": "cli"})
+    );
+
+    // steer -> queue is {} with no wake; queue -> steer wakes and drains both
+    // the steered item and the remaining queued item through two turns.
+    let queued = harness.cli_ok_single(&[
+        "--home", home, "thread", "inbox", "queue", &thread_id, &first_id,
+    ]);
+    assert_eq!(queued, json!({}));
+    let inbox = harness.cli_ok_single(&["--home", home, "thread", "inbox", &thread_id]);
+    assert_eq!(inbox["items"][0]["delivery"], json!("queue"));
+    let steered = harness.cli_ok_single(&[
+        "--home", home, "thread", "inbox", "steer", &thread_id, &first_id,
+    ]);
+    assert_eq!(steered, json!({}));
+    let history = harness.wait_history(&thread_id, "steered item turn completes", |get| {
+        get["messages"]
+            .as_array()
+            .is_some_and(|messages| messages.len() == 2)
+    });
+    let messages = history["messages"].as_array().expect("messages");
+    assert_eq!(messages[0]["id"], json!(first_id));
+    assert_eq!(messages[0]["item_type"], json!("user"));
+    let inbox = harness.cli_ok_single(&["--home", home, "thread", "inbox", &thread_id]);
+    let items = inbox["items"].as_array().expect("inbox items");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], json!(second_id));
+    assert_eq!(items[0]["delivery"], json!("queue"));
+
+    // Cancel pending item succeeds; repeating conflicts with inbox_conflict.
+    assert_eq!(
+        harness.cli_ok_single(&[
+            "--home", home, "thread", "inbox", "cancel", &thread_id, &second_id,
+        ]),
+        json!({})
+    );
+    assert_eq!(
+        harness.cli_ok_single(&["--home", home, "thread", "inbox", &thread_id])["items"],
+        json!([])
+    );
+    let cancel_error = harness.assert_cli_error(
+        &[
+            "--home", home, "thread", "inbox", "cancel", &thread_id, &second_id,
+        ],
+        1,
+        &["-32002", "agos_code=inbox_conflict", "retryable=false"],
+    );
+    assert!(cancel_error.contains("inbox"), "{cancel_error}");
+
+    // Interrupt/background on idle Threads and scheduler.metrics output.
+    assert_eq!(
+        harness.cli_ok_single(&["--home", home, "thread", "interrupt", &thread_id]),
+        json!({"interrupted": false})
+    );
+    assert_eq!(
+        harness.cli_ok_single(&["--home", home, "thread", "background", &thread_id]),
+        json!({"backgrounded_job_ids": []})
+    );
+    let metrics = harness.cli_ok_single(&["--home", home, "scheduler", "metrics"]);
+    assert_plain_result(&metrics, "scheduler.metrics");
+    assert!(metrics.get("queues").is_some());
+    assert!(metrics.get("slots").is_some());
+    assert!(metrics.get("threads").is_some());
+    assert!(metrics.get("jobs").is_some());
+    assert!(metrics.get("wait_ms").is_some());
+    assert_eq!(metrics["cancel_count"], json!(0));
+    assert_eq!(metrics["interrupt_count"], json!(0));
+    assert_eq!(metrics["retry_count"], json!(0));
+    assert_eq!(metrics["admission_rejected"], json!(0));
+
+    // Lifecycle: terminate/delete are idempotent and output affected lists.
+    let terminated = harness.cli_ok_single(&["--home", home, "thread", "terminate", &thread_id]);
+    assert_eq!(terminated, json!({"affected_thread_ids": [thread_id]}));
+    assert_eq!(
+        harness.cli_ok_single(&["--home", home, "thread", "terminate", &thread_id]),
+        json!({"affected_thread_ids": []})
+    );
+    assert_eq!(
+        harness.cli_ok_single(&["--home", home, "thread", "get", &thread_id])["thread"]["status"],
+        json!("terminated")
+    );
+    let deleted = harness.cli_ok_single(&["--home", home, "thread", "delete", &thread_id]);
+    assert_eq!(deleted, json!({"affected_thread_ids": [thread_id]}));
+    assert_eq!(
+        harness.cli_ok_single(&["--home", home, "thread", "delete", &thread_id]),
+        json!({"affected_thread_ids": []})
+    );
+    assert_eq!(
+        harness.cli_ok_single(&["--home", home, "thread", "terminate", &thread_id]),
+        json!({"affected_thread_ids": []})
+    );
+    assert_eq!(
+        harness.cli_ok_single(&["--home", home, "thread", "get", &thread_id])["thread"]["status"],
+        json!("deleted")
+    );
+    harness.assert_cli_error(
+        &[
+            "--home", home, "thread", "send", &thread_id, "--text", "blocked",
+        ],
+        1,
+        &["-32002", "agos_code=conflict", "retryable=false"],
+    );
+    let missing_id = "thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5f";
+    assert_eq!(
+        harness.cli_ok_single(&["--home", home, "thread", "delete", missing_id]),
+        json!({"affected_thread_ids": []})
+    );
+
+    // bot.delete cascades a second active thread and marks Bot deleted.
+    let second_thread = harness.cli_ok_single(&[
+        "--home", home, "thread", "create", &bot_id, "--title", "second",
+    ]);
+    let second_thread_id = str_value(&second_thread["thread"]["id"], "second thread id").to_owned();
+    let bot_deleted = harness.cli_ok_single(&["--home", home, "bot", "delete", &bot_id]);
+    assert_eq!(
+        bot_deleted,
+        json!({"affected_thread_ids": [second_thread_id]})
+    );
+    assert_eq!(
+        harness.cli_ok_single(&["--home", home, "bot", "delete", &bot_id]),
+        json!({"affected_thread_ids": []})
+    );
+    assert_eq!(
+        harness.cli_ok_single(&["--home", home, "bot", "get", &bot_id])["bot"]["status"],
+        json!("deleted")
+    );
+    assert_eq!(
+        harness.cli_ok_single(&["--home", home, "thread", "get", &second_thread_id])["thread"]["status"],
+        json!("deleted")
+    );
+    harness.assert_cli_error(
+        &["--home", home, "thread", "create", &bot_id],
+        1,
+        &["-32002", "agos_code=conflict", "retryable=false"],
+    );
+
+    server.kill_hard();
+    assert!(server.stdout().is_empty());
+}

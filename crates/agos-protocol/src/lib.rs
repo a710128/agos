@@ -29,16 +29,27 @@ pub use event::{
     TurnStreamValidator,
 };
 pub use methods::{
-    BotCreateParams, BotCreateResult, BotGetParams, BotGetResult, METHOD_BOT_CREATE,
-    METHOD_BOT_GET, METHOD_THREAD_CREATE, METHOD_THREAD_EVENT, METHOD_THREAD_GET,
-    METHOD_THREAD_SEND, METHOD_THREAD_SUBSCRIBE, METHOD_THREAD_UNSUBSCRIBE, ThreadCreateParams,
-    ThreadCreateResult, ThreadGetParams, ThreadGetResult, ThreadSendParams, ThreadSendResult,
-    ThreadSubscribeParams, ThreadSubscribeResult, ThreadUnsubscribeParams, ThreadUnsubscribeResult,
+    BotCreateParams, BotCreateResult, BotDeleteParams, BotDeleteResult, BotGetParams, BotGetResult,
+    METHOD_BOT_CREATE, METHOD_BOT_DELETE, METHOD_BOT_GET, METHOD_SCHEDULER_METRICS,
+    METHOD_THREAD_BACKGROUND, METHOD_THREAD_CREATE, METHOD_THREAD_DELETE, METHOD_THREAD_EVENT,
+    METHOD_THREAD_GET, METHOD_THREAD_INBOX, METHOD_THREAD_INBOX_CANCEL, METHOD_THREAD_INBOX_QUEUE,
+    METHOD_THREAD_INBOX_STEER, METHOD_THREAD_INTERRUPT, METHOD_THREAD_SEND,
+    METHOD_THREAD_SUBSCRIBE, METHOD_THREAD_TERMINATE, METHOD_THREAD_UNSUBSCRIBE,
+    SchedulerMetricsParams, SchedulerMetricsResult, ThreadBackgroundParams, ThreadBackgroundResult,
+    ThreadCreateParams, ThreadCreateResult, ThreadDeleteParams, ThreadDeleteResult,
+    ThreadGetParams, ThreadGetResult, ThreadInboxCancelParams, ThreadInboxCancelResult,
+    ThreadInboxParams, ThreadInboxQueueParams, ThreadInboxQueueResult, ThreadInboxResult,
+    ThreadInboxSteerParams, ThreadInboxSteerResult, ThreadInterruptParams, ThreadInterruptResult,
+    ThreadSendParams, ThreadSendResult, ThreadSubscribeParams, ThreadSubscribeResult,
+    ThreadTerminateParams, ThreadTerminateResult, ThreadUnsubscribeParams, ThreadUnsubscribeResult,
     send_result_message,
 };
 pub use wire::{
-    BotDto, ContentBlockDto, ConversionError, MessageDto, MessageSourceDto, ProvenanceDto,
-    ThreadDto,
+    BotDto, BotStatusDto, ContentBlockDto, ConversionError, DeliveryModeDto, InboxItemDto,
+    InboxItemTypeDto, JobMetricsDto, MessageDto, MessageItemTypeDto, MessageSourceDto,
+    PoolSlotMetricsDto, PriorityQueueMetricsDto, ProvenanceDto, QueueMetricsDto,
+    SchedulerMetricsDto, SlotLimitMetricsDto, SlotMetricsDto, ThreadDto, ThreadMetricsDto,
+    ThreadStatusDto, WaitMetricsDto,
 };
 
 #[cfg(test)]
