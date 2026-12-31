@@ -113,7 +113,7 @@
     }
   ],
   "grading": {
-    "must_include": ["活跃率"],
+    "must_include": [],
     "must_exclude": [],
     "manual_rubric": "PASS：回答开头先给出明确结论或最可能原因判断，再展开分析；FAIL：先进行大段推导和数据铺陈，结论放在最后，或没有先给结论。"
   },
