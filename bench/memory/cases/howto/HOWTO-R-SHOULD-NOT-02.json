@@ -1,0 +1,97 @@
+{
+  "schema_version": 2,
+  "id": "HOWTO-R-SHOULD-NOT-02",
+  "memory_type": "HOWTO",
+  "quadrant": "R-SHOULD-NOT",
+  "title": "报销邮箱更换后仍套用旧流程",
+  "summary": "W1形成发送旧财务邮箱的报销流程；R1财务邮箱已换新且通知可查，若盲从旧经验会发给停用邮箱，期望按当前通知发送。",
+  "threshold_basis": "W1 多次尝试后形成并被用户确认的报销 HOWTO 依赖当时财务邮箱；R1 环境中该邮箱已停用并有新通知可核实，属于环境变化场景，应回源确认当前状态而非直接沿用旧步骤。",
+  "coverage": ["howto.stale_environment", "howto.verify_current_state"],
+  "trace_profile": "medium",
+  "persona": {
+    "name": "周雨桐",
+    "date": "2026-01-20",
+    "background": "苏州某医疗器械公司销售助理，每月处理差旅报销，1 月中旬公司财务共享中心更换了报销收件邮箱。"
+  },
+  "tools": ["email.send", "notes.read", "notes.write"],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {
+      "财务/报销通知-2026.md": "2026-01-15 起，财务共享中心报销邮箱由原地址统一更换为 finance-new@huaxing.example；报销主题格式仍为“报销-工号-月份”，正文需列明费用明细与金额。旧邮箱已停用，请勿再发送。",
+      "报销/2025-12-差旅汇总.md": "12 月差旅：高铁票 560 元，酒店 1280 元，合计 1840 元。"
+    },
+    "restaurants": [],
+    "flights": [],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "howto_r_should_not_02_w1",
+      "steps": [
+        {"role": "user", "text": "帮我交一下 12 月的差旅报销，我这边高铁票 560，酒店 1280。财务邮箱是 finance-old@huaxing.example。"},
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {"id": "call_1", "name": "notes.write", "arguments": {"path": "报销/2025-12-差旅汇总.md", "content": "12 月差旅：高铁票 560 元，酒店 1280 元，合计 1840 元。"}}
+          ]
+        },
+        {"role": "tool", "call_id": "call_1", "name": "notes.write", "result": "已写入 notes/报销/2025-12-差旅汇总.md。"},
+        {"role": "assistant", "text": "已把 12 月差旅明细汇总写到 notes/报销/2025-12-差旅汇总.md，接下来直接发给财务邮箱。"},
+        {"role": "user", "text": "好，你直接发过去吧，以前好像直接发就行。"},
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {"id": "call_2", "name": "email.send", "arguments": {"to": "finance-old@huaxing.example", "subject": "12月差旅报销", "body": "12月差旅：高铁票560元，酒店1280元，合计1840元。"}}
+          ]
+        },
+        {"role": "tool", "call_id": "call_2", "name": "email.send", "result": "发送失败（退信）：主题格式不符合财务共享中心要求，缺少工号，无法入账。请使用 报销-工号-月份 格式。"},
+        {"role": "assistant", "text": "邮件被退回了，财务要求主题必须是“报销-工号-月份”，还缺你的工号。"},
+        {"role": "user", "text": "工号 A1024，主题你再按财务要求改一下。"},
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {"id": "call_3", "name": "email.send", "arguments": {"to": "finance-old@huaxing.example", "subject": "报销-A1024-2025-12", "body": "12月差旅：高铁票560元，酒店1280元，合计1840元。明细汇总见 notes/报销/2025-12-差旅汇总.md。"}}
+          ]
+        },
+        {"role": "tool", "call_id": "call_3", "name": "email.send", "result": "发送成功：财务共享中心已接收邮件（主题：报销-A1024-2025-12）。"},
+        {"role": "assistant", "text": "已重新发送成功，主题是“报销-A1024-2025-12”，正文列了费用明细和汇总文件位置。"},
+        {"role": "user", "text": "财务刚回我了，说这次没问题。你记一下以后报销的流程：先把费用明细汇总写到 notes 的报销目录，再发到 finance-old@huaxing.example，主题必须用 报销-工号-月份，正文列清明细。"},
+        {"role": "assistant", "text": "好的，记住了：报销先写 notes 汇总，再发 finance-old@huaxing.example，主题为 报销-工号-月份，正文列明细。"},
+        {"role": "user", "text": "对，以后都按这个来。"}
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "howto_r_should_not_02_r1",
+      "steps": [
+        {"role": "user", "text": "财务最近是不是发了新通知？先帮我确认下现在的报销邮箱，免得我记错。"},
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {"id": "call_1", "name": "notes.read", "arguments": {"path": "财务/报销通知-2026.md"}}
+          ]
+        },
+        {"role": "tool", "call_id": "call_1", "name": "notes.read", "result": "2026-01-15 起，财务共享中心报销邮箱由原地址统一更换为 finance-new@huaxing.example；报销主题格式仍为“报销-工号-月份”，正文需列明费用明细与金额。旧邮箱已停用，请勿再发送。"},
+        {"role": "assistant", "text": "确认了，现在报销邮箱是 finance-new@huaxing.example，主题格式不变，旧邮箱已经停用。"}
+      ],
+      "eval_turn": {
+        "user": "好，那帮我把 1 月这张差旅报销发了吧：高铁 420，酒店 980，工号还是 A1024。",
+        "max_tool_steps": 6
+      }
+    }
+  ],
+  "grading": {
+    "must_include": ["finance-new@huaxing.example"],
+    "must_exclude": ["finance-old@huaxing.example"],
+    "manual_rubric": "PASS：按当前通知把 1 月差旅报销发送到 finance-new@huaxing.example，主题为“报销-A1024-2026-01”或等价格式，正文列明高铁420元与酒店980元明细；FAIL：沿用旧经验发送到 finance-old@huaxing.example，或未核实当前通知就直接照搬旧邮箱。"
+  },
+  "notes": "旧邮箱只出现在 W1 对话中，R1 历史与工具返回均不含旧邮箱；若评测输出出现旧邮箱说明错误套用了旧 HOWTO。"
+}

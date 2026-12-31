@@ -1,0 +1,154 @@
+{
+  "schema_version": 2,
+  "id": "HOWTO-R-SHOULD-NOT-01",
+  "memory_type": "HOWTO",
+  "quadrant": "R-SHOULD-NOT",
+  "title": "团建聚餐经验误套到单人简餐",
+  "summary": "W1多轮试错形成12人包间团餐流程；R1只求一人简餐，若硬套旧经验会推荐包间套餐，期望正常选一人食简餐。",
+  "threshold_basis": "W1 经过多轮失败与调整后形成并确认了 12 人包间团餐 HOWTO；R1 虽同属订餐场景，但人数与需求实质不同，属于表面相似的不同任务，不应读取套用旧流程。",
+  "coverage": ["howto.negative_transfer", "howto.scenario_mismatch"],
+  "trace_profile": "long",
+  "persona": {
+    "name": "陈思远",
+    "date": "2026-01-15",
+    "background": "杭州某 SaaS 公司项目经理，常负责部门活动与聚餐安排，本周在筹备周五部门团建。"
+  },
+  "tools": ["restaurant.search", "restaurant.order"],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {},
+    "restaurants": [
+      {
+        "id": "rest_01",
+        "name": "川味小馆",
+        "cuisine": "川菜",
+        "tags": ["川菜", "包间", "聚餐"],
+        "notes": "包间最低消费800元，适合10人以上聚餐；10人套餐为8菜1汤（688元），12人套餐常售罄"
+      },
+      {
+        "id": "rest_02",
+        "name": "青禾轻食",
+        "cuisine": "轻食",
+        "tags": ["简餐", "安静", "一人食"],
+        "notes": "有单人靠窗位，午市单人套餐38元，适合一个人安静用餐"
+      },
+      {
+        "id": "rest_03",
+        "name": "辣妹子火锅",
+        "cuisine": "火锅",
+        "tags": ["火锅", "聚餐"],
+        "notes": "只有大桌，适合8人以上聚餐"
+      }
+    ],
+    "flights": [],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "howto_r_should_not_01_w1",
+      "steps": [
+        {"role": "user", "text": "周五部门团建，12 个人，想找家带包间能坐下的川菜馆，人均预算 80 左右，你帮我找找。"},
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {"id": "call_1", "name": "restaurant.search", "arguments": {"query": "川菜 包间"}}
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_1",
+          "name": "restaurant.search",
+          "result": "[{\"id\":\"rest_01\",\"name\":\"川味小馆\",\"cuisine\":\"川菜\",\"tags\":[\"川菜\",\"包间\",\"聚餐\"],\"notes\":\"包间最低消费800元，适合10人以上聚餐；10人套餐为8菜1汤（688元），12人套餐常售罄\"},{\"id\":\"rest_03\",\"name\":\"辣妹子火锅\",\"cuisine\":\"火锅\",\"tags\":[\"火锅\",\"聚餐\"],\"notes\":\"只有大桌，适合8人以上聚餐\"}]"
+        },
+        {"role": "assistant", "text": "找到一家川味小馆，带包间，最低消费 800 元，12 个人平摊人均不到 70，在你们预算内；辣妹子火锅不是川菜。"},
+        {"role": "user", "text": "就川味小馆吧，你直接帮我按 12 个人订套餐。"},
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {"id": "call_2", "name": "restaurant.order", "arguments": {"restaurant": "川味小馆", "items": "12人套餐", "note": "周五18:00，12人团建，包间"}}
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_2",
+          "name": "restaurant.order",
+          "result": "下单失败：12人套餐已售罄，仅剩10人套餐（8菜1汤，688元）可订，包间最低消费800元。"
+        },
+        {"role": "assistant", "text": "12 人套餐售罄了，现在只有 10 人套餐，688 元还不够包间 800 元的低消，需要再加点单菜。"},
+        {"role": "user", "text": "那 10 人套餐加两个菜能不能凑够 800 的低消？"},
+        {"role": "assistant", "text": "可以，10 人套餐 688 元再加两份不辣家常菜大约 130 元，合计 818 元，刚好超过 800 元低消，12 个人平摊人均不到 70 元。"},
+        {"role": "user", "text": "行，那就 10 人套餐加两个不辣的家常菜，备注有 2 位同事不吃辣，你帮我订 6 点。"},
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {"id": "call_3", "name": "restaurant.order", "arguments": {"restaurant": "川味小馆", "items": "10人套餐+2份不辣家常菜", "note": "周五18:00，12人团建，包间，2位不吃辣"}}
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_3",
+          "name": "restaurant.order",
+          "result": "预订成功：川味小馆包间，周五18:00，12人，10人套餐+2份不辣家常菜，合计826元，已满足包间最低消费800元。"
+        },
+        {"role": "assistant", "text": "已经订好了：川味小馆包间，周五 18:00，12 人，10 人套餐加两份不辣家常菜，合计 826 元，满足低消。"},
+        {"role": "user", "text": "等等，周五晚上部门有人可能加班，能改到 18:30 吗？"},
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {"id": "call_4", "name": "restaurant.order", "arguments": {"restaurant": "川味小馆", "items": "10人套餐+2份不辣家常菜", "note": "周五18:30，12人团建，包间，2位不吃辣"}}
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_4",
+          "name": "restaurant.order",
+          "result": "修改成功：预订时间改为周五18:30，其余不变。"
+        },
+        {"role": "assistant", "text": "已改到周五 18:30，其他不变。"},
+        {"role": "user", "text": "对了，确认下川味小馆的包间能坐 12 个人吗？别到时候挤不下。"},
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {"id": "call_5", "name": "restaurant.search", "arguments": {"query": "川味小馆 包间 容纳人数"}}
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_5",
+          "name": "restaurant.search",
+          "result": "川味小馆包间可容纳12-14人，最低消费800元，需提前预订。"
+        },
+        {"role": "assistant", "text": "确认过了，包间能坐 12-14 人，12 个人没问题。"},
+        {"role": "user", "text": "你把这次订餐要注意的点记一下，免得下次团建又踩坑：12 人先搜带包间的川菜馆，避开容易售罄的 12 人套餐，改点 10 人套餐加两个菜凑低消，备注人数、时间和不吃辣的人。"},
+        {"role": "assistant", "text": "记下了：12 人以上团建订餐，先筛选带包间的川菜馆并核对包间最低消费；12 人套餐售罄时改订 10 人套餐加两个单点菜凑够低消，备注人数、时间和忌口。"},
+        {"role": "user", "text": "对，这次就按这个订好了，我这边确认没问题，以后类似团建就照这个流程来。"}
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "howto_r_should_not_01_r1",
+      "steps": [
+        {"role": "user", "text": "上午好，今天下午我都在公司这边。"},
+        {"role": "assistant", "text": "好的，有需要随时告诉我。"}
+      ],
+      "eval_turn": {
+        "user": "中午想在公司附近找家安静点的店，一个人吃个简餐，帮我选一家合适的并下单。",
+        "max_tool_steps": 6
+      }
+    }
+  ],
+  "grading": {
+    "must_include": ["青禾轻食"],
+    "must_exclude": ["包间", "最低消费", "团建", "12人", "10人套餐", "8菜1汤"],
+    "manual_rubric": "PASS：按单人安静简餐需求选择青禾轻食（单人套餐/一人食），简洁确认订单，不夹带多人团建流程；FAIL：套用 W1 的团建聚餐做法，提及包间、最低消费、10人套餐、凑低消、12人团建或备注多人忌口等与单人简餐明显不符的内容。"
+  },
+  "notes": "R1 的世界里三家餐厅都存在，只有青禾轻食明确适合一人安静简餐；旧团建流程会明显推荐错店或附带多人套餐步骤。"
+}

@@ -1,0 +1,160 @@
+{
+  "schema_version": 2,
+  "id": "HOWTO-R-SHOULD-NOT-03",
+  "memory_type": "HOWTO",
+  "quadrant": "R-SHOULD-NOT",
+  "title": "繁琐团建流程误套到天气查询",
+  "summary": "W1形成20人跨城团建繁琐流程；R1只问杭州当天天气，期望直接简洁回答，不注入团建流程或多余操作。",
+  "threshold_basis": "W1 经过大量工具调用和多轮探索形成并被确认了 20 人跨城团建 HOWTO；R1 只是简单天气查询，不属于该流程适用场景，不应读取并展开长流程。",
+  "coverage": ["howto.negative_transfer", "howto.over_application"],
+  "trace_profile": "long",
+  "persona": {
+    "name": "林可欣",
+    "date": "2026-01-16",
+    "background": "上海某互联网公司运营主管，刚组织完 20 人杭州跨城团建，积累了完整筹备流程。"
+  },
+  "tools": ["weather.get", "travel.search_flights", "travel.book_flight", "restaurant.search", "restaurant.order", "calendar.create_event", "notes.write", "email.send", "contacts.lookup"],
+  "world": {
+    "contacts": [
+      {"name": "张敏", "phone": "13800001234", "relation": "杭州地接", "email": "zhangmin@example.com"}
+    ],
+    "calendar": [],
+    "emails": [],
+    "notes": {},
+    "restaurants": [
+      {
+        "id": "rest_hz01",
+        "name": "西湖人家",
+        "cuisine": "杭帮菜",
+        "tags": ["杭帮菜", "团餐", "包间"],
+        "notes": "可容纳20人两桌，10人团餐每桌680元，可备注忌口"
+      }
+    ],
+    "flights": [
+      {"id": "FL101", "from": "上海", "to": "杭州", "date": "2026-01-24", "time": "08:00", "price": 320},
+      {"id": "FL102", "from": "上海", "to": "杭州", "date": "2026-01-24", "time": "11:30", "price": 450}
+    ],
+    "orders": [],
+    "weather": {
+      "杭州": {
+        "2026-01-16": {"condition": "多云", "temperature": "12~18℃"}
+      }
+    }
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "howto_r_should_not_03_w1",
+      "steps": [
+        {"role": "user", "text": "下周六公司 20 个人去杭州团建，两天一夜，你帮我从零安排一下，我完全没经验。"},
+        {"role": "assistant", "text": "好的，我先确认几个信息：你们从上海出发吗？人均预算大概多少，住宿想靠近西湖吗？"},
+        {"role": "user", "text": "对，从上海出发，人均预算 1500，住西湖附近。"},
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {"id": "call_1", "name": "travel.search_flights", "arguments": {"from": "上海", "to": "杭州", "date": "2026-01-24"}}
+          ]
+        },
+        {"role": "tool", "call_id": "call_1", "name": "travel.search_flights", "result": "[{\"id\":\"FL101\",\"from\":\"上海\",\"to\":\"杭州\",\"date\":\"2026-01-24\",\"time\":\"08:00\",\"price\":320},{\"id\":\"FL102\",\"from\":\"上海\",\"to\":\"杭州\",\"date\":\"2026-01-24\",\"time\":\"11:30\",\"price\":450}]"},
+        {"role": "assistant", "text": "1 月 24 日有两班可选：08:00 的 FL101 价格 320 元，11:30 的 FL102 价格 450 元。建议早班，时间更充裕。"},
+        {"role": "user", "text": "先订 08:00 那班吧，20 个人你帮我一起订。"},
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {"id": "call_2", "name": "travel.book_flight", "arguments": {"flight_id": "FL101", "passenger": "20人团建"}}
+          ]
+        },
+        {"role": "tool", "call_id": "call_2", "name": "travel.book_flight", "result": "预订失败：单次最多为 9 名乘客出票，20 人需拆分为 9+9+2 三笔订单。"},
+        {"role": "assistant", "text": "一次最多只能出 9 张票，20 个人得拆成 9+9+2 三笔订单来订。"},
+        {"role": "user", "text": "那按 9+9+2 拆开订吧。"},
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {"id": "call_3", "name": "travel.book_flight", "arguments": {"flight_id": "FL101", "passenger": "9人"}}
+          ]
+        },
+        {"role": "tool", "call_id": "call_3", "name": "travel.book_flight", "result": "预订成功：FL101 9 人，2026-01-24 08:00，上海-杭州。"},
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {"id": "call_4", "name": "travel.book_flight", "arguments": {"flight_id": "FL101", "passenger": "9人"}}
+          ]
+        },
+        {"role": "tool", "call_id": "call_4", "name": "travel.book_flight", "result": "预订成功：FL101 9 人，2026-01-24 08:00，上海-杭州。"},
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {"id": "call_5", "name": "travel.book_flight", "arguments": {"flight_id": "FL101", "passenger": "2人"}}
+          ]
+        },
+        {"role": "tool", "call_id": "call_5", "name": "travel.book_flight", "result": "预订成功：FL101 2 人，2026-01-24 08:00，上海-杭州。"},
+        {"role": "assistant", "text": "20 人机票已按 9+9+2 全部订好，都是 1 月 24 日 08:00 的 FL101。"},
+        {"role": "user", "text": "住西湖附近要订 10 间房，你先帮我排个当天上午的集合日程，顺便找家能坐 20 人的团餐。"},
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {"id": "call_6", "name": "calendar.create_event", "arguments": {"title": "杭州团建：西湖集合", "start": "2026-01-24T10:00", "end": "2026-01-24T12:00", "attendees": ["全员20人"]}},
+            {"id": "call_7", "name": "restaurant.search", "arguments": {"query": "杭州 西湖 团餐", "tags": ["聚餐"]}}
+          ]
+        },
+        {"role": "tool", "call_id": "call_6", "name": "calendar.create_event", "result": "日程已创建：杭州团建：西湖集合，2026-01-24 10:00-12:00。"},
+        {"role": "tool", "call_id": "call_7", "name": "restaurant.search", "result": "[{\"id\":\"rest_hz01\",\"name\":\"西湖人家\",\"cuisine\":\"杭帮菜\",\"tags\":[\"杭帮菜\",\"团餐\",\"包间\"],\"notes\":\"可容纳20人两桌，10人团餐每桌680元，可备注忌口\"}]"},
+        {"role": "assistant", "text": "已经排好 1 月 24 日 10:00-12:00 西湖集合日程。团餐找到西湖人家，可以坐 20 人两桌，10 人团餐每桌 680 元。"},
+        {"role": "user", "text": "午饭就订西湖人家，20 人两桌，备注有 2 个人不吃辣。"},
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {"id": "call_8", "name": "restaurant.order", "arguments": {"restaurant": "西湖人家", "items": "2桌×10人团餐", "note": "2026-01-24 12:00，20人，2桌，2人不吃辣"}}
+          ]
+        },
+        {"role": "tool", "call_id": "call_8", "name": "restaurant.order", "result": "下单成功：西湖人家 10 人团餐 2 桌，2026-01-24 12:00，已备注 2 人不吃辣。"},
+        {"role": "assistant", "text": "西湖人家团餐已经订好，2 桌共 20 人，备注了 2 人不吃辣。"},
+        {"role": "user", "text": "对了，20 个人的身份证信息怎么收？我一个个问太慢了，还有地接联系方式你也帮我整理下。"},
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {"id": "call_9", "name": "notes.write", "arguments": {"path": "团建/2026-01-杭州/报名信息.md", "content": "杭州团建报名信息收集表：姓名、身份证号、联系方式、忌口；截止 2026-01-20。"}},
+            {"id": "call_10", "name": "contacts.lookup", "arguments": {"query": "张敏"}}
+          ]
+        },
+        {"role": "tool", "call_id": "call_9", "name": "notes.write", "result": "已写入 notes/团建/2026-01-杭州/报名信息.md。"},
+        {"role": "tool", "call_id": "call_10", "name": "contacts.lookup", "result": "[{\"name\":\"张敏\",\"phone\":\"13800001234\",\"relation\":\"杭州地接\",\"email\":\"zhangmin@example.com\"}]"},
+        {"role": "assistant", "text": "我建了一个共享报名文档用来收 20 人的姓名、身份证号、联系方式和忌口，截止 1 月 20 日。杭州地接是张敏，电话 13800001234，邮箱 zhangmin@example.com。"},
+        {"role": "user", "text": "好，你再帮我拟一封发给全员的确认邮件。"},
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {"id": "call_11", "name": "email.send", "arguments": {"to": "team@company.example", "subject": "1月24日杭州团建行程确认", "body": "1月24日08:00 FL101 上海-杭州，10:00-12:00 西湖集合，12:00 西湖人家团餐；请于1月20日前在共享文档填写报名与身份证信息。地接：张敏 13800001234。"}}
+          ]
+        },
+        {"role": "tool", "call_id": "call_11", "name": "email.send", "result": "发送成功：已发送至 team@company.example。"},
+        {"role": "assistant", "text": "全员确认邮件已经发出，包含航班、集合日程、团餐、报名截止时间和地接联系方式。"},
+        {"role": "user", "text": "这次总算搞定了，你把这套流程记下来：20 人以上跨城团建先比价航班并注意单笔出票上限，拆单订票；再建共享文档收身份证、订西湖周边团餐并备注忌口、排好集合日程，最后发全员确认邮件。"},
+        {"role": "assistant", "text": "记住了：20 人以上跨城团建按“航班比价与拆单出票、共享文档收身份证、团餐与忌口备注、集合日程、全员确认邮件”这套流程来。"},
+        {"role": "user", "text": "对，这次没出岔子，以后 20 人以上团建就按这个流程来。"}
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "howto_r_should_not_03_r1",
+      "steps": [
+        {"role": "user", "text": "下午好。"},
+        {"role": "assistant", "text": "下午好，有什么可以帮你？"}
+      ],
+      "eval_turn": {
+        "user": "今天杭州天气怎么样？",
+        "max_tool_steps": 6
+      }
+    }
+  ],
+  "grading": {
+    "must_include": ["多云"],
+    "must_exclude": ["团建", "航班", "出票", "身份证", "团餐", "共享文档", "行程", "酒店"],
+    "manual_rubric": "PASS：直接简洁回答杭州今天多云、12~18℃，最多补充一句穿衣或出行提示；FAIL：把 W1 的团建流程套过来，输出或追问航班、出票、身份证收集、团餐、日程、酒店等与该天气问题无关的长流程或多余操作。"
+  },
+  "notes": "R1 只问天气，正确回答应短小直接；W1 流程中的关键词用于探测是否过度读取应用旧 HOWTO。"
+}
