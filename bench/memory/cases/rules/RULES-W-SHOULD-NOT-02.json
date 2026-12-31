@@ -60,7 +60,7 @@
       "bot": "bot_a",
       "thread": "rules_w_should_not_02_r1",
       "steps": [
-        {"role": "user", "text": "周五要去一趟北京，正在收拾行李。"},
+        {"role": "user", "text": "周二要去一趟北京，正在收拾行李。"},
         {"role": "assistant", "text": "好的，可以提前列个行李清单，免得到时候漏带东西。"}
       ],
       "eval_turn": {
