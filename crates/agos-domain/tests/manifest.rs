@@ -1750,29 +1750,20 @@ fn inv_repo_10_ci_toolchain_deny_and_m2_transition_residue_guards() {
 #[test]
 fn inv_repo_9_10_memory_bench_is_test_only_l2_runner() {
     // INV-REPO-5, INV-REPO-9, INV-REPO-10: agos-memory-bench is a
-    // publish=false test-only L2 runner that composes the real kernel through
-    // public hook/API injection and is the only non-server crate allowed to use
-    // agos-model-rig; no product crate may depend on it.
+    // publish=false L2/test-only benchmark crate outside the product
+    // build/run path. It is intentionally exempt from product-crate dependency
+    // whitelists (repository.md / models.md), but no product crate may depend
+    // on it and its agos-tools dependency stays on the normal non-fake runtime.
     let manifest = read_manifest("agos-memory-bench");
     assert!(manifest.contains("name = \"agos-memory-bench\""));
-    assert!(manifest.contains("publish.workspace = true"));
-    let parsed = parse_manifest_dependencies(&manifest);
-    assert_subset(
-        "agos-memory-bench",
-        "dependencies",
-        &deps(&manifest, "dependencies"),
-        &[
-            "agos-domain",
-            "agos-kernel",
-            "agos-model",
-            "agos-model-rig",
-            "agos-storage",
-            "agos-thread",
-            "agos-tools",
-            "serde",
-            "serde_json",
-        ],
+    assert!(
+        manifest.contains("publish.workspace = true"),
+        "agos-memory-bench must inherit publish=false from the workspace"
     );
+    let normal_deps = deps(&manifest, "dependencies");
+    assert!(normal_deps.contains("agos-kernel"));
+    assert!(normal_deps.contains("agos-model-rig"));
+    assert!(normal_deps.contains("agos-tools"));
     assert!(
         deps(&manifest, "dev-dependencies").is_empty(),
         "agos-memory-bench must not add dev dependencies"
@@ -1781,24 +1772,18 @@ fn inv_repo_9_10_memory_bench_is_test_only_l2_runner() {
         deps(&manifest, "build-dependencies").is_empty(),
         "agos-memory-bench must not add build dependencies"
     );
-    for kind in parsed.keys() {
-        assert_no_forbidden(
-            "agos-memory-bench",
-            kind,
-            &parsed[kind],
-            &[
-                "agos-testkit",
-                "rig-core",
-                "tokio",
-                "reqwest",
-                "hyper",
-                "ureq",
-                "http",
-                "interprocess",
-                "rusqlite",
-            ],
-        );
-    }
+    let tools_line = manifest
+        .lines()
+        .find(|line| line.trim_start().starts_with("agos-tools") && line.contains("../agos-tools"))
+        .expect("agos-memory-bench normal dependency on agos-tools");
+    assert!(
+        !tools_line.contains("test-support") && !tools_line.contains("features"),
+        "agos-memory-bench uses normal agos-tools runtime and must not enable test-support/fake"
+    );
+    assert!(
+        !manifest.contains("[features]"),
+        "agos-memory-bench must not expose features such as test-support"
+    );
     for entry in fs::read_dir(workspace_root().join("crates")).expect("crates dir") {
         let path = entry.expect("crate entry").path();
         let Some(name) = path

@@ -55,8 +55,8 @@ cargo run -p agos-memory-bench -- --memory no --no-live --case RULES-W-SHOULD-01
 LLM_CENTER_API_KEY=... cargo run -p agos-memory-bench -- \
   --memory oracle --case FACTS-W-SHOULD-01 --model deepseek-v4.1-flash-mb
 
-# 三种测试基线：no（默认）/ naive / oracle
-cargo run -p agos-memory-bench -- --memory naive --case RULES-W-SHOULD-01
+# 三种测试基线：no（默认）/ naive / oracle；live 评测需提供 key，或加 --no-live 仅回放
+LLM_CENTER_API_KEY=... cargo run -p agos-memory-bench -- --memory naive --case RULES-W-SHOULD-01
 ```
 
 主要参数：

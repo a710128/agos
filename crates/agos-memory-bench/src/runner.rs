@@ -823,7 +823,6 @@ fn execute_case(
             state.memory.record_write_history(&bot_id, &history);
         }
     }
-    state.memory.enable_injection();
     let read_trace = case
         .read_trace()
         .ok_or_else(|| RunFailure::failed("case has no read trace"))?;
@@ -832,7 +831,13 @@ fn execute_case(
         EvalMode::Skip => Ok(RunVerdict::skipped(
             "no-live: eval turn skipped (real model not called)",
         )),
-        EvalMode::Live(_) | EvalMode::Scripted(_) => state.run_eval(read_trace, case, config),
+        EvalMode::Live(_) | EvalMode::Scripted(_) => {
+            // Enable baseline memory-block injection only for the read eval
+            // wake, after read pre-steps have been replayed with scripted
+            // responses.
+            state.memory.enable_injection();
+            state.run_eval(read_trace, case, config)
+        }
     }
 }
 
