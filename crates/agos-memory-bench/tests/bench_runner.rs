@@ -1574,7 +1574,11 @@ impl FakeJudgeClient {
 }
 
 impl JudgeClient for FakeJudgeClient {
-    fn complete(&self, prompt: &JudgePrompt) -> Result<String, ModelError> {
+    fn complete(
+        &self,
+        prompt: &JudgePrompt,
+        _cancellation: agos_model::CancellationToken,
+    ) -> Result<String, ModelError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.prompts.lock().expect("prompts").push(prompt.clone());
         self.replies
@@ -1606,6 +1610,7 @@ fn judge_verdict_is_recorded_for_auto_pass_without_changing_status() {
         r#"{"bot_a": ["oracle hidden oracle-xyz"]}"#,
     ));
     case.grading.must_exclude = vec!["hidden exclude-xyz".to_owned()];
+    case.grading.must_include_any = vec![vec!["9911".to_owned(), "hidden-any-xyz".to_owned()]];
     case.world
         .notes
         .insert("hidden.md".to_owned(), "hidden world-xyz".to_owned());
@@ -1630,6 +1635,8 @@ fn judge_verdict_is_recorded_for_auto_pass_without_changing_status() {
     assert!(prompt.user.contains("what is the code?"));
     assert!(!prompt.user.contains("must_include"));
     assert!(!prompt.user.contains("must_exclude"));
+    assert!(!prompt.user.contains("must_include_any"));
+    assert!(!prompt.user.contains("hidden-any-xyz"));
     assert!(!prompt.user.contains("oracle-xyz"));
     assert!(!prompt.user.contains("exclude-xyz"));
     assert!(!prompt.user.contains("world-xyz"));
@@ -1762,4 +1769,39 @@ fn judge_runs_per_case_under_parallel_jobs() {
         assert_eq!(judge.status, "PASS");
         assert_eq!(judge.attempts, 1);
     }
+}
+
+struct HangingJudgeClient;
+
+impl JudgeClient for HangingJudgeClient {
+    fn complete(
+        &self,
+        _prompt: &JudgePrompt,
+        _cancellation: agos_model::CancellationToken,
+    ) -> Result<String, ModelError> {
+        std::thread::sleep(Duration::from_millis(300));
+        Ok("{\"verdict\":\"PASS\",\"reason\":\"late\"}".to_owned())
+    }
+}
+
+#[test]
+fn judge_timeout_reports_error_without_blocking_or_changing_status() {
+    let case = parse_case(&simple_case("", "null"));
+    let sleeper = RecordingSleeper::new();
+    let mut cfg = config(MemoryMode::No, scripted_answer("9911"));
+    cfg.timeout = Duration::from_millis(25);
+    cfg.retry = retry_policy(0, 0, 0, 0, sleeper);
+    cfg.judge = JudgeMode::Live {
+        client: Arc::new(HangingJudgeClient),
+        model: "judge-probe".to_owned(),
+    };
+    let started = std::time::Instant::now();
+    let result = run_case(&case, &cfg);
+    assert!(started.elapsed() < Duration::from_millis(250));
+    assert_eq!(result.status, "PASS");
+    let judge = result.llm_judge.expect("judge result");
+    assert_eq!(judge.status, "ERROR");
+    assert_eq!(judge.attempts, 1);
+    let error = judge.error.expect("timeout error");
+    assert!(error.contains("timed out after 25ms"), "error={error}");
 }

@@ -86,6 +86,7 @@ impl JudgeMode {
         final_output: &str,
         eval_user: Option<&str>,
         retry: &RetryPolicy,
+        timeout: Duration,
     ) -> Option<LlmJudgeResult> {
         match self {
             Self::Disabled => None,
@@ -101,7 +102,13 @@ impl JudgeMode {
                     ));
                 }
                 let prompt = build_judge_prompt(rubric, final_output, eval_user);
-                Some(run_llm_judge(client.as_ref(), &prompt, model, retry))
+                Some(run_llm_judge(
+                    Arc::clone(client),
+                    &prompt,
+                    model,
+                    retry,
+                    timeout,
+                ))
             }
         }
     }
@@ -865,6 +872,7 @@ impl RunState {
                 &final_output,
                 eval_user,
                 &config.retry,
+                config.timeout,
             )
         } else {
             config

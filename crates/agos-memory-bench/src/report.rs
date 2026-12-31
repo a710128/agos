@@ -246,14 +246,29 @@ impl RunReport {
         }
     }
 
-    /// Record judge model configuration and ensure the judge summary section is
-    /// emitted even when no case produced a judge result.
+    /// Record judge model configuration and compute judge counts over every
+    /// result; results without a `llm_judge` value count as SKIPPED so the
+    /// judge total always matches the case total when the judge is enabled.
     pub fn with_judge_config(mut self, model: String, base_url: String) -> Self {
         self.judge_model = Some(model);
         self.judge_base_url = Some(base_url);
-        if self.summary.llm_judge.is_none() {
-            self.summary.llm_judge = Some(LlmJudgeSummary::default());
+        let mut judge = LlmJudgeSummary {
+            total: self.results.len(),
+            ..LlmJudgeSummary::default()
+        };
+        for result in &self.results {
+            match result
+                .llm_judge
+                .as_ref()
+                .map(|result| result.status.as_str())
+            {
+                Some("PASS") => judge.pass += 1,
+                Some("FAIL") => judge.fail += 1,
+                Some("ERROR") => judge.error += 1,
+                _ => judge.skipped += 1,
+            }
         }
+        self.summary.llm_judge = Some(judge);
         self
     }
 }
@@ -677,5 +692,34 @@ mod tests {
         assert_eq!(json["results"][0]["llm_judge"]["model"], "judge-m");
         assert_eq!(json["results"][0]["llm_judge"]["attempts"], 1);
         assert!(json["results"][2]["llm_judge"]["error"].is_string());
+    }
+
+    #[test]
+    fn with_judge_config_counts_missing_judge_result_as_skipped() {
+        let report = RunReport::new(
+            "no".to_owned(),
+            "m".to_owned(),
+            "http://localhost".to_owned(),
+            false,
+            0,
+            5,
+            vec![
+                judge_case_result(
+                    "A",
+                    Some(LlmJudgeResult::verdict(
+                        crate::judge::JudgeStatus::Pass,
+                        "ok".to_owned(),
+                        "judge-m",
+                        1,
+                    )),
+                ),
+                judge_case_result("B", None),
+            ],
+        )
+        .with_judge_config("judge-m".to_owned(), "http://judge".to_owned());
+        let summary = report.summary.llm_judge.as_ref().expect("judge summary");
+        assert_eq!(summary.pass, 1);
+        assert_eq!(summary.skipped, 1);
+        assert_eq!(summary.total, 2);
     }
 }

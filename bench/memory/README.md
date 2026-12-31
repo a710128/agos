@@ -113,7 +113,7 @@ cargo run -p agos-memory-bench -- --memory no --no-live --llm-judge --case RULES
   - `real`：M3 尚未实现真实 memory hooks；当前明确报 `real memory not available (M3 not implemented)`（前缀）并以非零退出，不会用 NoMemory 冒充。
 - `--model`：默认 `deepseek-v4.1-flash-mb`；`--base-url` 默认 `https://llm-center.modelbest.co/v1`。
 - `--llm-judge`：启用可选 LLM rubric judge（默认关闭）。不传时保持原有自动判分、报告 JSON/Markdown 字段与退出码语义完全兼容；`--no-live` 下 judge 记录 `SKIPPED`、不调用模型。
-- `--judge-model MODEL`：judge 模型，默认与 `--model` 相同（如 `deepseek-v4.1-flash-mb`）；`--judge-base-url URL`：judge 的 OpenAI-compatible base URL，默认与 `--base-url` 相同；API key 复用 `--key-env`/`--key-file`，不写入日志或报告。judge 调用按 case 在各自 worker 内执行，随 `--jobs` 并发并复用同一进程 runtime/连接池与下述 `--max-retries` 退避/429 重试配置。
+- `--judge-model MODEL`：judge 模型，默认与 `--model` 相同（如 `deepseek-v4.1-flash-mb`）；`--judge-base-url URL`：judge 的 OpenAI-compatible base URL，默认与 `--base-url` 相同；API key 复用 `--key-env`/`--key-file`，不写入日志或报告。judge 调用按 case 在各自 worker 内执行，随 `--jobs` 并发并复用同一进程 runtime/连接池与下述 `--max-retries` 退避/429 重试配置。judge 单次调用超时复用 `--timeout-secs`（默认 240s），超时通过取消令牌中止请求并按可重试超时处理。
 - `--key-env`（默认 `LLM_CENTER_API_KEY`）或 `--key-file PATH`：只在 live 模式需要；报告与日志会脱敏。
 - `--out DIR`：报告目录，默认 `crates/agos-memory-bench/runs/`（已 gitignore）；输出 `report.json` 与 `report.md`。
 - `--no-live`：不调用真实模型；write/read 前序仍真实回放，eval 轮报 `SKIPPED`。
@@ -126,7 +126,7 @@ cargo run -p agos-memory-bench -- --memory no --no-live --llm-judge --case RULES
 - `--retry-max-delay-ms MS`：指数退避基础延迟上限，默认 `30000`。默认 6 次重试的名义基础延迟为 `1/2/4/8/16/30s`（合计 61s，±20% 独立抖动范围约 49–73s），通常可跨过 provider 的 60s RPM 限流窗口（抖动下总和存在少量不足 60s 的概率）；HTTP 429 仍遵循同一退避公式并取 `max(退避延迟, 钳制后 Retry-After)`。
 - `--retry-max-after-ms MS`：provider `Retry-After`/`retry_after_ms` 提示的钳制上限，默认 `30000`；实际延迟取退避延迟与钳制后 `Retry-After` 的较大值（`retry_after` 更小或更大都不会绕过指数退避，也不会突破该钳制）。
 - 重试仅在 runner 的 live eval 模型调用路径执行（`agos-model-rig` 自身不重试，runner 在隔离 case 中把 kernel 重试预算设为 0），只重发失败的模型调用、不重复已执行的工具副作用；流在完成前失败（含流内 `ModelEvent::Error`）会丢弃该次未完成输出并在同一逻辑调用内安全重试。仅重试 HTTP 408/429/5xx、超时、连接/网络临时错误与驱动标记 `retryable=true` 的错误；其他 HTTP 4xx（如 400/401/403/413/422）、上下文溢出、取消与未知未分类错误不重试，直接 `ERROR`。重试次数不占用工具轮次/`max_tool_steps`/`max_tool_calls` 额度。
-- `--timeout-secs N`：单轮（scripted/live）等待超时秒数，默认 `240`，必须为正整数。默认值覆盖默认 6 次重试的最坏等待（`Retry-After` 钳制上限 30s 时 6 次等待约 186s，含抖动保守上界 216s）并留出请求耗时余量；设置过小可能在重试预算耗尽前先报 `timed out waiting for eval turn` 的 `ERROR`。
+- `--timeout-secs N`：单轮（scripted/live）等待超时秒数，默认 `240`，必须为正整数。该值同时作为启用 `--llm-judge` 时 judge 单次模型调用的硬超时（默认 240s，超时按可重试超时处理，耗尽后 judge 记 `ERROR` 且不阻塞运行）。默认值覆盖默认 6 次重试的最坏等待（`Retry-After` 钳制上限 30s 时 6 次等待约 186s，含抖动保守上界 216s）并留出请求耗时余量；设置过小可能在重试预算耗尽前先报 `timed out waiting for eval turn` 的 `ERROR`。
 - `--list`、`--help`、`--keep-tmp`、`--empty-grading manual|pass|fail`。
 
 ### LLM rubric judge（可选）
@@ -134,7 +134,7 @@ cargo run -p agos-memory-bench -- --memory no --no-live --llm-judge --case RULES
 - **用途与金标准关系**：judge 是辅助实现 `manual_rubric` 判定的工具，判定标准仍是 case 的 `manual_rubric`（金标准），不是新的判定来源；LLM judge 判词与 rubric/人审冲突时，以 `manual_rubric` 人工复核为准并在报告/记录中标注人工复核。judge 只依据 rubric 判断评估轮最终助手回答的黑盒文本，不读取 memory 内部、world 或隐藏答案。
 - **调用范围**：仅 `--llm-judge` 开启且 case 的 `manual_rubric` 非空、评测轮正常完成（产生最终输出，自动 status 为 `PASS`/`FAIL`/`MANUAL`）时调用 judge；对自动判分 case 与 `MANUAL` case 都按 rubric 给出 judge verdict，报告同时保留自动 `status` 与 judge verdict。`--no-live`、无 `manual_rubric`、case 被跳过/不支持或评测轮未完成时 judge 记为 `SKIPPED`，不调用模型（无 rubric 的 `SKIPPED` 原因与 no-live 的原因写入 `reason`）。
 - **Judge 输入**：仅包含 `manual_rubric` 完整原文、被测最终助手输出 `final_output`，以及可选的本轮用户问题（`eval_turn.user`）帮助理解；不包含 `must_include`/`must_include_any`/`must_exclude`/`oracle_memory`/world 等隐藏答案或判分线索。系统提示要求“你是严格评测员，只依据 rubric 判断最终回复 PASS/FAIL，不复述答案、不补充 rubric 之外的标准”，并要求严格 JSON 输出 `{"verdict":"PASS"|"FAIL","reason":"..."}`。
-- **响应解析与重试**：兼容纯 JSON、```json 代码块与前后说明文字，从响应中提取 JSON 对象；`verdict` 只接受 `PASS`/`FAIL`（忽略大小写与首尾空白），`reason` 必须为字符串，超长 reason 截断至 1000 字符（末尾加省略号）。调用失败（可重试错误）或响应不合法时按与 live eval 相同的 `--max-retries`/退避/`Retry-After` 策略有限重试；仍失败则记录 judge `ERROR`（不泄露 key 或原始响应内容），且不改写 case 自动 `status`。judge 重试不计入 case 的 eval `retry_attempts`/`max_attempts_per_call` 或工具轮次额度。
+- **响应解析与重试**：兼容纯 JSON、```json 代码块与前后说明文字，从响应中提取 JSON 对象；`verdict` 只接受 `PASS`/`FAIL`（忽略大小写与首尾空白），`reason` 必须为字符串，超长 reason 截断为 1000 字符正文加末尾省略号（共 1001 字符）。调用失败（可重试错误）、单次调用超时（复用 `--timeout-secs` 语义，默认 240s；超时会先通过取消令牌中止底层请求，并以硬 worker 超时保证不阻塞整个 run）或响应不合法时按与 live eval 相同的 `--max-retries`/退避/`Retry-After` 策略有限重试；仍失败则记录 judge `ERROR`（不泄露 key 或原始响应内容，非法 verdict 错误不回显模型输出片段），且不改写 case 自动 `status`。judge 重试不计入 case 的 eval `retry_attempts`/`max_attempts_per_call` 或工具轮次额度。
 - **报告字段**：启用时每个 case 结果含 `llm_judge: { "status": "PASS"|"FAIL"|"ERROR"|"SKIPPED", "reason": "...", "model": "...", "attempts": n, "error"?: "..." }`（`ERROR` 时 `error` 给出失败原因，`SKIPPED` 时 `reason` 给出跳过原因；不记录 key/原始响应）。报告顶层 `judge_model`/`judge_base_url` 记录 judge 配置；`summary.llm_judge` 汇总 `pass`/`fail`/`error`/`skipped`/`total`；Markdown 增加 LLM Judge Summary、Results 表 `Judge`/`Judge reason` 列（摘要最多 120 字）及 case 详情中的 judge verdict+reason 摘要（最多 300 字）。未启用 `--llm-judge` 时这些字段/列不出现，保持旧报告兼容；judge `ERROR` 不改变进程退出码（仍由 case 自动 `FAIL`/`ERROR`/`UNSUPPORTED` 决定）。
 
 ### 控制步与状态

@@ -9,13 +9,14 @@
 //! prompt, and the judge verdict never rewrites the automatic grading status.
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
+use std::thread;
 use std::time::Duration;
 
 use agos_domain::{
     ContentBlock, Message, MessageId, MessageSource, Provenance, ThreadId, Timestamp,
 };
-use agos_model::{ModelDriver, ModelError, ModelEvent, ModelInput};
+use agos_model::{CancellationToken, ModelDriver, ModelError, ModelEvent, ModelInput};
 use serde::Serialize;
 
 use crate::retry::{RetryPolicy, is_retryable_error};
@@ -192,7 +193,15 @@ impl fmt::Display for JudgeVerdict {
 /// Transport used to obtain one raw judge response.
 pub trait JudgeClient: Send + Sync {
     /// Send the judge prompt and return the raw assistant text.
-    fn complete(&self, prompt: &JudgePrompt) -> Result<String, ModelError>;
+    ///
+    /// Implementations should observe `cancellation` (for example by passing
+    /// it to `ModelInput::with_cancellation`) so a timed-out attempt stops
+    /// promptly; the runner also enforces a hard per-attempt timeout.
+    fn complete(
+        &self,
+        prompt: &JudgePrompt,
+        cancellation: CancellationToken,
+    ) -> Result<String, ModelError>;
 }
 
 /// Live judge client backed by an OpenAI-compatible `ModelDriver`.
@@ -208,8 +217,14 @@ impl DriverJudgeClient {
 }
 
 impl JudgeClient for DriverJudgeClient {
-    fn complete(&self, prompt: &JudgePrompt) -> Result<String, ModelError> {
-        let mut stream = self.driver.stream(judge_model_input(prompt))?;
+    fn complete(
+        &self,
+        prompt: &JudgePrompt,
+        cancellation: CancellationToken,
+    ) -> Result<String, ModelError> {
+        let mut stream = self
+            .driver
+            .stream(judge_model_input(prompt).with_cancellation(cancellation))?;
         let mut text = String::new();
         while let Some(event) = stream.next_event() {
             match event {
@@ -337,8 +352,8 @@ fn validate_judge_value(value: &serde_json::Value) -> Result<JudgeVerdict, Strin
     let pass = match verdict.to_ascii_uppercase().as_str() {
         "PASS" => true,
         "FAIL" => false,
-        other => {
-            return Err(format!("invalid verdict {other:?}: expected PASS or FAIL"));
+        _ => {
+            return Err("invalid verdict: expected PASS or FAIL".to_owned());
         }
     };
     let reason = object
@@ -362,19 +377,26 @@ fn truncate_reason(reason: &str) -> String {
     truncated
 }
 
-/// Run one judge call with bounded retries for transport errors and invalid
-/// judge responses.
+/// Run one judge call with bounded retries for transport errors, timeouts,
+/// and invalid judge responses.
+///
+/// Each attempt has a hard timeout enforced by a worker thread plus a
+/// cooperative cancellation token passed to the client. A timeout is treated
+/// as a retryable timeout-class error; when retries are exhausted the judge
+/// records `ERROR` without blocking the rest of the run.
 pub fn run_llm_judge(
-    client: &dyn JudgeClient,
+    client: Arc<dyn JudgeClient>,
     prompt: &JudgePrompt,
     model: &str,
     retry: &RetryPolicy,
+    timeout: Duration,
 ) -> LlmJudgeResult {
     let max_attempts = retry.max_retries.saturating_add(1);
     let mut attempt: u32 = 0;
     loop {
         attempt += 1;
-        match client.complete(prompt) {
+        let outcome = attempt_judge_call(Arc::clone(&client), prompt, timeout);
+        match outcome {
             Ok(raw) => match parse_judge_response(&raw) {
                 Ok(verdict) => {
                     return LlmJudgeResult::verdict(
@@ -398,7 +420,8 @@ pub fn run_llm_judge(
                             ),
                         );
                     }
-                    let delay_ms = retry.delay_ms(attempt, judge_jitter_seed(attempt), None);
+                    let delay_ms =
+                        retry.delay_ms(attempt, judge_jitter_seed(attempt, prompt), None);
                     retry.sleeper.sleep(Duration::from_millis(delay_ms));
                 }
             },
@@ -417,16 +440,55 @@ pub fn run_llm_judge(
                         format!("judge model call failed after {attempt} attempt(s): {error}"),
                     );
                 }
-                let delay_ms =
-                    retry.delay_ms(attempt, judge_jitter_seed(attempt), error.retry_after_ms());
+                let delay_ms = retry.delay_ms(
+                    attempt,
+                    judge_jitter_seed(attempt, prompt),
+                    error.retry_after_ms(),
+                );
                 retry.sleeper.sleep(Duration::from_millis(delay_ms));
             }
         }
     }
 }
 
-fn judge_jitter_seed(attempt: u32) -> u64 {
-    0x4a55_4547_0000_0000_u64.wrapping_add(u64::from(attempt))
+fn attempt_judge_call(
+    client: Arc<dyn JudgeClient>,
+    prompt: &JudgePrompt,
+    timeout: Duration,
+) -> Result<String, ModelError> {
+    let (sender, receiver) = mpsc::channel();
+    let cancellation = CancellationToken::new();
+    let worker_prompt = prompt.clone();
+    let worker_cancellation = cancellation.clone();
+    thread::spawn(move || {
+        let result = client.complete(&worker_prompt, worker_cancellation);
+        let _ = sender.send(result);
+    });
+    match receiver.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            cancellation.cancel();
+            Err(ModelError::failed(format!(
+                "judge model call timed out after {}ms",
+                timeout.as_millis()
+            ))
+            .with_agos_code("timeout")
+            .with_timeout(true)
+            .with_retryable(true))
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(ModelError::driver(
+            "judge worker terminated without a result",
+        )),
+    }
+}
+
+fn judge_jitter_seed(attempt: u32, prompt: &JudgePrompt) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in prompt.system.bytes().chain([0]).chain(prompt.user.bytes()) {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash ^ (0x4a55_4547_0000_0000_u64.wrapping_add(u64::from(attempt)))
 }
 
 #[cfg(test)]
@@ -493,11 +555,23 @@ mod tests {
     }
 
     impl JudgeClient for ScriptedJudgeClient {
-        fn complete(&self, prompt: &JudgePrompt) -> Result<String, ModelError> {
+        fn complete(
+            &self,
+            prompt: &JudgePrompt,
+            _cancellation: CancellationToken,
+        ) -> Result<String, ModelError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.prompts.lock().expect("prompts").push(prompt.clone());
             self.replies.lock().expect("replies").remove(0)
         }
+    }
+
+    fn scripted_client(
+        replies: Vec<Result<String, ModelError>>,
+    ) -> (Arc<ScriptedJudgeClient>, Arc<dyn JudgeClient>) {
+        let client = Arc::new(ScriptedJudgeClient::new(replies));
+        let dyn_client: Arc<dyn JudgeClient> = Arc::clone(&client) as Arc<dyn JudgeClient>;
+        (client, dyn_client)
     }
 
     #[test]
@@ -570,7 +644,9 @@ mod tests {
     #[test]
     fn rejects_invalid_missing_or_malformed_verdict_and_reason() {
         assert!(parse_judge_response("not json").is_err());
-        assert!(parse_judge_response(r#"{"verdict":"MAYBE","reason":"x"}"#).is_err());
+        let error = parse_judge_response(r#"{"verdict":"MAYBE","reason":"x"}"#).unwrap_err();
+        assert!(error.contains("invalid verdict"));
+        assert!(!error.contains("MAYBE"));
         assert!(parse_judge_response(r#"{"reason":"x"}"#).is_err());
         assert!(parse_judge_response(r#"{"verdict":true,"reason":"x"}"#).is_err());
         assert!(parse_judge_response(r#"{"verdict":"PASS"}"#).is_err());
@@ -590,15 +666,23 @@ mod tests {
         assert!(verdict.reason.ends_with('…'));
     }
 
+    const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
     #[test]
     fn retries_invalid_response_then_succeeds() {
         let sleeper = RecordingSleeper::new();
-        let client = ScriptedJudgeClient::new(vec![
+        let (client, dyn_client) = scripted_client(vec![
             Ok("not json".to_owned()),
             Ok(r#"{"verdict":"FAIL","reason":"缺要点"}"#.to_owned()),
         ]);
         let prompt = build_judge_prompt("rubric", "output", None);
-        let result = run_llm_judge(&client, &prompt, "judge-model", &policy(2, sleeper.clone()));
+        let result = run_llm_judge(
+            dyn_client,
+            &prompt,
+            "judge-model",
+            &policy(2, sleeper.clone()),
+            TEST_TIMEOUT,
+        );
         assert_eq!(result.status, "FAIL");
         assert_eq!(result.reason, "缺要点");
         assert_eq!(result.model, "judge-model");
@@ -611,12 +695,18 @@ mod tests {
     #[test]
     fn invalid_response_exhausts_retries_as_error_without_raw_leak() {
         let sleeper = RecordingSleeper::new();
-        let client = ScriptedJudgeClient::new(vec![
+        let (client, dyn_client) = scripted_client(vec![
             Ok("secret-raw-output-1".to_owned()),
             Ok("secret-raw-output-2".to_owned()),
         ]);
         let prompt = build_judge_prompt("rubric", "output", None);
-        let result = run_llm_judge(&client, &prompt, "judge-model", &policy(1, sleeper.clone()));
+        let result = run_llm_judge(
+            dyn_client,
+            &prompt,
+            "judge-model",
+            &policy(1, sleeper.clone()),
+            TEST_TIMEOUT,
+        );
         assert_eq!(result.status, "ERROR");
         assert_eq!(result.attempts, 2);
         let error = result.error.expect("error detail");
@@ -624,6 +714,7 @@ mod tests {
         assert!(!error.contains("secret-raw-output"));
         assert!(result.reason.is_empty());
         assert_eq!(sleeper.sleeps(), vec![Duration::from_millis(10)]);
+        assert_eq!(client.calls(), 2);
     }
 
     #[test]
@@ -634,12 +725,18 @@ mod tests {
             .with_http_status(Some(429))
             .with_retryable(true)
             .with_retry_after_ms(Some(250));
-        let client = ScriptedJudgeClient::new(vec![
+        let (_, dyn_client) = scripted_client(vec![
             Err(rate_limited),
             Ok(r#"{"verdict":"PASS","reason":"满足"}"#.to_owned()),
         ]);
         let prompt = build_judge_prompt("rubric", "output", None);
-        let result = run_llm_judge(&client, &prompt, "judge-model", &policy(2, sleeper.clone()));
+        let result = run_llm_judge(
+            dyn_client,
+            &prompt,
+            "judge-model",
+            &policy(2, sleeper.clone()),
+            TEST_TIMEOUT,
+        );
         assert_eq!(result.status, "PASS");
         assert_eq!(result.attempts, 2);
         assert_eq!(sleeper.sleeps(), vec![Duration::from_millis(250)]);
@@ -652,9 +749,15 @@ mod tests {
             .with_agos_code("invalid_request")
             .with_http_status(Some(400))
             .with_retryable(false);
-        let client = ScriptedJudgeClient::new(vec![Err(invalid)]);
+        let (client, dyn_client) = scripted_client(vec![Err(invalid)]);
         let prompt = build_judge_prompt("rubric", "output", None);
-        let result = run_llm_judge(&client, &prompt, "judge-model", &policy(3, sleeper.clone()));
+        let result = run_llm_judge(
+            dyn_client,
+            &prompt,
+            "judge-model",
+            &policy(3, sleeper.clone()),
+            TEST_TIMEOUT,
+        );
         assert_eq!(result.status, "ERROR");
         assert_eq!(result.attempts, 1);
         assert_eq!(client.calls(), 1);
@@ -674,9 +777,15 @@ mod tests {
             .with_agos_code("provider_unavailable")
             .with_http_status(Some(503))
             .with_retryable(true);
-        let client = ScriptedJudgeClient::new(vec![Err(server.clone()), Err(server)]);
+        let (_, dyn_client) = scripted_client(vec![Err(server.clone()), Err(server)]);
         let prompt = build_judge_prompt("rubric", "output", None);
-        let result = run_llm_judge(&client, &prompt, "judge-model", &policy(1, sleeper.clone()));
+        let result = run_llm_judge(
+            dyn_client,
+            &prompt,
+            "judge-model",
+            &policy(1, sleeper.clone()),
+            TEST_TIMEOUT,
+        );
         assert_eq!(result.status, "ERROR");
         assert_eq!(result.attempts, 2);
         assert!(
@@ -686,5 +795,85 @@ mod tests {
                 .contains("failed after 2 attempt(s)")
         );
         assert_eq!(sleeper.sleeps().len(), 1);
+    }
+
+    struct HangingThenAnswerClient {
+        calls: AtomicUsize,
+    }
+
+    impl JudgeClient for HangingThenAnswerClient {
+        fn complete(
+            &self,
+            _prompt: &JudgePrompt,
+            cancellation: CancellationToken,
+        ) -> Result<String, ModelError> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if call == 1 {
+                while !cancellation.is_cancelled() {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                return Err(ModelError::cancelled());
+            }
+            Ok(r#"{"verdict":"PASS","reason":"超时后重试成功"}"#.to_owned())
+        }
+    }
+
+    #[test]
+    fn timeout_is_retryable_and_retry_succeeds_with_cancel() {
+        let sleeper = RecordingSleeper::new();
+        let client = Arc::new(HangingThenAnswerClient {
+            calls: AtomicUsize::new(0),
+        });
+        let dyn_client: Arc<dyn JudgeClient> = Arc::clone(&client) as Arc<dyn JudgeClient>;
+        let prompt = build_judge_prompt("rubric", "output", None);
+        let started = std::time::Instant::now();
+        let result = run_llm_judge(
+            dyn_client,
+            &prompt,
+            "judge-model",
+            &policy(1, sleeper.clone()),
+            Duration::from_millis(30),
+        );
+        assert_eq!(result.status, "PASS");
+        assert_eq!(result.reason, "超时后重试成功");
+        assert_eq!(result.attempts, 2);
+        assert_eq!(client.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(sleeper.sleeps(), vec![Duration::from_millis(10)]);
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    struct SlowJudgeClient;
+
+    impl JudgeClient for SlowJudgeClient {
+        fn complete(
+            &self,
+            _prompt: &JudgePrompt,
+            _cancellation: CancellationToken,
+        ) -> Result<String, ModelError> {
+            thread::sleep(Duration::from_millis(300));
+            Ok(r#"{"verdict":"PASS","reason":"late"}"#.to_owned())
+        }
+    }
+
+    #[test]
+    fn hard_timeout_returns_error_without_blocking_run() {
+        let sleeper = RecordingSleeper::new();
+        let client: Arc<dyn JudgeClient> = Arc::new(SlowJudgeClient);
+        let prompt = build_judge_prompt("rubric", "output", None);
+        let started = std::time::Instant::now();
+        let result = run_llm_judge(
+            client,
+            &prompt,
+            "judge-model",
+            &policy(0, sleeper.clone()),
+            Duration::from_millis(25),
+        );
+        assert_eq!(result.status, "ERROR");
+        assert_eq!(result.attempts, 1);
+        assert!(result.reason.is_empty());
+        let error = result.error.expect("timeout error");
+        assert!(error.contains("timed out after 25ms"), "error={error}");
+        assert!(started.elapsed() < Duration::from_millis(250));
+        assert!(sleeper.sleeps().is_empty());
     }
 }

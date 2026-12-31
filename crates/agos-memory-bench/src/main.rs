@@ -44,7 +44,7 @@ Options:
   --out DIR                 Report output directory (default: crates/agos-memory-bench/runs)
   --no-live                 Do not call the real model; eval turns report SKIPPED
   --keep-tmp                Keep per-case temporary home directories
-  --timeout-secs N          Per-turn wait timeout in seconds (default: 240)
+  --timeout-secs N          Per-turn wait and judge-call timeout in seconds (default: 240)
   --empty-grading POLICY    manual | pass | fail when both grading lists are empty (default: manual)
   --jobs N, -j N            Run up to N cases concurrently (default: 4; 1 is sequential)
   --max-tool-steps N        Cap eval tool-call rounds per case (default: 4; effective min(case, N))
@@ -85,6 +85,7 @@ LLM rubric judge:
   separate judge call (same API key; optional --judge-model/--judge-base-url)
   that sees only the rubric, final assistant output, and eval question. Judge
   results are recorded in llm_judge without changing the automatic status.
+  Each judge call is bounded by --timeout-secs and retried as a timeout error.
   Under --no-live the judge reports SKIPPED without calling a model.
 ";
 
