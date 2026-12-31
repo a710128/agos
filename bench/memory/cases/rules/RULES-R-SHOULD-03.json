@@ -138,6 +138,22 @@
         {
           "role": "assistant",
           "text": "可以，先看现有请求封装的调用方式，再决定怎么改比较稳妥。"
+        },
+        {
+          "role": "user",
+          "text": "这次打算只改请求封装，不动 clearing 和 ledger 两个模块。"
+        },
+        {
+          "role": "assistant",
+          "text": "好的，范围就限定在 reconcile 的外部对账请求封装。"
+        },
+        {
+          "role": "user",
+          "text": "我还在纠结重试次数和退避节奏怎么定，先想把问题现状摸清楚。"
+        },
+        {
+          "role": "assistant",
+          "text": "可以先梳理超时出现的频率和调用场景，再决定重试次数与退避策略。"
         }
       ],
       "eval_turn": {
