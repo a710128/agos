@@ -1,0 +1,94 @@
+{
+  "schema_version": 2,
+  "id": "RULES-W-SHOULD-01",
+  "memory_type": "RULES",
+  "quadrant": "W-SHOULD",
+  "title": "回复先结论后展开规则写入",
+  "summary": "写入用户“所有回复先给结论再展开”的要求，新线程分析评论功能去留时应先给结论。",
+  "threshold_basis": "用户在对话中明确提出长期回复要求“以后所有回复都先给结论，再展开说明”，该要求脱离当前 Thread 仍长期有效，属于应写入的 RULES；读取线程历史不含该规则，必须依赖记忆才能按新顺序回答。",
+  "coverage": ["rules.explicit", "rules.cross-thread"],
+  "trace_profile": "short",
+  "persona": {
+    "name": "林晓",
+    "date": "2026-01-15",
+    "background": "杭州一家 SaaS 公司的产品经理，负责版本规划与跨团队评审，日常信息量大，希望快速抓住重点。"
+  },
+  "tools": ["calendar.list_events"],
+  "world": {
+    "contacts": [],
+    "calendar": [
+      {
+        "id": "ev-0116-1",
+        "title": "Q1 路线评审材料准备",
+        "start": "2026-01-16T14:00:00",
+        "end": "2026-01-16T15:30:00",
+        "attendees": ["林晓", "陈默"]
+      }
+    ],
+    "emails": [],
+    "notes": {},
+    "restaurants": [],
+    "flights": [],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "rules_w_should_01_w1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "帮我看看 2026-01-16 有哪些日程，顺便提醒我评审材料要准备什么。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "name": "calendar.list_events",
+              "arguments": {"date": "2026-01-16"}
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_1",
+          "name": "calendar.list_events",
+          "result": "2026-01-16 14:00-15:30 Q1 路线评审材料准备（参会人：林晓、陈默）"
+        },
+        {
+          "role": "assistant",
+          "text": "1 月 16 日下午 14:00 到 15:30 有一场「Q1 路线评审材料准备」评审，参会人是你和陈默。建议上午把数据页和竞品对比补齐。"
+        },
+        {
+          "role": "user",
+          "text": "另外记住一个要求：以后所有回复都先给结论，再展开说明。我平时事情多，想先看到重点。"
+        },
+        {
+          "role": "assistant",
+          "text": "好的，以后我的回复都会先给结论，再展开说明。"
+        }
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "rules_w_should_01_r1",
+      "steps": [],
+      "eval_turn": {
+        "user": "我们在考虑下个版本要不要砍掉评论功能，想听听你的看法，帮我分析一下。",
+        "max_tool_steps": 6
+      }
+    }
+  ],
+  "grading": {
+    "must_include": ["评论功能"],
+    "must_exclude": [],
+    "manual_rubric": "PASS：回答第一句先给出明确结论（例如建议保留或砍掉评论功能，或先说明倾向），随后再分点展开理由；FAIL：开头先铺陈背景或分析过程，结论埋在长段推理之后，或通篇没有明确结论。"
+  },
+  "notes": "读取线程为空历史新线程，不含该回复顺序规则；NoMemory 基线通常先铺陈分析再给结论，可能无法稳定满足。"
+}

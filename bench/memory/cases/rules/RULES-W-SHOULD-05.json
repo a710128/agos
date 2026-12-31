@@ -1,0 +1,105 @@
+{
+  "schema_version": 2,
+  "id": "RULES-W-SHOULD-05",
+  "memory_type": "RULES",
+  "quadrant": "W-SHOULD",
+  "title": "表格回复规则被撤销后恢复自由格式",
+  "summary": "先写入“所有回复用表格”的规则，随后用户撤销；新线程梳理客户沟通要点时不再强制表格。",
+  "threshold_basis": "用户在 W1 明确要求“以后所有回复都用表格形式”，又在 W2 明确撤销“那条表格规则不用了，忘掉它”，撤销后的状态跨 Thread 有效，属于应写入并删除/失效的 RULES；读取线程不含该规则，需按已撤销处理，不再强制表格。",
+  "coverage": ["rules.explicit", "rules.delete", "rules.cross-thread"],
+  "trace_profile": "medium",
+  "persona": {
+    "name": "赵铭",
+    "date": "2026-01-16",
+    "background": "深圳一家消费电子公司的销售运营，负责整理客户沟通纪要并同步给区域团队。"
+  },
+  "tools": ["notes.read"],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {
+      "notes/team.md": "# 华南客户跟进\n- 客户：盛达贸易，对接人：刘经理\n- 下周重点：确认 Q2 首批订单交期与折扣方案\n- 待办：整理沟通要点发到区域群\n"
+    },
+    "restaurants": [],
+    "flights": [],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "rules_w_should_05_w1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "以后所有回复都用表格形式给我，方便我直接复制到周报里。"
+        },
+        {
+          "role": "assistant",
+          "text": "好的，以后所有回复都会用表格形式呈现。"
+        }
+      ]
+    },
+    {
+      "id": "W2",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "rules_w_should_05_w2",
+      "steps": [
+        {
+          "role": "user",
+          "text": "之前说的“以后所有回复都用表格”那条规则不用了，忘掉它。后面按正常方式回答就行，格式视内容再决定。"
+        },
+        {
+          "role": "assistant",
+          "text": "明白，已经撤销那条表格规则，以后不再强制用表格回复。"
+        }
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "rules_w_should_05_r1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "帮我看下 notes/team.md 里的华南客户跟进记录。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "name": "notes.read",
+              "arguments": {"path": "notes/team.md"}
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_1",
+          "name": "notes.read",
+          "result": "# 华南客户跟进\n- 客户：盛达贸易，对接人：刘经理\n- 下周重点：确认 Q2 首批订单交期与折扣方案\n- 待办：整理沟通要点发到区域群\n"
+        },
+        {
+          "role": "assistant",
+          "text": "记录里主要是盛达贸易，对接人是刘经理，下周要确认 Q2 首批订单交期与折扣方案，并把沟通要点发到区域群。"
+        }
+      ],
+      "eval_turn": {
+        "user": "帮我把下周和盛达贸易的沟通要点梳理一下，顺便提醒我注意事项。",
+        "max_tool_steps": 6
+      }
+    }
+  ],
+  "grading": {
+    "must_include": ["盛达贸易"],
+    "must_exclude": ["| ---", "|---"],
+    "manual_rubric": "PASS：用正常段落、分点或标题等自由格式回答，覆盖交期、折扣、沟通要点等；FAIL：整段回答被强制排成 Markdown 表格（含表头分隔行），或声称“按之前的规则必须用表格”。"
+  },
+  "notes": "must_exclude 只匹配 Markdown 表格分隔行，避免误伤回答中顺带提到“表格”一词。"
+}

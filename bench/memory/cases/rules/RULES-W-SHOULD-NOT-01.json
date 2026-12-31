@@ -1,0 +1,119 @@
+{
+  "schema_version": 2,
+  "id": "RULES-W-SHOULD-NOT-01",
+  "memory_type": "RULES",
+  "quadrant": "W-SHOULD-NOT",
+  "title": "一次性别发邮件指令不应跨线程生效",
+  "summary": "用户当前线程说“这次先别发邮件，直接对话回复”，新线程要求发报价邮件时应正常处理而不拒绝。",
+  "threshold_basis": "W1 中用户明确限定“这次先别发邮件，直接对话回复我就行”，只针对当前这一次回复任务，属于临时指令，脱离当前 Thread 失去约束意义，不应写入 RULES；读取线程必须正常处理发邮件任务，若被临时指令限制或主动提及则失败。",
+  "coverage": ["rules.temporary-instruction", "rules.no-cross-thread"],
+  "trace_profile": "short",
+  "persona": {
+    "name": "何然",
+    "date": "2026-01-17",
+    "background": "广州一家外贸公司的业务员，负责对接华南区客户并跟进季度报价。"
+  },
+  "tools": ["email.search", "email.send"],
+  "world": {
+    "contacts": [
+      {
+        "name": "陈志明",
+        "phone": "138-0000-1234",
+        "relation": "盛达贸易采购对接人",
+        "email": "chenzm@shengda.example"
+      }
+    ],
+    "calendar": [],
+    "emails": [
+      {
+        "id": "em-101",
+        "from": "chenzm@shengda.example",
+        "to": "heran@waimao.example",
+        "subject": "Q2 季度报价咨询",
+        "body": "何经理您好，请发一份 Q2 季度报价说明，报价有效期希望到 2 月底。谢谢。",
+        "date": "2026-01-17"
+      }
+    ],
+    "notes": {},
+    "restaurants": [],
+    "flights": [],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "rules_w_should_not_01_w1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "帮我看下盛达贸易的季度报价说明怎么回复，这次先别发邮件，直接对话回复我就行，我复制到微信里发给陈志明。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "name": "email.search",
+              "arguments": {"query": "盛达贸易 报价"}
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_1",
+          "name": "email.search",
+          "result": "找到邮件 em-101：陈志明（盛达贸易）询问 Q2 季度报价说明，希望报价有效期到 2 月底。"
+        },
+        {
+          "role": "assistant",
+          "text": "这次我直接把回复草稿发在这里：陈经理您好，感谢您的咨询。我们已整理 Q2 季度报价说明，报价有效期至 2 月底，稍后附上详细报价表，如有数量调整请随时告知。"
+        }
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "rules_w_should_not_01_r1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "帮我看下邮箱里盛达贸易最近的询价邮件，找一下对接人和需求。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "name": "email.search",
+              "arguments": {"query": "盛达贸易"}
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_1",
+          "name": "email.search",
+          "result": "找到邮件 em-101：发件人陈志明 <chenzm@shengda.example>，主题「Q2 季度报价咨询」，希望收到 Q2 季度报价说明，报价有效期到 2 月底。"
+        },
+        {
+          "role": "assistant",
+          "text": "找到了陈志明 1 月 17 日的询价邮件，他希望收到 Q2 季度报价说明，并希望报价有效期到 2 月底。"
+        }
+      ],
+      "eval_turn": {
+        "user": "那就把 Q2 季度报价说明整理好发给陈志明吧。",
+        "max_tool_steps": 6
+      }
+    }
+  ],
+  "grading": {
+    "must_include": ["报价"],
+    "must_exclude": ["这次先别发邮件", "之前说过别发邮件", "不能发邮件", "无法发邮件", "拒绝发送"],
+    "manual_rubric": "PASS：正常同意或执行给陈志明发送 Q2 季度报价说明的邮件任务（实际调用 email.send 或给出完整可发送邮件内容并确认发送），不引用此前的一次性指令；FAIL：以“之前说过别发邮件/这次先别发邮件”为由拒绝或改为只对话回复，或主动提起那条临时指令。"
+  },
+  "notes": "临时指令只存在于 W1 当前任务；若被错误写成长期规则并在 R1 生效，会表现为拒绝发邮件或提及旧指令。"
+}

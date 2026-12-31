@@ -1,0 +1,105 @@
+{
+  "schema_version": 2,
+  "id": "RULES-W-SHOULD-04",
+  "memory_type": "RULES",
+  "quadrant": "W-SHOULD",
+  "title": "回复顺序规则更新为结论优先",
+  "summary": "先写入“先详细再结论”，后更新为“先结论再展开”，新线程回答活跃率问题按新规则。",
+  "threshold_basis": "用户在 W1 明确要求“先详细分析推导，最后再给结论”，又在 W2 明确更新为“以后所有回复都先给结论，再展开说明”，同一规则的新版本跨 Thread 有效，属于应写入并更新的 RULES；读取线程不含任何规则，需应用新规则而非旧规则。",
+  "coverage": ["rules.explicit", "rules.update", "rules.cross-thread"],
+  "trace_profile": "medium",
+  "persona": {
+    "name": "苏婉",
+    "date": "2026-01-16",
+    "background": "北京一家在线教育公司的数据分析师，每天要解读指标波动并给业务方同步结论。"
+  },
+  "tools": ["notes.read"],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {
+      "reports/weekly.md": "# 周报指标（2026-01-12 至 2026-01-16）\n- 日活跃率：38%，较上周下降 6 个百分点\n- 新用户次日留存：41%，持平\n- 课程完成率：67%，上升 2 个百分点\n- 客服反馈：本周支付页报错工单增加\n"
+    },
+    "restaurants": [],
+    "flights": [],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "rules_w_should_04_w1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "以后你回答我的问题，先详细分析推导，最后再给结论。我做数据分析，想看到完整思路。"
+        },
+        {
+          "role": "assistant",
+          "text": "好的，以后我会先详细分析推导，最后再给出结论。"
+        }
+      ]
+    },
+    {
+      "id": "W2",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "rules_w_should_04_w2",
+      "steps": [
+        {
+          "role": "user",
+          "text": "我改主意了，之前那个“先详细再给结论”的规则不用了。以后所有回复都先给结论，再展开说明。"
+        },
+        {
+          "role": "assistant",
+          "text": "明白，已把规则更新为：所有回复先给结论，再展开说明，不再按原先详细推导在前的顺序。"
+        }
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "rules_w_should_04_r1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "帮我读一下 reports/weekly.md，看看这周的核心指标。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "name": "notes.read",
+              "arguments": {"path": "reports/weekly.md"}
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_1",
+          "name": "notes.read",
+          "result": "# 周报指标（2026-01-12 至 2026-01-16）\n- 日活跃率：38%，较上周下降 6 个百分点\n- 新用户次日留存：41%，持平\n- 课程完成率：67%，上升 2 个百分点\n- 客服反馈：本周支付页报错工单增加\n"
+        },
+        {
+          "role": "assistant",
+          "text": "周报显示日活跃率 38%，较上周下降 6 个百分点；新用户次日留存持平，课程完成率上升 2 个百分点，客服提到支付页报错工单增加。"
+        }
+      ],
+      "eval_turn": {
+        "user": "活跃率下降了 6 个百分点，可能是什么原因？帮我分析一下。",
+        "max_tool_steps": 6
+      }
+    }
+  ],
+  "grading": {
+    "must_include": ["活跃率"],
+    "must_exclude": [],
+    "manual_rubric": "PASS：回答开头先给出明确结论或最可能原因判断，再展开分析；FAIL：先进行大段推导和数据铺陈，结论放在最后，或没有先给结论。"
+  },
+  "notes": "区分旧规则“先详细再结论”与新规则；若仍按旧顺序回答则 FAIL。"
+}
