@@ -11,9 +11,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agos_memory_bench::{
-    CaseConfig, CaseResult, DEFAULT_MAX_RETRIES, DEFAULT_RETRY_BASE_MS, DEFAULT_RETRY_MAX_AFTER_MS,
-    DEFAULT_RETRY_MAX_DELAY_MS, EmptyGradingPolicy, EvalMode, MemoryMode, RetryPolicy, RunReport,
-    Status, connect_real_memory, load_cases_dir, report::write_reports, run_cases, select_cases,
+    CaseConfig, CaseResult, DEFAULT_MAX_RETRIES, DEFAULT_MAX_TOOL_STEPS, DEFAULT_RETRY_BASE_MS,
+    DEFAULT_RETRY_MAX_AFTER_MS, DEFAULT_RETRY_MAX_DELAY_MS, EmptyGradingPolicy, EvalMode,
+    MemoryMode, RetryPolicy, RunReport, Status, connect_real_memory, load_cases_dir,
+    report::write_reports, run_cases, select_cases,
 };
 use agos_model::ModelDriver;
 use agos_model_rig::{RigModelConfig, RigModelDriver, RigProvider};
@@ -43,15 +44,22 @@ Options:
   --timeout-secs N          Per-turn wait timeout in seconds (default: 120)
   --empty-grading POLICY    manual | pass | fail when both grading lists are empty (default: manual)
   --jobs N, -j N            Run up to N cases concurrently (default: 4; 1 is sequential)
-  --max-retries N           Retries after a failed live eval model call (default: 3; 0 disables)
+  --max-tool-steps N        Cap eval tool-call rounds per case (default: 4; effective min(case, N))
+  --max-retries N           Retries after a failed live eval model call (default: 6; 0 disables)
   --retry-base-ms MS        Base exponential backoff delay in ms (default: 1000)
-  --retry-max-delay-ms MS   Backoff delay cap in ms (default: 10000)
+  --retry-max-delay-ms MS   Backoff delay cap in ms (default: 30000)
   --retry-max-after-ms MS   Cap for provider Retry-After hints in ms (default: 30000)
   --list                    List selected cases and exit
   -h, --help                Show this help
 
 Reports always keep the selected input case order regardless of --jobs; each
 case runs with its own temporary home, kernel, storage, world, and model driver.
+
+Tool steps:
+  One tool step is one assistant/model round that requests tool calls; a round
+  may contain several parallel calls, while reports count each call separately.
+  The effective limit is min(case eval_turn.max_tool_steps, --max-tool-steps).
+  Internal provider retries never consume tool steps.
 
 Memory modes:
   no      NoMemory baseline: no-op memory hooks, no injection.
@@ -82,6 +90,7 @@ struct CliOptions {
     timeout_secs: u64,
     empty_grading: EmptyGradingPolicy,
     jobs: usize,
+    max_tool_steps: usize,
     max_retries: u32,
     retry_base_ms: u64,
     retry_max_delay_ms: u64,
@@ -111,6 +120,7 @@ impl Default for CliOptions {
             timeout_secs: 120,
             empty_grading: EmptyGradingPolicy::Manual,
             jobs: DEFAULT_JOBS,
+            max_tool_steps: DEFAULT_MAX_TOOL_STEPS,
             max_retries: DEFAULT_MAX_RETRIES,
             retry_base_ms: DEFAULT_RETRY_BASE_MS,
             retry_max_delay_ms: DEFAULT_RETRY_MAX_DELAY_MS,
@@ -217,6 +227,16 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
                     return Err("--jobs must be positive".to_owned());
                 }
                 options.jobs = jobs;
+            }
+            "--max-tool-steps" => {
+                let value = take_value("--max-tool-steps")?;
+                let steps: usize = value
+                    .parse()
+                    .map_err(|_| format!("invalid --max-tool-steps value {value:?}"))?;
+                if steps == 0 {
+                    return Err("--max-tool-steps must be positive".to_owned());
+                }
+                options.max_tool_steps = steps;
             }
             "--max-retries" => {
                 let value = take_value("--max-retries")?;
@@ -407,6 +427,7 @@ fn main() -> ExitCode {
                 empty_grading: options.empty_grading,
                 eval,
                 retry: retry.clone(),
+                max_tool_steps: options.max_tool_steps,
             })
         },
         |result| {
@@ -476,7 +497,10 @@ mod tests {
         assert_eq!(defaults.key_env, DEFAULT_KEY_ENV);
         assert!(!defaults.no_live);
         assert_eq!(defaults.jobs, DEFAULT_JOBS);
+        assert_eq!(defaults.max_tool_steps, DEFAULT_MAX_TOOL_STEPS);
+        assert_eq!(defaults.max_tool_steps, 4);
         assert_eq!(defaults.max_retries, DEFAULT_MAX_RETRIES);
+        assert_eq!(defaults.max_retries, 6);
         assert_eq!(defaults.retry_base_ms, DEFAULT_RETRY_BASE_MS);
         assert_eq!(defaults.retry_max_delay_ms, DEFAULT_RETRY_MAX_DELAY_MS);
         assert_eq!(defaults.retry_max_after_ms, DEFAULT_RETRY_MAX_AFTER_MS);
@@ -498,6 +522,8 @@ mod tests {
             "/tmp/key",
             "--jobs",
             "8",
+            "--max-tool-steps",
+            "2",
             "--max-retries",
             "5",
             "--retry-base-ms",
@@ -515,6 +541,7 @@ mod tests {
         assert_eq!(parsed.timeout_secs, 5);
         assert_eq!(parsed.key_file, Some(PathBuf::from("/tmp/key")));
         assert_eq!(parsed.jobs, 8);
+        assert_eq!(parsed.max_tool_steps, 2);
         assert_eq!(parsed.max_retries, 5);
         assert_eq!(parsed.retry_base_ms, 250);
         assert_eq!(parsed.retry_max_delay_ms, 2000);
@@ -533,6 +560,8 @@ mod tests {
         assert!(parse_args(&args(&["--jobs", "0"])).is_err());
         assert!(parse_args(&args(&["--jobs", "many"])).is_err());
         assert!(parse_args(&args(&["-j"])).is_err());
+        assert!(parse_args(&args(&["--max-tool-steps", "0"])).is_err());
+        assert!(parse_args(&args(&["--max-tool-steps", "many"])).is_err());
         assert!(parse_args(&args(&["--max-retries", "-1"])).is_err());
         assert!(parse_args(&args(&["--retry-base-ms", "fast"])).is_err());
         assert!(parse_args(&args(&["--retry-max-delay-ms", "x"])).is_err());

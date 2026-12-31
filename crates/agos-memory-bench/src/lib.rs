@@ -22,7 +22,9 @@ pub mod runner;
 pub mod tools;
 pub mod world;
 
-pub use case::{Case, LoadError, load_case_file, load_cases_dir, select_cases};
+pub use case::{
+    Case, DEFAULT_MAX_TOOL_STEPS, LoadError, load_case_file, load_cases_dir, select_cases,
+};
 pub use driver::{BenchDriver, ScriptedResponse, ScriptedToolCall};
 pub use grade::{EmptyGradingPolicy, GradeOutcome, Status, grade_output};
 pub use memory::{
