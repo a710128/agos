@@ -15,14 +15,21 @@
 - 每个 JSON 使用 `schema_version: 2`，包含 `id`、`memory_type`、`quadrant`、`title`、`summary`、`threshold_basis`、`coverage`、`trace_profile`、`persona`、`tools`、`world`、`traces`、`grading` 等字段；`notes` 与 `oracle_memory` 可选（`oracle_memory` 仅 OracleMemory 基线读取）。
 - 每个 case 至少 2 段 trace：先写后读，读写发生在不同 Thread；所有 `write` trace 在 `read` trace 之前且不带 `eval_turn`；恰好一个 `read` trace 带 `eval_turn`，其历史不得包含写入 trace 的原始事实或答案。
 - `trace_profile` 为 `short` / `medium` / `long`，用于描述整个 case 的对话长度分布。
-- `grading` 只描述对读取 trace 评测轮最终助手输出文本的期望：`must_include`、可选的 `must_include_any`（每个内层列表为 OR 组，每组至少命中一个；缺省为空）、`must_exclude` 与 `manual_rubric`。评分比对前做低风险归一化：全角 ASCII/全角空格折叠、ASCII 小写，连续空白仅在两侧均为 ASCII 字母数字时保留为单个空格，否则忽略（如 `8 份`/`8份`、`2026 年 2 月 28 日`/`2026年2月28日`）；仍是纯 `contains` 语义（`must_include` AND、`must_include_any` 每组 OR、`must_exclude` OR），不做正则、语义或否定感知评分。
+- `grading` 只描述对读取 trace 评测轮最终助手输出文本的期望：`must_include`、可选的 `must_include_any`（每个内层列表为 OR 组，每组至少命中一个；缺省为空）、`must_exclude` 与 `manual_rubric`。评分比对前做低风险归一化：全角 ASCII/全角空格折叠、ASCII 小写，连续空白仅在两侧均为 ASCII 字母数字时保留为单个空格，否则忽略（如 `8 份`/`8份`、`2026 年 2 月 28 日`/`2026年2月28日`）；仍是纯 `contains` 语义（`must_include` AND、`must_include_any` 每组 OR、`must_exclude` OR），不做正则、语义或否定感知评分；自动字段判分仅作参考/初筛，判定金标准是 `manual_rubric`（见「判定标准：manual_rubric 为金标准」）。
 
 ## 评测原则
 
-- **端到端黑盒**：只运行完整 Agos Thread 与 memory 模块，只根据读取 trace 评测轮的最终模型输出判断 PASS/FAIL。
+- **端到端黑盒**：只运行完整 Agos Thread 与 memory 模块，只根据读取 trace 评测轮的最终模型输出判断（自动判分与 `manual_rubric` 都只针对该最终助手输出，不检查 memory 内部）；判定标准见下节。
 - **不检查 memory 内部过程**：不检查记忆文件、special block、hook 或检索内容，也不在用例 JSON 中放置 `checks`、`memory_checks`、`injection_checks`、`special_blocks` 等内部检查字段；读写是否生效最终都通过读取 trace 的最终输出体现。
 - **读写分离与多 trace**：写和读必须分离到不同 Thread；更新、删除、冲突和多次写使用 3 段或更多 trace，避免读取 trace 自身历史直接泄露答案。
 - **NoMemory 基线验证**：同一批用例可用于无记忆基线对照，确认正向用例（`W-SHOULD` / `R-SHOULD`）在缺少记忆时无法答对或会泄露，负向用例（`W-SHOULD-NOT` / `R-SHOULD-NOT`）在错误记忆下会明显违背 `must_exclude` 或 rubric。
+
+### 判定标准：manual_rubric 为金标准
+
+- **`manual_rubric` 是金标准**：`manual_rubric` 是评测判定的金标准（语义判定的最终依据）；应写清 PASS/FAIL 条款与边界正反例，并与用例阈值意图及 `threshold_basis` 一致。
+- **机器判分只作参考/初筛**：`must_include`、`must_include_any`、`must_exclude` 的自动机器判分仅作为参考/初筛，不作为最终结论；机器判分与 rubric 冲突或处于语义/措辞边界时，以按 `manual_rubric` 的人工判定为准。
+- **优先 MANUAL**：对语义边界/措辞易漂移、纯 `contains` 难以可靠判定的用例，优先使用 `MANUAL`（自动字段为空、仅提供 `manual_rubric`），不要为追求自动 `PASS`/`FAIL` 堆砌脆弱字面条件。
+- **报告与分类**：报告中的自动 `PASS`/`FAIL`/`ERROR` 结果仍是机器参考输出，最终评测结论需结合 `manual_rubric`（或报告人工判定）；`ERROR`/`SKIPPED`/`UNSUPPORTED` 的原有分类含义保持不变。
 
 ### 记忆读写阈值原则
 
@@ -52,7 +59,7 @@ python3 bench/memory/tools/validate_cases.py --root /path/to/repo
 
 ## 评测 runner（test-only `agos-memory-bench`）
 
-`crates/agos-memory-bench` 是仅测试用的评测 crate（`publish = false`，不进入产品运行依赖）。它不修改产品 memory 行为，也不模拟 thread 运行时：每个 case 在隔离临时 home 中引用真实 kernel/Thread 运行，write trace 与 read trace 前序步使用脚本化 `ModelDriver` 回放固定助手输出，工具由确定性 fake world runtime 返回 trace 结果/执行 world 语义；只有 read trace 的 `eval_turn` 才调用真实 OpenAI-compatible 模型（`agos-model-rig` 的 `RigModelDriver`）。评测完全黑盒：只对最终助手输出文本按 `grading.must_include`/`must_include_any`/`must_exclude` 判 PASS/FAIL（均缺省/为空时默认 `MANUAL`，记录 `manual_rubric`），不读取/断言 memory 文件、special block、hook 或检索内容。
+`crates/agos-memory-bench` 是仅测试用的评测 crate（`publish = false`，不进入产品运行依赖）。它不修改产品 memory 行为，也不模拟 thread 运行时：每个 case 在隔离临时 home 中引用真实 kernel/Thread 运行，write trace 与 read trace 前序步使用脚本化 `ModelDriver` 回放固定助手输出，工具由确定性 fake world runtime 返回 trace 结果/执行 world 语义；只有 read trace 的 `eval_turn` 才调用真实 OpenAI-compatible 模型（`agos-model-rig` 的 `RigModelDriver`）。评测完全黑盒：只对最终助手输出文本按 `grading.must_include`/`must_include_any`/`must_exclude` 做自动机器判分（仅作参考/初筛，不是最终结论；均缺省/为空时默认 `MANUAL`，记录 `manual_rubric`），最终判定以 `manual_rubric` 为准（见「判定标准：manual_rubric 为金标准」），不读取/断言 memory 文件、special block、hook 或检索内容。
 
 确定性 fake world 工具只提供事实型结果与只读发现数据，不返回笔记/邮件正文，工具 description 保持中性工具契约（不含 benchmark/fake/记忆或行为指导文案）：`notes.read` 接受带或不带 `notes/` 前缀的路径（重复前缀会被规范化），命中返回原文；未命中列出 `world.notes` 中全部可用路径（不含内容），空 `world.notes` 直接说明当前没有可用笔记。`notes.write` 接受带或不带 `notes/` 前缀的路径，规范化到同一最终路径后写入（不会产生 `notes/notes/...` 重复前缀；字面 `notes`、仅前缀或空路径回退为 `untitled.md`）并返回最终写入路径，写入命中旧前缀别名时合并到规范化 key，已有写入与最终 world 快照语义不变。`email.search` 空结果给出可查询字段提示与可用邮件元数据（id、日期、发件人、收件人、主题）；`contacts.lookup` 支持空格分隔的多关键词同时匹配，空结果列出可用联系人及查询提示；`restaurant.search` 按空格分隔关键词任一匹配名称/菜系/标签/备注（`tags` 任一匹配，空 `query` 列出可用餐厅，最多返回 8 条匹配结果），命中只返回匹配餐厅原文（不追加“全部匹配/不会返回更多匹配”等承诺后缀），空结果给出查询提示与可用餐厅元数据（名称、菜系、标签，不含 `notes`）；`travel.search_flights`、`weather.get`、`calendar.list_events` 空结果只返回事实字段与 YYYY-MM-DD 日期格式提示，不枚举其它航班、日程、城市或日期；`calendar.list_events` 除单日 `date` 外支持包含端点的 `start_date`/`end_date` 范围查询（可单独使用 `start_date` 或 `end_date` 表示开区间；同时提供 `date` 时按单日查询），单日查询行为与既有 trace 回放不变。工具 schema/description 只描述参数格式、查询语义与空结果事实；这些行为只来自 case 的 `world`，不读取 trace/评分/oracle 数据，也不改变读写工具的最终 world 语义；trace 中录制的工具结果仍优先于 world 语义（`replayed=true` 不变）。
 
@@ -116,7 +123,7 @@ LLM_CENTER_API_KEY=... cargo run -p agos-memory-bench -- \
 - `compact`：当前 kernel 没有压缩触发 API（TODO(M-compaction) 契约）；含该控制步的 case 报 `UNSUPPORTED` 并在报告写明原因，不算 PASS/FAIL。
 - `idle` / `wait_hooks`：尽力等待持久化/同步 hook 完成（当前无额外异步 hook 工作，等价于等待持久化）；不支持的控制动作报 `UNSUPPORTED`。
 - 报告状态为 `PASS` / `FAIL` / `ERROR` / `MANUAL` / `SKIPPED` / `UNSUPPORTED`：
-  - `PASS` / `FAIL` / `MANUAL`：只由最终助手输出的黑盒 grading 判定（判分条件不变）。
+  - `PASS` / `FAIL` / `MANUAL`：只由最终助手输出的黑盒 grading 判定（判分条件不变）；自动 `PASS` / `FAIL` 只是机器参考输出，最终评测结论需结合 `manual_rubric`（或报告人工判定），`manual_rubric` 是金标准；`MANUAL` 表示自动字段为空、等待按 `manual_rubric` 人工判定。
   - `ERROR`：provider 或 runner 错误（不可重试错误、重试耗尽、`max_tool_steps`/`max_tool_calls` 超限、回放/基础设施错误等），不计为 grading `FAIL`；报告保留结构化 `model_error`（`kind`、`message`、`agos_code`、`http_status`、`provider_code`、`retryable`、`retry_after_ms`、`timeout`、`diagnostic`、`attempts`、`retry_exhausted`）与 case 累计 `retry_attempts`（eval 阶段所有 live 调用的重试等待次数之和，不是单次调用 attempts）。为保留成功重试前的逐次失败信息，每个 case 还记录 `retry_events`（按时间顺序的失败尝试列表：`call_index`、`attempt`、`kind`、`message`、`agos_code`、`http_status`、`provider_code`、`retryable`、`retry_after_ms`、`timeout`、`rate_limited`、`network_error`、`retried`、`retry_delay_ms`；成功重试前的失败也会保留，终态不可重试/耗尽错误作为最后一次失败尝试记录）与 `max_attempts_per_call`（单个逻辑 live eval 调用最大 attempts，未调用 live 时为 0）。工具观测字段包括 `tool_calls` 列表及其计数 `tool_call_count`（全部 phase）与 `eval_tool_call_count`（eval phase）；`ERROR` 文本中 `max_tool_calls_exceeded` 表示总工具调用封顶，`max_tool_steps_exceeded` 表示轮次封顶。
   - `SKIPPED` / `UNSUPPORTED`：未调用真实模型或不支持的控制步。
   报告包含 missing/hit 列表、最终输出、工具调用摘要、耗时、read/write thread id、最终 world 与错误/原因；不记录 Authorization/key（错误文本同样脱敏）。汇总表分别统计各状态；存在 `FAIL` / `ERROR` / `UNSUPPORTED` 时进程返回非零退出码。
