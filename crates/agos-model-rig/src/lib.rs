@@ -7,7 +7,10 @@
 
 mod config;
 mod error;
+#[cfg(test)]
+mod h2_tests;
 mod mapping;
+mod runtime;
 mod stream;
 
 pub use config::{RIG_DRIVER_NAME, RigConfigError, RigModelConfig, RigModelDriver, RigProvider};

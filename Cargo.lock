@@ -77,10 +77,15 @@ name = "agos-model-rig"
 version = "0.0.0"
 dependencies = [
  "agos-model",
+ "bytes",
  "futures",
+ "h2",
  "http",
  "rig-core",
+ "rig-reqwest",
+ "rustls",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
