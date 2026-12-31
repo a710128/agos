@@ -57,6 +57,9 @@ pub struct CaseConfig {
     pub eval: EvalMode,
     /// Runner-side explicit retry policy for live eval model calls.
     pub retry: RetryPolicy,
+    /// Cap on eval tool-call rounds; effective limit is the smaller of this
+    /// and the case's `eval_turn.max_tool_steps`.
+    pub max_tool_steps: usize,
 }
 
 struct RunFailure {
@@ -649,6 +652,7 @@ impl RunState {
             .eval_turn
             .as_ref()
             .ok_or_else(|| RunFailure::failed("read trace has no eval_turn"))?;
+        let max_tool_steps = eval_turn.max_tool_steps.min(config.max_tool_steps.max(1));
         let thread_id = self
             .thread_ids
             .get(&trace.thread)
@@ -659,7 +663,7 @@ impl RunState {
         let base_failed = self.collector_count(&thread_id, EventKind::ModelFailed);
         self.tool_state.set_phase(ToolPhase::Eval);
         match &config.eval {
-            EvalMode::Live(_) => self.driver.set_live(eval_turn.max_tool_steps as u64 + 1),
+            EvalMode::Live(_) => self.driver.set_live(max_tool_steps as u64 + 1),
             EvalMode::Scripted(responses) => self.driver.set_scripted(responses.clone()),
             EvalMode::Skip => {
                 return Ok(RunVerdict::skipped(
@@ -671,8 +675,7 @@ impl RunState {
         self.wait_for_eval_turn(&thread_id, base_len, base_failed)?;
         if self.driver.max_steps_exceeded() {
             return Err(RunFailure::failed(format!(
-                "eval exceeded max_tool_steps ({})",
-                eval_turn.max_tool_steps
+                "eval exceeded max_tool_steps ({max_tool_steps})"
             )));
         }
         let history = self.history(&thread_id)?;
@@ -691,10 +694,9 @@ impl RunState {
                         .any(|block| matches!(block, ContentBlock::ToolCall { .. }))
             })
             .count();
-        if tool_rounds > eval_turn.max_tool_steps {
+        if tool_rounds > max_tool_steps {
             return Err(RunFailure::failed(format!(
-                "eval used {tool_rounds} tool steps, exceeded max_tool_steps {}",
-                eval_turn.max_tool_steps
+                "eval used {tool_rounds} tool steps, exceeded max_tool_steps {max_tool_steps}"
             )));
         }
         let output = final_assistant_output(new_messages);

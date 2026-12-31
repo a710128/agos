@@ -153,6 +153,13 @@ fn default_max_tool_steps() -> usize {
     6
 }
 
+/// Default runner cap on eval tool-call rounds (`--max-tool-steps`).
+///
+/// One round is one assistant/model turn that requests tool calls; a round may
+/// contain several parallel tool calls. The runner uses the stricter of this
+/// cap and the case's `eval_turn.max_tool_steps`.
+pub const DEFAULT_MAX_TOOL_STEPS: usize = 4;
+
 /// Black-box grading criteria applied only to the final assistant text.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Grading {

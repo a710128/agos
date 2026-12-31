@@ -15,11 +15,15 @@ use agos_model::{ModelError, ModelErrorKind};
 use serde::Serialize;
 
 /// Named retry-policy defaults shared by the CLI and the runner.
-pub const DEFAULT_MAX_RETRIES: u32 = 3;
+///
+/// Six retries give seven total attempts; with the 30s delay cap the nominal
+/// backoff sequence is 1/2/4/8/16/30s (61s total, ~49-73s with ±20% jitter),
+/// which spans the provider's 60s RPM window.
+pub const DEFAULT_MAX_RETRIES: u32 = 6;
 /// Base delay before the first retry in milliseconds.
 pub const DEFAULT_RETRY_BASE_MS: u64 = 1_000;
 /// Upper bound for the exponential backoff delay in milliseconds.
-pub const DEFAULT_RETRY_MAX_DELAY_MS: u64 = 10_000;
+pub const DEFAULT_RETRY_MAX_DELAY_MS: u64 = 30_000;
 /// Upper bound for honoring a provider `Retry-After` hint in milliseconds.
 pub const DEFAULT_RETRY_MAX_AFTER_MS: u64 = 30_000;
 /// Jitter fraction applied to the exponential backoff base delay.
@@ -300,5 +304,58 @@ mod tests {
             ..policy
         };
         assert_eq!(zero.delay_ms(1, 7, None), 0);
+    }
+
+    #[test]
+    fn default_retry_budget_spans_rate_limit_window() {
+        assert_eq!(DEFAULT_MAX_RETRIES, 6);
+        assert_eq!(DEFAULT_RETRY_MAX_DELAY_MS, 30_000);
+        assert_eq!(DEFAULT_MAX_RETRIES.saturating_add(1), 7);
+
+        let nominal = RetryPolicy {
+            jitter_fraction: 0.0,
+            ..RetryPolicy::default()
+        };
+        let delays: Vec<u64> = (1..=6)
+            .map(|attempt| nominal.delay_ms(attempt, 7, Some(1_000)))
+            .collect();
+        assert_eq!(delays, vec![1_000, 2_000, 4_000, 8_000, 16_000, 30_000]);
+        assert_eq!(delays.iter().sum::<u64>(), 61_000);
+
+        // With the default ±20% jitter, the six delays stay within 49-73s and
+        // still cover the provider 60s RPM window in expectation; the exact
+        // values are deterministic for a fixed seed.
+        let jittered = RetryPolicy::default();
+        let jittered_delays: Vec<u64> = (1..=6)
+            .map(|attempt| jittered.delay_ms(attempt, 42, Some(1_000)))
+            .collect();
+        for (delay, base) in jittered_delays
+            .iter()
+            .zip([1_000_u64, 2_000, 4_000, 8_000, 16_000, 30_000])
+        {
+            assert!(*delay >= base * 4 / 5, "delay={delay} base={base}");
+            assert!(*delay <= base * 6 / 5, "delay={delay} base={base}");
+        }
+        let jittered_total: u64 = jittered_delays.iter().sum();
+        assert!(
+            (48_800..=73_200).contains(&jittered_total),
+            "sum={jittered_total}"
+        );
+    }
+
+    #[test]
+    fn retry_after_and_exponential_backoff_take_the_larger_value() {
+        let policy = RetryPolicy {
+            jitter_fraction: 0.0,
+            ..RetryPolicy::default()
+        };
+        // Retry-After wins when it is larger than the exponential delay.
+        assert_eq!(policy.delay_ms(1, 7, Some(1_500)), 1_500);
+        // Exponential backoff wins once it exceeds Retry-After.
+        assert_eq!(policy.delay_ms(2, 7, Some(1_500)), 2_000);
+        assert_eq!(policy.delay_ms(6, 7, Some(1_000)), 30_000);
+        // Retry-After is clamped by --retry-max-after-ms before the max().
+        assert_eq!(policy.delay_ms(1, 7, Some(90_000)), 30_000);
+        assert_eq!(policy.delay_ms(6, 7, Some(90_000)), 30_000);
     }
 }

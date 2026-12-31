@@ -62,9 +62,10 @@ LLM_CENTER_API_KEY=... cargo run -p agos-memory-bench -- --memory naive --case R
 LLM_CENTER_API_KEY=... cargo run -p agos-memory-bench -- \
   --memory oracle --jobs 4 --case FACTS-W-SHOULD-01,RULES-W-SHOULD-01
 
-# 显式 provider 重试（默认最多重试 3 次，总尝试 4 次；可按需调整退避/Retry-After 上限）
+# 显式 provider 重试（默认最多重试 6 次，总尝试 7 次；可按需调整退避/Retry-After 上限）
 LLM_CENTER_API_KEY=... cargo run -p agos-memory-bench -- \
-  --memory naive --jobs 4 --max-retries 4 --retry-base-ms 1000 \
+  --memory naive --jobs 4 --max-tool-steps 4 --max-retries 4 \
+  --retry-base-ms 1000 --retry-max-delay-ms 30000 \
   --case RULES-W-SHOULD-01
 ```
 
@@ -83,10 +84,11 @@ LLM_CENTER_API_KEY=... cargo run -p agos-memory-bench -- \
 - `--no-live`：不调用真实模型；write/read 前序仍真实回放，eval 轮报 `SKIPPED`。
 - `--jobs N` / `-j N`：并发执行的 case 数，默认 `4`；`--jobs 1` 保持顺序执行。对 `--no-live`、单 `--case`（实际并发度为 1）与多 case 都生效；`--list` 不并发。每个并发 case 都有独立的临时 home、kernel/storage、world、report 记录与真实模型 driver，不共享可变状态；单个 case 失败/超时只记录在该 case，不影响其他 case。
 - 报告顺序始终与选中 case 的输入顺序一致（与 `--jobs` 无关，除耗时/时间戳外与 `--jobs 1` 等价）；同一 case 内并行工具调用记录按确定性键排序；控制台逐条进度行按完成顺序输出，每行完整不交错。live 并发容易触发 provider 限流（HTTP 429/超时/流错误），建议保持默认 `--jobs 4` 或更小值，遇到 429 依赖下述自动重试；若仍频繁 `ERROR`，优先降低 `--jobs`。单轮等待超时仍由 `--timeout-secs` 控制。
-- `--max-retries N`：单次 live eval 模型调用在首次尝试失败后的最大重试次数，默认 `3`（总尝试最多 4 次）；`0` 表示不重试但仍会把可重试错误折算为 `retry_exhausted` 的 `ERROR`。
+- `--max-tool-steps N`：eval 轮工具调用轮次上限，默认 `4`；实际生效上限为 `min(case 的 eval_turn.max_tool_steps, N)`，即 CLI 只封顶、不放松 case 自身的更严格值（如 `3`），也不会把高于当前上限的 case 扩到 `N`。`N` 必须是正整数。这里的“一步/一轮”是一次请求工具调用的 assistant/model 回合，同一轮可并行多个工具调用；报告里的 `tool_calls` 按单个工具调用计数，因此一次 4 轮上限的 case 可能记录 10 次左右工具调用。超过生效上限仍报 `ERROR`（`agos_code=max_tool_steps_exceeded`，不计为 `FAIL`/`PASS`）；既有 80 条 case 均显式写了 `max_tool_steps`（3/4/6/8），缺省字段回退值仍为 `6` 并同样受该 CLI 上限约束。provider 内部重试不占工具轮次额度。
+- `--max-retries N`：单次 live eval 模型调用在首次尝试失败后的最大重试次数，默认 `6`（总尝试最多 7 次）；`0` 表示不重试但仍会把可重试错误折算为 `retry_exhausted` 的 `ERROR`。其他可重试错误（超时/网络临时错误/5xx 等）共用该次数上限。
 - `--retry-base-ms MS`：指数退避基础延迟，默认 `1000`；第 r 次失败后的基础延迟为 `min(base * 2^(r-1), max_delay)` 并叠加确定性 ±20% 抖动。
-- `--retry-max-delay-ms MS`：指数退避基础延迟上限，默认 `10000`。
-- `--retry-max-after-ms MS`：provider `Retry-After`/`retry_after_ms` 提示的钳制上限，默认 `30000`；实际延迟取退避延迟与钳制后 `Retry-After` 的较大值。
+- `--retry-max-delay-ms MS`：指数退避基础延迟上限，默认 `30000`。默认 6 次重试的名义基础延迟为 `1/2/4/8/16/30s`（合计 61s，±20% 抖动约 49–73s），用于跨过 provider 的 60s RPM 限流窗口；HTTP 429 仍遵循同一退避公式并取 `max(退避延迟, 钳制后 Retry-After)`。
+- `--retry-max-after-ms MS`：provider `Retry-After`/`retry_after_ms` 提示的钳制上限，默认 `30000`；实际延迟取退避延迟与钳制后 `Retry-After` 的较大值（`retry_after` 更小或更大都不会绕过指数退避，也不会突破该钳制）。
 - 重试仅在 runner 的 live eval 模型调用路径执行（`agos-model-rig` 自身不重试，runner 在隔离 case 中把 kernel 重试预算设为 0），只重发失败的模型调用、不重复已执行的工具副作用；流在完成前失败（含流内 `ModelEvent::Error`）会丢弃该次未完成输出并在同一逻辑调用内安全重试。仅重试 HTTP 408/429/5xx、超时、连接/网络临时错误与驱动标记 `retryable=true` 的错误；HTTP 400/401/403/413/422、上下文溢出、取消与未知未分类错误不重试，直接 `ERROR`。重试次数不占用工具轮次/`max_tool_steps` 额度。
 - `--list`、`--help`、`--keep-tmp`、`--timeout-secs N`、`--empty-grading manual|pass|fail`。
 

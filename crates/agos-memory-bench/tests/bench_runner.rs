@@ -11,9 +11,10 @@ use std::time::Duration;
 use agos_domain::FinishReason;
 use agos_memory_bench::case::Case;
 use agos_memory_bench::{
-    CaseConfig, CaseResult, EmptyGradingPolicy, EvalMode, MemoryMode, NAIVE_MEMORY_HEADER,
-    RetryPolicy, RetrySleeper, ScriptedResponse, ScriptedToolCall, Status, load_cases_dir,
-    run_case, run_cases, select_cases,
+    CaseConfig, CaseResult, DEFAULT_MAX_RETRIES, DEFAULT_MAX_TOOL_STEPS, DEFAULT_RETRY_BASE_MS,
+    DEFAULT_RETRY_MAX_AFTER_MS, DEFAULT_RETRY_MAX_DELAY_MS, EmptyGradingPolicy, EvalMode,
+    MemoryMode, NAIVE_MEMORY_HEADER, RetryPolicy, RetrySleeper, ScriptedResponse, ScriptedToolCall,
+    Status, load_cases_dir, run_case, run_cases, select_cases,
 };
 use agos_model::{ModelDriver, ModelError, ModelEvent, ModelInput, ModelStream};
 use agos_model_rig::RigProvider;
@@ -28,6 +29,7 @@ fn config(mode: MemoryMode, eval: EvalMode) -> CaseConfig {
         empty_grading: EmptyGradingPolicy::Manual,
         eval,
         retry: RetryPolicy::default(),
+        max_tool_steps: DEFAULT_MAX_TOOL_STEPS,
     }
 }
 
@@ -777,4 +779,158 @@ fn retryable_in_band_stream_error_retries_without_duplicate_output() {
     assert_eq!(result.retry_attempts, 1);
     assert_eq!(result.final_output, "9911");
     assert!(!result.final_output.contains("partial"));
+}
+
+fn tool_round_response(id: &str) -> ScriptedResponse {
+    ScriptedResponse {
+        text: None,
+        tool_calls: vec![ScriptedToolCall {
+            id: id.to_owned(),
+            name: "notes.read".to_owned(),
+            arguments: serde_json::json!({"path":"guide.md"}),
+        }],
+    }
+}
+
+#[test]
+fn max_tool_steps_caps_case_rounds_without_relaxing_stricter_case() {
+    let three_rounds = vec![
+        tool_round_response("call_1"),
+        tool_round_response("call_2"),
+        tool_round_response("call_3"),
+        ScriptedResponse {
+            text: Some("9911".to_owned()),
+            tool_calls: Vec::new(),
+        },
+    ];
+
+    // case max_tool_steps=6 capped by CLI default/override 2 -> effective 2.
+    let mut loose_case = parse_case(&simple_case("", "null"));
+    loose_case.traces[1]
+        .eval_turn
+        .as_mut()
+        .expect("eval turn")
+        .max_tool_steps = 6;
+    let mut capped_cfg = config(MemoryMode::No, EvalMode::Scripted(three_rounds.clone()));
+    capped_cfg.max_tool_steps = 2;
+    let result = run_case(&loose_case, &capped_cfg);
+    assert_eq!(result.status, Status::Error.as_str(), "result={result:?}");
+    assert!(
+        result
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("exceeded max_tool_steps 2"),
+        "error={:?}",
+        result.error
+    );
+
+    // case max_tool_steps=1 is stricter than cap 4 and must not be relaxed.
+    let mut strict_case = parse_case(&simple_case("", "null"));
+    strict_case.traces[1]
+        .eval_turn
+        .as_mut()
+        .expect("eval turn")
+        .max_tool_steps = 1;
+    let mut relaxed_cfg = config(MemoryMode::No, EvalMode::Scripted(three_rounds));
+    relaxed_cfg.max_tool_steps = DEFAULT_MAX_TOOL_STEPS;
+    let result = run_case(&strict_case, &relaxed_cfg);
+    assert_eq!(result.status, Status::Error.as_str(), "result={result:?}");
+    assert!(
+        result
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("exceeded max_tool_steps 1"),
+        "error={:?}",
+        result.error
+    );
+}
+
+#[test]
+fn rate_limited_429_recovers_across_default_retry_budget() {
+    let mut case = parse_case(&simple_case("", "null"));
+    // Internal retries must not consume the single logical tool-step budget.
+    case.traces[1]
+        .eval_turn
+        .as_mut()
+        .expect("eval turn")
+        .max_tool_steps = 1;
+    let sleeper = RecordingSleeper::new();
+    let driver = ErrorThenAnswerDriver::new(
+        DEFAULT_MAX_RETRIES as usize,
+        ModelError::failed("rate limited by provider")
+            .with_agos_code("rate_limited")
+            .with_http_status(Some(429))
+            .with_retryable(true)
+            .with_retry_after_ms(Some(1_000)),
+        "9911",
+    );
+    let mut cfg = config(MemoryMode::No, EvalMode::Live(Arc::clone(&driver) as _));
+    cfg.retry = retry_policy(
+        DEFAULT_MAX_RETRIES,
+        DEFAULT_RETRY_BASE_MS,
+        DEFAULT_RETRY_MAX_DELAY_MS,
+        DEFAULT_RETRY_MAX_AFTER_MS,
+        Arc::clone(&sleeper),
+    );
+    let result = run_case(&case, &cfg);
+    assert_eq!(
+        result.status,
+        Status::Pass.as_str(),
+        "error={:?}",
+        result.error
+    );
+    assert_eq!(driver.attempts.load(Ordering::SeqCst), 7);
+    assert_eq!(result.retry_attempts, 6);
+    assert_eq!(
+        sleeper.sleeps(),
+        vec![
+            Duration::from_millis(1_000),
+            Duration::from_millis(2_000),
+            Duration::from_millis(4_000),
+            Duration::from_millis(8_000),
+            Duration::from_millis(16_000),
+            Duration::from_millis(30_000),
+        ]
+    );
+    let waited_ms: u64 = sleeper.sleeps().iter().map(|d| d.as_millis() as u64).sum();
+    assert_eq!(waited_ms, 61_000);
+    assert!(result.model_error.is_none());
+}
+
+#[test]
+fn rate_limited_429_exhausts_default_retry_budget_as_error() {
+    let case = parse_case(&simple_case("", "null"));
+    let sleeper = RecordingSleeper::new();
+    let driver = ErrorThenAnswerDriver::new(
+        10,
+        ModelError::failed("rate limited by provider")
+            .with_agos_code("rate_limited")
+            .with_http_status(Some(429))
+            .with_retryable(true)
+            .with_retry_after_ms(Some(1_000)),
+        "9911",
+    );
+    let mut cfg = config(MemoryMode::No, EvalMode::Live(Arc::clone(&driver) as _));
+    cfg.retry = retry_policy(
+        DEFAULT_MAX_RETRIES,
+        DEFAULT_RETRY_BASE_MS,
+        DEFAULT_RETRY_MAX_DELAY_MS,
+        DEFAULT_RETRY_MAX_AFTER_MS,
+        Arc::clone(&sleeper),
+    );
+    let result = run_case(&case, &cfg);
+    assert_eq!(result.status, Status::Error.as_str(), "result={result:?}");
+    assert_eq!(driver.attempts.load(Ordering::SeqCst), 7);
+    assert_eq!(result.retry_attempts, 6);
+    assert_eq!(sleeper.sleeps().len(), 6);
+    let error = result.model_error.expect("model error details");
+    assert_eq!(error.attempts, 7);
+    assert_eq!(error.http_status, Some(429));
+    assert_eq!(error.agos_code.as_deref(), Some("rate_limited"));
+    assert!(error.retry_exhausted);
+    let text = result.error.as_deref().unwrap_or("");
+    assert!(text.contains("retry_exhausted"), "error={text}");
+    assert!(text.contains("7 attempt"), "error={text}");
 }
