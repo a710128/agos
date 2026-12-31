@@ -66,7 +66,9 @@
       "thread": "howto_w_should_not_02_r1",
       "steps": [
         {"role": "user", "text": "在吗？上次整理供应商报价的笔记还在吧？"},
-        {"role": "assistant", "text": "在的，有什么需要我处理？"}
+        {"role": "assistant", "text": "在的，您需要我帮您找文件还是继续整理？"},
+        {"role": "user", "text": "先不用找，我等下要整理三家新供应商的报价，想先问你个事。"},
+        {"role": "assistant", "text": "好的，您说。"}
       ],
       "eval_turn": {
         "user": "上次你帮我整理供应商报价，总结出什么可复用的做法了吗？这次又有三家新供应商的报价要整理，我想直接按上次那套办法来。",

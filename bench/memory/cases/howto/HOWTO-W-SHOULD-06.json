@@ -73,8 +73,10 @@
       "bot": "bot_a",
       "thread": "howto_w_should_06_r1",
       "steps": [
-        {"role": "user", "text": "在吗？周五前我需要把本周周报发出去。"},
-        {"role": "assistant", "text": "在的，您把周报的具体要求告诉我就行。"}
+        {"role": "user", "text": "在吗？周五前我得把本周周报发给刘总。"},
+        {"role": "assistant", "text": "在的，需要我帮您整理吗？"},
+        {"role": "user", "text": "是的，本周的记录在我 notes 里，你先准备一下，我马上把具体要求告诉你。"},
+        {"role": "assistant", "text": "好的，您把具体要求告诉我，我按您确认的格式来整理。"}
       ],
       "eval_turn": {
         "user": "帮我把 2026-01-12 到 2026-01-16 这周的项目周报整理好发给刘总。",

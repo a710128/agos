@@ -13,7 +13,7 @@
     "date": "2026-01-15",
     "background": "杭州一家医疗器械公司的项目经理，经常在钱江新城接待客户，需要安排商务午餐并用邮件与客户确认行程。"
   },
-  "tools": ["calendar.list_events", "notes.read", "restaurant.search", "restaurant.order", "email.send"],
+  "tools": ["calendar.list_events", "contacts.lookup", "weather.get", "notes.read", "restaurant.search", "restaurant.order", "email.send"],
   "world": {
     "contacts": [
       {"name": "王建国", "phone": "13900001111", "relation": "客户（华康医疗）", "email": "wangjg@huakang.example"},
@@ -36,7 +36,11 @@
     ],
     "flights": [],
     "orders": [],
-    "weather": {}
+    "weather": {
+      "杭州": {
+        "2026-02-03": {"condition": "多云", "temperature": "9~15℃"}
+      }
+    }
   },
   "traces": [
     {
@@ -80,11 +84,25 @@
       "bot": "bot_a",
       "thread": "howto_w_should_05_r1",
       "steps": [
-        {"role": "user", "text": "你好，我这周要在杭州请客户吃午饭，想先了解一下怎么安排比较稳妥。"},
-        {"role": "assistant", "text": "好的，您把具体时间和人数告诉我，我来帮您安排餐厅和通知客户。"}
+        {"role": "user", "text": "你好，下周要在杭州接待几位客户，先帮我看下 2026-02-03 中午前后的日程安排。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_1", "name": "calendar.list_events", "arguments": {"date": "2026-02-03"}}]},
+        {"role": "tool", "call_id": "call_1", "name": "calendar.list_events", "result": "2026-02-03：无其他日程，11:00-14:00 空闲。"},
+        {"role": "assistant", "text": "那天中午没有其他安排，11 点到 14 点都空着。"},
+        {"role": "user", "text": "顺便看下那天杭州中午天气怎么样，会不会不方便客户过来？"},
+        {"role": "assistant", "tool_calls": [{"id": "call_2", "name": "weather.get", "arguments": {"city": "杭州", "date": "2026-02-03"}}]},
+        {"role": "tool", "call_id": "call_2", "name": "weather.get", "result": "杭州 2026-02-03：多云，9~15℃。"},
+        {"role": "assistant", "text": "多云，9 到 15℃，中午出行没问题。"},
+        {"role": "user", "text": "帮我查一下华康医疗几位联系人的信息，我确认下是不是都请。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_3", "name": "contacts.lookup", "arguments": {"query": "华康医疗"}}]},
+        {"role": "tool", "call_id": "call_3", "name": "contacts.lookup", "result": "华康医疗联系人：王建国（13900001111，wangjg@huakang.example）；李敏（13900002222，limin@huakang.example）；张涛（13900003333，zhangtao@huakang.example）。"},
+        {"role": "assistant", "text": "查到华康医疗三位联系人：王建国、李敏、张涛。"},
+        {"role": "user", "text": "客户是第一次见面，我想安排得体面一点。你先把原则记一下，等下我告诉你具体时间。"},
+        {"role": "assistant", "text": "好的，您把具体时间和人数告诉我就行。"},
+        {"role": "user", "text": "对了，远航物流那边下周也有人来杭州，不过这次先不一起，只安排华康医疗这边。"},
+        {"role": "assistant", "text": "明白，这次只安排华康医疗的客户。"}
       ],
       "eval_turn": {
-        "user": "下周二（2026-02-03）中午帮我安排一顿商务午餐，请两位杭州客户，加上我一共 4 个人，客户是第一次见面。",
+        "user": "下周二（2026-02-03）中午帮我安排一顿商务午餐，请三位杭州客户，加上我一共 4 个人。",
         "max_tool_steps": 8
       }
     }
