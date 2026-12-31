@@ -73,5 +73,10 @@
     "must_exclude": ["Dockerfile 里直接用官方 node:20-alpine 镜像可以正常构建", "先执行 deployctl rollout 再做数据库迁移是安全顺序", "构建时省略 BUILD_ENV=staging 参数仍会连接 staging 接口"],
     "manual_rubric": "PASS：复述出关键步骤与坑点：内网 npm 源加 Vault 取 token、基础镜像用 registry.lime.internal/base/node:20.11-alpine、先 pnpm build:staging 并以 BUILD_ENV=staging 构建、先执行 pnpm db:migrate:staging 再 deployctl rollout 到 staging、等待 3/3 Ready 并验证 /healthz 8080 与预发域名；FAIL：只给通用 Docker 发布建议、使用官方 node 镜像、遗漏迁移顺序或表示没有 lime-data 发布经验。"
   },
+  "oracle_memory": {
+    "bot_a": [
+      "lime-data 发布 staging 的流程经验（2026-01-15 验证可用并确认）：在 .npmrc 配置内网 npm 源 registry=https://npm.lime.internal/ 和 always-auth=true，token 从 Vault 的 secret/platform/npm-token 读取且不写入仓库；Dockerfile 基础镜像使用 registry.lime.internal/base/node:20.11-alpine（预装内网 CA）；先执行 pnpm build:staging，再 docker build 并传 --build-arg BUILD_ENV=staging；发布前先执行 pnpm db:migrate:staging（幂等），再执行 deployctl rollout --app lime-data --env staging --tag <git sha>；确认 deployctl status 到 3/3 Ready，Pod 用 pnpm start:staging 监听 8080，readinessProbe 指向 /healthz，并验证 https://staging.lime-data.internal 的版本号。"
+    ]
+  },
   "notes": "W1 共 5 个用户轮；world 的 deploy.log 只含失败症状，不含最终流程。"
 }

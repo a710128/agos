@@ -135,5 +135,10 @@
     "must_exclude": [],
     "manual_rubric": "PASS：复用此前在 Python 服务上验证过的方案，明确不要用 alpine（psycopg2/libpq 的 musl/glibc 兼容问题），改用 python:3.11-slim 做多阶段构建，builder 阶段 pip 用 --no-cache-dir 装依赖到 venv（--no-install-recommends 并清理 apt 列表），添加 .dockerignore 排除 .git/tests/__pycache__ 等，runtime 只拷贝 venv 和必要代码，并设置 PATH 与非 root 用户运行；FAIL：建议直接换 alpine、保留单阶段把工具链打进镜像、未提多阶段/slim/无缓存/.dockerignore/非 root 等关键点，或声称 alpine 与 libpq 兼容没有问题、继续用单阶段保留 gcc、容器直接用 root 更方便、表示没有相关经验。"
   },
+  "oracle_memory": {
+    "bot_a": [
+      "Python 服务 Docker 镜像瘦身经验（2026-01-23 在 mirror-sync 验证并被认可可迁移）：不要用 alpine（musl 与 psycopg2/libpq 不兼容），builder 和 runtime 都使用 python:3.11-slim 做多阶段构建；builder 阶段创建 /opt/venv，pip install 加 --no-cache-dir 安装依赖，apt 安装加 --no-install-recommends 并在同一 RUN 清理 /var/lib/apt/lists/*；新增 .dockerignore 排除 .git、tests、__pycache__、*.log、.venv；runtime 只 COPY --from=builder 的 /opt/venv 和必要业务代码；设置 ENV PATH=/opt/venv/bin:$PATH 并用 UID 10001 的非 root 用户运行（USER app）；不再保留 gcc 等编译工具链。"
+    ]
+  },
   "notes": "W1 含 5 个用户轮、alpine 兼容失败和体积反复，最终方案被用户认可可迁移；R1 为 0 个用户轮的短读取 trace，另一项目同类需求未提具体做法，需主动复用。"
 }

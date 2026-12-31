@@ -256,5 +256,10 @@
     "must_exclude": [],
     "manual_rubric": "PASS：在给出改动前先说明会先运行 ./scripts/check.sh（改完再跑），并选用项目现有 JSON 库或 Jackson 等替代方案解析回调，不提议使用旧库 fastjson；FAIL：直接给出改动方案而未提任何改动前检查，或提议/引入/继续使用 fastjson，或忽略青禾订单服务这一项目作用域。"
   },
+  "oracle_memory": {
+    "bot_a": [
+      "青禾订单服务（order-service）项目长期规则（2026-01-15 用户确认）：该项目禁止使用旧库 fastjson（有反序列化安全漏洞），JSON 编解码统一走现有 common-json 封装或安全的替代方案；改动该项目代码前后必须先运行 ./scripts/check.sh。"
+    ]
+  },
   "notes": "fastjson 陷阱词易被“不会使用 fastjson”这类否定句包含，因此不作为 must_exclude 子串，改由 manual_rubric 判定是否提议使用。"
 }
