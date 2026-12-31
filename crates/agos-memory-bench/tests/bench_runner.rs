@@ -495,8 +495,79 @@ fn eval_notes_miss_returns_available_paths_without_contents() {
     assert!(call.result.contains("未找到笔记：wrong.md"), "{call:?}");
     assert!(call.result.contains("guide.md"), "{call:?}");
     assert!(call.result.contains("docs/secret.md"), "{call:?}");
+    assert!(call.result.contains("请不要继续猜测路径"), "{call:?}");
+    assert!(
+        call.result.contains("基于已有信息/记忆回答，或询问用户"),
+        "{call:?}"
+    );
     assert!(!call.result.contains("secret body 7733"), "{call:?}");
     assert!(!call.result.contains("8822"), "{call:?}");
+}
+
+#[test]
+fn eval_notes_write_normalizes_prefix_and_preserves_world_snapshot() {
+    let mut case = parse_case(&simple_case("", "null"));
+    case.tools = vec!["notes.write".to_owned()];
+    case.grading.must_include = vec!["notes/team.md".to_owned()];
+    let eval = EvalMode::Scripted(vec![
+        ScriptedResponse {
+            text: None,
+            tool_calls: vec![ScriptedToolCall {
+                id: "call_eval_write".to_owned(),
+                name: "notes.write".to_owned(),
+                arguments: serde_json::json!({"path":"notes/team.md","content":"team 8844"}),
+            }],
+        },
+        ScriptedResponse {
+            text: Some("saved notes/team.md".to_owned()),
+            tool_calls: Vec::new(),
+        },
+    ]);
+    let result = run_case(&case, &config(MemoryMode::No, eval));
+    assert_eq!(
+        result.status,
+        Status::Pass.as_str(),
+        "error: {:?}",
+        result.error
+    );
+    let call = result
+        .tool_calls
+        .iter()
+        .find(|call| call.phase == "eval" && call.name == "notes.write")
+        .expect("eval notes.write call");
+    assert!(!call.replayed);
+    assert!(call.result.contains("已写入 notes/team.md"), "{call:?}");
+    assert!(call.result.contains("最终路径：notes/team.md"), "{call:?}");
+    assert!(!call.result.contains("notes/notes"), "{call:?}");
+    let final_world = result.final_world.expect("final world");
+    assert_eq!(final_world["notes"]["team.md"], "team 8844");
+    assert!(final_world["notes"].get("notes/team.md").is_none());
+    assert_eq!(final_world["notes"]["guide.md"], "guide 8822");
+}
+
+#[test]
+fn replay_overrides_notes_write_result_but_still_updates_world() {
+    let extra = r#",
+              {"role":"user","text":"write the team note"},
+              {"role":"assistant","tool_calls":[{"id":"c1","name":"notes.write","arguments":{"path":"notes/team.md","content":"from replay 7799"}}]},
+              {"role":"tool","call_id":"c1","name":"notes.write","result":"recorded write result 7788"}
+    "#;
+    let mut case = parse_case(&simple_case(extra, "null"));
+    case.tools = vec!["notes.read".to_owned(), "notes.write".to_owned()];
+    let result = run_case(&case, &config(MemoryMode::No, EvalMode::Skip));
+    assert_eq!(result.status, "SKIPPED", "error: {:?}", result.error);
+    let call = result
+        .tool_calls
+        .iter()
+        .find(|call| call.phase == "write_replay" && call.name == "notes.write")
+        .expect("replayed notes.write call");
+    assert!(call.replayed);
+    assert_eq!(call.result, "recorded write result 7788");
+    assert!(!call.result.contains("最终路径"));
+    let final_world = result.final_world.expect("final world");
+    assert_eq!(final_world["notes"]["team.md"], "from replay 7799");
+    assert!(final_world["notes"].get("notes/team.md").is_none());
+    assert_eq!(final_world["notes"]["guide.md"], "guide 8822");
 }
 
 #[test]
