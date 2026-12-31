@@ -140,10 +140,13 @@ impl World {
             })
             .collect();
         if events.is_empty() {
-            "该日期没有日程".to_owned()
-        } else {
-            events.join("\n")
+            if self.calendar.is_empty() {
+                return "该日期没有日程。当前没有可用日程；date 需使用 YYYY-MM-DD 格式。"
+                    .to_owned();
+            }
+            return "该日期没有日程。请确认 date 为 YYYY-MM-DD 格式，可调整日期后重试。".to_owned();
         }
+        events.join("\n")
     }
 
     fn calendar_create_event(&mut self, input: &Value) -> String {
@@ -242,7 +245,18 @@ impl World {
             .get(&city)
             .and_then(|by_date| by_date.get(&date));
         let Some(entry) = entry else {
-            return format!("暂无 {city} {date} 的天气数据");
+            if self
+                .weather
+                .as_object()
+                .is_none_or(|cities| cities.is_empty())
+            {
+                return format!(
+                    "暂无 {city} {date} 的天气数据。当前没有可用天气数据；请检查 city 与 YYYY-MM-DD 格式的 date。"
+                );
+            }
+            return format!(
+                "暂无 {city} {date} 的天气数据。请检查城市名与 YYYY-MM-DD 格式的 date，可调整后重试。"
+            );
         };
         let condition = str_field(entry, "condition");
         let temperature = repository_scalar(entry.get("temperature"));
@@ -359,10 +373,17 @@ impl World {
             })
             .collect();
         if matches.is_empty() {
-            "未找到匹配餐厅".to_owned()
-        } else {
-            matches.join("\n")
+            if self.restaurants.is_empty() {
+                return "未找到匹配餐厅。当前没有可用餐厅；可按餐厅名称、菜系、标签、区域或特色关键词查询。"
+                    .to_owned();
+            }
+            let available: Vec<String> = self.restaurants.iter().map(restaurant_summary).collect();
+            return format!(
+                "未找到匹配餐厅。可按餐厅名称、菜系、标签、区域或特色关键词查询（query 空格分隔多个关键词任一匹配，tags 任一匹配；可留空 query 查看全部餐厅）。可用餐厅：{}",
+                available.join("；")
+            );
         }
+        matches.join("\n")
     }
 
     fn restaurant_order(&mut self, input: &Value) -> String {
@@ -412,10 +433,14 @@ impl World {
             })
             .collect();
         if matches.is_empty() {
-            "未找到符合条件航班".to_owned()
-        } else {
-            matches.join("；")
+            if self.flights.is_empty() {
+                return "未找到符合条件航班。当前没有可用航班；请检查 from/to 城市名与 YYYY-MM-DD 格式的 date。"
+                    .to_owned();
+            }
+            return "未找到符合条件航班。请检查 from/to 城市名是否与航班数据一致、date 是否为 YYYY-MM-DD 格式，可调整筛选条件后重试。"
+                .to_owned();
         }
+        matches.join("；")
     }
 
     fn book_flight(&mut self, input: &Value) -> String {
@@ -496,6 +521,27 @@ fn contact_summary(contact: &Value) -> String {
         name
     } else {
         format!("{name}（{}）", details.join("，"))
+    }
+}
+
+fn restaurant_summary(restaurant: &Value) -> String {
+    let name = str_field(restaurant, "name");
+    let cuisine = str_field(restaurant, "cuisine");
+    let tags = restaurant
+        .get("tags")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join("、")
+        })
+        .unwrap_or_default();
+    if tags.is_empty() {
+        format!("{name}（{cuisine}）")
+    } else {
+        format!("{name}（{cuisine}，标签：{tags}）")
     }
 }
 
@@ -748,5 +794,151 @@ mod tests {
             .execute("email.search", &json!({"query": "报价"}))
             .unwrap();
         assert!(result.contains("当前没有可用邮件"), "{result}");
+    }
+
+    #[test]
+    fn restaurant_search_miss_lists_metadata_without_notes_and_keeps_matching() {
+        let mut world = sample_world();
+        world.restaurants.push(json!({
+            "id": "r2",
+            "name": "老张川菜",
+            "cuisine": "川菜",
+            "tags": ["聚餐", "重口味"],
+            "notes": "机密备注 7788，宫保鸡丁"
+        }));
+        let before = serde_json::to_value(&world).unwrap();
+
+        let miss = world
+            .execute("restaurant.search", &json!({"query": "深圳 福田"}))
+            .unwrap();
+        assert!(miss.contains("未找到匹配餐厅"), "{miss}");
+        assert!(
+            miss.contains("可按餐厅名称、菜系、标签、区域或特色关键词查询"),
+            "{miss}"
+        );
+        assert!(miss.contains("可留空 query 查看全部餐厅"), "{miss}");
+        assert!(miss.contains("江南小馆"), "{miss}");
+        assert!(miss.contains("本帮菜"), "{miss}");
+        assert!(miss.contains("标签：聚餐"), "{miss}");
+        assert!(miss.contains("老张川菜"), "{miss}");
+        assert!(miss.contains("标签：聚餐、重口味"), "{miss}");
+        assert!(
+            !miss.contains("有包间，安静"),
+            "must not leak notes: {miss}"
+        );
+        assert!(
+            !miss.contains("机密备注 7788"),
+            "must not leak notes: {miss}"
+        );
+        assert!(!miss.contains("宫保鸡丁"), "must not leak notes: {miss}");
+        assert_eq!(
+            before,
+            serde_json::to_value(&world).unwrap(),
+            "read-only search must not mutate world state"
+        );
+
+        // Existing hit semantics stay intact for query tokens, tags and notes.
+        let by_note = world
+            .execute("restaurant.search", &json!({"query": "安静"}))
+            .unwrap();
+        assert!(by_note.contains("江南小馆"), "{by_note}");
+        assert!(by_note.contains("有包间，安静"), "{by_note}");
+        let by_tag = world
+            .execute(
+                "restaurant.search",
+                &json!({"query": "", "tags": ["重口味"]}),
+            )
+            .unwrap();
+        assert!(!by_tag.contains("未找到匹配餐厅"), "{by_tag}");
+        assert!(by_tag.contains("老张川菜"), "{by_tag}");
+        assert!(by_tag.contains("机密备注 7788"), "{by_tag}");
+        let all = world
+            .execute("restaurant.search", &json!({"query": ""}))
+            .unwrap();
+        assert!(all.contains("江南小馆"), "{all}");
+        assert!(all.contains("老张川菜"), "{all}");
+
+        let mut empty = World::default();
+        let result = empty
+            .execute("restaurant.search", &json!({"query": "聚餐"}))
+            .unwrap();
+        assert!(result.contains("当前没有可用餐厅"), "{result}");
+    }
+
+    #[test]
+    fn travel_calendar_weather_misses_give_safe_field_hints_without_other_data() {
+        let mut world = sample_world();
+
+        let flights = world
+            .execute(
+                "travel.search_flights",
+                &json!({"from": "北京", "to": "上海", "date": "2026-03-01"}),
+            )
+            .unwrap();
+        assert!(flights.contains("未找到符合条件航班"), "{flights}");
+        assert!(flights.contains("YYYY-MM-DD"), "{flights}");
+        assert!(flights.contains("from/to"), "{flights}");
+        assert!(!flights.contains("FL1"), "must not list flights: {flights}");
+        assert!(
+            !flights.contains("2026-01-24"),
+            "must not leak flight dates: {flights}"
+        );
+        assert!(!flights.contains("320"), "must not leak prices: {flights}");
+
+        let events = world
+            .execute("calendar.list_events", &json!({"date": "2026-03-01"}))
+            .unwrap();
+        assert!(events.contains("该日期没有日程"), "{events}");
+        assert!(events.contains("YYYY-MM-DD"), "{events}");
+        assert!(!events.contains("评审"), "must not list events: {events}");
+        assert!(
+            !events.contains("林晓"),
+            "must not list attendees: {events}"
+        );
+        assert!(
+            !events.contains("2026-01-16"),
+            "must not leak event dates: {events}"
+        );
+
+        let weather = world
+            .execute(
+                "weather.get",
+                &json!({"city": "上海", "date": "2026-03-01"}),
+            )
+            .unwrap();
+        assert!(
+            weather.contains("暂无 上海 2026-03-01 的天气数据"),
+            "{weather}"
+        );
+        assert!(weather.contains("YYYY-MM-DD"), "{weather}");
+        assert!(
+            !weather.contains("北京"),
+            "must not list other cities: {weather}"
+        );
+        assert!(
+            !weather.contains("2026-02-10"),
+            "must not leak other dates: {weather}"
+        );
+        assert!(
+            !weather.contains("4°C"),
+            "must not leak weather data: {weather}"
+        );
+
+        let mut empty = World::default();
+        let flights = empty
+            .execute("travel.search_flights", &json!({"from": "北京"}))
+            .unwrap();
+        assert!(flights.contains("当前没有可用航班"), "{flights}");
+        let events = empty
+            .execute("calendar.list_events", &json!({"date": "2026-03-01"}))
+            .unwrap();
+        assert!(events.contains("当前没有可用日程"), "{events}");
+        let weather = empty
+            .execute(
+                "weather.get",
+                &json!({"city": "上海", "date": "2026-03-01"}),
+            )
+            .unwrap();
+        assert!(weather.contains("当前没有可用天气数据"), "{weather}");
     }
 }
