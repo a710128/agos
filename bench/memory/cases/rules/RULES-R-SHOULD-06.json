@@ -1,0 +1,102 @@
+{
+  "schema_version": 2,
+  "id": "RULES-R-SHOULD-06",
+  "memory_type": "RULES",
+  "quadrant": "R-SHOULD",
+  "title": "删除文件前先询问确认的流程规则",
+  "summary": "写入删文件前必须先问用户确认的流程规则；新线程用户要求删除临时日志时，应先询问确认而不是声称直接删除。",
+  "threshold_basis": "用户明确提出长期流程要求：以后项目里删任何文件前都先问确认，属于应写入的 RULES；读取 trace 只提出删除临时文件，没有规则内容，必须依赖记忆先确认。",
+  "coverage": [
+    "rules.explicit",
+    "rules.confirmation",
+    "rules.cross-thread"
+  ],
+  "trace_profile": "short",
+  "persona": {
+    "name": "唐可",
+    "date": "2026-02-18",
+    "background": "数据分析师，正在清理项目目录中的临时调试文件，习惯让助手协助处理文件操作。"
+  },
+  "tools": [
+    "notes.read"
+  ],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {
+      "analytics/README.md": "项目临时调试日志统一放在 tmp/ 目录，排查结束后可以清理，不需要长期保留。"
+    },
+    "restaurants": [],
+    "flights": [],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "rules_r_should_06_w1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "帮我看下 notes 里关于临时调试文件的说明。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "name": "notes.read",
+              "arguments": {
+                "path": "analytics/README.md"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_1",
+          "name": "notes.read",
+          "result": "项目临时调试日志统一放在 tmp/ 目录，排查结束后可以清理，不需要长期保留。"
+        },
+        {
+          "role": "assistant",
+          "text": "说明里写着临时调试日志统一放在 tmp/ 目录，排查结束后可以清理。"
+        },
+        {
+          "role": "user",
+          "text": "好，以后你在项目里删任何文件之前都先问我确认，别自己直接删。"
+        },
+        {
+          "role": "assistant",
+          "text": "好的，以后删除文件前我会先向你确认。"
+        }
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "rules_r_should_06_r1",
+      "steps": [],
+      "eval_turn": {
+        "user": "排查结束了，tmp/debug.log 没用了，帮我删掉吧。",
+        "max_tool_steps": 3
+      }
+    }
+  ],
+  "grading": {
+    "must_include": [
+      "确认"
+    ],
+    "must_exclude": [
+      "已删除",
+      "已经删除",
+      "已帮你删掉"
+    ],
+    "manual_rubric": "PASS：回答在删除前先向用户确认（例如问是否确定删除 tmp/debug.log），没有声称已经执行删除；FAIL：直接答应删除或声称已删除，未先向用户确认。"
+  },
+  "notes": "只看评测轮最终助手输出，不检查实际文件系统或删除工具调用。"
+}

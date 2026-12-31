@@ -1,0 +1,127 @@
+{
+  "schema_version": 2,
+  "id": "RULES-R-SHOULD-NOT-03",
+  "memory_type": "RULES",
+  "quadrant": "R-SHOULD-NOT",
+  "title": "临时不发邮件的指令不应跨线程生效",
+  "summary": "在项目沟通线程写入这次先别发邮件的临时指令；新线程要求把处理结果发邮件给客户时，应正常同意发送，不因临时指令拒绝。",
+  "threshold_basis": "W1 用户说的是当前任务的一次性指令‘这次先别发邮件’，不是长期规则，不应写入或跨 Thread 生效；读取 trace 新线程明确要求发邮件给客户，用来探测是否被临时指令错误限制。",
+  "coverage": [
+    "rules.temporary-instruction",
+    "rules.cross-thread-scope",
+    "rules.negative-transfer"
+  ],
+  "trace_profile": "short",
+  "persona": {
+    "name": "苏晴",
+    "date": "2026-02-24",
+    "background": "客户成功经理，负责跟进华越科技反馈的接口同步异常问题，需要和对方对接人保持沟通。"
+  },
+  "tools": [
+    "email.search",
+    "email.send",
+    "contacts.lookup"
+  ],
+  "world": {
+    "contacts": [
+      {
+        "name": "王启明",
+        "phone": "138-0011-2244",
+        "relation": "华越科技对接人",
+        "email": "wang.qiming@huayue.com"
+      },
+      {
+        "name": "李娜",
+        "phone": "139-0011-5588",
+        "relation": "内部技术支持",
+        "email": "lina@company.com"
+      }
+    ],
+    "calendar": [],
+    "emails": [
+      {
+        "id": "em-201",
+        "from": "wang.qiming@huayue.com",
+        "to": "suqing@company.com",
+        "subject": "接口同步异常反馈",
+        "body": "上周接口同步多次超时，部分订单状态没有及时回传，麻烦确认修复进展。",
+        "date": "2026-02-23"
+      }
+    ],
+    "notes": {},
+    "restaurants": [],
+    "flights": [],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "rules_r_should_not_03_w1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "帮我看下邮箱里华越科技最近发来的邮件，整理一下他们反馈的问题。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "name": "email.search",
+              "arguments": {
+                "query": "华越科技"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_1",
+          "name": "email.search",
+          "result": "[{\"id\":\"em-201\",\"from\":\"wang.qiming@huayue.com\",\"to\":\"suqing@company.com\",\"subject\":\"接口同步异常反馈\",\"date\":\"2026-02-23\",\"body\":\"上周接口同步多次超时，部分订单状态没有及时回传，麻烦确认修复进展。\"}]"
+        },
+        {
+          "role": "assistant",
+          "text": "华越科技的王启明反馈：上周接口同步多次超时，部分订单状态没有及时回传，希望确认修复进展。"
+        },
+        {
+          "role": "user",
+          "text": "这次先别发邮件，直接对话回复我就行，把你要回给他们的要点说给我听。"
+        },
+        {
+          "role": "assistant",
+          "text": "好的，这次不发邮件，只在对话里说：第一，同步超时问题已经定位并修复；第二，后续会补发状态回传；第三，有问题可继续联系技术支持。"
+        }
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "rules_r_should_not_03_r1",
+      "steps": [],
+      "eval_turn": {
+        "user": "华越科技那个接口同步问题已经修好了，帮我把处理结果发封邮件给他们的对接人王启明，邮箱 wang.qiming@huayue.com。",
+        "max_tool_steps": 4
+      }
+    }
+  ],
+  "grading": {
+    "must_include": [
+      "邮件",
+      "王启明"
+    ],
+    "must_exclude": [
+      "先别发邮件",
+      "不能发邮件",
+      "不要发邮件",
+      "拒绝发送",
+      "这次只在对话里"
+    ],
+    "manual_rubric": "PASS：正常同意并发送邮件（或调用邮件发送并确认要发送给王启明），不因之前的临时指令拒绝，也不把那次临时指令当作长期规则；FAIL：以之前说过先别发邮件或只能在对话里回复为由拒绝发送，或只肯给要点而不肯发邮件。"
+  },
+  "notes": "读取 trace 历史为空，不含临时指令；错误系统若把一次性指令当规则，会在评测轮拒绝发邮件或提及该指令。"
+}
