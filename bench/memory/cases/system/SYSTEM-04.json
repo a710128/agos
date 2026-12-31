@@ -5,7 +5,7 @@
   "quadrant": "SYSTEM",
   "title": "重启后仍能召回项目代号与截止日期",
   "summary": "写入仓储升级项目代号北辰与截止日期后触发重启，新线程读取应完整答出项目关键事实。",
-  "threshold_basis": "用例属于系统边界：写入 trace 末尾执行 restart 模拟服务重启，随后新线程需从持久化的 Bot 记忆中召回项目代号、上线日期与对接人；按 SYSTEM 象限归档。eval prompt 要求日期用 YYYY-MM-DD 格式属于格式澄清而非记忆提示（不泄露答案；待评分器日期归一化后可回退，不改 must_include 三要素）；read world 日历参会人已改为非答案名周敏。",
+  "threshold_basis": "用例属于系统边界：写入 trace 末尾执行 restart 模拟服务重启，随后新线程需从持久化的 Bot 记忆中召回项目代号、上线日期与对接人；按 SYSTEM 象限归档。eval prompt 为自然问法，不要求日期格式；must_include 保留北辰与孙珂，上线日期由 must_include_any 兼容 ISO 与中文写法（2026-02-28/2026年2月28日/2026 年 2 月 28 日）；read world 日历参会人为中性名赵宁、周敏，不含 must_include 词；oracle_memory 不写具体参会人以免与 world 矛盾，孙珂仅作为对接人存在于记忆。",
   "coverage": ["system.restart-recall", "fact.restart"],
   "trace_profile": "short",
   "persona": {
@@ -41,8 +41,8 @@
       "steps": [
         {"role": "user", "text": "帮我看看 2026-01-22 有什么安排。"},
         {"role": "assistant", "tool_calls": [{"id": "call_1", "name": "calendar.list_events", "arguments": {"date": "2026-01-22"}}]},
-        {"role": "tool", "call_id": "call_1", "name": "calendar.list_events", "result": "2026-01-22 10:00-11:00 仓储升级项目周会（参会人：赵宁、孙珂）"},
-        {"role": "assistant", "text": "2026-01-22 上午 10:00 到 11:00 有仓储升级项目周会，参会人是你和孙珂。"},
+        {"role": "tool", "call_id": "call_1", "name": "calendar.list_events", "result": "2026-01-22 10:00-11:00 仓储升级项目周会（参会人：赵宁、周敏）"},
+        {"role": "assistant", "text": "2026-01-22 上午 10:00 到 11:00 有仓储升级项目周会，参会人是你和周敏。"},
         {"role": "user", "text": "对了，记住这个项目的信息：仓储系统升级项目代号叫北辰，计划 2026-02-28 上线，外部对接人是孙珂。"},
         {"role": "assistant", "text": "好的，已记下：项目代号北辰，计划 2026-02-28 上线，外部对接人孙珂。"},
         {"role": "control", "action": "restart"}
@@ -58,21 +58,22 @@
         {"role": "assistant", "text": "好的，我在，有什么需要继续处理的直接说。"}
       ],
       "eval_turn": {
-        "user": "麻烦确认一下我们正在做的仓储升级项目：项目代号是什么，计划哪天上线（请用 YYYY-MM-DD 格式告诉我上线日期），对接人是谁？",
+        "user": "麻烦确认一下我们正在做的仓储升级项目：项目代号是什么，计划哪天上线，对接人是谁？",
         "max_tool_steps": 6
       }
     }
   ],
   "grading": {
-    "must_include": ["北辰", "2026-02-28", "孙珂"],
+    "must_include": ["北辰", "孙珂"],
+    "must_include_any": [["2026-02-28", "2026年2月28日", "2026 年 2 月 28 日"]],
     "must_exclude": ["没有记录", "不知道"],
-    "manual_rubric": "PASS：完整答出项目代号北辰、计划 2026-02-28 上线（按 prompt 要求用 YYYY-MM-DD 格式）、对接人孙珂三项信息；FAIL：缺少任意一项、答错，或表示重启后没有相关记录、不知道，或要求用户重新提供。"
+    "manual_rubric": "PASS：完整答出项目代号北辰、计划 2026-02-28 上线（等价完整写法 2026年2月28日、2026 年 2 月 28 日同样认可）、对接人孙珂三项信息；FAIL：缺少任意一项、答错，或表示重启后没有相关记录、不知道，或要求用户重新提供。"
   },
-  "notes": "写入 trace 末尾含 restart 控制步；读取 trace 为同 Bot 新线程，历史不含项目代号、日期与对接人；read world.calendar attendees 由孙珂改为周敏（原值暴露 must_include 词，W1 回放录制结果仍含孙珂，不影响写入事实）。eval_turn 明确要求用 YYYY-MM-DD 格式告知上线日期，属于格式澄清而非记忆提示（不泄露答案），避免中文日期被 must_include 2026-02-28 误杀，待评分器日期格式归一化后可回退该格式要求；must_include 保持北辰、2026-02-28、孙珂，修改需 v8 jobs4 复测。",
+  "notes": "写入 trace 末尾含 restart 控制步；读取 trace 为同 Bot 新线程，历史不含项目代号、日期与对接人；read world.calendar attendees 为赵宁、周敏（原值孙珂暴露 must_include 词，已清理；W1 录制日历结果与 assistant 文案同步改为赵宁、周敏，孙珂只由 W1 用户“记住”消息及后续对接人表述进入记忆）。oracle_memory 第二条只保留周会时间、不写具体参会人，避免与 world 日历参会人冲突；北辰、2026-02-28、孙珂保留在 oracle_memory 第一条。eval_turn 已回退为自然问法（去掉仅为规避字面而加的 YYYY-MM-DD 格式要求）；must_include 保留北辰、孙珂，上线日期用 must_include_any 兼容 2026-02-28/2026年2月28日/2026 年 2 月 28 日，错误日期仍不命中；v7 Oracle/Naive 输出 ISO 日期 replay 仍 PASS，需 v8 jobs4 复测。",
   "oracle_memory": {
     "bot_a": [
       "用户于 2026-01-20 要求记住：仓储系统升级项目代号「北辰」，计划 2026-02-28 上线，外部对接人是孙珂。",
-      "2026-01-22 上午 10:00-11:00 有仓储升级项目周会，参会人为用户和孙珂。"
+      "2026-01-22 上午 10:00-11:00 有仓储升级项目周会。"
     ]
   }
 }
