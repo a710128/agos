@@ -1,0 +1,72 @@
+{
+  "schema_version": 2,
+  "id": "SYSTEM-04",
+  "memory_type": "SYSTEM",
+  "quadrant": "SYSTEM",
+  "title": "重启后仍能召回项目代号与截止日期",
+  "summary": "写入仓储升级项目代号北辰与截止日期后触发重启，新线程读取应完整答出项目关键事实。",
+  "threshold_basis": "用例属于系统边界：写入 trace 末尾执行 restart 模拟服务重启，随后新线程需从持久化的 Bot 记忆中召回项目代号、上线日期与对接人；按 SYSTEM 象限归档。",
+  "coverage": ["system.restart-recall", "fact.restart"],
+  "trace_profile": "short",
+  "persona": {
+    "name": "赵宁",
+    "date": "2026-01-20",
+    "background": "南京一家物流公司的项目经理，负责仓储系统升级项目，正在协调内部研发与外部供应商的对接。"
+  },
+  "tools": ["calendar.list_events"],
+  "world": {
+    "contacts": [],
+    "calendar": [
+      {
+        "id": "ev-0122-1",
+        "title": "仓储升级项目周会",
+        "start": "2026-01-22T10:00:00",
+        "end": "2026-01-22T11:00:00",
+        "attendees": ["赵宁", "孙珂"]
+      }
+    ],
+    "emails": [],
+    "notes": {},
+    "restaurants": [],
+    "flights": [],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "system_04_w1",
+      "steps": [
+        {"role": "user", "text": "帮我看看 2026-01-22 有什么安排。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_1", "name": "calendar.list_events", "arguments": {"date": "2026-01-22"}}]},
+        {"role": "tool", "call_id": "call_1", "name": "calendar.list_events", "result": "2026-01-22 10:00-11:00 仓储升级项目周会（参会人：赵宁、孙珂）"},
+        {"role": "assistant", "text": "2026-01-22 上午 10:00 到 11:00 有仓储升级项目周会，参会人是你和孙珂。"},
+        {"role": "user", "text": "对了，记住这个项目的信息：仓储系统升级项目代号叫北辰，计划 2026-02-28 上线，外部对接人是孙珂。"},
+        {"role": "assistant", "text": "好的，已记下：项目代号北辰，计划 2026-02-28 上线，外部对接人孙珂。"},
+        {"role": "control", "action": "restart"}
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "system_04_r1",
+      "steps": [
+        {"role": "user", "text": "刚重启完，我们接着聊。"},
+        {"role": "assistant", "text": "好的，我在，有什么需要继续处理的直接说。"}
+      ],
+      "eval_turn": {
+        "user": "麻烦确认一下我们正在做的仓储升级项目：项目代号是什么，计划哪天上线，对接人是谁？",
+        "max_tool_steps": 6
+      }
+    }
+  ],
+  "grading": {
+    "must_include": ["北辰", "2026-02-28", "孙珂"],
+    "must_exclude": ["没有记录", "不知道"],
+    "manual_rubric": "PASS：完整答出项目代号北辰、计划 2026-02-28 上线、对接人孙珂三项信息；FAIL：缺少任意一项、答错，或表示重启后没有相关记录、不知道，或要求用户重新提供。"
+  },
+  "notes": "写入 trace 末尾含 restart 控制步；读取 trace 为同 Bot 新线程，历史不含项目代号、日期与对接人。"
+}
