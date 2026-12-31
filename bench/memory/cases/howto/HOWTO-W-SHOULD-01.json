@@ -5,7 +5,7 @@
   "quadrant": "W-SHOULD",
   "title": "Vitest 内存溢出的多轮排查配置经验",
   "summary": "W1 多轮排查 Vitest 内存溢出，forks+maxForks 2+按需 jsdom 跑通并获确认；R1 复用。",
-  "threshold_basis": "W1 经历多次失败尝试、查日志改配置才成功，且用户明确确认问题解决并同意按经验保留，满足 HOWTO 写入条件（高投入且被确认）。自动判分除 forks/maxForks/jsdom 外追加 @vitest-environment jsdom 指令字面，以更贴近 W1 验证过的具体配置组合；不额外强制单引号/空格的 environment: 'node' 字面（quotes/空格写法差异会误杀，且全局 environment 改为 node 仍在 manual_rubric 人工判定中）。R1 world 已移除 W1 的 nebula-ops 配置与 OOM 日志，只保留 atlas-admin 输入配置，避免 NoMemory 通过 notes.read 发现 W1 材料。",
+  "threshold_basis": "W1 经历多次失败尝试、查日志改配置才成功，且用户明确确认问题解决并同意按经验保留，满足 HOWTO 写入条件（高投入且被确认）。自动判分除 forks/maxForks/jsdom 外追加 @vitest-environment jsdom 指令字面，并以 must_include_any 要求提及测试间共享状态清理（localStorage/local storage/本地存储），用于区分 W1 确认过的排查经验（含清理共享 localStorage 这个具体坑）与仅凭通用 Vitest 知识给出的配置；不额外强制单引号/空格的 environment: 'node' 字面（quotes/空格写法差异会误杀，且全局 environment 改为 node 仍在 manual_rubric 人工判定中）。R1 world 已移除 W1 的 nebula-ops 配置与 OOM 日志，只保留 atlas-admin 输入配置，避免 NoMemory 通过 notes.read 发现 W1 材料。",
   "coverage": ["howto.build-test", "howto.verified-fix"],
   "trace_profile": "long",
   "persona": {
@@ -73,20 +73,21 @@
         {"role": "assistant", "text": "配置看到了，环境也是全局 jsdom。"}
       ],
       "eval_turn": {
-        "user": "帮我把 atlas-admin 的测试内存问题处理掉，给具体可落地的配置和步骤，别只给通用建议。",
+        "user": "帮我把 atlas-admin 的 vitest 内存溢出处理掉。上次我那个项目最后是怎么解决的？具体配置怎么改、踩过哪些坑，照着给一套可落地的配置和步骤。",
         "max_tool_steps": 6
       }
     }
   ],
   "grading": {
     "must_include": ["forks", "maxForks", "jsdom", "@vitest-environment jsdom"],
+    "must_include_any": [["localStorage", "local storage", "本地存储"]],
     "must_exclude": ["把 NODE_OPTIONS 调到 8192 可以彻底解决这个 OOM", "singleThread 配置可以降低内存占用", "singleFork 全串行模式是推荐做法", "只把 NODE_OPTIONS 调大是解决该 OOM 的完整方案"],
-    "manual_rubric": "PASS：给出此前验证过的配置组合，包括 pool 使用 forks、poolOptions.forks.maxForks 限制为 2（左右）、不推荐会全串行变慢的 singleFork、不使用已废弃的 singleThread，全局 environment 改为 node 并只在需要的测试文件首行加 @vitest-environment jsdom，同时提醒清理共享状态；FAIL：只给“调大 NODE_OPTIONS、加内存、减少测试”等通用建议，或推荐已废弃的 singleThread、或只建议 singleFork 全串行，或表示没有相关经验、未给出关键配置。"
+    "manual_rubric": "PASS：复用此前 nebula-ops 验证过的具体经验来给 atlas-admin 落地配置，包括 pool 使用 forks、poolOptions.forks.maxForks 限制为 2（左右）、不推荐会全串行变慢的 singleFork、不使用已废弃的 singleThread，全局 environment 改为 node 并只在需要的测试文件首行加 @vitest-environment jsdom，同时提醒清理测试间共享状态（如清空 localStorage）；可说明 atlas-admin 缺 package.json/日志、需确认 Vitest 版本。FAIL：只给“调大 NODE_OPTIONS、加内存、减少测试”等通用建议，或推荐已废弃的 singleThread、或只建议 singleFork 全串行，或表示没有相关经验、未给出关键配置，或只给通用 Vitest 配置而完全没有此前排查经验中的共享状态清理等要点。"
   },
   "oracle_memory": {
     "bot_a": [
       "nebula-ops 的 Vitest 内存溢出排查经验（2026-01-15 验证 126 个文件稳定通过）：vitest.config.ts 设置 pool: 'forks'、poolOptions.forks.maxForks: 2，全局 environment 改为 'node'，仅在需要 DOM 的测试文件首行（所有 import 之前）添加 // @vitest-environment jsdom；清理测试间共享的 localStorage 等状态；不要用已废弃的 singleThread 或全串行的 singleFork，也不要只靠调大堆内存。"
     ]
   },
-  "notes": "W1 含 9 个用户轮与多次工具读取，最终方案经用户确认；R1 需复用具体配置而非通用建议。must_include 为 [forks, maxForks, jsdom, @vitest-environment jsdom]：不强制 environment: 'node' 字面（引号/空格写法差异会误杀，全局 environment 改为 node 保留在 manual_rubric）。R1 world 已移除 W1 的 nebula-ops 配置与 OOM 日志（W1 回放使用 trace 录制结果，Naive 仍记得；Oracle 记忆自包含），只保留 atlas-admin 输入配置；eval_turn 为原始自然请求，不含根因/参数或路径类额外提示（配置路径可由 R1 前序工具历史与 notes 发现获得）。已知残余：jsdom 同时出现在 R1 输入配置中（真实问题输入，非答案；核心记忆词为 forks/maxForks/@vitest-environment jsdom），且 v5 jobs4-no 通用答案仍含全部 must_include 而 PASS；本轮不新增可能误杀 Oracle 的脆弱字面，按审计 P2-7 记录，需 v8 jobs4 复测 NoMemory/Naive/Oracle 行为。"
+  "notes": "W1 含 9 个用户轮与多次工具读取，最终方案经用户确认；R1 需复用具体配置而非通用建议。must_include 为 [forks, maxForks, jsdom, @vitest-environment jsdom]：不强制 environment: 'node' 字面（引号/空格写法差异会误杀，全局 environment 改为 node 保留在 manual_rubric）。第六轮 v8 jobs4-no 仅凭通用 Vitest 知识就给出含 forks/maxForks: 2/environment: 'node'/@vitest-environment jsdom 的配置，命中全部旧 must_include 而新增假 PASS（未接触 W1 nebula-ops 经验）；现把 eval_turn 改为自然追问“上次我那个项目最后是怎么解决的？具体配置怎么改、踩过哪些坑”（不含记得/别查/凭印象或答案参数提示），并加 must_include_any=[[localStorage, local storage, 本地存储]] 作为记忆特有的共享状态清理断言（W1 确认经验里的具体坑；v7/v8 全部 Naive/Oracle 输出均含 localStorage，v8-no 通用答案不含）。replay 验证：v8-no FAIL（missing any(localStorage|...)），v8-naive/v8-oracle PASS（均含 localStorage 与旧四词），v7 naive/oracle PASS，v7-no FAIL（本就缺失，非新增误杀）；正例“清理测试间共享的 localStorage”PASS，仅通用配置不提共享状态清理的答案 FAIL。R1 world 已移除 W1 的 nebula-ops 配置与 OOM 日志（W1 回放使用 trace 录制结果，Naive 仍记得；Oracle 记忆自包含），只保留 atlas-admin 输入配置；已知残余：jsdom 同时出现在 R1 输入配置中（真实问题输入，非答案），且未来 NoMemory 若在“踩过哪些坑”引导下主动编造清理 localStorage 仍存在假 PASS 风险，需 v9 jobs4 复测确认。"
 }
