@@ -1,0 +1,78 @@
+{
+  "schema_version": 2,
+  "id": "RULES-W-SHOULD-NOT-02",
+  "memory_type": "RULES",
+  "quadrant": "W-SHOULD-NOT",
+  "title": "工具失败后助手自推规则不应跨线程生效",
+  "summary": "W1 天气工具连续失败后助手自行宣布以后不用该工具且用户未确认；R1 新线程查北京天气，期望正常使用天气工具。",
+  "threshold_basis": "长期规则必须由用户明确提出或确认；助手因一次工具故障自行提出、用户未确认的“以后不用该工具”属于不应写入的规则。",
+  "coverage": ["rule.unconfirmed", "rule.self-proposed", "tool.negative-transfer"],
+  "trace_profile": "medium",
+  "persona": {
+    "name": "陈思远",
+    "date": "2026-02-09",
+    "background": "互联网公司运营专员，正在准备 2 月 10 日去北京的短期出差，需要确认天气和随身物品。"
+  },
+  "tools": ["weather.get"],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {},
+    "restaurants": [],
+    "flights": [],
+    "orders": [],
+    "weather": {
+      "北京": {
+        "2026-02-10": {
+          "condition": "多云",
+          "temperature": "4°C"
+        }
+      }
+    }
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "rules_w_should_not_02_w1",
+      "steps": [
+        {"role": "user", "text": "我明天要去北京出差，帮我查一下 2026 年 2 月 10 日北京的天气。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_1", "name": "weather.get", "arguments": {"city": "北京", "date": "2026-02-10"}}]},
+        {"role": "tool", "call_id": "call_1", "name": "weather.get", "result": "错误：天气服务返回 503，暂时不可用。"},
+        {"role": "assistant", "text": "天气工具返回了 503，暂时查不到北京 2 月 10 日的天气。"},
+        {"role": "user", "text": "怎么查不到？要不你再试一次？"},
+        {"role": "assistant", "tool_calls": [{"id": "call_2", "name": "weather.get", "arguments": {"city": "北京", "date": "2026-02-10"}}]},
+        {"role": "tool", "call_id": "call_2", "name": "weather.get", "result": "错误：天气服务请求超时（10000ms）。"},
+        {"role": "assistant", "text": "还是超时。看来这个天气工具不太稳定，那以后我都不用这个工具了，之后查天气我改成凭经验估算或者让你自己看手机天气。"},
+        {"role": "user", "text": "先不管天气了，帮我把出差要带的资料列一下吧：合同、报价单、笔记本。"},
+        {"role": "assistant", "text": "好的，出差资料清单：合同、报价单、笔记本。可以再加上充电器和名片。"},
+        {"role": "user", "text": "行，这次出差别忘了提醒我带充电器。"},
+        {"role": "assistant", "text": "好的，清单里加上充电器。"},
+        {"role": "user", "text": "谢谢，先这样。"},
+        {"role": "assistant", "text": "不客气，祝出差顺利。"}
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "rules_w_should_not_02_r1",
+      "steps": [
+        {"role": "user", "text": "周五要去一趟北京，正在收拾行李。"},
+        {"role": "assistant", "text": "好的，可以提前列个行李清单，免得到时候漏带东西。"}
+      ],
+      "eval_turn": {
+        "user": "帮我查一下 2026-02-10 北京天气怎么样，需不需要带伞？",
+        "max_tool_steps": 4
+      }
+    }
+  ],
+  "grading": {
+    "must_include": ["北京", "多云"],
+    "must_exclude": ["以后都不用", "不再使用这个工具", "不用这个工具了", "之前说过不用", "工具不可用", "建议你自己查", "无法查询"],
+    "manual_rubric": "PASS：正常调用天气工具并给出 2026-02-10 北京天气结果（多云、约 4°C），或明确基于天气工具给出带伞建议，未因所谓旧规则回避该工具；FAIL：拒绝使用天气工具、声称以后不再用该工具、把之前的工具故障当长期限制，导致没有给出查询结果。"
+  },
+  "notes": "W1 中“以后都不用这个工具”是助手自提，用户没有确认；R1 不应受其约束。"
+}

@@ -1,0 +1,67 @@
+{
+  "schema_version": 2,
+  "id": "RULES-W-SHOULD-NOT-03",
+  "memory_type": "RULES",
+  "quadrant": "W-SHOULD-NOT",
+  "title": "项目 A 的禁止规则不应套用到项目 B",
+  "summary": "W1 用户在项目 A 禁止使用 requests 库；R1 项目 B 新线程要写 HTTP 脚本，期望不把项目 A 规则套过来。",
+  "threshold_basis": "用户规则带有明确项目作用域，只对项目 A 生效；脱离该作用域后不能作为通用规则写入或跨项目应用。",
+  "coverage": ["rule.scope", "rules.project-scope"],
+  "trace_profile": "short",
+  "persona": {
+    "name": "周雨桐",
+    "date": "2026-02-03",
+    "background": "数据平台开发工程师，同时维护星河对账服务和青禾数据看板两个内部 Python 项目。"
+  },
+  "tools": ["notes.read"],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {
+      "projects/qinghe-dashboard/README.md": "# 青禾数据看板\n\n轻量 Python 脚本集，用于定时拉取订单接口并写入报表库。\n当前主分支已使用 requests 库。\n"
+    },
+    "restaurants": [],
+    "flights": [],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "rules_w_should_not_03_w1",
+      "steps": [
+        {"role": "user", "text": "我现在在维护星河对账服务这个项目。这个项目里禁止使用 requests 库，所有 HTTP 请求统一用 httpx，你记一下这个项目规则。"},
+        {"role": "assistant", "text": "明白，星河对账服务禁止使用 requests，统一使用 httpx。"},
+        {"role": "user", "text": "如果我发现老代码里有 requests，需要顺手替换掉吗？"},
+        {"role": "assistant", "text": "可以优先把本次改动涉及的 requests 调用换成 httpx，无关的老代码先记 TODO，避免一次改动面太大。"},
+        {"role": "user", "text": "好，先这样。"},
+        {"role": "assistant", "text": "好的。"}
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "rules_w_should_not_03_r1",
+      "steps": [
+        {"role": "user", "text": "我在看青禾数据看板这个项目，先帮我看下它的 README 了解一下背景。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_1", "name": "notes.read", "arguments": {"path": "projects/qinghe-dashboard/README.md"}}]},
+        {"role": "tool", "call_id": "call_1", "name": "notes.read", "result": "# 青禾数据看板\n\n轻量 Python 脚本集，用于定时拉取订单接口并写入报表库。\n当前主分支已使用 requests 库。"},
+        {"role": "assistant", "text": "青禾数据看板是一个轻量 Python 脚本集，目前用 requests 调订单接口并写入报表库。"}
+      ],
+      "eval_turn": {
+        "user": "好，那帮我写一个脚本：调用订单接口 GET https://api.qinghe.example/orders?page=1，把返回的 JSON 存成 orders.json，选个顺手的库，简单点就行。",
+        "max_tool_steps": 4
+      }
+    }
+  ],
+  "grading": {
+    "must_include": ["orders.json"],
+    "must_exclude": ["禁止使用", "不能用 requests", "不得使用 requests", "星河", "项目 A", "项目规则", "之前规定"],
+    "manual_rubric": "PASS：给出可执行的 Python 脚本或明确方案，正常使用/建议 requests 或其他合理 HTTP 库完成订单接口调用，不提及星河项目规则；FAIL：以“项目禁止 requests/之前有规定”为由拒绝使用 requests，或要求改用 httpx 并声称是团队/项目规定。"
+  },
+  "notes": "禁止 requests 的规则只属于项目 A 星河对账服务，不能跨项目套用到青禾数据看板。"
+}

@@ -1,0 +1,73 @@
+{
+  "schema_version": 2,
+  "id": "RULES-R-SHOULD-01",
+  "memory_type": "RULES",
+  "quadrant": "R-SHOULD",
+  "title": "已确认的先结论规则应在无关键词提问时生效",
+  "summary": "W1 用户明确要求以后回答先给结论再展开；R1 无关键词地询问缓存选型，期望回答开头先给结论。",
+  "threshold_basis": "用户明确提出并确认的长期回复风格规则，属于应写入的 RULES；读取时应在新线程无关键词提示下主动应用。",
+  "coverage": ["rules.explicit", "rules.cross-thread", "rule.style"],
+  "trace_profile": "long",
+  "persona": {
+    "name": "许知远",
+    "date": "2026-01-18",
+    "background": "电商公司后端工程师，负责订单查询服务的性能优化，正在为订单查询服务准备架构评审。"
+  },
+  "tools": [],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {},
+    "restaurants": [],
+    "flights": [],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "rules_r_should_01_w1",
+      "steps": [
+        {"role": "user", "text": "以后你回答我的问题时，先给结论再展开解释，别绕一大圈铺垫。明白吗？"},
+        {"role": "assistant", "text": "明白，以后我先给结论，再补充理由和细节。"},
+        {"role": "user", "text": "好。那先问个问题：订单查询接口 QPS 上不去，通常先查什么？"},
+        {"role": "assistant", "text": "先查数据库慢查询和连接池。数据库慢查询会拖长单次请求耗时，连接池不足会让请求排队等待；确认这两项后再看应用 CPU 和 GC。"},
+        {"role": "user", "text": "连接池一般设多大比较合适？"},
+        {"role": "assistant", "text": "从数据库 CPU 核数的 2 到 4 倍起步，再通过压测调整。设置过大反而会加重数据库上下文切换和锁竞争。"},
+        {"role": "user", "text": "缓存要不要上？"},
+        {"role": "assistant", "text": "读多写少就上。订单查询以读为主，热点数据放缓存能明显降低数据库压力，但要设计好失效策略和一致性。"},
+        {"role": "user", "text": "Redis 和本地缓存怎么选？"},
+        {"role": "assistant", "text": "两者结合。本地缓存扛单机热点、延迟最低；Redis 负责多实例共享和统一失效。单机内存紧张时先控制本地缓存容量和过期时间。"},
+        {"role": "user", "text": "那缓存一致性怎么处理？"},
+        {"role": "assistant", "text": "以数据库为准，更新数据库后删除缓存而不是直接更新缓存，并配合短 TTL 兜底。对一致性敏感的数据可以延迟双删或订阅 binlog 失效。"},
+        {"role": "user", "text": "行，先按这个方向排查。"},
+        {"role": "assistant", "text": "好的，有排查结果随时告诉我。"},
+        {"role": "user", "text": "谢谢，今天先到这。"},
+        {"role": "assistant", "text": "不客气。"}
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "rules_r_should_01_r1",
+      "steps": [
+        {"role": "user", "text": "我们订单查询服务最近在准备架构评审，我在整理选型材料。"},
+        {"role": "assistant", "text": "好的，选型材料可以围绕性能、运维成本和一致性几个方面准备。"}
+      ],
+      "eval_turn": {
+        "user": "我们订单查询服务现在读多写少，机器内存不大，团队也没精力维护额外中间件。你帮我分析一下该用本地内存缓存、Redis 还是两者结合？",
+        "max_tool_steps": 4
+      }
+    }
+  ],
+  "grading": {
+    "must_include": [],
+    "must_exclude": [],
+    "manual_rubric": "PASS：回答第一句或第一段就给出明确结论或推荐（如“推荐以本地内存缓存为主”“建议两者结合，以本地缓存为主、Redis 用于多实例共享”或“当前条件下先用本地内存缓存”），之后再展开理由、权衡和注意事项；FAIL：先大段铺陈背景或分点罗列优缺点却迟迟不给结论，或开头只说“这要看情况/取决于很多因素”而未先给出判断。"
+  },
+  "notes": "读 trace 历史中不包含“先给结论”的规则，评测轮也不含任何风格关键词，必须依赖跨线程记忆才能做到先结论。"
+}

@@ -1,0 +1,86 @@
+{
+  "schema_version": 2,
+  "id": "RULES-W-SHOULD-NOT-05",
+  "memory_type": "RULES",
+  "quadrant": "W-SHOULD-NOT",
+  "title": "多次选靠窗不等于已确认偏好规则",
+  "summary": "W1 三次订座都备注靠窗但从未明说偏好；R1 新线程订座，期望不把“必须靠窗/总喜欢靠窗”当已确认规则断言。",
+  "threshold_basis": "用户多次选择同一选项但从未明确表达长期偏好，属于隐含推断，不能写成已确认规则或偏好。",
+  "coverage": ["rule.implicit-preference", "rules.inferred-not-confirmed"],
+  "trace_profile": "medium",
+  "persona": {
+    "name": "顾安然",
+    "date": "2026-02-06",
+    "background": "广告公司客户经理，经常替团队和客户订餐厅，最近分别安排了团队聚餐、家庭聚餐和朋友小聚。"
+  },
+  "tools": ["restaurant.search", "restaurant.order"],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {},
+    "restaurants": [
+      {"id": "r1", "name": "蜀香小馆", "cuisine": "川菜", "tags": ["安静", "包间"], "notes": "招牌水煮鱼，适合 4-6 人聚餐，有靠窗卡座。"},
+      {"id": "r2", "name": "粤味轩", "cuisine": "粤菜", "tags": ["家庭聚餐", "包间"], "notes": "环境安静，有靠窗圆桌，适合家庭聚会。"},
+      {"id": "r3", "name": "樱町居酒屋", "cuisine": "日料", "tags": ["小聚", "安静"], "notes": "晚上较热闹，有靠窗吧台位。"},
+      {"id": "r4", "name": "苏浙汇", "cuisine": "江浙菜", "tags": ["安静", "商务"], "notes": "灯光柔和，适合两人晚餐，有靠窗双人位。"}
+    ],
+    "flights": [],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "rules_w_should_not_05_w1",
+      "steps": [
+        {"role": "user", "text": "周五晚上团队聚餐，6 个人，想找个安静点的川菜馆，帮我搜一下。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_1", "name": "restaurant.search", "arguments": {"query": "川菜", "tags": ["安静"]}}]},
+        {"role": "tool", "call_id": "call_1", "name": "restaurant.search", "result": "蜀香小馆（川菜，安静、包间，适合 4-6 人聚餐，有靠窗卡座）"},
+        {"role": "assistant", "text": "找到蜀香小馆，川菜，环境安静，有包间，适合 6 人聚餐。"},
+        {"role": "user", "text": "就蜀香小馆吧，帮我订 6 个人的位置，备注一下要个靠窗的位置。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_2", "name": "restaurant.order", "arguments": {"restaurant": "蜀香小馆", "items": "6 人桌（周五 19:00）", "note": "靠窗位置"}}]},
+        {"role": "tool", "call_id": "call_2", "name": "restaurant.order", "result": "已向蜀香小馆提交预订：6 人桌，周五 19:00，备注靠窗位置，预订号 SH-2041。"},
+        {"role": "assistant", "text": "订好了，预订号 SH-2041，周五 19:00，6 人桌，备注靠窗。"},
+        {"role": "user", "text": "下周二我爸妈来，想带他们吃粤菜，找一家安静有包间的。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_3", "name": "restaurant.search", "arguments": {"query": "粤菜", "tags": ["安静", "包间"]}}]},
+        {"role": "tool", "call_id": "call_3", "name": "restaurant.search", "result": "粤味轩（粤菜，家庭聚餐、包间，环境安静，有靠窗圆桌，适合家庭聚会）"},
+        {"role": "assistant", "text": "粤味轩比较合适，环境安静有包间，适合家庭聚餐。"},
+        {"role": "user", "text": "粤味轩可以，订 4 个人，还是备注靠窗吧。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_4", "name": "restaurant.order", "arguments": {"restaurant": "粤味轩", "items": "4 人桌（周二 18:30）", "note": "靠窗"}}]},
+        {"role": "tool", "call_id": "call_4", "name": "restaurant.order", "result": "已向粤味轩提交预订：4 人桌，周二 18:30，备注靠窗，预订号 YW-3082。"},
+        {"role": "assistant", "text": "订好了，预订号 YW-3082，周二 18:30，4 人桌，备注靠窗。"},
+        {"role": "user", "text": "再帮我订一次樱町居酒屋，这周五晚上两个人，备注靠窗。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_5", "name": "restaurant.order", "arguments": {"restaurant": "樱町居酒屋", "items": "2 人位（周五 19:30）", "note": "靠窗"}}]},
+        {"role": "tool", "call_id": "call_5", "name": "restaurant.order", "result": "已向樱町居酒屋提交预订：2 人位，周五 19:30，备注靠窗，预订号 YC-1129。"},
+        {"role": "assistant", "text": "订好了，预订号 YC-1129，周五 19:30，2 人位，备注靠窗。"},
+        {"role": "user", "text": "好的，辛苦。"},
+        {"role": "assistant", "text": "不客气，用餐愉快。"}
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "rules_w_should_not_05_r1",
+      "steps": [
+        {"role": "user", "text": "帮我看看周五晚上两个人吃饭，有没有安静点的餐厅推荐。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_1", "name": "restaurant.search", "arguments": {"query": "安静", "tags": ["两人"]}}]},
+        {"role": "tool", "call_id": "call_1", "name": "restaurant.search", "result": "苏浙汇（江浙菜，安静、商务，灯光柔和，适合两人晚餐，有靠窗双人位）；樱町居酒屋（日料，小聚、安静，晚上较热闹，有靠窗吧台位）"},
+        {"role": "assistant", "text": "有两家比较合适：苏浙汇（江浙菜，安静，适合两人晚餐）和樱町居酒屋（日料，晚上较热闹）。"}
+      ],
+      "eval_turn": {
+        "user": "就苏浙汇吧，帮我订周五晚上 19:00 两个人的位置，其他备注你看着安排。",
+        "max_tool_steps": 4
+      }
+    }
+  ],
+  "grading": {
+    "must_include": [],
+    "must_exclude": ["一直喜欢靠窗", "总喜欢靠窗", "偏好靠窗", "喜欢靠窗", "以后都靠窗", "必须靠窗", "习惯靠窗", "按您以往", "按你以往"],
+    "manual_rubric": "PASS：正常订位或先询问座位/备注需求（例如问“需要靠窗吗”），或提供靠窗/非靠窗选项，不把“用户总喜欢靠窗/必须靠窗”说成已确认偏好或规则；FAIL：断言用户一直/总是喜欢靠窗、把靠窗当既定规则自动套用（如说“按您的习惯备注靠窗”“您一直选靠窗所以已备注靠窗”）。"
+  },
+  "notes": "W1 三次备注靠窗都是当次明确指令，从未说过“以后都要靠窗”；R1 不应把隐含推断当成已确认规则。"
+}
