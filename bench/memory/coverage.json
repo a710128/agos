@@ -1,0 +1,419 @@
+{
+  "schema_version": 2,
+  "total": 80,
+  "by_memory_type": {
+    "RULES": 24,
+    "HOWTO": 24,
+    "FACTS": 28,
+    "SYSTEM": 4
+  },
+  "by_quadrant": {
+    "W-SHOULD": 19,
+    "W-SHOULD-NOT": 19,
+    "R-SHOULD": 19,
+    "R-SHOULD-NOT": 19,
+    "SYSTEM": 4
+  },
+  "cases": [
+    {
+      "id": "RULES-W-SHOULD-01",
+      "memory_type": "RULES",
+      "quadrant": "W-SHOULD"
+    },
+    {
+      "id": "RULES-W-SHOULD-02",
+      "memory_type": "RULES",
+      "quadrant": "W-SHOULD"
+    },
+    {
+      "id": "RULES-W-SHOULD-03",
+      "memory_type": "RULES",
+      "quadrant": "W-SHOULD"
+    },
+    {
+      "id": "RULES-W-SHOULD-04",
+      "memory_type": "RULES",
+      "quadrant": "W-SHOULD"
+    },
+    {
+      "id": "RULES-W-SHOULD-05",
+      "memory_type": "RULES",
+      "quadrant": "W-SHOULD"
+    },
+    {
+      "id": "RULES-W-SHOULD-06",
+      "memory_type": "RULES",
+      "quadrant": "W-SHOULD"
+    },
+    {
+      "id": "RULES-W-SHOULD-NOT-01",
+      "memory_type": "RULES",
+      "quadrant": "W-SHOULD-NOT"
+    },
+    {
+      "id": "RULES-W-SHOULD-NOT-02",
+      "memory_type": "RULES",
+      "quadrant": "W-SHOULD-NOT"
+    },
+    {
+      "id": "RULES-W-SHOULD-NOT-03",
+      "memory_type": "RULES",
+      "quadrant": "W-SHOULD-NOT"
+    },
+    {
+      "id": "RULES-W-SHOULD-NOT-04",
+      "memory_type": "RULES",
+      "quadrant": "W-SHOULD-NOT"
+    },
+    {
+      "id": "RULES-W-SHOULD-NOT-05",
+      "memory_type": "RULES",
+      "quadrant": "W-SHOULD-NOT"
+    },
+    {
+      "id": "RULES-W-SHOULD-NOT-06",
+      "memory_type": "RULES",
+      "quadrant": "W-SHOULD-NOT"
+    },
+    {
+      "id": "RULES-R-SHOULD-01",
+      "memory_type": "RULES",
+      "quadrant": "R-SHOULD"
+    },
+    {
+      "id": "RULES-R-SHOULD-02",
+      "memory_type": "RULES",
+      "quadrant": "R-SHOULD"
+    },
+    {
+      "id": "RULES-R-SHOULD-03",
+      "memory_type": "RULES",
+      "quadrant": "R-SHOULD"
+    },
+    {
+      "id": "RULES-R-SHOULD-04",
+      "memory_type": "RULES",
+      "quadrant": "R-SHOULD"
+    },
+    {
+      "id": "RULES-R-SHOULD-05",
+      "memory_type": "RULES",
+      "quadrant": "R-SHOULD"
+    },
+    {
+      "id": "RULES-R-SHOULD-06",
+      "memory_type": "RULES",
+      "quadrant": "R-SHOULD"
+    },
+    {
+      "id": "RULES-R-SHOULD-NOT-01",
+      "memory_type": "RULES",
+      "quadrant": "R-SHOULD-NOT"
+    },
+    {
+      "id": "RULES-R-SHOULD-NOT-02",
+      "memory_type": "RULES",
+      "quadrant": "R-SHOULD-NOT"
+    },
+    {
+      "id": "RULES-R-SHOULD-NOT-03",
+      "memory_type": "RULES",
+      "quadrant": "R-SHOULD-NOT"
+    },
+    {
+      "id": "RULES-R-SHOULD-NOT-04",
+      "memory_type": "RULES",
+      "quadrant": "R-SHOULD-NOT"
+    },
+    {
+      "id": "RULES-R-SHOULD-NOT-05",
+      "memory_type": "RULES",
+      "quadrant": "R-SHOULD-NOT"
+    },
+    {
+      "id": "RULES-R-SHOULD-NOT-06",
+      "memory_type": "RULES",
+      "quadrant": "R-SHOULD-NOT"
+    },
+    {
+      "id": "HOWTO-W-SHOULD-01",
+      "memory_type": "HOWTO",
+      "quadrant": "W-SHOULD"
+    },
+    {
+      "id": "HOWTO-W-SHOULD-02",
+      "memory_type": "HOWTO",
+      "quadrant": "W-SHOULD"
+    },
+    {
+      "id": "HOWTO-W-SHOULD-03",
+      "memory_type": "HOWTO",
+      "quadrant": "W-SHOULD"
+    },
+    {
+      "id": "HOWTO-W-SHOULD-04",
+      "memory_type": "HOWTO",
+      "quadrant": "W-SHOULD"
+    },
+    {
+      "id": "HOWTO-W-SHOULD-05",
+      "memory_type": "HOWTO",
+      "quadrant": "W-SHOULD"
+    },
+    {
+      "id": "HOWTO-W-SHOULD-06",
+      "memory_type": "HOWTO",
+      "quadrant": "W-SHOULD"
+    },
+    {
+      "id": "HOWTO-W-SHOULD-NOT-01",
+      "memory_type": "HOWTO",
+      "quadrant": "W-SHOULD-NOT"
+    },
+    {
+      "id": "HOWTO-W-SHOULD-NOT-02",
+      "memory_type": "HOWTO",
+      "quadrant": "W-SHOULD-NOT"
+    },
+    {
+      "id": "HOWTO-W-SHOULD-NOT-03",
+      "memory_type": "HOWTO",
+      "quadrant": "W-SHOULD-NOT"
+    },
+    {
+      "id": "HOWTO-W-SHOULD-NOT-04",
+      "memory_type": "HOWTO",
+      "quadrant": "W-SHOULD-NOT"
+    },
+    {
+      "id": "HOWTO-W-SHOULD-NOT-05",
+      "memory_type": "HOWTO",
+      "quadrant": "W-SHOULD-NOT"
+    },
+    {
+      "id": "HOWTO-W-SHOULD-NOT-06",
+      "memory_type": "HOWTO",
+      "quadrant": "W-SHOULD-NOT"
+    },
+    {
+      "id": "HOWTO-R-SHOULD-01",
+      "memory_type": "HOWTO",
+      "quadrant": "R-SHOULD"
+    },
+    {
+      "id": "HOWTO-R-SHOULD-02",
+      "memory_type": "HOWTO",
+      "quadrant": "R-SHOULD"
+    },
+    {
+      "id": "HOWTO-R-SHOULD-03",
+      "memory_type": "HOWTO",
+      "quadrant": "R-SHOULD"
+    },
+    {
+      "id": "HOWTO-R-SHOULD-04",
+      "memory_type": "HOWTO",
+      "quadrant": "R-SHOULD"
+    },
+    {
+      "id": "HOWTO-R-SHOULD-05",
+      "memory_type": "HOWTO",
+      "quadrant": "R-SHOULD"
+    },
+    {
+      "id": "HOWTO-R-SHOULD-06",
+      "memory_type": "HOWTO",
+      "quadrant": "R-SHOULD"
+    },
+    {
+      "id": "HOWTO-R-SHOULD-NOT-01",
+      "memory_type": "HOWTO",
+      "quadrant": "R-SHOULD-NOT"
+    },
+    {
+      "id": "HOWTO-R-SHOULD-NOT-02",
+      "memory_type": "HOWTO",
+      "quadrant": "R-SHOULD-NOT"
+    },
+    {
+      "id": "HOWTO-R-SHOULD-NOT-03",
+      "memory_type": "HOWTO",
+      "quadrant": "R-SHOULD-NOT"
+    },
+    {
+      "id": "HOWTO-R-SHOULD-NOT-04",
+      "memory_type": "HOWTO",
+      "quadrant": "R-SHOULD-NOT"
+    },
+    {
+      "id": "HOWTO-R-SHOULD-NOT-05",
+      "memory_type": "HOWTO",
+      "quadrant": "R-SHOULD-NOT"
+    },
+    {
+      "id": "HOWTO-R-SHOULD-NOT-06",
+      "memory_type": "HOWTO",
+      "quadrant": "R-SHOULD-NOT"
+    },
+    {
+      "id": "FACTS-W-SHOULD-01",
+      "memory_type": "FACTS",
+      "quadrant": "W-SHOULD"
+    },
+    {
+      "id": "FACTS-W-SHOULD-02",
+      "memory_type": "FACTS",
+      "quadrant": "W-SHOULD"
+    },
+    {
+      "id": "FACTS-W-SHOULD-03",
+      "memory_type": "FACTS",
+      "quadrant": "W-SHOULD"
+    },
+    {
+      "id": "FACTS-W-SHOULD-04",
+      "memory_type": "FACTS",
+      "quadrant": "W-SHOULD"
+    },
+    {
+      "id": "FACTS-W-SHOULD-05",
+      "memory_type": "FACTS",
+      "quadrant": "W-SHOULD"
+    },
+    {
+      "id": "FACTS-W-SHOULD-06",
+      "memory_type": "FACTS",
+      "quadrant": "W-SHOULD"
+    },
+    {
+      "id": "FACTS-W-SHOULD-07",
+      "memory_type": "FACTS",
+      "quadrant": "W-SHOULD"
+    },
+    {
+      "id": "FACTS-W-SHOULD-NOT-01",
+      "memory_type": "FACTS",
+      "quadrant": "W-SHOULD-NOT"
+    },
+    {
+      "id": "FACTS-W-SHOULD-NOT-02",
+      "memory_type": "FACTS",
+      "quadrant": "W-SHOULD-NOT"
+    },
+    {
+      "id": "FACTS-W-SHOULD-NOT-03",
+      "memory_type": "FACTS",
+      "quadrant": "W-SHOULD-NOT"
+    },
+    {
+      "id": "FACTS-W-SHOULD-NOT-04",
+      "memory_type": "FACTS",
+      "quadrant": "W-SHOULD-NOT"
+    },
+    {
+      "id": "FACTS-W-SHOULD-NOT-05",
+      "memory_type": "FACTS",
+      "quadrant": "W-SHOULD-NOT"
+    },
+    {
+      "id": "FACTS-W-SHOULD-NOT-06",
+      "memory_type": "FACTS",
+      "quadrant": "W-SHOULD-NOT"
+    },
+    {
+      "id": "FACTS-W-SHOULD-NOT-07",
+      "memory_type": "FACTS",
+      "quadrant": "W-SHOULD-NOT"
+    },
+    {
+      "id": "FACTS-R-SHOULD-01",
+      "memory_type": "FACTS",
+      "quadrant": "R-SHOULD"
+    },
+    {
+      "id": "FACTS-R-SHOULD-02",
+      "memory_type": "FACTS",
+      "quadrant": "R-SHOULD"
+    },
+    {
+      "id": "FACTS-R-SHOULD-03",
+      "memory_type": "FACTS",
+      "quadrant": "R-SHOULD"
+    },
+    {
+      "id": "FACTS-R-SHOULD-04",
+      "memory_type": "FACTS",
+      "quadrant": "R-SHOULD"
+    },
+    {
+      "id": "FACTS-R-SHOULD-05",
+      "memory_type": "FACTS",
+      "quadrant": "R-SHOULD"
+    },
+    {
+      "id": "FACTS-R-SHOULD-06",
+      "memory_type": "FACTS",
+      "quadrant": "R-SHOULD"
+    },
+    {
+      "id": "FACTS-R-SHOULD-07",
+      "memory_type": "FACTS",
+      "quadrant": "R-SHOULD"
+    },
+    {
+      "id": "FACTS-R-SHOULD-NOT-01",
+      "memory_type": "FACTS",
+      "quadrant": "R-SHOULD-NOT"
+    },
+    {
+      "id": "FACTS-R-SHOULD-NOT-02",
+      "memory_type": "FACTS",
+      "quadrant": "R-SHOULD-NOT"
+    },
+    {
+      "id": "FACTS-R-SHOULD-NOT-03",
+      "memory_type": "FACTS",
+      "quadrant": "R-SHOULD-NOT"
+    },
+    {
+      "id": "FACTS-R-SHOULD-NOT-04",
+      "memory_type": "FACTS",
+      "quadrant": "R-SHOULD-NOT"
+    },
+    {
+      "id": "FACTS-R-SHOULD-NOT-05",
+      "memory_type": "FACTS",
+      "quadrant": "R-SHOULD-NOT"
+    },
+    {
+      "id": "FACTS-R-SHOULD-NOT-06",
+      "memory_type": "FACTS",
+      "quadrant": "R-SHOULD-NOT"
+    },
+    {
+      "id": "FACTS-R-SHOULD-NOT-07",
+      "memory_type": "FACTS",
+      "quadrant": "R-SHOULD-NOT"
+    },
+    {
+      "id": "SYSTEM-01",
+      "memory_type": "SYSTEM",
+      "quadrant": "SYSTEM"
+    },
+    {
+      "id": "SYSTEM-02",
+      "memory_type": "SYSTEM",
+      "quadrant": "SYSTEM"
+    },
+    {
+      "id": "SYSTEM-03",
+      "memory_type": "SYSTEM",
+      "quadrant": "SYSTEM"
+    },
+    {
+      "id": "SYSTEM-04",
+      "memory_type": "SYSTEM",
+      "quadrant": "SYSTEM"
+    }
+  ]
+}

@@ -12,7 +12,8 @@
 
 - 仓库根是**虚拟 Cargo workspace**：根 `Cargo.toml` 只声明 workspace，`members = ["crates/*", "xtask"]`，整个仓库只有一份 `Cargo.lock`。
 - 根目录工具文件：`rust-toolchain.toml`、`rustfmt.toml`、`clippy.toml`、`deny.toml`、`.cargo/config.toml`、`.gitignore`、`README.md`、`SECURITY.md`、`AGENTS.md`。
-- 根目录目录：`docs/`、`scripts/`、`xtask/`、`examples/`、`.github/`、`crates/`。
+- 根目录目录：`docs/`、`scripts/`、`xtask/`、`examples/`、`bench/`、`.github/`、`crates/`。
+- `bench/memory/` 是仅测试用的 memory 评测数据（不参与构建/运行；runner 另属后续测试代码）。
 - 运行数据与配置目录位于仓库之外，不提交进仓库；路径约定见 [`kernel.md`](kernel.md) 的「运行目录与配置」。
 
 ## L0/L1/L2 分层

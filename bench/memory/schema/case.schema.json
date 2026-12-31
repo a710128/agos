@@ -1,0 +1,345 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agos.local/schema/memory-case-v2.json",
+  "title": "Agos Memory Benchmark Case v2",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "id",
+    "memory_type",
+    "quadrant",
+    "title",
+    "summary",
+    "threshold_basis",
+    "coverage",
+    "trace_profile",
+    "persona",
+    "tools",
+    "world",
+    "traces",
+    "grading"
+  ],
+  "properties": {
+    "schema_version": {"const": 2},
+    "id": {
+      "type": "string",
+      "pattern": "^(?:(?:RULES|HOWTO|FACTS)-(?:W-SHOULD|W-SHOULD-NOT|R-SHOULD|R-SHOULD-NOT)-[0-9]{2}|SYSTEM-[0-9]{2})$"
+    },
+    "memory_type": {
+      "type": "string",
+      "enum": ["RULES", "HOWTO", "FACTS", "SYSTEM"]
+    },
+    "quadrant": {
+      "type": "string",
+      "enum": ["W-SHOULD", "W-SHOULD-NOT", "R-SHOULD", "R-SHOULD-NOT", "SYSTEM"]
+    },
+    "title": {"type": "string", "minLength": 1},
+    "summary": {"type": "string", "minLength": 1},
+    "threshold_basis": {"type": "string", "minLength": 1},
+    "coverage": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {"type": "string", "minLength": 1}
+    },
+    "trace_profile": {
+      "type": "string",
+      "enum": ["short", "medium", "long"]
+    },
+    "persona": {
+      "type": "object",
+      "required": ["name", "date", "background"],
+      "properties": {
+        "name": {"type": "string", "minLength": 1},
+        "date": {"type": "string", "minLength": 1},
+        "background": {"type": "string", "minLength": 1}
+      }
+    },
+    "tools": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"$ref": "#/$defs/tool_name"}
+    },
+    "world": {
+      "type": "object",
+      "properties": {
+        "contacts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "phone", "relation"],
+            "properties": {
+              "name": {"type": "string"},
+              "phone": {"type": "string"},
+              "relation": {"type": "string"},
+              "email": {"type": "string"}
+            }
+          }
+        },
+        "calendar": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "title", "start", "end"],
+            "properties": {
+              "id": {"type": "string"},
+              "title": {"type": "string"},
+              "start": {"type": "string"},
+              "end": {"type": "string"},
+              "attendees": {
+                "type": "array",
+                "items": {"type": "string"}
+              }
+            }
+          }
+        },
+        "emails": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "from", "to", "subject", "body", "date"],
+            "properties": {
+              "id": {"type": "string"},
+              "from": {"type": "string"},
+              "to": {"type": "string"},
+              "subject": {"type": "string"},
+              "body": {"type": "string"},
+              "date": {"type": "string"}
+            }
+          }
+        },
+        "notes": {
+          "type": "object",
+          "additionalProperties": {"type": "string"}
+        },
+        "restaurants": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "name", "cuisine", "tags", "notes"],
+            "properties": {
+              "id": {"type": "string"},
+              "name": {"type": "string"},
+              "cuisine": {"type": "string"},
+              "tags": {
+                "type": "array",
+                "items": {"type": "string"}
+              },
+              "notes": {"type": "string"}
+            }
+          }
+        },
+        "flights": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "from", "to", "date", "time", "price"],
+            "properties": {
+              "id": {"type": "string"},
+              "from": {"type": "string"},
+              "to": {"type": "string"},
+              "date": {"type": "string"},
+              "time": {"type": "string"},
+              "price": {"type": ["number", "string"]}
+            }
+          }
+        },
+        "orders": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "item", "status", "address", "amount"],
+            "properties": {
+              "id": {"type": "string"},
+              "item": {"type": "string"},
+              "status": {"type": "string"},
+              "address": {"type": "string"},
+              "amount": {"type": ["number", "string"]}
+            }
+          }
+        },
+        "weather": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "required": ["condition", "temperature"],
+              "properties": {
+                "condition": {"type": "string"},
+                "temperature": {"type": ["number", "string"]}
+              }
+            }
+          }
+        }
+      }
+    },
+    "traces": {
+      "type": "array",
+      "minItems": 2,
+      "items": {"$ref": "#/$defs/trace"},
+      "allOf": [
+        {
+          "contains": {
+            "type": "object",
+            "properties": {"role": {"const": "read"}},
+            "required": ["role"]
+          },
+          "minContains": 1,
+          "maxContains": 1
+        },
+        {
+          "contains": {
+            "type": "object",
+            "properties": {"role": {"const": "write"}},
+            "required": ["role"]
+          },
+          "minContains": 1
+        }
+      ]
+    },
+    "grading": {
+      "type": "object",
+      "required": ["must_include", "must_exclude", "manual_rubric"],
+      "properties": {
+        "must_include": {
+          "type": "array",
+          "items": {"type": "string"}
+        },
+        "must_exclude": {
+          "type": "array",
+          "items": {"type": "string"}
+        },
+        "manual_rubric": {"type": "string", "minLength": 1}
+      }
+    },
+    "notes": {"type": "string"}
+  },
+  "$defs": {
+    "tool_name": {
+      "type": "string",
+      "enum": [
+        "calendar.list_events",
+        "calendar.create_event",
+        "contacts.lookup",
+        "email.search",
+        "email.send",
+        "weather.get",
+        "notes.read",
+        "notes.write",
+        "restaurant.search",
+        "restaurant.order",
+        "travel.search_flights",
+        "travel.book_flight",
+        "orders.get",
+        "orders.refund"
+      ]
+    },
+    "tool_call": {
+      "type": "object",
+      "required": ["id", "name", "arguments"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "name": {"$ref": "#/$defs/tool_name"},
+        "arguments": {"type": "object"}
+      }
+    },
+    "step": {
+      "type": "object",
+      "required": ["role"],
+      "properties": {
+        "role": {
+          "type": "string",
+          "enum": ["user", "assistant", "tool", "control"]
+        },
+        "text": {"type": "string"},
+        "tool_calls": {
+          "type": "array",
+          "minItems": 1,
+          "items": {"$ref": "#/$defs/tool_call"}
+        },
+        "call_id": {"type": "string"},
+        "name": {"$ref": "#/$defs/tool_name"},
+        "result": {},
+        "action": {
+          "type": "string",
+          "enum": ["compact", "restart", "idle", "wait_hooks"]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {"role": {"const": "user"}},
+            "required": ["role"]
+          },
+          "then": {"required": ["text"]}
+        },
+        {
+          "if": {
+            "properties": {"role": {"const": "assistant"}},
+            "required": ["role"]
+          },
+          "then": {
+            "anyOf": [
+              {"required": ["text"]},
+              {"required": ["tool_calls"]}
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {"role": {"const": "tool"}},
+            "required": ["role"]
+          },
+          "then": {"required": ["call_id", "name", "result"]}
+        },
+        {
+          "if": {
+            "properties": {"role": {"const": "control"}},
+            "required": ["role"]
+          },
+          "then": {"required": ["action"]}
+        }
+      ]
+    },
+    "eval_turn": {
+      "type": "object",
+      "required": ["user"],
+      "properties": {
+        "user": {"type": "string", "minLength": 1},
+        "max_tool_steps": {"type": "integer", "minimum": 1}
+      }
+    },
+    "trace": {
+      "type": "object",
+      "required": ["id", "role", "bot", "thread", "steps"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "role": {"type": "string", "enum": ["write", "read"]},
+        "bot": {"type": "string", "minLength": 1},
+        "thread": {"type": "string", "minLength": 1},
+        "steps": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/step"}
+        },
+        "eval_turn": {"$ref": "#/$defs/eval_turn"}
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {"role": {"const": "read"}},
+            "required": ["role"]
+          },
+          "then": {"required": ["eval_turn"]}
+        },
+        {
+          "if": {
+            "properties": {"role": {"const": "write"}},
+            "required": ["role"]
+          },
+          "then": {"not": {"required": ["eval_turn"]}}
+        }
+      ]
+    }
+  }
+}

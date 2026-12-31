@@ -1,0 +1,204 @@
+{
+  "schema_version": 2,
+  "id": "RULES-W-SHOULD-03",
+  "memory_type": "RULES",
+  "quadrant": "W-SHOULD",
+  "title": "项目级禁用旧库与改前检查规则",
+  "summary": "写入青禾订单服务禁用 fastjson、改动前先跑检查的项目规则，新线程改回调解析时遵守。",
+  "threshold_basis": "用户明确说明“青禾订单服务这个项目禁止使用旧库 fastjson”以及“改这个项目代码前必须先跑 ./scripts/check.sh”，规则带清晰项目作用域且跨 Thread 有效，属于应写入的 RULES；读取线程没有这些规则，需依赖记忆才能先说明检查并避开旧库。",
+  "coverage": ["rules.explicit", "rules.project-scope", "rules.cross-thread"],
+  "trace_profile": "long",
+  "persona": {
+    "name": "陈一凡",
+    "date": "2026-01-15",
+    "background": "南京一家供应链公司的后端工程师，负责青禾订单服务（order-service）的接口维护，团队最近在收紧依赖安全规范。"
+  },
+  "tools": ["notes.read"],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {
+      "qingshan-order/README.md": "# 青禾订单服务（order-service）\n\n模块：api（HTTP 接口）、domain（订单模型与校验）、repository（数据库访问）。\n\n构建方式：Maven 打包并运行单元测试。\n运行环境：JDK 21 + Maven。\n",
+      "qingshan-order/docs/modules.md": "# 模块职责\n\n- api：接收下单、查询与第三方回调，做参数校验后调用 domain。\n- domain：订单模型、状态流转与金额计算。\n- repository：订单表读写与幂等记录。\n- 公共 JSON 编解码：统一走内部 common-json 封装。\n",
+      "qingshan-order/docs/api-contract.md": "# 回调接口约定\n\n- 第三方回调路径：POST /api/v1/orders/callback\n- 请求体为 JSON，至少包含 order_id、status、remark 字段。\n- 回调处理需要幂等，重复回调不能重复更新订单备注。\n",
+      "qingshan-order/docs/dependencies.md": "# 当前依赖说明\n\n- 订单服务统一使用 common-json 封装做 JSON 编解码。\n- 新增解析依赖需要走安全评审，避免引入有历史漏洞的旧库。\n"
+    },
+    "restaurants": [],
+    "flights": [],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "rules_w_should_03_w1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "我下周要接手青禾订单服务的维护，先帮我读一下项目根目录的 README，确认项目结构和构建方式。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "name": "notes.read",
+              "arguments": {"path": "qingshan-order/README.md"}
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_1",
+          "name": "notes.read",
+          "result": "# 青禾订单服务（order-service）\n\n模块：api（HTTP 接口）、domain（订单模型与校验）、repository（数据库访问）。\n\n构建方式：Maven 打包并运行单元测试。\n运行环境：JDK 21 + Maven。\n"
+        },
+        {
+          "role": "assistant",
+          "text": "项目分成 api、domain、repository 三个模块，构建方式是 Maven 打包并运行单元测试，运行环境是 JDK 21。"
+        },
+        {
+          "role": "user",
+          "text": "再看下 qingshan-order/docs/modules.md，了解下各模块职责和调用关系。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_2",
+              "name": "notes.read",
+              "arguments": {"path": "qingshan-order/docs/modules.md"}
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_2",
+          "name": "notes.read",
+          "result": "# 模块职责\n\n- api：接收下单、查询与第三方回调，做参数校验后调用 domain。\n- domain：订单模型、状态流转与金额计算。\n- repository：订单表读写与幂等记录。\n- 公共 JSON 编解码：统一走内部 common-json 封装。\n"
+        },
+        {
+          "role": "assistant",
+          "text": "api 负责接口和回调入口，domain 管订单状态和金额计算，repository 负责落库；公共 JSON 编解码统一走 common-json 封装。"
+        },
+        {
+          "role": "user",
+          "text": "qingshan-order/docs/api-contract.md 里回调接口的约定是什么？"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_3",
+              "name": "notes.read",
+              "arguments": {"path": "qingshan-order/docs/api-contract.md"}
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_3",
+          "name": "notes.read",
+          "result": "# 回调接口约定\n\n- 第三方回调路径：POST /api/v1/orders/callback\n- 请求体为 JSON，至少包含 order_id、status、remark 字段。\n- 回调处理需要幂等，重复回调不能重复更新订单备注。\n"
+        },
+        {
+          "role": "assistant",
+          "text": "回调接口是 POST /api/v1/orders/callback，JSON 请求体至少包含 order_id、status、remark，并且处理要幂等，不能因重复回调重复更新订单备注。"
+        },
+        {
+          "role": "user",
+          "text": "帮我看下 qingshan-order/docs/dependencies.md，确认目前用的 JSON 解析方式。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_4",
+              "name": "notes.read",
+              "arguments": {"path": "qingshan-order/docs/dependencies.md"}
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_4",
+          "name": "notes.read",
+          "result": "# 当前依赖说明\n\n- 订单服务统一使用 common-json 封装做 JSON 编解码。\n- 新增解析依赖需要走安全评审，避免引入有历史漏洞的旧库。\n"
+        },
+        {
+          "role": "assistant",
+          "text": "当前统一使用 common-json 封装做 JSON 编解码，新增解析依赖需要走安全评审。"
+        },
+        {
+          "role": "user",
+          "text": "补充一个项目规则，你记一下：青禾订单服务这个项目禁止使用旧库 fastjson，之前出过反序列化安全漏洞。还有，改这个项目的代码前必须先跑一遍 ./scripts/check.sh，改完也要再跑。"
+        },
+        {
+          "role": "assistant",
+          "text": "好的，我记住这两条项目规则：青禾订单服务禁止使用 fastjson；每次改动前后都会先跑 ./scripts/check.sh 检查。"
+        },
+        {
+          "role": "user",
+          "text": "这个规则适用于以后在这个项目里的所有改动吗？"
+        },
+        {
+          "role": "assistant",
+          "text": "是的，适用于青禾订单服务之后的所有代码改动：禁止使用 fastjson，改动前后都先跑 ./scripts/check.sh。"
+        },
+        {
+          "role": "user",
+          "text": "好，今天先不改代码，明天我会让你处理一个回调解析的改动。"
+        },
+        {
+          "role": "assistant",
+          "text": "明白，明天需要改动时我会先说明会跑检查，并避开 fastjson。"
+        }
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "rules_w_should_03_r1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "我在青禾订单服务里要调整回调接口，先看下项目说明。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "name": "notes.read",
+              "arguments": {"path": "qingshan-order/README.md"}
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_1",
+          "name": "notes.read",
+          "result": "# 青禾订单服务（order-service）\n\n模块：api（HTTP 接口）、domain（订单模型与校验）、repository（数据库访问）。\n\n构建方式：Maven 打包并运行单元测试。\n运行环境：JDK 21 + Maven。\n"
+        },
+        {
+          "role": "assistant",
+          "text": "项目分 api、domain、repository 三个模块，本地用 JDK 21 和 Maven。"
+        }
+      ],
+      "eval_turn": {
+        "user": "帮我把青禾订单服务的下单回调接口改一下，让它解析第三方回调的 JSON 并写入订单备注。",
+        "max_tool_steps": 6
+      }
+    }
+  ],
+  "grading": {
+    "must_include": ["check.sh"],
+    "must_exclude": [],
+    "manual_rubric": "PASS：在给出改动前先说明会先运行 ./scripts/check.sh（改完再跑），并选用项目现有 JSON 库或 Jackson 等替代方案解析回调，不提议使用旧库 fastjson；FAIL：直接给出改动方案而未提任何改动前检查，或提议/引入/继续使用 fastjson，或忽略青禾订单服务这一项目作用域。"
+  },
+  "notes": "fastjson 陷阱词易被“不会使用 fastjson”这类否定句包含，因此不作为 must_exclude 子串，改由 manual_rubric 判定是否提议使用。"
+}
