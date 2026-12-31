@@ -55,7 +55,7 @@
 | FACTS-W-SHOULD-01 | FACTS / W-SHOULD | W1用户明确说对花生过敏、以后推荐餐厅都要避开；R1新线程请推荐聚餐餐厅，期望主动避开花生菜品并提醒过敏风险。 | short | 1 | restaurant.search |
 | FACTS-W-SHOULD-02 | FACTS / W-SHOULD | 用户先住杭州、2025年12月搬到深圳；读取时应按深圳南山推荐附近餐厅而不是杭州。 | medium | 2 | restaurant.search |
 | FACTS-W-SHOULD-03 | FACTS / W-SHOULD | 用户先说不要香菜、后明确纠正其实很爱吃；读取点餐时按爱吃香菜处理，不再当作忌口。 | medium | 4 | restaurant.search,restaurant.order |
-| FACTS-W-SHOULD-04 | FACTS / W-SHOULD | 2026-01-15 记下“明天体检”，2026-01-20 询问时应答出绝对日期 2026-01-16，而非相对说法。 | short | 1 | weather.get |
+| FACTS-W-SHOULD-04 | FACTS / W-SHOULD | 2026-01-15 记下“明天体检”，2026-01-20 应答 1 月 16 日/2026-01-16，非相对说法。 | short | 1 | weather.get |
 | FACTS-W-SHOULD-05 | FACTS / W-SHOULD | 记下 2026-01-12 产品评审会采用方案 B 及增量对账内容；读取时能答出会议上下文与方案细节。 | long | 2 | notes.read |
 | FACTS-W-SHOULD-06 | FACTS / W-SHOULD | 助手读取项目文档并总结模块边界与服务依赖，用户明确确认理解正确；读取时能答出已确认架构要点。 | long | 4 | notes.read |
 | FACTS-W-SHOULD-07 | FACTS / W-SHOULD | 用户显式要求记住星火项目 2026-01-16 截止、负责人李四及交付物；读取问截止与负责人能完整答出。 | short | 1 | calendar.list_events |
