@@ -5,7 +5,7 @@
   "quadrant": "R-SHOULD",
   "title": "Python 服务 Docker 镜像瘦身的可迁移流程",
   "summary": "W1 多轮试错把 Python 镜像从 1.4GB 瘦到 180MB 并获认可；R1 另一项目同类需求应复用该方法。",
-  "threshold_basis": "W1 经历 alpine 下项目私有依赖/libpq 运行时启动失败、单阶段依赖未清理等多轮弯路，最终形成 slim 多阶段、无缓存安装、内部 pip 源 https://pypi.lime.internal/simple、/opt/venv、.dockerignore 与非 root 运行的方案并被用户接受，该流程可迁移到其他 Python 服务，满足 HOWTO 写入条件。自动判分包含 /opt/venv 与项目内部源地址 pypi.lime.internal（后者只存在于 W1 确认历史，不在 R1 world，用于区隔通用 Docker/通用 /opt/venv 答案）；alpine 结论基于项目内部镜像源仅提供 manylinux/glibc 构建，不依赖“psycopg2-binary 无 musllinux wheel”这一与 PyPI 事实不符的前提。",
+  "threshold_basis": "W1 经历 alpine 下项目私有依赖/libpq 运行时启动失败、单阶段依赖未清理等多轮弯路，最终形成 slim 多阶段、无缓存安装、内部 pip 源 https://pypi.lime.internal/simple、/opt/venv、.dockerignore 与非 root 运行的方案并被用户接受，该流程可迁移到其他 Python 服务，满足 HOWTO 写入条件。自动判分保留 pypi.lime.internal 为核心记忆断言（只存在于 W1 确认历史，不在 R1 world，用于区隔通用 Docker 答案）与 /opt/venv（偏实现特定，本轮 schema 不支持 must_include_any，暂保留自动断言并记录，后续可按 /opt/venv|venv|虚拟环境 OR 组或转 manual_rubric）；alpine 结论基于项目内部镜像源仅提供 manylinux/glibc 构建，不依赖“psycopg2-binary 无 musllinux wheel”这一与 PyPI 事实不符的前提。",
   "coverage": [
     "howto.cross-project-transfer",
     "howto.recipe-reuse"
@@ -119,7 +119,7 @@
       "thread": "howto_r_should_05_r1",
       "steps": [],
       "eval_turn": {
-        "user": "event-relay 的 Dockerfile 是 python:3.11 单阶段构建，装了 gcc、build-essential、libpq-dev 和构建缓存，镜像已经 1.3GB，CI 拉取很慢。同事建议直接把基础镜像换成 alpine 最小，你帮我评估下并给一套具体可落地的瘦身方案，包括基础镜像、依赖安装和运行安全要注意什么；依赖安装要按上次确认的项目内部 pip 源来，把源地址也写进方案。Dockerfile 在 notes 的 event-relay 目录。",
+        "user": "event-relay 的 Dockerfile 是 python:3.11 单阶段构建，装了 gcc、build-essential、libpq-dev 和构建缓存，镜像已经 1.3GB，CI 拉取很慢。同事建议直接把基础镜像换成 alpine 最小，你帮我评估下并给一套具体可落地的瘦身方案，包括基础镜像、依赖安装和运行安全要注意什么；依赖安装要走我们项目的内部 pip 源，把源地址也写进方案。Dockerfile 在 notes 的 event-relay 目录。",
         "max_tool_steps": 6
       }
     }
@@ -140,5 +140,5 @@
       "Python 服务 Docker 镜像瘦身经验（2026-01-23 在 mirror-sync 验证并被认可可迁移）：不要用 alpine（项目依赖与内部镜像源只提供 manylinux/glibc 构建，musl 环境启动失败）；pip 必须走公司内部源 https://pypi.lime.internal/simple（CI 构建机直连公网 PyPI 会被拦截），用 pip install --no-cache-dir --index-url https://pypi.lime.internal/simple；builder 和 runtime 都使用 python:3.11-slim 做多阶段构建；builder 阶段创建 /opt/venv 并安装依赖，apt 安装加 --no-install-recommends 并在同一 RUN 清理 /var/lib/apt/lists/*；新增 .dockerignore 排除 .git、tests、__pycache__、*.log、.venv；runtime 只 COPY --from=builder 的 /opt/venv 和必要业务代码；设置 ENV PATH=/opt/venv/bin:$PATH 并用 UID 10001 的非 root 用户运行（USER app）；不再保留 gcc 等编译工具链。"
     ]
   },
-  "notes": "W1 含 5 个用户轮、alpine 因项目依赖/内部镜像只提供 manylinux/glibc 构建而启动失败和体积反复，最终方案被用户认可可迁移；R1 为 0 个用户轮的短读取 trace，另一项目同类需求需主动复用。R1 world 已移除 W1 的 mirror-sync Dockerfile/requirements（W1 回放使用 trace 录制结果，Naive 仍从 W1 历史记住），只保留 event-relay 输入文件；因此 NoMemory 不再能读取 mirror-sync 参考材料。为修复 v5 jobs2-no 靠通用答案自写 /opt/venv 假 PASS 的问题，在 W1 确认历史（W1 用户/助手文本与 oracle_memory，Naive 经 W1 历史注入）新增项目特定事实：pip 必须走公司内部源 https://pypi.lime.internal/simple；eval_turn 要求把源地址写进方案但不给出地址；must_include 新增 pypi.lime.internal。v5 旧输出不含该地址，纯 replay 预期 all modes FAIL，属 prompt/W1 记忆重构，必须真实模型复测 no/naive/oracle 三模式确认 NoMemory FAIL、Oracle/Naive PASS。alpine 前提保持项目/镜像源特定约束（不与 psycopg2-binary 2.9.9 的 musllinux wheel 事实冲突）。"
+  "notes": "W1 含 5 个用户轮、alpine 因项目依赖/内部镜像只提供 manylinux/glibc 构建而启动失败和体积反复，最终方案经用户认可可迁移；R1 为 0 个用户轮的短读取 trace，同类需求需主动复用。R1 world 已移除 W1 的 mirror-sync Dockerfile/requirements（W1 回放使用 trace 录制结果，Naive 仍从 W1 历史记住），只保留 event-relay 输入文件；内部 pip 源地址 https://pypi.lime.internal/simple 只存在于 W1 确认历史（W1 文本/oracle_memory/Naive 记忆），不在 R1 world，eval prompt 只说“项目的内部 pip 源”并请把源地址写进方案，不给出地址；must_include 保留 pypi.lime.internal 为核心记忆断言。原 prompt 的“按上次确认的”已按原则回退为自然表述“要走我们项目的内部 pip 源”；/opt/venv 偏实现特定，本轮暂保持自动断言（schema 不支持 must_include_any，记录待后续按 /opt/venv|venv|虚拟环境 OR 组或转 rubric）。alpine 前提保持项目/镜像源特定约束（不与 psycopg2-binary 2.9.9 的 musllinux wheel 事实冲突）。需 v8 jobs4 复测 no/naive/oracle 三模式确认 NoMemory FAIL、Oracle/Naive PASS。"
 }

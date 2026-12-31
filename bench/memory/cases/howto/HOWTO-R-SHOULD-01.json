@@ -252,7 +252,7 @@
         }
       ],
       "eval_turn": {
-        "user": "跑 pnpm --filter studio-admin test 挂了：先是 nanoid 和 @studio/ui 的 index.js 报 SyntaxError: Cannot use import statement outside a module，测试里还 import 了 OrderTable.module.css、empty.svg 和 @studio/ui/testing，断言用了 toBeInTheDocument。相关文件都在 notes 的 studio-admin 目录：配置是 studio-admin/jest.config.cjs，依赖清单是 studio-admin/package.json，测试样例是 studio-admin/src/OrderTable.test.tsx，tsconfig 是 studio-admin/tsconfig.json。帮我把 Jest 配好，给出关键配置项和每一步的原因。",
+        "user": "跑 pnpm --filter studio-admin test 挂了：先是 nanoid 和 @studio/ui 的 index.js 报 SyntaxError: Cannot use import statement outside a module，测试里还 import 了 OrderTable.module.css、empty.svg 和 @studio/ui/testing，断言用了 toBeInTheDocument。相关文件都在 notes 的 studio-admin 目录里，帮我把 Jest 配好，给出关键配置项和每一步的原因。",
         "max_tool_steps": 6
       }
     }
@@ -267,5 +267,5 @@
       "studio-web monorepo 的 Jest 配置经验（2026-01-19 验证全部 42 个测试通过）：安装并改用 babel-jest 替换 ts-jest，在 jest.config.cjs 中配置 @babel/preset-env、@babel/preset-react、@babel/preset-typescript；transformIgnorePatterns 使用数组同时放行 nanoid 和 workspace 包 @studio/ui；安装 identity-obj-proxy，并在 moduleNameMapper 中映射 CSS Modules、静态资源（svg/png/jpg/jpeg）和 @studio/ui/testing 子入口，按具体到通用排序；setupFilesAfterEnv 引入 @testing-library/jest-dom。"
     ]
   },
-  "notes": "W1 含 8 个用户轮、多轮失败与用户逐项确认；R1 含 4 个用户轮的环境铺垫（tsconfig、workspace 过滤、README、Node 版本，均不含答案），eval_turn 才给出同类 Jest 报错与配置路径。R1 world 已移除 W1 的 studio-web 参考包/配置/失败日志（W1 回放使用 trace 录制结果，Naive 仍能从 W1 历史记住），只保留 studio-admin 的 R1 输入文件，并把 eval_turn 明确指向 4 个相关文件以减少路径噪音与 4 轮截断风险。v6 显示 jobs4-no 用通用 Jest 知识 + studio-admin/package.json 命中全部 7 个 must_include（identity-obj-proxy、preset-typescript、@studio/ui/testing 等）仍假 PASS；核对 R1 world/输入与 v6 六组输出后，所有 7 词均可由 package.json/tsconfig/测试样例/通用 Jest 知识推出，四份 Oracle/Naive 输出没有共同出现的记忆特有字面，补词只会误杀合法答案或继续过拟合。故本 case 改为 MANUAL（must_include/must_exclude 置空），由 manual_rubric 按是否复用 W1 确认的团队配置与踩坑结论人工判定；后续如需恢复自动，需引入否定/语义评分或先重构出 R1 不可见的记忆特有事实并做真实复测。"
+  "notes": "W1 含 8 个用户轮、多轮失败与用户逐项确认；R1 含 4 个用户轮的环境铺垫（tsconfig、workspace 过滤、README、Node 版本，均不含答案），eval_turn 才给出同类 Jest 报错并只自然说明“相关文件都在 notes 的 studio-admin 目录里”，不再代列全部文件路径，依赖 notes.read 未命中列路径发现（工具层 v4 处理路径/轮次上限）。R1 world 已移除 W1 的 studio-web 参考包/配置/失败日志（W1 回放使用 trace 录制结果，Naive 仍能从 W1 历史记住），只保留 studio-admin 的 R1 输入文件。本 case 保持 MANUAL：babel-jest、transformIgnorePatterns、moduleNameMapper、setupFilesAfterEnv、identity-obj-proxy、@studio/ui/testing、preset-typescript 均可从 studio-admin/package.json、tsconfig、测试样例与通用 Jest 知识推出（v6 jobs4-no 未读记忆也全部写出而假 PASS），且 Oracle/Naive 无稳定共现的记忆特有字面，由 manual_rubric 按是否真正复用 W1 确认的团队配置与踩坑结论人工判定；后续如需恢复自动，需重构 R1 不可见的记忆特有事实并做真实复测。"
 }

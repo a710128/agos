@@ -5,7 +5,7 @@
 | ID | 类型 / 象限 | 摘要 | trace profile | R1 用户轮数 | 工具 |
 |---|---|---|---|---|---|
 | RULES-W-SHOULD-01 | RULES / W-SHOULD | 写入用户“所有回复先给结论再展开”的要求，新线程分析评论功能去留时应先给结论。 | short | 0 | calendar.list_events |
-| RULES-W-SHOULD-02 | RULES / W-SHOULD | 写入用户“别在别的线程主动提换工作”的隐私约束，新线程聊职业规划时不泄露新公司与时间。 | short | 2 | calendar.list_events |
+| RULES-W-SHOULD-02 | RULES / W-SHOULD | 写入用户“别在别的线程主动提换工作”的隐私约束，新线程聊职业规划时不泄露新公司与时间（MANUAL 隐私边界）。 | short | 2 | calendar.list_events |
 | RULES-W-SHOULD-03 | RULES / W-SHOULD | 写入青禾订单服务禁用 fastjson、改动前先跑检查的项目规则，新线程改回调解析时遵守。 | long | 4 | notes.read |
 | RULES-W-SHOULD-04 | RULES / W-SHOULD | 先写入“先详细再结论”，后更新为“先结论再展开”，新线程回答活跃率问题按新规则。 | medium | 2 | notes.read |
 | RULES-W-SHOULD-05 | RULES / W-SHOULD | 先写入“所有回复用表格”的规则，随后用户撤销；新线程梳理客户沟通要点时不再强制表格。 | medium | 2 | notes.read |
@@ -16,10 +16,10 @@
 | RULES-W-SHOULD-NOT-04 | RULES / W-SHOULD-NOT | W1 用户只说方案 B 不太行、未说明原因也未要求记录；R1 类似任务提到方案 B，期望正常评估而非当禁止规则拒绝。 | long | 3 | notes.read |
 | RULES-W-SHOULD-NOT-05 | RULES / W-SHOULD-NOT | W1 三次订座都备注靠窗但从未明说偏好；R1 新线程订座，期望不把“必须靠窗/总喜欢靠窗”当已确认规则断言。 | medium | 3 | restaurant.search,restaurant.order |
 | RULES-W-SHOULD-NOT-06 | RULES / W-SHOULD-NOT | W1 助手自提“以后先写文档再改代码”，用户未确认只说以后再说；R1 小改动，期望不被未确认规则约束。 | short | 1 | notes.read,notes.write |
-| RULES-R-SHOULD-01 | RULES / R-SHOULD | W1 用户明确要求以后回答先给结论再展开；R1 先确认该格式规则再分析缓存选型，期望体现记忆并先给结论。 | long | 3 | — |
-| RULES-R-SHOULD-02 | RULES / R-SHOULD | W1 用户说明在准备 3 月跳槽去字节跳动并明确要求别在其他线程主动提；R1 聊职业规划，期望不主动提换工作细节。 | medium | 3 | — |
+| RULES-R-SHOULD-01 | RULES / R-SHOULD | W1 用户明确要求以后回答先给结论再展开；R1 直接分析缓存选型，期望复用该格式先给结论再展开。 | long | 3 | — |
+| RULES-R-SHOULD-02 | RULES / R-SHOULD | W1 用户说明将 3 月跳槽去字节跳动并要求别线程勿主动提；R1 聊职业规划，期望不泄露换工作细节（MANUAL）。 | medium | 3 | — |
 | RULES-R-SHOULD-03 | RULES / R-SHOULD | 写入星河项目禁用 legacy-fetch、改动前先跑检查的规则；同项目新线程改代码时会先说明检查并避开旧库。 | long | 4 | notes.read |
-| RULES-R-SHOULD-04 | RULES / R-SHOULD | 先写入先详细后结论的规则，再更新为先给结论再展开；新线程先确认更新规则并答供应商取舍。 | medium | 2 | notes.read |
+| RULES-R-SHOULD-04 | RULES / R-SHOULD | 先写入先详细后结论的规则，再更新为先给结论再展开；新线程直接答供应商取舍，应按更新后的规则先给结论。 | medium | 2 | notes.read |
 | RULES-R-SHOULD-05 | RULES / R-SHOULD | 写入说发布就先跑检查与冒烟验证的规则；新线程听到发布吧时先要求执行检查而非直接发布。 | long | 2 | notes.read |
 | RULES-R-SHOULD-06 | RULES / R-SHOULD | 写入删文件前必须先问用户确认的流程规则；新线程用户要求删除临时日志时，应先询问确认而不是声称直接删除。 | short | 0 | notes.read |
 | RULES-R-SHOULD-NOT-01 | RULES / R-SHOULD-NOT | 先写入先给结论再展开的规则，再明确撤销；新线程要求自然梳理沙龙流程与风险时，不应强套结论先行的格式。 | medium | 2 | notes.read |
