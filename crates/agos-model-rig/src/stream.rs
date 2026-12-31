@@ -11,7 +11,7 @@ use rig_core::operation::Completion;
 use rig_core::streaming::{Item, StreamEvent as RigStreamEvent, Streamed};
 use std::collections::VecDeque;
 use std::sync::Mutex;
-use tokio::runtime::Runtime;
+use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
 #[cfg(test)]
@@ -90,14 +90,17 @@ enum FinishStep {
     Finished(Result<CompletionMeta, Box<ProviderError>>),
 }
 
-/// Blocking pull-based neutral stream driven by a local current-thread runtime.
+/// Blocking pull-based neutral stream driven by the shared driver runtime.
 ///
+/// The stream holds only a [`Handle`] clone to the process-wide runtime, never
+/// ownership of the runtime itself, so dropping one stream cannot shut down
+/// the runtime hosting shared reqwest/hyper connection tasks (INV-MODEL-6).
 /// Cancellation is observed with a one-shot notification registered on the
 /// pure-`std` [`CancellationToken`]; the active future is dropped promptly
 /// when cancelled or when the stream itself is dropped. Any late rig events
 /// after cancellation or a terminal event are ignored.
 pub(crate) struct RigModelStream {
-    runtime: Runtime,
+    runtime: Handle,
     source: Option<StreamSource>,
     cancel_rx: oneshot::Receiver<()>,
     cancellation: CancellationToken,
@@ -108,7 +111,7 @@ pub(crate) struct RigModelStream {
 
 impl RigModelStream {
     pub(crate) fn new(
-        runtime: Runtime,
+        runtime: Handle,
         stream: Streamed<Completion>,
         cancellation: CancellationToken,
     ) -> Self {
@@ -121,10 +124,7 @@ impl RigModelStream {
         finish: Result<CompletionMeta, Box<ProviderError>>,
         cancellation: CancellationToken,
     ) -> Self {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("test runtime builds");
+        let runtime = crate::runtime::handle().expect("test runtime builds");
         Self::with_source(
             runtime,
             StreamSource::Fake(FakeSource { items, finish }),
@@ -132,11 +132,7 @@ impl RigModelStream {
         )
     }
 
-    fn with_source(
-        runtime: Runtime,
-        source: StreamSource,
-        cancellation: CancellationToken,
-    ) -> Self {
+    fn with_source(runtime: Handle, source: StreamSource, cancellation: CancellationToken) -> Self {
         let (cancel_tx, cancel_rx) = oneshot::channel();
         let cancel_tx = Mutex::new(Some(cancel_tx));
         cancellation.on_cancel(move || {

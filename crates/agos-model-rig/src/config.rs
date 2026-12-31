@@ -171,29 +171,7 @@ impl RigModelDriver {
     /// Construction performs no network I/O. Requests are sent only when
     /// [`ModelDriver::stream`] polls the returned stream.
     pub fn new(config: RigModelConfig) -> Result<Self, RigConfigError> {
-        let model = config.model.trim();
-        if model.is_empty() {
-            return Err(RigConfigError::new("rig model must not be empty"));
-        }
-        if config.api_key.trim().is_empty() {
-            return Err(RigConfigError::new("rig api_key must not be empty"));
-        }
-        if config.provider == RigProvider::OpenAiCompatible
-            && config
-                .base_url
-                .as_deref()
-                .is_none_or(|base_url| base_url.trim().is_empty())
-        {
-            return Err(RigConfigError::new(
-                "openai_compatible provider requires a non-empty base_url",
-            ));
-        }
-        if let Some(base_url) = &config.base_url
-            && base_url.trim().is_empty()
-        {
-            return Err(RigConfigError::new("rig base_url must not be empty"));
-        }
-        let model = model.to_owned();
+        let model = validate_config(&config)?;
         let backend = match config.provider {
             RigProvider::OpenAi | RigProvider::OpenAiCompatible => {
                 let mut provider = OpenAIConfig::new(config.api_key.clone());
@@ -233,6 +211,60 @@ impl RigModelDriver {
     }
 }
 
+fn validate_config(config: &RigModelConfig) -> Result<String, RigConfigError> {
+    let model = config.model.trim();
+    if model.is_empty() {
+        return Err(RigConfigError::new("rig model must not be empty"));
+    }
+    if config.api_key.trim().is_empty() {
+        return Err(RigConfigError::new("rig api_key must not be empty"));
+    }
+    if config.provider == RigProvider::OpenAiCompatible
+        && config
+            .base_url
+            .as_deref()
+            .is_none_or(|base_url| base_url.trim().is_empty())
+    {
+        return Err(RigConfigError::new(
+            "openai_compatible provider requires a non-empty base_url",
+        ));
+    }
+    if let Some(base_url) = &config.base_url
+        && base_url.trim().is_empty()
+    {
+        return Err(RigConfigError::new("rig base_url must not be empty"));
+    }
+    Ok(model.to_owned())
+}
+
+#[cfg(test)]
+impl RigModelDriver {
+    pub(crate) fn new_with_http_client_for_test(
+        config: RigModelConfig,
+        http: impl rig_core::http_client::HttpClientExt + 'static,
+    ) -> Result<Self, RigConfigError> {
+        let model = validate_config(&config)?;
+        let provider = match config.provider {
+            RigProvider::OpenAi | RigProvider::OpenAiCompatible => {
+                let mut provider = OpenAIConfig::new(config.api_key.clone());
+                if let Some(base_url) = &config.base_url {
+                    provider = provider.with_base_url(base_url.clone());
+                }
+                if config.provider == RigProvider::OpenAiCompatible {
+                    provider = provider.with_route(Route::Chat);
+                }
+                RigBackend::OpenAi(Box::new(provider.connect(http).completion(model.clone())))
+            }
+            _ => panic!("test HTTP client injection supports OpenAI-compatible providers only"),
+        };
+        Ok(Self {
+            model_name: model,
+            provider: config.provider,
+            backend: provider,
+        })
+    }
+}
+
 impl ModelDriver for RigModelDriver {
     fn driver_name(&self) -> &str {
         RIG_DRIVER_NAME
@@ -252,10 +284,7 @@ impl ModelDriver for RigModelDriver {
             .backend
             .start(request)
             .map_err(|error| map_provider_error(&error))?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|error| ModelError::driver(format!("failed to start rig runtime: {error}")))?;
+        let runtime = crate::runtime::handle()?;
         Ok(Box::new(RigModelStream::new(runtime, stream, cancellation)))
     }
 }
