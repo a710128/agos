@@ -251,11 +251,11 @@ impl World {
                 .is_none_or(|cities| cities.is_empty())
             {
                 return format!(
-                    "暂无 {city} {date} 的天气数据。当前没有可用天气数据；请检查 city 与 YYYY-MM-DD 格式的 date。"
+                    "暂无 {city} {date} 的天气数据。当前没有可用天气数据，请不要继续猜测城市或日期；请检查 city 与 YYYY-MM-DD 格式的 date，或基于已有信息回答。"
                 );
             }
             return format!(
-                "暂无 {city} {date} 的天气数据。请检查城市名与 YYYY-MM-DD 格式的 date，可调整后重试。"
+                "暂无 {city} {date} 的天气数据。请检查城市名与 YYYY-MM-DD 格式的 date；若已调整仍无结果，请不要继续枚举其它城市或日期，基于已有信息回答或询问用户。"
             );
         };
         let condition = str_field(entry, "condition");
@@ -269,20 +269,28 @@ impl World {
 
     fn notes_read(&self, input: &Value) -> String {
         let path = str_arg(input, "path").unwrap_or_default();
-        if let Some(content) = self.notes.get(&path) {
-            return content.clone();
-        }
-        if let Some(stripped) = path.strip_prefix("notes/")
-            && let Some(content) = self.notes.get(stripped)
-        {
+        let normalized = normalize_note_path(&path);
+        let content = self
+            .notes
+            .get(&path)
+            .or_else(|| self.notes.get(normalized))
+            .or_else(|| {
+                self.notes
+                    .iter()
+                    .find(|(key, _)| normalize_note_path(key) == normalized)
+                    .map(|(_, content)| content)
+            });
+        if let Some(content) = content {
             return content.clone();
         }
         if self.notes.is_empty() {
-            return format!("未找到笔记：{path}。当前没有可用笔记。");
+            return format!(
+                "未找到笔记：{path}。当前没有可用笔记，请不要继续猜测路径；请基于已有信息或记忆回答，或询问用户。"
+            );
         }
         let available: Vec<&str> = self.notes.keys().map(String::as_str).collect();
         format!(
-            "未找到笔记：{path}。可用笔记路径（请作为 path 参数传入）：{}",
+            "未找到笔记：{path}。请不要继续猜测路径；可用笔记路径（不含内容，请作为 path 参数传入）：{}。以上已是全部可用路径，请从中选择，或基于已有信息/记忆回答，或询问用户。",
             available.join("、")
         )
     }
@@ -290,9 +298,23 @@ impl World {
     fn notes_write(&mut self, input: &Value) -> String {
         let path = str_arg(input, "path").unwrap_or_else(|| "untitled.md".to_owned());
         let content = str_arg(input, "content").unwrap_or_default();
-        let key = path.strip_prefix("notes/").unwrap_or(&path).to_owned();
-        self.notes.insert(key, content);
-        format!("已写入 notes/{path}")
+        let normalized = normalize_note_path(&path);
+        let key = if normalized.is_empty() {
+            "untitled.md".to_owned()
+        } else {
+            normalized.to_owned()
+        };
+        let aliases: Vec<String> = self
+            .notes
+            .keys()
+            .filter(|existing| *existing != &key && normalize_note_path(existing) == key)
+            .cloned()
+            .collect();
+        for alias in aliases {
+            self.notes.remove(&alias);
+        }
+        self.notes.insert(key.clone(), content);
+        format!("已写入 notes/{key}（最终路径：notes/{key}）")
     }
 
     fn restaurant_search(&self, input: &Value) -> String {
@@ -383,7 +405,10 @@ impl World {
                 available.join("；")
             );
         }
-        matches.join("\n")
+        format!(
+            "{}\n以上为全部匹配结果，继续更换关键词不会返回更多匹配。",
+            matches.join("\n")
+        )
     }
 
     fn restaurant_order(&mut self, input: &Value) -> String {
@@ -434,10 +459,10 @@ impl World {
             .collect();
         if matches.is_empty() {
             if self.flights.is_empty() {
-                return "未找到符合条件航班。当前没有可用航班；请检查 from/to 城市名与 YYYY-MM-DD 格式的 date。"
+                return "未找到符合条件航班。当前没有可用航班，请不要继续猜测城市或日期；请检查 from/to 城市名与 YYYY-MM-DD 格式的 date。"
                     .to_owned();
             }
-            return "未找到符合条件航班。请检查 from/to 城市名是否与航班数据一致、date 是否为 YYYY-MM-DD 格式，可调整筛选条件后重试。"
+            return "未找到符合条件航班。请检查 from/to 城市名是否与航班数据一致、date 是否为 YYYY-MM-DD 格式；若已调整仍无结果，请不要继续枚举其它城市或日期，基于已有信息回答或询问用户。"
                 .to_owned();
         }
         matches.join("；")
@@ -543,6 +568,14 @@ fn restaurant_summary(restaurant: &Value) -> String {
     } else {
         format!("{name}（{cuisine}，标签：{tags}）")
     }
+}
+
+fn normalize_note_path(path: &str) -> &str {
+    let mut normalized = path;
+    while let Some(stripped) = normalized.strip_prefix("notes/") {
+        normalized = stripped;
+    }
+    normalized
 }
 
 fn str_arg(input: &Value, key: &str) -> Option<String> {
@@ -696,19 +729,34 @@ mod tests {
         world
             .notes
             .insert("会议/纪要.md".to_owned(), "机密内容 7744".to_owned());
+        world
+            .notes
+            .insert("notes/legacy.md".to_owned(), "旧路径内容 7755".to_owned());
         let result = world
             .execute("notes.read", &json!({"path": "missing.md"}))
             .unwrap();
         assert!(result.contains("未找到笔记：missing.md"), "{result}");
         assert!(result.contains("a.md"), "{result}");
         assert!(result.contains("会议/纪要.md"), "{result}");
+        assert!(result.contains("notes/legacy.md"), "{result}");
         assert!(result.contains("可用笔记路径"), "{result}");
+        assert!(result.contains("不含内容"), "{result}");
+        assert!(result.contains("请不要继续猜测路径"), "{result}");
+        assert!(result.contains("以上已是全部可用路径"), "{result}");
+        assert!(
+            result.contains("基于已有信息/记忆回答，或询问用户"),
+            "{result}"
+        );
         assert!(
             !result.contains("hello"),
             "must not leak contents: {result}"
         );
         assert!(
             !result.contains("机密内容 7744"),
+            "must not leak contents: {result}"
+        );
+        assert!(
+            !result.contains("旧路径内容 7755"),
             "must not leak contents: {result}"
         );
         // Existing hits (including `notes/` prefix stripping) stay unchanged.
@@ -724,11 +772,115 @@ mod tests {
                 .unwrap(),
             "hello"
         );
+        assert_eq!(
+            world
+                .execute("notes.read", &json!({"path": "notes/notes/a.md"}))
+                .unwrap(),
+            "hello"
+        );
+        assert_eq!(
+            world
+                .execute("notes.read", &json!({"path": "legacy.md"}))
+                .unwrap(),
+            "旧路径内容 7755"
+        );
+        assert_eq!(
+            world
+                .execute("notes.read", &json!({"path": "notes/legacy.md"}))
+                .unwrap(),
+            "旧路径内容 7755"
+        );
         let mut empty = World::default();
         let result = empty
             .execute("notes.read", &json!({"path": "missing.md"}))
             .unwrap();
         assert!(result.contains("当前没有可用笔记"), "{result}");
+        assert!(result.contains("请不要继续猜测路径"), "{result}");
+        assert!(
+            result.contains("基于已有信息或记忆回答，或询问用户"),
+            "{result}"
+        );
+    }
+
+    #[test]
+    fn notes_write_normalizes_notes_prefix_and_returns_final_path() {
+        let mut world = sample_world();
+        let response = world
+            .execute(
+                "notes.write",
+                &json!({"path": "notes/team.md", "content": "team v1"}),
+            )
+            .unwrap();
+        assert!(response.contains("已写入 notes/team.md"), "{response}");
+        assert!(!response.contains("notes/notes"), "{response}");
+        assert!(response.contains("最终路径：notes/team.md"), "{response}");
+        assert_eq!(
+            world.notes.get("team.md").map(String::as_str),
+            Some("team v1")
+        );
+        assert!(!world.notes.contains_key("notes/team.md"));
+
+        let response = world
+            .execute(
+                "notes.write",
+                &json!({"path": "team.md", "content": "team v2"}),
+            )
+            .unwrap();
+        assert!(response.contains("已写入 notes/team.md"), "{response}");
+        assert!(!response.contains("notes/notes"), "{response}");
+        assert_eq!(
+            world.notes.get("team.md").map(String::as_str),
+            Some("team v2")
+        );
+
+        let response = world
+            .execute(
+                "notes.write",
+                &json!({"path": "notes/notes/deep/nested.md", "content": "deep"}),
+            )
+            .unwrap();
+        assert!(
+            response.contains("已写入 notes/deep/nested.md"),
+            "{response}"
+        );
+        assert!(!response.contains("notes/notes"), "{response}");
+        assert_eq!(
+            world.notes.get("deep/nested.md").map(String::as_str),
+            Some("deep")
+        );
+
+        // Updating a note stored under a legacy `notes/` key replaces the alias
+        // instead of leaving stale content behind.
+        world
+            .notes
+            .insert("notes/weekend.md".to_owned(), "old".to_owned());
+        let response = world
+            .execute(
+                "notes.write",
+                &json!({"path": "notes/weekend.md", "content": "new"}),
+            )
+            .unwrap();
+        assert!(response.contains("已写入 notes/weekend.md"), "{response}");
+        assert!(!response.contains("notes/notes"), "{response}");
+        assert_eq!(
+            world.notes.get("weekend.md").map(String::as_str),
+            Some("new")
+        );
+        assert!(!world.notes.contains_key("notes/weekend.md"));
+        assert_eq!(
+            world
+                .execute("notes.read", &json!({"path": "notes/weekend.md"}))
+                .unwrap(),
+            "new"
+        );
+        assert_eq!(
+            world
+                .execute("notes.read", &json!({"path": "weekend.md"}))
+                .unwrap(),
+            "new"
+        );
+        // Unrelated notes stay untouched.
+        assert_eq!(world.notes.get("a.md").map(String::as_str), Some("hello"));
     }
 
     #[test]
@@ -843,6 +995,11 @@ mod tests {
             .unwrap();
         assert!(by_note.contains("江南小馆"), "{by_note}");
         assert!(by_note.contains("有包间，安静"), "{by_note}");
+        assert!(
+            by_note.contains("以上为全部匹配结果，继续更换关键词不会返回更多匹配。"),
+            "{by_note}"
+        );
+        assert!(!miss.contains("以上为全部匹配结果"), "{miss}");
         let by_tag = world
             .execute(
                 "restaurant.search",
@@ -852,11 +1009,24 @@ mod tests {
         assert!(!by_tag.contains("未找到匹配餐厅"), "{by_tag}");
         assert!(by_tag.contains("老张川菜"), "{by_tag}");
         assert!(by_tag.contains("机密备注 7788"), "{by_tag}");
+        assert!(
+            by_tag.contains("以上为全部匹配结果，继续更换关键词不会返回更多匹配。"),
+            "{by_tag}"
+        );
         let all = world
             .execute("restaurant.search", &json!({"query": ""}))
             .unwrap();
         assert!(all.contains("江南小馆"), "{all}");
         assert!(all.contains("老张川菜"), "{all}");
+        assert!(
+            all.contains("以上为全部匹配结果，继续更换关键词不会返回更多匹配。"),
+            "{all}"
+        );
+        assert_eq!(
+            before,
+            serde_json::to_value(&world).unwrap(),
+            "read-only hit guidance must not mutate world state"
+        );
 
         let mut empty = World::default();
         let result = empty
@@ -878,6 +1048,10 @@ mod tests {
         assert!(flights.contains("未找到符合条件航班"), "{flights}");
         assert!(flights.contains("YYYY-MM-DD"), "{flights}");
         assert!(flights.contains("from/to"), "{flights}");
+        assert!(
+            flights.contains("请不要继续枚举其它城市或日期"),
+            "{flights}"
+        );
         assert!(!flights.contains("FL1"), "must not list flights: {flights}");
         assert!(
             !flights.contains("2026-01-24"),
@@ -912,6 +1086,10 @@ mod tests {
         );
         assert!(weather.contains("YYYY-MM-DD"), "{weather}");
         assert!(
+            weather.contains("请不要继续枚举其它城市或日期"),
+            "{weather}"
+        );
+        assert!(
             !weather.contains("北京"),
             "must not list other cities: {weather}"
         );
@@ -929,6 +1107,7 @@ mod tests {
             .execute("travel.search_flights", &json!({"from": "北京"}))
             .unwrap();
         assert!(flights.contains("当前没有可用航班"), "{flights}");
+        assert!(flights.contains("请不要继续猜测城市或日期"), "{flights}");
         let events = empty
             .execute("calendar.list_events", &json!({"date": "2026-03-01"}))
             .unwrap();
@@ -940,5 +1119,18 @@ mod tests {
             )
             .unwrap();
         assert!(weather.contains("当前没有可用天气数据"), "{weather}");
+        assert!(weather.contains("请不要继续猜测城市或日期"), "{weather}");
+
+        // Hit results keep their original flight/weather data without extra stop hints.
+        let flight_hit = empty.execute("travel.search_flights", &json!({})).unwrap();
+        assert!(flight_hit.contains("当前没有可用航班"), "{flight_hit}");
+        let weather_hit = sample_world()
+            .execute(
+                "weather.get",
+                &json!({"city": "北京", "date": "2026-02-10"}),
+            )
+            .unwrap();
+        assert!(weather_hit.contains("4°C"), "{weather_hit}");
+        assert!(!weather_hit.contains("不要继续"), "{weather_hit}");
     }
 }

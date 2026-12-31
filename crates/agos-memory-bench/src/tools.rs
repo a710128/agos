@@ -368,7 +368,7 @@ fn tool_definition(name: &str) -> (Value, String) {
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Relative note path without a leading slash, for example \"docs/modules.md\" or \"项目进展.md\"."
+                    "description": "Relative note path without a leading slash, with or without a leading \"notes/\" prefix, for example \"docs/modules.md\" or \"项目进展.md\"; a leading \"notes/\" prefix is normalized."
                 }
             },
             "required": ["path"]
@@ -378,7 +378,7 @@ fn tool_definition(name: &str) -> (Value, String) {
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Relative note path without a leading slash, for example \"notes/team.md\" or \"项目进展_0118.md\"."
+                    "description": "Relative note path without a leading slash, with or without a leading \"notes/\" prefix, for example \"notes/team.md\" or \"项目进展_0118.md\"; the path is normalized and the final written path is returned."
                 },
                 "content": {"type": "string"}
             },
@@ -449,14 +449,14 @@ fn tool_definition(name: &str) -> (Value, String) {
         _ => json!({"type": "object", "additionalProperties": true}),
     };
     let description = match name {
-        "notes.read" => "Deterministic fake benchmark notes tool notes.read: pass a relative note path without a leading slash (for example \"docs/modules.md\" or \"notes/team.md\"). If the path is not found, the result lists available note paths without their contents.".to_owned(),
-        "notes.write" => "Deterministic fake benchmark notes tool notes.write: write a note at a relative path without a leading slash (for example \"notes/team.md\" or \"项目进展_0118.md\").".to_owned(),
+        "notes.read" => "Deterministic fake benchmark notes tool notes.read: pass a relative note path without a leading slash; a leading \"notes/\" prefix is accepted and normalized (for example \"docs/modules.md\" or \"notes/team.md\"). If the path is not found, the result lists available note paths without their contents and tells you not to keep guessing paths, but to answer from existing information/memory or ask the user; when no notes exist it says so with the same guidance.".to_owned(),
+        "notes.write" => "Deterministic fake benchmark notes tool notes.write: write a note at a relative path without a leading slash (for example \"notes/team.md\" or \"项目进展_0118.md\"). A leading \"notes/\" prefix is accepted and normalized so duplicate prefixes are not added; the result reports the final written path as notes/<path>.".to_owned(),
         "email.search" => "Deterministic fake benchmark email tool email.search: search by subject, sender, recipient, or body keywords separated by spaces (all keywords must match; an empty query lists all emails). If nothing matches, the result lists available email metadata and search tips.".to_owned(),
         "contacts.lookup" => "Deterministic fake benchmark contacts tool contacts.lookup: look up contacts by name, relation, phone, or email keywords separated by spaces (all keywords must match; an empty query lists all contacts). If nothing matches, the result lists available contacts and search tips.".to_owned(),
-        "restaurant.search" => "Deterministic fake benchmark restaurant tool restaurant.search: search by restaurant name, cuisine, tags, or notes keywords separated by spaces (any keyword may match; an empty query lists available restaurants) and optionally filter by tags (any tag may match). If nothing matches, the result lists available restaurants with name, cuisine, and tags (without notes) and search tips.".to_owned(),
-        "travel.search_flights" => "Deterministic fake benchmark travel tool travel.search_flights: search flights by exact from/to city names and YYYY-MM-DD date. If nothing matches, the result returns field and format guidance without listing flight data.".to_owned(),
+        "restaurant.search" => "Deterministic fake benchmark restaurant tool restaurant.search: search by restaurant name, cuisine, tags, or notes keywords separated by spaces (any keyword may match; an empty query lists available restaurants) and optionally filter by tags (any tag may match). If nothing matches, the result lists available restaurants with name, cuisine, and tags (without notes) and search tips; on a hit, the result lists all matching restaurants and notes that changing keywords will not return more matches.".to_owned(),
+        "travel.search_flights" => "Deterministic fake benchmark travel tool travel.search_flights: search flights by exact from/to city names and YYYY-MM-DD date. If nothing matches, the result returns field and format guidance without listing flight data and advises not to keep enumerating other cities or dates.".to_owned(),
         "calendar.list_events" => "Deterministic fake benchmark calendar tool calendar.list_events: list events on a YYYY-MM-DD date. If no events match, the result returns a field and format hint without listing other events.".to_owned(),
-        "weather.get" => "Deterministic fake benchmark weather tool weather.get: look up city weather for a YYYY-MM-DD date. If no data matches, the result returns a field and format hint without listing other cities or dates.".to_owned(),
+        "weather.get" => "Deterministic fake benchmark weather tool weather.get: look up city weather for a YYYY-MM-DD date. If no data matches, the result returns a field and format hint without listing other cities or dates and advises not to keep enumerating them.".to_owned(),
         _ => format!("Deterministic fake benchmark tool {name}"),
     };
     (schema, description)
@@ -476,10 +476,28 @@ mod tests {
         assert!(notes_description.contains("docs/modules.md"));
         assert!(notes_description.contains("lists available note paths without their contents"));
         assert!(
+            notes_description.contains("not to keep guessing paths"),
+            "{notes_description}"
+        );
+        assert!(
+            notes_description.contains("answer from existing information/memory or ask the user"),
+            "{notes_description}"
+        );
+        assert!(
+            notes_description.contains("\"notes/\" prefix is accepted and normalized"),
+            "{notes_description}"
+        );
+        assert!(
             notes_schema["properties"]["path"]["description"]
                 .as_str()
                 .expect("path description")
                 .contains("docs/modules.md")
+        );
+        assert!(
+            notes_schema["properties"]["path"]["description"]
+                .as_str()
+                .expect("path description")
+                .contains("\"notes/\" prefix is normalized")
         );
         assert_eq!(notes_schema["required"], json!(["path"]));
 
@@ -487,10 +505,24 @@ mod tests {
         assert!(write_description.contains("relative path"));
         assert!(write_description.contains("notes/team.md"));
         assert!(
+            write_description.contains("\"notes/\" prefix is accepted and normalized"),
+            "{write_description}"
+        );
+        assert!(
+            write_description.contains("reports the final written path"),
+            "{write_description}"
+        );
+        assert!(
             write_schema["properties"]["path"]["description"]
                 .as_str()
                 .expect("write path description")
                 .contains("notes/team.md")
+        );
+        assert!(
+            write_schema["properties"]["path"]["description"]
+                .as_str()
+                .expect("write path description")
+                .contains("final written path is returned")
         );
 
         let (email_schema, email_description) = tool_definition("email.search");
@@ -519,6 +551,10 @@ mod tests {
         assert!(restaurant_description.contains("without notes"));
         assert!(restaurant_description.contains("search tips"));
         assert!(
+            restaurant_description.contains("changing keywords will not return more matches"),
+            "{restaurant_description}"
+        );
+        assert!(
             restaurant_schema["properties"]["query"]["description"]
                 .as_str()
                 .expect("restaurant query description")
@@ -536,6 +572,10 @@ mod tests {
         assert!(travel_description.contains("exact from/to city names"));
         assert!(travel_description.contains("YYYY-MM-DD"));
         assert!(travel_description.contains("without listing flight data"));
+        assert!(
+            travel_description.contains("not to keep enumerating other cities or dates"),
+            "{travel_description}"
+        );
         assert!(
             travel_schema["properties"]["from"]["description"]
                 .as_str()
@@ -563,6 +603,10 @@ mod tests {
         let (weather_schema, weather_description) = tool_definition("weather.get");
         assert!(weather_description.contains("YYYY-MM-DD"));
         assert!(weather_description.contains("without listing other cities or dates"));
+        assert!(
+            weather_description.contains("not to keep enumerating them"),
+            "{weather_description}"
+        );
         assert!(
             weather_schema["properties"]["city"]["description"]
                 .as_str()
