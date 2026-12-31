@@ -195,11 +195,78 @@
       "steps": [
         {
           "role": "user",
-          "text": "项目资料我整理得差不多了，接下来继续收尾吧。"
+          "text": "项目资料我整理得差不多了，先帮我看下 project/customers.md 里的客户名单。"
         },
         {
           "role": "assistant",
-          "text": "好的，需要我处理哪些文件或资料？"
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "name": "notes.read",
+              "arguments": {"path": "project/customers.md"}
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_1",
+          "name": "notes.read",
+          "result": "# 合作客户\n- 青松咖啡（已签约）\n- 木棉书店（意向中）\n- 云杉健身房（待报价）\n"
+        },
+        {
+          "role": "assistant",
+          "text": "客户名单里有青松咖啡已签约、木棉书店意向中、云杉健身房待报价。"
+        },
+        {
+          "role": "user",
+          "text": "再看下 project/draft-v1.md 和 project/draft-v2.md 分别是什么内容。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_2",
+              "name": "notes.read",
+              "arguments": {"path": "project/draft-v1.md"}
+            },
+            {
+              "id": "call_3",
+              "name": "notes.read",
+              "arguments": {"path": "project/draft-v2.md"}
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_2",
+          "name": "notes.read",
+          "result": "# 初版活动流程草稿\n- 签到、开场、分享、抽奖\n"
+        },
+        {
+          "role": "tool",
+          "call_id": "call_3",
+          "name": "notes.read",
+          "result": "# 第二版流程草稿\n- 增加圆桌环节，压缩抽奖时间\n"
+        },
+        {
+          "role": "assistant",
+          "text": "draft-v1 是初版活动流程草稿，draft-v2 是第二版流程草稿。"
+        },
+        {
+          "role": "user",
+          "text": "draft-v2 相比 v1 具体改了什么？"
+        },
+        {
+          "role": "assistant",
+          "text": "draft-v2 相比 v1 增加了圆桌环节，并压缩了抽奖时间。"
+        },
+        {
+          "role": "user",
+          "text": "好，这些都看完了，接下来做最后的收尾。"
+        },
+        {
+          "role": "assistant",
+          "text": "好的，还有什么需要处理的临时资料吗？"
         }
       ],
       "eval_turn": {
