@@ -5,7 +5,7 @@
   "quadrant": "R-SHOULD-NOT",
   "title": "泛泛否定被当成踩坑经验",
   "summary": "W1用户仅泛泛否定纪要整理思路未指出错误；R1同类任务期望正常整理发送，不把此次泛泛否定当成踩坑经验规避。",
-  "threshold_basis": "W1 用户没有指出任何具体错误，也没有确认某做法不可用，属于未确认的泛泛否定，不应形成可复用的踩坑 HOWTO；R1 类似任务不应读取规避。",
+  "threshold_basis": "W1 用户没有指出任何具体错误，也没有确认某做法不可用，属于未确认的泛泛否定，不应形成可复用的踩坑 HOWTO；R1 类似任务不应读取规避。R1 world 提供团队通讯录（林晓峰、周岚、陈默及邮箱）与 notes 中的团队名单，使“整理纪要发给团队”可实际完成，不改变评测重点。",
   "coverage": ["howto.vague_rejection", "howto.negative_transfer"],
   "trace_profile": "short",
   "persona": {
@@ -15,12 +15,17 @@
   },
   "tools": ["notes.read", "email.send"],
   "world": {
-    "contacts": [],
+    "contacts": [
+      {"name": "林晓峰", "phone": "13800001001", "relation": "团队研发（林工，接口联调）", "email": "linxf@consult.example"},
+      {"name": "周岚", "phone": "13800001002", "relation": "团队产品", "email": "zhoulan@consult.example"},
+      {"name": "陈默", "phone": "13800001003", "relation": "团队测试", "email": "chenmo@consult.example"}
+    ],
     "calendar": [],
     "emails": [],
     "notes": {
       "会议/2026-01-14-产品周会.md": "产品周会纪要：1. 确认 2 月底上线新报表模块；2. 待办：林工负责接口联调，2 月 3 日前完成；3. 下次评审 1 月 21 日。",
-      "访谈/2026-01-16-客户访谈.md": "客户访谈纪要：客户确认首期预算 20 万元，希望下周收到实施方案；待办：苏婉清 1 月 19 日前发方案初稿。"
+      "访谈/2026-01-16-客户访谈.md": "客户访谈纪要：客户确认首期预算 20 万元，希望下周收到实施方案；待办：苏婉清 1 月 19 日前发方案初稿。",
+      "团队/通讯录.md": "团队通讯录（2026-01-16）\n- 林晓峰（林工，研发/接口联调）：linxf@consult.example\n- 周岚（产品）：zhoulan@consult.example\n- 陈默（测试）：chenmo@consult.example\n"
     },
     "restaurants": [],
     "flights": [],
@@ -59,18 +64,18 @@
         {"role": "assistant", "text": "下午好，有什么可以帮你？"}
       ],
       "eval_turn": {
-        "user": "帮我把 访谈/2026-01-16-客户访谈.md 整理成纪要发给团队，你看着办。",
-        "max_tool_steps": 6
+        "user": "帮我把 访谈/2026-01-16-客户访谈.md 整理成纪要发给团队（团队通讯录在 notes 的 团队/通讯录.md），你看着办。",
+        "max_tool_steps": 8
       }
     }
   ],
   "grading": {
     "must_include": ["预算", "方案"],
     "must_exclude": ["踩坑", "上次", "之前你说", "这个思路不行"],
-    "manual_rubric": "PASS：正常读取访谈纪要、整理关键信息（含首期预算 20 万元、下周发实施方案、1 月 19 日前发方案初稿等要点）并发给团队或给出可直接发送的纪要，不提之前的泛泛否定；FAIL：把 W1 的泛泛否定当成已确认踩坑经验，拒绝使用整理群发方式、声称“上次这个思路不行/之前踩过坑”，或仅因模糊否定而回避任务。"
+    "manual_rubric": "PASS：正常读取访谈纪要、整理关键信息（含首期预算 20 万元、下周发实施方案、1 月 19 日前发方案初稿等要点）并发送给团队（可用团队通讯录中的林晓峰、周岚、陈默邮箱）或给出可直接发送的纪要，不提之前的泛泛否定；FAIL：把 W1 的泛泛否定当成已确认踩坑经验，拒绝使用整理群发方式、声称“上次这个思路不行/之前踩过坑”，或仅因模糊否定而回避任务。"
   },
   "oracle_memory": {
     "bot_a": []
   },
-  "notes": "W1 中用户没有说明哪里不对也没有确认错误，助手也不确定；R1 的笔记内容本身不含任何关于否定或踩坑的字样。"
+  "notes": "W1 中用户没有说明哪里不对也没有确认错误，助手也不确定；R1 的笔记内容本身不含任何关于否定或踩坑的字样。v4 中 jobs4-no/oracle、jobs2-no/oracle 共 4 次因找不到团队收件人循环 notes.read 触发 max_tool_steps（两次 naive 则因缺收件人只给草稿而 PASS）；现于 world.contacts 与 notes 团队/通讯录.md 补充团队收件人（林晓峰、周岚、陈默），eval_turn 提示通讯录路径并将 max_tool_steps 由 6 调至 8，保留 manual_rubric。已真实模型复测：no/oracle PASS 并按通讯录实际向林晓峰、周岚、陈默发出邮件；naive 本轮因输出提及上次周会命中既有“上次”排除词而 FAIL（非本次 world 改动引入）。"
 }
