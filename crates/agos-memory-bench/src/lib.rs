@@ -28,6 +28,6 @@ pub use memory::{
     MemoryBackend, MemoryContextHook, MemoryMode, REAL_MEMORY_UNAVAILABLE, connect_real_memory,
 };
 pub use report::{CaseResult, RunReport, Summary, render_markdown, write_reports};
-pub use runner::{CaseConfig, EvalMode, run_case};
+pub use runner::{CaseConfig, EvalMode, run_case, run_cases};
 pub use tools::{ToolCallLog, ToolPhase, ToolState};
 pub use world::World;

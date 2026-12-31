@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -901,6 +901,85 @@ fn failure_result(
         write_thread_ids: Vec::new(),
         temp_home: temp.kept_path(),
         final_world: None,
+    }
+}
+
+/// Run cases with up to `jobs` worker threads, returning results in input order.
+///
+/// `make_config` runs on the worker thread for each case so live mode can
+/// construct an independent model driver per case (no shared driver/storage
+/// instances across cases). `on_result` is invoked as each case finishes (in
+/// completion order, so callers must synchronize shared output); the returned
+/// vector is always ordered like `cases`.
+pub fn run_cases<F, P>(cases: &[Case], jobs: usize, make_config: F, on_result: P) -> Vec<CaseResult>
+where
+    F: Fn(&Case) -> Result<CaseConfig, Box<CaseResult>> + Sync,
+    P: Fn(&CaseResult) + Sync,
+{
+    if cases.is_empty() {
+        return Vec::new();
+    }
+    let workers = jobs.max(1).min(cases.len());
+    if workers == 1 {
+        let mut results = Vec::with_capacity(cases.len());
+        for case in cases {
+            let result = execute_case_job(case, &make_config);
+            on_result(&result);
+            results.push(result);
+        }
+        return results;
+    }
+
+    let results: Mutex<Vec<Option<CaseResult>>> =
+        Mutex::new((0..cases.len()).map(|_| None).collect());
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let results = &results;
+            let next = &next;
+            let make_config = &make_config;
+            let on_result = &on_result;
+            scope.spawn(move || {
+                loop {
+                    let index = next.fetch_add(1, Ordering::SeqCst);
+                    if index >= cases.len() {
+                        break;
+                    }
+                    let result = execute_case_job(&cases[index], make_config);
+                    on_result(&result);
+                    results.lock().unwrap_or_else(PoisonError::into_inner)[index] = Some(result);
+                }
+            });
+        }
+    });
+    results
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner)
+        .into_iter()
+        .map(|result| result.expect("worker filled every case result"))
+        .collect()
+}
+
+fn execute_case_job<F>(case: &Case, make_config: &F) -> CaseResult
+where
+    F: Fn(&Case) -> Result<CaseConfig, Box<CaseResult>>,
+{
+    match std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let config = match make_config(case) {
+            Ok(config) => config,
+            Err(result) => return *result,
+        };
+        run_case(case, &config)
+    })) {
+        Ok(result) => result,
+        Err(payload) => CaseResult::early(
+            case,
+            "unknown",
+            "unknown",
+            Status::Fail,
+            format!("runner panic: {}", panic_message(payload)),
+            true,
+        ),
     }
 }
 

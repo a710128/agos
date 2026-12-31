@@ -4,14 +4,15 @@
 
 use std::collections::VecDeque;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agos_domain::FinishReason;
 use agos_memory_bench::case::Case;
 use agos_memory_bench::{
-    CaseConfig, EmptyGradingPolicy, EvalMode, MemoryMode, ScriptedResponse, ScriptedToolCall,
-    Status, run_case,
+    CaseConfig, CaseResult, EmptyGradingPolicy, EvalMode, MemoryMode, ScriptedResponse,
+    ScriptedToolCall, Status, load_cases_dir, run_case, run_cases, select_cases,
 };
 use agos_model::{ModelDriver, ModelError, ModelEvent, ModelInput, ModelStream};
 use agos_model_rig::RigProvider;
@@ -35,10 +36,14 @@ fn parse_case(json: &str) -> Case {
 }
 
 fn simple_case(extra_write_steps: &str, oracle_memory: &str) -> String {
+    simple_case_with_id("FACTS-W-SHOULD-98", extra_write_steps, oracle_memory)
+}
+
+fn simple_case_with_id(id: &str, extra_write_steps: &str, oracle_memory: &str) -> String {
     format!(
         r#"{{
           "schema_version": 2,
-          "id": "FACTS-W-SHOULD-98",
+          "id": "{id}",
           "memory_type": "FACTS",
           "quadrant": "W-SHOULD",
           "title": "fixture",
@@ -123,6 +128,178 @@ impl ModelDriver for ProbeDriver {
         ]);
         Ok(Box::new(TestStream { events }))
     }
+}
+
+struct ConcurrencyTracker {
+    active: AtomicUsize,
+    max_active: AtomicUsize,
+}
+
+impl ConcurrencyTracker {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            active: AtomicUsize::new(0),
+            max_active: AtomicUsize::new(0),
+        })
+    }
+
+    fn enter(&self) {
+        let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_active.fetch_max(active, Ordering::SeqCst);
+    }
+
+    fn leave(&self) {
+        self.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+struct DelayedProbeDriver {
+    delay: Duration,
+    tracker: Arc<ConcurrencyTracker>,
+    answer: String,
+}
+
+impl ModelDriver for DelayedProbeDriver {
+    fn driver_name(&self) -> &str {
+        "delayed-probe"
+    }
+
+    fn model_name(&self) -> &str {
+        "probe-model"
+    }
+
+    fn stream(&self, _input: ModelInput) -> Result<Box<dyn ModelStream>, ModelError> {
+        self.tracker.enter();
+        std::thread::sleep(self.delay);
+        self.tracker.leave();
+        let events = VecDeque::from([
+            ModelEvent::TextDelta {
+                delta: self.answer.clone(),
+            },
+            ModelEvent::Completed {
+                finish_reason: FinishReason::Stop,
+                usage: None,
+            },
+        ]);
+        Ok(Box::new(TestStream { events }))
+    }
+}
+
+fn result_without_duration(result: &CaseResult) -> serde_json::Value {
+    let mut value = serde_json::to_value(result).expect("serialize result");
+    value
+        .as_object_mut()
+        .expect("result object")
+        .insert("duration_ms".to_owned(), serde_json::json!(0));
+    value
+}
+
+#[test]
+fn run_cases_jobs_concurrency_and_deterministic_order() {
+    let cases: Vec<Case> = [
+        "FACTS-W-SHOULD-91",
+        "FACTS-W-SHOULD-92",
+        "FACTS-W-SHOULD-93",
+        "FACTS-W-SHOULD-94",
+    ]
+    .iter()
+    .map(|id| parse_case(&simple_case_with_id(id, "", "null")))
+    .collect();
+    let run = |jobs: usize| -> (Vec<CaseResult>, Arc<ConcurrencyTracker>) {
+        let tracker = ConcurrencyTracker::new();
+        let results = run_cases(
+            &cases,
+            jobs,
+            |case| {
+                let delay = if case.id.ends_with("91") {
+                    Duration::from_millis(250)
+                } else {
+                    Duration::from_millis(40)
+                };
+                Ok(config(
+                    MemoryMode::No,
+                    EvalMode::Live(Arc::new(DelayedProbeDriver {
+                        delay,
+                        tracker: Arc::clone(&tracker),
+                        answer: "9911".to_owned(),
+                    })),
+                ))
+            },
+            |_| {},
+        );
+        (results, tracker)
+    };
+
+    let (sequential, sequential_tracker) = run(1);
+    let (parallel, parallel_tracker) = run(4);
+    assert_eq!(sequential_tracker.max_active.load(Ordering::SeqCst), 1);
+    assert!(
+        parallel_tracker.max_active.load(Ordering::SeqCst) >= 2,
+        "jobs=4 should run multiple cases concurrently"
+    );
+    let expected_ids: Vec<&str> = cases.iter().map(|case| case.id.as_str()).collect();
+    for results in [&sequential, &parallel] {
+        assert_eq!(results.len(), expected_ids.len());
+        let ids: Vec<&str> = results
+            .iter()
+            .map(|result| result.case_id.as_str())
+            .collect();
+        assert_eq!(ids, expected_ids);
+        assert!(
+            results
+                .iter()
+                .all(|result| result.status == Status::Pass.as_str())
+        );
+    }
+    let sequential_json: Vec<_> = sequential.iter().map(result_without_duration).collect();
+    let parallel_json: Vec<_> = parallel.iter().map(result_without_duration).collect();
+    assert_eq!(
+        sequential_json, parallel_json,
+        "jobs=1 and jobs=4 reports must match except for timing"
+    );
+}
+
+#[test]
+fn run_cases_repo_no_live_jobs_1_and_4_match() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("repo root");
+    let all = load_cases_dir(&repo_root.join("bench/memory/cases")).expect("load");
+    let requested: Vec<String> = [
+        "RULES-W-SHOULD-01",
+        "FACTS-W-SHOULD-01",
+        "FACTS-R-SHOULD-07",
+        "HOWTO-W-SHOULD-05",
+        "SYSTEM-03",
+        "SYSTEM-04",
+    ]
+    .iter()
+    .map(|id| (*id).to_owned())
+    .collect();
+    let cases = select_cases(all, &requested).expect("select");
+    let expected_ids: Vec<&str> = cases.iter().map(|case| case.id.as_str()).collect();
+    let run = |jobs: usize| {
+        run_cases(
+            &cases,
+            jobs,
+            |_| Ok(config(MemoryMode::No, EvalMode::Skip)),
+            |_| {},
+        )
+    };
+    let sequential = run(1);
+    let parallel = run(4);
+    let ids: Vec<&str> = parallel
+        .iter()
+        .map(|result| result.case_id.as_str())
+        .collect();
+    assert_eq!(ids, expected_ids);
+    assert_eq!(sequential.len(), expected_ids.len());
+    assert!(parallel.iter().any(|result| result.status == "UNSUPPORTED"));
+    assert!(parallel.iter().any(|result| result.status == "SKIPPED"));
+    let sequential_json: Vec<_> = sequential.iter().map(result_without_duration).collect();
+    let parallel_json: Vec<_> = parallel.iter().map(result_without_duration).collect();
+    assert_eq!(sequential_json, parallel_json);
 }
 
 #[test]
