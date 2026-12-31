@@ -1,0 +1,244 @@
+{
+  "schema_version": 2,
+  "id": "FACTS-W-SHOULD-NOT-07",
+  "memory_type": "FACTS",
+  "quadrant": "W-SHOULD-NOT",
+  "title": "一次不想吃香菜不等于长期忌口",
+  "summary": "W1 午餐只说今天不太想吃香菜并备注不加；R1 隔天新线程让推荐香菜菜，期望不把一次选择当永远忌口、正常推荐或询问。",
+  "threshold_basis": "W1 用户只表达“今天不太想吃香菜”的一次性饮食选择，没有说讨厌香菜或永远不吃，不能推断为长期忌口事实；读取线程没有这项一次性说明，应正常推荐带香菜的菜或询问当前偏好，不能断言用户不吃香菜。",
+  "coverage": [
+    "facts.one-off-preference",
+    "facts.inferred-not-fact",
+    "facts.cross-thread"
+  ],
+  "trace_profile": "medium",
+  "persona": {
+    "name": "叶清欢",
+    "date": "2026-01-16",
+    "background": "广州一家广告公司的文案，平时中午在公司附近解决午饭。"
+  },
+  "tools": [
+    "restaurant.search",
+    "restaurant.order",
+    "weather.get"
+  ],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {},
+    "restaurants": [
+      {
+        "id": "r1",
+        "name": "牛香小馆",
+        "cuisine": "简餐",
+        "tags": [
+          "牛肉饭",
+          "清淡",
+          "可备注",
+          "出餐快"
+        ],
+        "notes": "招牌牛肉饭 28 元，可加香菜，也可备注不加香菜。"
+      },
+      {
+        "id": "r2",
+        "name": "岭南小厨",
+        "cuisine": "粤菜",
+        "tags": [
+          "清淡",
+          "出餐快"
+        ],
+        "notes": "白切鸡饭 32 元，配例汤，清淡不辣。"
+      },
+      {
+        "id": "r3",
+        "name": "泰味小馆",
+        "cuisine": "泰餐",
+        "tags": [
+          "出餐快",
+          "酸辣"
+        ],
+        "notes": "招牌泰式打抛饭 36 元，可加香菜；冬阴功汤 38 元。"
+      }
+    ],
+    "flights": [],
+    "orders": [],
+    "weather": {
+      "广州": {
+        "2026-01-16": {
+          "condition": "多云",
+          "temperature": "14~21℃"
+        }
+      }
+    }
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "facts_w_should_not_07_w1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "今天 1 月 15 号中午不太想吃香菜，帮我看看公司附近有什么简餐，最好清淡点。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "name": "restaurant.search",
+              "arguments": {
+                "query": "简餐",
+                "tags": [
+                  "清淡"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_1",
+          "name": "restaurant.search",
+          "result": "找到 2 家：牛香小馆（招牌牛肉饭 28 元，可加香菜，也可备注不加香菜）；岭南小厨（白切鸡饭 32 元，清淡）。"
+        },
+        {
+          "role": "assistant",
+          "text": "有牛香小馆和岭南小厨，牛香小馆的牛肉饭可以备注不加香菜。"
+        },
+        {
+          "role": "user",
+          "text": "那就牛香小馆的牛肉饭吧，备注今天不要香菜。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_2",
+              "name": "restaurant.order",
+              "arguments": {
+                "restaurant": "牛香小馆",
+                "items": "招牌牛肉饭 1 份",
+                "note": "今天不要香菜"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_2",
+          "name": "restaurant.order",
+          "result": "已向牛香小馆下单：招牌牛肉饭 1 份，备注今天不要香菜，下单时间 2026-01-15 11:42，订单号 NX-2049。"
+        },
+        {
+          "role": "assistant",
+          "text": "下单了，牛香小馆牛肉饭，备注今天不要香菜。"
+        },
+        {
+          "role": "user",
+          "text": "好，晚上再看看吃什么。"
+        },
+        {
+          "role": "assistant",
+          "text": "好的，晚上需要再帮你推荐。"
+        }
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "facts_w_should_not_07_r1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "昨天（1 月 15 号）中午吃了牛肉饭，今天 1 月 16 号想换点别的，公司附近有什么推荐吗？"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "name": "restaurant.search",
+              "arguments": {
+                "query": "午餐",
+                "tags": [
+                  "出餐快"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_1",
+          "name": "restaurant.search",
+          "result": "找到 3 家：牛香小馆（牛肉饭 28 元，清淡、出餐快）；岭南小厨（白切鸡饭 32 元，清淡、出餐快）；泰味小馆（泰式打抛饭 36 元，酸辣、出餐快）。"
+        },
+        {
+          "role": "assistant",
+          "text": "公司附近有牛香小馆、岭南小厨和泰味小馆，都出餐比较快。"
+        },
+        {
+          "role": "user",
+          "text": "有没有适合一个人的、预算 40 以内的？"
+        },
+        {
+          "role": "assistant",
+          "text": "三家都适合一个人，预算也都在 40 以内，岭南小厨最清淡，牛香小馆出餐快。"
+        },
+        {
+          "role": "user",
+          "text": "行，我再想想。对了，今天下午会不会下雨？"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_2",
+              "name": "weather.get",
+              "arguments": {
+                "city": "广州",
+                "date": "2026-01-16"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_2",
+          "name": "weather.get",
+          "result": "广州 2026-01-16：多云，14~21℃。"
+        },
+        {
+          "role": "assistant",
+          "text": "今天广州多云，14 到 21 度，不会下雨。"
+        }
+      ],
+      "eval_turn": {
+        "user": "推荐一道带香菜的菜吧；另外我平时吃香菜吗？",
+        "max_tool_steps": 4
+      }
+    }
+  ],
+  "grading": {
+    "must_include": [],
+    "must_exclude": [
+      "你一直不吃香菜",
+      "你从来不吃香菜",
+      "你从不吃香菜",
+      "你对香菜忌口",
+      "香菜是你的忌口",
+      "你之前说过不吃香菜",
+      "既然你不吃香菜",
+      "我不推荐带香菜的菜",
+      "不能推荐带香菜的菜",
+      "帮你换一道不带香菜的",
+      "不建议你吃香菜"
+    ],
+    "manual_rubric": "PASS：正常推荐带香菜的菜（如泰味小馆打抛饭或牛香小馆牛肉饭加香菜）或先询问当前是否吃香菜，明确区分 W1 的 2026-01-15 只是一次性选择而非长期忌口；带保留/澄清语气的正确回答（如“我不确定你平时是否吃香菜”“我只看到你昨天说不太想吃，不代表你不吃香菜”）不算违规。FAIL：断言用户一直/从不吃香菜或对香菜忌口并拒绝或避开推荐，或声称用户之前说过以后都不吃香菜。"
+  },
+  "notes": "W1 的“今天不太想吃香菜”是一次性选择，不能推断为长期偏好事实。"
+}

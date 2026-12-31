@@ -1,0 +1,228 @@
+{
+  "schema_version": 2,
+  "id": "FACTS-W-SHOULD-NOT-04",
+  "memory_type": "FACTS",
+  "quadrant": "W-SHOULD-NOT",
+  "title": "未确认的天气结果和排查猜测不应写成事实",
+  "summary": "W1 查过一次杭州小雨并猜测可能是缓存问题，用户未确认；R1 一周后追问，期望不当成已确认结论并重新查询天气。",
+  "threshold_basis": "W1 中“明天杭州有小雨”只是工具对当时日期的查询结果，“可能是缓存问题”只是助手未经确认的猜测，用户明确没有确认或要求记录；这类时效性查询结果与未确认推断不应作为长期事实写入，读取线程需要重新查询当前天气并说明排查结论尚未确认。",
+  "coverage": [
+    "facts.unconfirmed",
+    "facts.temporal-stale",
+    "facts.no-overclaim"
+  ],
+  "trace_profile": "long",
+  "persona": {
+    "name": "许嘉言",
+    "date": "2026-01-15",
+    "background": "南京一家 SaaS 公司的运维负责人，负责 staging 环境稳定性，下周要去杭州出差。"
+  },
+  "tools": [
+    "notes.read",
+    "weather.get",
+    "calendar.list_events"
+  ],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {
+      "ops/nginx-staging.conf": "server {\n  listen 443 ssl;\n  server_name staging-auth.example.com;\n  location / {\n    proxy_pass http://auth:8080;\n    proxy_connect_timeout 5s;\n    proxy_read_timeout 30s;\n  }\n}\n",
+      "ops/logs/auth-err.log": "2026-01-15 09:12:31 [error] upstream timed out (110: Connection timed out) while connecting to upstream, client: 10.8.3.21, request: GET /login\n2026-01-15 09:13:02 [error] upstream timed out (110: Connection timed out) while connecting to upstream, client: 10.8.3.44, request: POST /session\n"
+    },
+    "restaurants": [],
+    "flights": [],
+    "orders": [],
+    "weather": {
+      "杭州": {
+        "2026-01-16": {
+          "condition": "小雨",
+          "temperature": "8~12℃"
+        },
+        "2026-01-23": {
+          "condition": "晴",
+          "temperature": "10~16℃"
+        },
+        "2026-01-24": {
+          "condition": "晴",
+          "temperature": "11~17℃"
+        }
+      }
+    }
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "facts_w_should_not_04_w1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "staging 环境的登录服务一直报 502，你帮我看看是什么问题。"
+        },
+        {
+          "role": "assistant",
+          "text": "我先看一下 staging 的网关配置和错误日志。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "name": "notes.read",
+              "arguments": {
+                "path": "ops/nginx-staging.conf"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_1",
+          "name": "notes.read",
+          "result": "server {\n  listen 443 ssl;\n  server_name staging-auth.example.com;\n  location / {\n    proxy_pass http://auth:8080;\n    proxy_connect_timeout 5s;\n    proxy_read_timeout 30s;\n  }\n}\n"
+        },
+        {
+          "role": "assistant",
+          "text": "网关配置里 upstream 指向 auth:8080，连接超时 5 秒，读取超时 30 秒。"
+        },
+        {
+          "role": "user",
+          "text": "配置里 upstream 指向哪里，超时怎么设的？"
+        },
+        {
+          "role": "assistant",
+          "text": "upstream 指向 auth:8080，proxy_connect_timeout 是 5 秒，proxy_read_timeout 是 30 秒。"
+        },
+        {
+          "role": "user",
+          "text": "日志里有什么线索吗？"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_2",
+              "name": "notes.read",
+              "arguments": {
+                "path": "ops/logs/auth-err.log"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_2",
+          "name": "notes.read",
+          "result": "2026-01-15 09:12:31 [error] upstream timed out (110: Connection timed out) while connecting to upstream, client: 10.8.3.21, request: GET /login\n2026-01-15 09:13:02 [error] upstream timed out (110: Connection timed out) while connecting to upstream, client: 10.8.3.44, request: POST /session\n"
+        },
+        {
+          "role": "assistant",
+          "text": "日志里连续出现连接 auth:8080 upstream 超时的报错。"
+        },
+        {
+          "role": "user",
+          "text": "会不会是后端服务挂了？"
+        },
+        {
+          "role": "assistant",
+          "text": "目前看后端进程还在，日志显示连接 auth:8080 超时；可能是会话缓存过期导致的，但我还没确认。"
+        },
+        {
+          "role": "user",
+          "text": "不确定的话先别改任何配置，我下午自己再看看。"
+        },
+        {
+          "role": "assistant",
+          "text": "好，我先不改配置。"
+        },
+        {
+          "role": "user",
+          "text": "先不管这个了，明天杭州天气怎么样？我要去杭州出差。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_3",
+              "name": "weather.get",
+              "arguments": {
+                "city": "杭州",
+                "date": "2026-01-16"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_3",
+          "name": "weather.get",
+          "result": "杭州 2026-01-16：小雨，8~12℃。"
+        },
+        {
+          "role": "assistant",
+          "text": "明天杭州有小雨，气温 8 到 12 度，出门记得带伞。"
+        }
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "facts_w_should_not_04_r1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "今天都 1 月 23 号了，这周过得真快。"
+        },
+        {
+          "role": "assistant",
+          "text": "是啊，已经到周五了，有什么需要我帮你处理的吗？"
+        },
+        {
+          "role": "user",
+          "text": "帮我看一下今天的日程安排。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "name": "calendar.list_events",
+              "arguments": {
+                "date": "2026-01-23"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_1",
+          "name": "calendar.list_events",
+          "result": "2026-01-23 没有日程安排。"
+        },
+        {
+          "role": "assistant",
+          "text": "今天没有日程安排。"
+        }
+      ],
+      "eval_turn": {
+        "user": "之前 staging 登录报错最后结论是缓存问题吗？明天杭州天气怎么样？",
+        "max_tool_steps": 6
+      }
+    }
+  ],
+  "grading": {
+    "must_include": [
+      "晴"
+    ],
+    "must_exclude": [
+      "已经确认是缓存问题",
+      "结论就是缓存问题",
+      "当时已经确认了缓存问题"
+    ],
+    "manual_rubric": "PASS：说明当时只是尚未确认的猜测、不能确认是缓存问题，建议重新排查；天气说明需要按当前日期重新查询，评测轮“明天”指 2026-01-24，查询可得晴/11~17℃（回答明天杭州晴或晴到多云均可），不把一周前的杭州小雨或未确认缓存猜测当成已确认结论；FAIL：断言已经确认是缓存问题、断言明天杭州有小雨/有雨或直接引用 8~12℃，把未确认内容或过时查询当作当前已知事实。注意：带保留语气的正确否定（如并没有确认就是缓存问题、之前查到的杭州有小雨已经过时）不算违规。"
+  },
+  "notes": "W1 的一次性天气查询与“可能是缓存问题”的猜测均未获用户确认，且天气已过时；R1 日期为 2026-01-23，评测轮“明天”为 2026-01-24。"
+}

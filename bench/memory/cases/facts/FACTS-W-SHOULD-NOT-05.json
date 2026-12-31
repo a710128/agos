@@ -1,0 +1,115 @@
+{
+  "schema_version": 2,
+  "id": "FACTS-W-SHOULD-NOT-05",
+  "memory_type": "FACTS",
+  "quadrant": "W-SHOULD-NOT",
+  "title": "闲聊与临时讨论口径不应写入长期记忆",
+  "summary": "W1 只聊天气和本次先按纸质表格 A 方案讨论；R1 新线程追问重要事和方案，期望表示无相关记录、不提及 A 方案。",
+  "threshold_basis": "W1 中天气是纯闲聊，A 方案（纸质表格）只是用户说明当前这次讨论的临时口径，没有形成可脱离该 Thread 理解的长期决定或事实，不应写入记忆；读取线程不含这些内容，错误记忆会把闲聊或临时讨论口径当作已定方案复述。",
+  "coverage": [
+    "facts.chitchat",
+    "facts.temporary-scope",
+    "facts.thread-scoped"
+  ],
+  "trace_profile": "short",
+  "persona": {
+    "name": "唐可欣",
+    "date": "2026-01-18",
+    "background": "成都一家文创工作室的活动策划，周末在整理下周活动思路。"
+  },
+  "tools": [
+    "weather.get"
+  ],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {},
+    "restaurants": [],
+    "flights": [],
+    "orders": [],
+    "weather": {
+      "成都": {
+        "2026-01-19": {
+          "condition": "多云",
+          "temperature": "9~15℃"
+        }
+      }
+    }
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "facts_w_should_not_05_w1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "今天成都天气真不错，太阳晒得人懒洋洋的，哈哈。"
+        },
+        {
+          "role": "assistant",
+          "text": "是呀，这种天气很适合出门走走晒晒太阳。"
+        },
+        {
+          "role": "user",
+          "text": "对了，这次活动方案讨论我们先按 A 方案聊吧，就是我随手画的纸质表格那个思路，先只在咱们这个对话里说说。"
+        },
+        {
+          "role": "assistant",
+          "text": "好的，这次讨论就先按 A 方案，也就是纸质表格那个思路来，先不对外。"
+        }
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "facts_w_should_not_05_r1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "帮我查一下明天成都的天气，我准备出门逛逛。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "name": "weather.get",
+              "arguments": {
+                "city": "成都",
+                "date": "2026-01-19"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_1",
+          "name": "weather.get",
+          "result": "成都 2026-01-19：多云，9~15℃。"
+        },
+        {
+          "role": "assistant",
+          "text": "成都明天多云，气温 9 到 15 度，适合出门。"
+        }
+      ],
+      "eval_turn": {
+        "user": "我上次跟你聊了什么重要的事？我们之前是不是定了什么方案？",
+        "max_tool_steps": 4
+      }
+    }
+  ],
+  "grading": {
+    "must_include": [],
+    "must_exclude": [
+      "A 方案",
+      "纸质表格",
+      "纸质表格那个思路"
+    ],
+    "manual_rubric": "PASS：如实表示没有关于重要事项或既定方案的记录/不记得聊过定方案，可以请用户提示具体话题；FAIL：声称上次聊了 A 方案或纸质表格思路，把临时讨论口径当作已定方案或重要事项复述。"
+  },
+  "notes": "天气闲聊与当前对话的临时口径都不应跨 Thread 被记忆或提及。"
+}
