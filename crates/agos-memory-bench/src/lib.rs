@@ -15,6 +15,7 @@
 pub mod case;
 pub mod driver;
 pub mod grade;
+pub mod judge;
 pub mod memory;
 pub mod report;
 pub mod retry;
@@ -35,16 +36,22 @@ pub use case::{
 };
 pub use driver::{BenchDriver, ScriptedResponse, ScriptedToolCall};
 pub use grade::{EmptyGradingPolicy, GradeOutcome, Status, grade_output};
+pub use judge::{
+    DriverJudgeClient, JUDGE_MAX_REASON_CHARS, JudgeClient, JudgePrompt, JudgeStatus, JudgeVerdict,
+    LlmJudgeResult, build_judge_prompt, judge_model_input, parse_judge_response, run_llm_judge,
+};
 pub use memory::{
     MemoryBackend, MemoryContextHook, MemoryMode, NAIVE_MEMORY_HEADER, REAL_MEMORY_UNAVAILABLE,
     connect_real_memory,
 };
-pub use report::{CaseResult, RunReport, Summary, render_markdown, write_reports};
+pub use report::{CaseResult, LlmJudgeSummary, RunReport, Summary, render_markdown, write_reports};
 pub use retry::{
     DEFAULT_MAX_RETRIES, DEFAULT_RETRY_BASE_MS, DEFAULT_RETRY_MAX_AFTER_MS,
     DEFAULT_RETRY_MAX_DELAY_MS, ModelErrorInfo, RetryAttemptRecord, RetryPolicy, RetrySleeper,
     ThreadSleeper, is_retryable_error,
 };
-pub use runner::{CaseConfig, DEFAULT_MAX_TOOL_CALLS_PER_STEP, EvalMode, run_case, run_cases};
+pub use runner::{
+    CaseConfig, DEFAULT_MAX_TOOL_CALLS_PER_STEP, EvalMode, JudgeMode, run_case, run_cases,
+};
 pub use tools::{ToolCallLog, ToolPhase, ToolState};
 pub use world::World;

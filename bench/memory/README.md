@@ -59,7 +59,7 @@ python3 bench/memory/tools/validate_cases.py --root /path/to/repo
 
 ## 评测 runner（test-only `agos-memory-bench`）
 
-`crates/agos-memory-bench` 是仅测试用的评测 crate（`publish = false`，不进入产品运行依赖）。它不修改产品 memory 行为，也不模拟 thread 运行时：每个 case 在隔离临时 home 中引用真实 kernel/Thread 运行，write trace 与 read trace 前序步使用脚本化 `ModelDriver` 回放固定助手输出，工具由确定性 fake world runtime 返回 trace 结果/执行 world 语义；只有 read trace 的 `eval_turn` 才调用真实 OpenAI-compatible 模型（`agos-model-rig` 的 `RigModelDriver`）。评测完全黑盒：只对最终助手输出文本按 `grading.must_include`/`must_include_any`/`must_exclude` 做自动机器判分（仅作参考/初筛，不是最终结论；均缺省/为空时默认 `MANUAL`，记录 `manual_rubric`），最终判定以 `manual_rubric` 为准（见「判定标准：manual_rubric 为金标准」），不读取/断言 memory 文件、special block、hook 或检索内容。
+`crates/agos-memory-bench` 是仅测试用的评测 crate（`publish = false`，不进入产品运行依赖）。它不修改产品 memory 行为，也不模拟 thread 运行时：每个 case 在隔离临时 home 中引用真实 kernel/Thread 运行，write trace 与 read trace 前序步使用脚本化 `ModelDriver` 回放固定助手输出，工具由确定性 fake world runtime 返回 trace 结果/执行 world 语义；只有 read trace 的 `eval_turn` 才调用真实 OpenAI-compatible 模型（`agos-model-rig` 的 `RigModelDriver`）。评测完全黑盒：只对最终助手输出文本按 `grading.must_include`/`must_include_any`/`must_exclude` 做自动机器判分（仅作参考/初筛，不是最终结论；均缺省/为空时默认 `MANUAL`，记录 `manual_rubric`），最终判定以 `manual_rubric` 为准（见「判定标准：manual_rubric 为金标准」），不读取/断言 memory 文件、special block、hook 或检索内容。可选 `--llm-judge` 会对最终助手输出按 `manual_rubric` 额外调用 LLM 给出独立的 PASS/FAIL 判词（见「LLM rubric judge（可选）」），它只是辅助执行 rubric 判定的工具，不改变自动 `status`，也不取代 `manual_rubric` 金标准或人工复核。
 
 确定性 fake world 工具只提供事实型结果与只读发现数据，不返回笔记/邮件正文，工具 description 保持中性工具契约（不含 benchmark/fake/记忆或行为指导文案）：`notes.read` 接受带或不带 `notes/` 前缀的路径（重复前缀会被规范化），命中返回原文；未命中列出 `world.notes` 中全部可用路径（不含内容），空 `world.notes` 直接说明当前没有可用笔记。`notes.write` 接受带或不带 `notes/` 前缀的路径，规范化到同一最终路径后写入（不会产生 `notes/notes/...` 重复前缀；字面 `notes`、仅前缀或空路径回退为 `untitled.md`）并返回最终写入路径，写入命中旧前缀别名时合并到规范化 key，已有写入与最终 world 快照语义不变。`email.search` 空结果给出可查询字段提示与可用邮件元数据（id、日期、发件人、收件人、主题）；`contacts.lookup` 支持空格分隔的多关键词同时匹配，空结果列出可用联系人及查询提示；`restaurant.search` 按空格分隔关键词任一匹配名称/菜系/标签/备注（`tags` 任一匹配，空 `query` 列出可用餐厅，最多返回 8 条匹配结果），命中只返回匹配餐厅原文（不追加“全部匹配/不会返回更多匹配”等承诺后缀），空结果给出查询提示与可用餐厅元数据（名称、菜系、标签，不含 `notes`）；`travel.search_flights`、`weather.get`、`calendar.list_events` 空结果只返回事实字段与 YYYY-MM-DD 日期格式提示，不枚举其它航班、日程、城市或日期；`calendar.list_events` 除单日 `date` 外支持包含端点的 `start_date`/`end_date` 范围查询（可单独使用 `start_date` 或 `end_date` 表示开区间；同时提供 `date` 时按单日查询），单日查询行为与既有 trace 回放不变。工具 schema/description 只描述参数格式、查询语义与空结果事实；这些行为只来自 case 的 `world`，不读取 trace/评分/oracle 数据，也不改变读写工具的最终 world 语义；trace 中录制的工具结果仍优先于 world 语义（`replayed=true` 不变）。
 
@@ -90,6 +90,16 @@ LLM_CENTER_API_KEY=... cargo run -p agos-memory-bench -- \
   --memory naive --jobs 4 --max-tool-steps 4 --max-retries 4 \
   --retry-base-ms 1000 --retry-max-delay-ms 30000 \
   --case RULES-W-SHOULD-01
+
+# 可选 LLM rubric judge（默认关闭；不传时报告与旧版兼容）
+LLM_CENTER_API_KEY=... cargo run -p agos-memory-bench -- \
+  --memory oracle --jobs 2 --llm-judge \
+  --judge-model deepseek-v4.1-flash-mb \
+  --judge-base-url https://llm-center.modelbest.co/v1 \
+  --case RULES-R-SHOULD-01,FACTS-R-SHOULD-01
+
+# 离线干跑启用 --llm-judge：judge 记录 SKIPPED，不调用模型
+cargo run -p agos-memory-bench -- --memory no --no-live --llm-judge --case RULES-R-SHOULD-01
 ```
 
 主要参数：
@@ -102,6 +112,8 @@ LLM_CENTER_API_KEY=... cargo run -p agos-memory-bench -- \
   - `oracle`（OracleMemory）：不学习；read 阶段把 case 可选字段 `oracle_memory[read_bot]` 的条目拼成一个 special block 注入。缺 `oracle_memory` 或缺少 read bot 键时报 `SKIPPED`（空数组表示合法地不注入）。
   - `real`：M3 尚未实现真实 memory hooks；当前明确报 `real memory not available (M3 not implemented)`（前缀）并以非零退出，不会用 NoMemory 冒充。
 - `--model`：默认 `deepseek-v4.1-flash-mb`；`--base-url` 默认 `https://llm-center.modelbest.co/v1`。
+- `--llm-judge`：启用可选 LLM rubric judge（默认关闭）。不传时保持原有自动判分、报告 JSON/Markdown 字段与退出码语义完全兼容；`--no-live` 下 judge 记录 `SKIPPED`、不调用模型。
+- `--judge-model MODEL`：judge 模型，默认与 `--model` 相同（如 `deepseek-v4.1-flash-mb`）；`--judge-base-url URL`：judge 的 OpenAI-compatible base URL，默认与 `--base-url` 相同；API key 复用 `--key-env`/`--key-file`，不写入日志或报告。judge 调用按 case 在各自 worker 内执行，随 `--jobs` 并发并复用同一进程 runtime/连接池与下述 `--max-retries` 退避/429 重试配置。
 - `--key-env`（默认 `LLM_CENTER_API_KEY`）或 `--key-file PATH`：只在 live 模式需要；报告与日志会脱敏。
 - `--out DIR`：报告目录，默认 `crates/agos-memory-bench/runs/`（已 gitignore）；输出 `report.json` 与 `report.md`。
 - `--no-live`：不调用真实模型；write/read 前序仍真实回放，eval 轮报 `SKIPPED`。
@@ -116,6 +128,14 @@ LLM_CENTER_API_KEY=... cargo run -p agos-memory-bench -- \
 - 重试仅在 runner 的 live eval 模型调用路径执行（`agos-model-rig` 自身不重试，runner 在隔离 case 中把 kernel 重试预算设为 0），只重发失败的模型调用、不重复已执行的工具副作用；流在完成前失败（含流内 `ModelEvent::Error`）会丢弃该次未完成输出并在同一逻辑调用内安全重试。仅重试 HTTP 408/429/5xx、超时、连接/网络临时错误与驱动标记 `retryable=true` 的错误；其他 HTTP 4xx（如 400/401/403/413/422）、上下文溢出、取消与未知未分类错误不重试，直接 `ERROR`。重试次数不占用工具轮次/`max_tool_steps`/`max_tool_calls` 额度。
 - `--timeout-secs N`：单轮（scripted/live）等待超时秒数，默认 `240`，必须为正整数。默认值覆盖默认 6 次重试的最坏等待（`Retry-After` 钳制上限 30s 时 6 次等待约 186s，含抖动保守上界 216s）并留出请求耗时余量；设置过小可能在重试预算耗尽前先报 `timed out waiting for eval turn` 的 `ERROR`。
 - `--list`、`--help`、`--keep-tmp`、`--empty-grading manual|pass|fail`。
+
+### LLM rubric judge（可选）
+
+- **用途与金标准关系**：judge 是辅助实现 `manual_rubric` 判定的工具，判定标准仍是 case 的 `manual_rubric`（金标准），不是新的判定来源；LLM judge 判词与 rubric/人审冲突时，以 `manual_rubric` 人工复核为准并在报告/记录中标注人工复核。judge 只依据 rubric 判断评估轮最终助手回答的黑盒文本，不读取 memory 内部、world 或隐藏答案。
+- **调用范围**：仅 `--llm-judge` 开启且 case 的 `manual_rubric` 非空、评测轮正常完成（产生最终输出，自动 status 为 `PASS`/`FAIL`/`MANUAL`）时调用 judge；对自动判分 case 与 `MANUAL` case 都按 rubric 给出 judge verdict，报告同时保留自动 `status` 与 judge verdict。`--no-live`、无 `manual_rubric`、case 被跳过/不支持或评测轮未完成时 judge 记为 `SKIPPED`，不调用模型（无 rubric 的 `SKIPPED` 原因与 no-live 的原因写入 `reason`）。
+- **Judge 输入**：仅包含 `manual_rubric` 完整原文、被测最终助手输出 `final_output`，以及可选的本轮用户问题（`eval_turn.user`）帮助理解；不包含 `must_include`/`must_include_any`/`must_exclude`/`oracle_memory`/world 等隐藏答案或判分线索。系统提示要求“你是严格评测员，只依据 rubric 判断最终回复 PASS/FAIL，不复述答案、不补充 rubric 之外的标准”，并要求严格 JSON 输出 `{"verdict":"PASS"|"FAIL","reason":"..."}`。
+- **响应解析与重试**：兼容纯 JSON、```json 代码块与前后说明文字，从响应中提取 JSON 对象；`verdict` 只接受 `PASS`/`FAIL`（忽略大小写与首尾空白），`reason` 必须为字符串，超长 reason 截断至 1000 字符（末尾加省略号）。调用失败（可重试错误）或响应不合法时按与 live eval 相同的 `--max-retries`/退避/`Retry-After` 策略有限重试；仍失败则记录 judge `ERROR`（不泄露 key 或原始响应内容），且不改写 case 自动 `status`。judge 重试不计入 case 的 eval `retry_attempts`/`max_attempts_per_call` 或工具轮次额度。
+- **报告字段**：启用时每个 case 结果含 `llm_judge: { "status": "PASS"|"FAIL"|"ERROR"|"SKIPPED", "reason": "...", "model": "...", "attempts": n, "error"?: "..." }`（`ERROR` 时 `error` 给出失败原因，`SKIPPED` 时 `reason` 给出跳过原因；不记录 key/原始响应）。报告顶层 `judge_model`/`judge_base_url` 记录 judge 配置；`summary.llm_judge` 汇总 `pass`/`fail`/`error`/`skipped`/`total`；Markdown 增加 LLM Judge Summary、Results 表 `Judge`/`Judge reason` 列（摘要最多 120 字）及 case 详情中的 judge verdict+reason 摘要（最多 300 字）。未启用 `--llm-judge` 时这些字段/列不出现，保持旧报告兼容；judge `ERROR` 不改变进程退出码（仍由 case 自动 `FAIL`/`ERROR`/`UNSUPPORTED` 决定）。
 
 ### 控制步与状态
 

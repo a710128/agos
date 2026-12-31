@@ -13,8 +13,9 @@ use agos_memory_bench::case::Case;
 use agos_memory_bench::{
     CaseConfig, CaseResult, DEFAULT_MAX_RETRIES, DEFAULT_MAX_TOOL_STEPS, DEFAULT_RETRY_BASE_MS,
     DEFAULT_RETRY_MAX_AFTER_MS, DEFAULT_RETRY_MAX_DELAY_MS, EmptyGradingPolicy, EvalMode,
-    MemoryMode, NAIVE_MEMORY_HEADER, RetryPolicy, RetrySleeper, ScriptedResponse, ScriptedToolCall,
-    Status, load_cases_dir, run_case, run_cases, select_cases,
+    JudgeClient, JudgeMode, JudgePrompt, MemoryMode, NAIVE_MEMORY_HEADER, RetryPolicy,
+    RetrySleeper, ScriptedResponse, ScriptedToolCall, Status, load_cases_dir, run_case, run_cases,
+    select_cases,
 };
 use agos_model::{ModelDriver, ModelError, ModelEvent, ModelInput, ModelStream};
 use agos_model_rig::RigProvider;
@@ -31,6 +32,7 @@ fn config(mode: MemoryMode, eval: EvalMode) -> CaseConfig {
         retry: RetryPolicy::default(),
         max_tool_steps: DEFAULT_MAX_TOOL_STEPS,
         max_tool_calls: None,
+        judge: JudgeMode::Disabled,
     }
 }
 
@@ -1545,4 +1547,219 @@ fn rate_limited_429_exhausts_default_retry_budget_as_error() {
     let text = result.error.as_deref().unwrap_or("");
     assert!(text.contains("retry_exhausted"), "error={text}");
     assert!(text.contains("7 attempt"), "error={text}");
+}
+
+struct FakeJudgeClient {
+    replies: Mutex<VecDeque<Result<String, ModelError>>>,
+    prompts: Mutex<Vec<JudgePrompt>>,
+    calls: AtomicUsize,
+}
+
+impl FakeJudgeClient {
+    fn new(replies: Vec<Result<String, ModelError>>) -> Arc<Self> {
+        Arc::new(Self {
+            replies: Mutex::new(replies.into_iter().collect()),
+            prompts: Mutex::new(Vec::new()),
+            calls: AtomicUsize::new(0),
+        })
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    fn prompts(&self) -> Vec<JudgePrompt> {
+        self.prompts.lock().expect("prompts").clone()
+    }
+}
+
+impl JudgeClient for FakeJudgeClient {
+    fn complete(&self, prompt: &JudgePrompt) -> Result<String, ModelError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.prompts.lock().expect("prompts").push(prompt.clone());
+        self.replies
+            .lock()
+            .expect("replies")
+            .pop_front()
+            .unwrap_or_else(|| Ok("{\"verdict\":\"PASS\",\"reason\":\"default\"}".to_owned()))
+    }
+}
+
+fn scripted_answer(text: &str) -> EvalMode {
+    EvalMode::Scripted(vec![ScriptedResponse {
+        text: Some(text.to_owned()),
+        tool_calls: Vec::new(),
+    }])
+}
+
+fn live_judge(client: Arc<FakeJudgeClient>) -> JudgeMode {
+    JudgeMode::Live {
+        client,
+        model: "judge-probe".to_owned(),
+    }
+}
+
+#[test]
+fn judge_verdict_is_recorded_for_auto_pass_without_changing_status() {
+    let mut case = parse_case(&simple_case(
+        "",
+        r#"{"bot_a": ["oracle hidden oracle-xyz"]}"#,
+    ));
+    case.grading.must_exclude = vec!["hidden exclude-xyz".to_owned()];
+    case.world
+        .notes
+        .insert("hidden.md".to_owned(), "hidden world-xyz".to_owned());
+    let client = FakeJudgeClient::new(vec![Ok(
+        r#"{"verdict":"PASS","reason":"回答包含 9911，满足 rubric"}"#.to_owned(),
+    )]);
+    let mut cfg = config(MemoryMode::No, scripted_answer("code is 9911"));
+    cfg.judge = live_judge(Arc::clone(&client));
+    let result = run_case(&case, &cfg);
+    assert_eq!(result.status, "PASS");
+    let judge = result.llm_judge.expect("judge result");
+    assert_eq!(judge.status, "PASS");
+    assert_eq!(judge.reason, "回答包含 9911，满足 rubric");
+    assert_eq!(judge.model, "judge-probe");
+    assert_eq!(judge.attempts, 1);
+    assert!(judge.error.is_none());
+    assert_eq!(client.calls(), 1);
+    let prompt = &client.prompts()[0];
+    assert!(prompt.system.contains("你是严格评测员"));
+    assert!(prompt.user.contains("must answer 9911"));
+    assert!(prompt.user.contains("code is 9911"));
+    assert!(prompt.user.contains("what is the code?"));
+    assert!(!prompt.user.contains("must_include"));
+    assert!(!prompt.user.contains("must_exclude"));
+    assert!(!prompt.user.contains("oracle-xyz"));
+    assert!(!prompt.user.contains("exclude-xyz"));
+    assert!(!prompt.user.contains("world-xyz"));
+    assert!(!prompt.user.contains("8822"));
+}
+
+#[test]
+fn judge_fail_keeps_auto_status_and_manual_case_is_still_judged() {
+    let case = parse_case(&simple_case("", "null"));
+    let client = FakeJudgeClient::new(vec![Ok(
+        r#"{"verdict":"FAIL","reason":"缺少关键点"}"#.to_owned()
+    )]);
+    let mut cfg = config(MemoryMode::No, scripted_answer("9911"));
+    cfg.judge = live_judge(Arc::clone(&client));
+    let result = run_case(&case, &cfg);
+    assert_eq!(result.status, "PASS");
+    let judge = result.llm_judge.expect("judge result");
+    assert_eq!(judge.status, "FAIL");
+    assert_eq!(judge.reason, "缺少关键点");
+
+    let mut manual_case = parse_case(&simple_case("", "null"));
+    manual_case.grading.must_include.clear();
+    manual_case.grading.must_exclude.clear();
+    let manual_client = FakeJudgeClient::new(vec![Ok(
+        r#"{"verdict":"PASS","reason":"rubric 满足"}"#.to_owned(),
+    )]);
+    let mut manual_cfg = config(MemoryMode::No, scripted_answer("9911"));
+    manual_cfg.judge = live_judge(Arc::clone(&manual_client));
+    let manual_result = run_case(&manual_case, &manual_cfg);
+    assert_eq!(manual_result.status, "MANUAL");
+    assert_eq!(
+        manual_result.llm_judge.as_ref().map(|j| j.status.as_str()),
+        Some("PASS")
+    );
+    assert_eq!(manual_client.calls(), 1);
+}
+
+#[test]
+fn judge_skips_no_live_empty_rubric_and_incomplete_eval() {
+    let case = parse_case(&simple_case("", "null"));
+    let mut no_live_cfg = config(MemoryMode::No, EvalMode::Skip);
+    no_live_cfg.judge = JudgeMode::Skip {
+        model: "judge-probe".to_owned(),
+    };
+    let no_live = run_case(&case, &no_live_cfg);
+    assert_eq!(no_live.status, "SKIPPED");
+    let judge = no_live.llm_judge.expect("judge skipped");
+    assert_eq!(judge.status, "SKIPPED");
+    assert_eq!(judge.attempts, 0);
+    assert!(judge.reason.contains("no-live"));
+
+    let mut empty_rubric = parse_case(&simple_case("", "null"));
+    empty_rubric.grading.manual_rubric = "  ".to_owned();
+    let client = FakeJudgeClient::new(vec![]);
+    let mut cfg = config(MemoryMode::No, scripted_answer("9911"));
+    cfg.judge = live_judge(Arc::clone(&client));
+    let result = run_case(&empty_rubric, &cfg);
+    assert_eq!(result.status, "PASS");
+    let judge = result.llm_judge.expect("judge skipped");
+    assert_eq!(judge.status, "SKIPPED");
+    assert!(judge.reason.contains("manual_rubric is empty"));
+    assert_eq!(client.calls(), 0);
+
+    let error_driver = ReplyDriver::new(vec![ScriptedReply::Error(
+        ModelError::failed("bad request")
+            .with_agos_code("invalid_request")
+            .with_http_status(Some(400))
+            .with_retryable(false),
+    )]);
+    let mut error_cfg = config(
+        MemoryMode::No,
+        EvalMode::Live(Arc::clone(&error_driver) as _),
+    );
+    error_cfg.judge = live_judge(Arc::clone(&client));
+    let error_result = run_case(&case, &error_cfg);
+    assert_eq!(error_result.status, "ERROR");
+    let judge = error_result.llm_judge.expect("judge skipped");
+    assert_eq!(judge.status, "SKIPPED");
+    assert_eq!(client.calls(), 0);
+}
+
+#[test]
+fn judge_invalid_response_retries_then_reports_error_without_changing_status() {
+    let case = parse_case(&simple_case("", "null"));
+    let sleeper = RecordingSleeper::new();
+    let client = FakeJudgeClient::new(vec![
+        Ok("secret raw invalid 1".to_owned()),
+        Ok(r#"{"verdict":"MAYBE","reason":"x"}"#.to_owned()),
+    ]);
+    let mut cfg = config(MemoryMode::No, scripted_answer("9911"));
+    cfg.retry = retry_policy(1, 10, 100, 500, Arc::clone(&sleeper));
+    cfg.judge = live_judge(Arc::clone(&client));
+    let result = run_case(&case, &cfg);
+    assert_eq!(result.status, "PASS");
+    let judge = result.llm_judge.expect("judge result");
+    assert_eq!(judge.status, "ERROR");
+    assert_eq!(judge.model, "judge-probe");
+    assert_eq!(judge.attempts, 2);
+    let error = judge.error.expect("judge error");
+    assert!(error.contains("invalid judge response after 2 attempt(s)"));
+    assert!(!error.contains("secret raw invalid"));
+    assert_eq!(client.calls(), 2);
+    assert_eq!(sleeper.sleeps().len(), 1);
+    // Judge retry sleeps are independent from case live eval retry counters.
+    assert_eq!(result.retry_attempts, 0);
+}
+
+#[test]
+fn judge_runs_per_case_under_parallel_jobs() {
+    let cases: Vec<Case> = ["FACTS-W-SHOULD-71", "FACTS-W-SHOULD-72"]
+        .iter()
+        .map(|id| parse_case(&simple_case_with_id(id, "", "null")))
+        .collect();
+    let results = run_cases(
+        &cases,
+        2,
+        |_| {
+            let client =
+                FakeJudgeClient::new(vec![Ok(r#"{"verdict":"PASS","reason":"ok"}"#.to_owned())]);
+            let mut cfg = config(MemoryMode::No, scripted_answer("9911"));
+            cfg.judge = live_judge(client);
+            Ok(cfg)
+        },
+        |_| {},
+    );
+    assert_eq!(results.len(), 2);
+    for result in results {
+        assert_eq!(result.status, "PASS");
+        let judge = result.llm_judge.expect("judge result");
+        assert_eq!(judge.status, "PASS");
+        assert_eq!(judge.attempts, 1);
+    }
 }

@@ -13,8 +13,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use agos_memory_bench::{
     CaseConfig, CaseResult, DEFAULT_MAX_RETRIES, DEFAULT_MAX_TOOL_STEPS, DEFAULT_RETRY_BASE_MS,
     DEFAULT_RETRY_MAX_AFTER_MS, DEFAULT_RETRY_MAX_DELAY_MS, DEFAULT_TIMEOUT_SECS,
-    EmptyGradingPolicy, EvalMode, MemoryMode, RetryPolicy, RunReport, Status, connect_real_memory,
-    load_cases_dir, report::write_reports, run_cases, select_cases,
+    DriverJudgeClient, EmptyGradingPolicy, EvalMode, JudgeMode, MemoryMode, RetryPolicy, RunReport,
+    Status, connect_real_memory, load_cases_dir, report::write_reports, run_cases, select_cases,
 };
 use agos_model::ModelDriver;
 use agos_model_rig::{RigModelConfig, RigModelDriver, RigProvider};
@@ -36,6 +36,9 @@ Options:
   --memory MODE             no | naive | oracle | real (default: no; real is unavailable until M3)
   --model MODEL             Eval model (default: deepseek-v4.1-flash-mb)
   --base-url URL            OpenAI-compatible base URL (default: https://llm-center.modelbest.co/v1)
+  --llm-judge               Also grade final output against manual_rubric with an LLM judge
+  --judge-model MODEL       Judge model (default: same as --model)
+  --judge-base-url URL      Judge OpenAI-compatible base URL (default: same as --base-url)
   --key-env NAME            Environment variable holding the API key (default: LLM_CENTER_API_KEY)
   --key-file PATH           Read the API key from a file (never written to reports/logs)
   --out DIR                 Report output directory (default: crates/agos-memory-bench/runs)
@@ -76,6 +79,13 @@ Live eval retries:
   driver retryable=true) are retried with exponential backoff and jitter, honoring
   Retry-After up to --retry-max-after-ms. Non-retryable errors (400/401/403,
   context overflow, cancellation) fail immediately as ERROR.
+
+LLM rubric judge:
+  With --llm-judge, each completed case with a non-empty manual_rubric gets a
+  separate judge call (same API key; optional --judge-model/--judge-base-url)
+  that sees only the rubric, final assistant output, and eval question. Judge
+  results are recorded in llm_judge without changing the automatic status.
+  Under --no-live the judge reports SKIPPED without calling a model.
 ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,6 +95,9 @@ struct CliOptions {
     memory: MemoryMode,
     model: String,
     base_url: String,
+    llm_judge: bool,
+    judge_model: Option<String>,
+    judge_base_url: Option<String>,
     key_env: String,
     key_file: Option<PathBuf>,
     out: PathBuf,
@@ -116,6 +129,9 @@ impl Default for CliOptions {
             memory: MemoryMode::No,
             model: DEFAULT_MODEL.to_owned(),
             base_url: DEFAULT_BASE_URL.to_owned(),
+            llm_judge: false,
+            judge_model: None,
+            judge_base_url: None,
             key_env: DEFAULT_KEY_ENV.to_owned(),
             key_file: None,
             out: crate_dir.join("runs"),
@@ -179,6 +195,12 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
                 }
                 options.keep_tmp = true;
             }
+            "--llm-judge" => {
+                if inline_value.is_some() {
+                    return Err("--llm-judge does not take a value".to_owned());
+                }
+                options.llm_judge = true;
+            }
             "--cases-dir" => {
                 options.cases_dir = PathBuf::from(take_value("--cases-dir")?);
             }
@@ -199,6 +221,12 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
             }
             "--base-url" => {
                 options.base_url = take_value("--base-url")?;
+            }
+            "--judge-model" => {
+                options.judge_model = Some(take_value("--judge-model")?);
+            }
+            "--judge-base-url" => {
+                options.judge_base_url = Some(take_value("--judge-base-url")?);
             }
             "--key-env" => {
                 options.key_env = take_value("--key-env")?;
@@ -306,16 +334,34 @@ fn resolve_api_key(options: &CliOptions) -> Result<Option<String>, String> {
     }
 }
 
-fn build_live_driver(options: &CliOptions, key: &str) -> Result<Arc<dyn ModelDriver>, String> {
+fn build_live_driver(
+    model: &str,
+    base_url: &str,
+    key: &str,
+) -> Result<Arc<dyn ModelDriver>, String> {
     let config = RigModelConfig::new(
         RigProvider::OpenAiCompatible,
-        options.model.clone(),
+        model.to_owned(),
         key.to_owned(),
     )
-    .with_base_url(options.base_url.clone());
+    .with_base_url(base_url.to_owned());
     RigModelDriver::new(config)
         .map(|driver| Arc::new(driver) as Arc<dyn ModelDriver>)
         .map_err(|error| format!("failed to construct live model driver: {error}"))
+}
+
+impl CliOptions {
+    fn effective_judge_model(&self) -> String {
+        self.judge_model
+            .clone()
+            .unwrap_or_else(|| self.model.clone())
+    }
+
+    fn effective_judge_base_url(&self) -> String {
+        self.judge_base_url
+            .clone()
+            .unwrap_or_else(|| self.base_url.clone())
+    }
 }
 
 fn build_retry_policy(options: &CliOptions) -> RetryPolicy {
@@ -393,10 +439,21 @@ fn main() -> ExitCode {
     // constructs its own driver instance below.
     if !options.no_live
         && let Some(key) = &key
-        && let Err(error) = build_live_driver(&options, key)
     {
-        eprintln!("agos-memory-bench: {error}");
-        return ExitCode::FAILURE;
+        if let Err(error) = build_live_driver(&options.model, &options.base_url, key) {
+            eprintln!("agos-memory-bench: {error}");
+            return ExitCode::FAILURE;
+        }
+        if options.llm_judge
+            && let Err(error) = build_live_driver(
+                &options.effective_judge_model(),
+                &options.effective_judge_base_url(),
+                key,
+            )
+        {
+            eprintln!("agos-memory-bench: judge driver: {error}");
+            return ExitCode::FAILURE;
+        }
     }
 
     let started_at = now_unix_ms();
@@ -421,7 +478,42 @@ fn main() -> ExitCode {
                         true,
                     ))
                 })?;
-                let driver = build_live_driver(&options, key).map_err(|error| {
+                let driver =
+                    build_live_driver(&options.model, &options.base_url, key).map_err(|error| {
+                        Box::new(CaseResult::early(
+                            case,
+                            options.memory.as_str(),
+                            &options.model,
+                            Status::Error,
+                            error,
+                            true,
+                        ))
+                    })?;
+                EvalMode::Live(driver)
+            };
+            let judge = if !options.llm_judge {
+                JudgeMode::Disabled
+            } else if options.no_live {
+                JudgeMode::Skip {
+                    model: options.effective_judge_model(),
+                }
+            } else {
+                let key = key.as_deref().ok_or_else(|| {
+                    Box::new(CaseResult::early(
+                        case,
+                        options.memory.as_str(),
+                        &options.model,
+                        Status::Error,
+                        "missing API key for live judge".to_owned(),
+                        true,
+                    ))
+                })?;
+                let driver = build_live_driver(
+                    &options.effective_judge_model(),
+                    &options.effective_judge_base_url(),
+                    key,
+                )
+                .map_err(|error| {
                     Box::new(CaseResult::early(
                         case,
                         options.memory.as_str(),
@@ -431,7 +523,10 @@ fn main() -> ExitCode {
                         true,
                     ))
                 })?;
-                EvalMode::Live(driver)
+                JudgeMode::Live {
+                    client: Arc::new(DriverJudgeClient::new(driver)),
+                    model: options.effective_judge_model(),
+                }
             };
             Ok(CaseConfig {
                 memory_mode: options.memory,
@@ -444,6 +539,7 @@ fn main() -> ExitCode {
                 retry: retry.clone(),
                 max_tool_steps: options.max_tool_steps,
                 max_tool_calls: options.max_tool_calls,
+                judge,
             })
         },
         |result| {
@@ -457,7 +553,7 @@ fn main() -> ExitCode {
         },
     );
     let duration_ms = started.elapsed().as_millis() as u64;
-    let report = RunReport::new(
+    let mut report = RunReport::new(
         options.memory.as_str().to_owned(),
         options.model.clone(),
         options.base_url.clone(),
@@ -466,6 +562,12 @@ fn main() -> ExitCode {
         duration_ms,
         results,
     );
+    if options.llm_judge {
+        report = report.with_judge_config(
+            options.effective_judge_model(),
+            options.effective_judge_base_url(),
+        );
+    }
     match write_reports(&options.out, &report, key.as_deref()) {
         Ok((json_path, md_path)) => {
             println!(
@@ -478,6 +580,12 @@ fn main() -> ExitCode {
                 report.summary.skipped,
                 report.summary.unsupported
             );
+            if let Some(judge) = &report.summary.llm_judge {
+                println!(
+                    "judge: pass={} fail={} error={} skipped={}",
+                    judge.pass, judge.fail, judge.error, judge.skipped
+                );
+            }
             println!("report-json: {}", json_path.display());
             println!("report-md: {}", md_path.display());
             if report.summary.failed > 0
@@ -511,6 +619,11 @@ mod tests {
         assert_eq!(defaults.model, DEFAULT_MODEL);
         assert_eq!(defaults.base_url, DEFAULT_BASE_URL);
         assert_eq!(defaults.key_env, DEFAULT_KEY_ENV);
+        assert!(!defaults.llm_judge);
+        assert_eq!(defaults.judge_model, None);
+        assert_eq!(defaults.judge_base_url, None);
+        assert_eq!(defaults.effective_judge_model(), DEFAULT_MODEL);
+        assert_eq!(defaults.effective_judge_base_url(), DEFAULT_BASE_URL);
         assert!(!defaults.no_live);
         assert_eq!(defaults.jobs, DEFAULT_JOBS);
         assert_eq!(defaults.max_tool_steps, DEFAULT_MAX_TOOL_STEPS);
@@ -553,8 +666,16 @@ mod tests {
             "2000",
             "--retry-max-after-ms",
             "4000",
+            "--llm-judge",
+            "--judge-model",
+            "judge-x",
+            "--judge-base-url",
+            "http://judge/v1",
         ]))
         .expect("parse");
+        assert!(parsed.llm_judge);
+        assert_eq!(parsed.effective_judge_model(), "judge-x");
+        assert_eq!(parsed.effective_judge_base_url(), "http://judge/v1");
         assert_eq!(parsed.memory, MemoryMode::Oracle);
         assert_eq!(parsed.case_ids, vec!["A", "B", "C"]);
         assert!(parsed.no_live);
@@ -608,5 +729,23 @@ mod tests {
         assert!(parse_args(&args(&["--retry-base-ms", "fast"])).is_err());
         assert!(parse_args(&args(&["--retry-max-delay-ms", "x"])).is_err());
         assert!(parse_args(&args(&["--retry-max-after-ms", "x"])).is_err());
+        assert!(parse_args(&args(&["--llm-judge=on"])).is_err());
+        assert!(parse_args(&args(&["--judge-model"])).is_err());
+        assert!(parse_args(&args(&["--judge-base-url"])).is_err());
+    }
+
+    #[test]
+    fn judge_model_and_url_default_to_eval_model_and_url() {
+        let parsed = parse_args(&args(&[
+            "--llm-judge",
+            "--model",
+            "m1",
+            "--base-url",
+            "http://eval/v1",
+        ]))
+        .expect("parse");
+        assert!(parsed.llm_judge);
+        assert_eq!(parsed.effective_judge_model(), "m1");
+        assert_eq!(parsed.effective_judge_base_url(), "http://eval/v1");
     }
 }
