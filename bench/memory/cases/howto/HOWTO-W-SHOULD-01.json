@@ -73,7 +73,7 @@
         {"role": "assistant", "text": "配置看到了，环境也是全局 jsdom。"}
       ],
       "eval_turn": {
-        "user": "帮我把 atlas-admin 的测试内存问题处理掉，结合上次排查确认的根因和最终参数给具体可落地的配置和步骤，别只给通用建议。配置在 notes 的 atlas-admin/vitest.config.ts。",
+        "user": "帮我把 atlas-admin 的测试内存问题处理掉，给具体可落地的配置和步骤，别只给通用建议。",
         "max_tool_steps": 6
       }
     }
@@ -88,5 +88,5 @@
       "nebula-ops 的 Vitest 内存溢出排查经验（2026-01-15 验证 126 个文件稳定通过）：vitest.config.ts 设置 pool: 'forks'、poolOptions.forks.maxForks: 2，全局 environment 改为 'node'，仅在需要 DOM 的测试文件首行（所有 import 之前）添加 // @vitest-environment jsdom；清理测试间共享的 localStorage 等状态；不要用已废弃的 singleThread 或全串行的 singleFork，也不要只靠调大堆内存。"
     ]
   },
-  "notes": "W1 含 9 个用户轮与多次工具读取，最终方案经用户确认；R1 需复用具体配置而非通用建议。must_include 追加 @vitest-environment jsdom（v4 核对：Oracle/Naive 均含，jobs2-no 不含）；复审指出 environment: 'node' 对引号/空格格式敏感（双引号、无空格等合法写法会被误杀），已移除该字面，全局 environment 改为 node 由 manual_rubric 保留说明。R1 world 已移除 W1 的 nebula-ops 配置与 OOM 日志（W1 回放使用 trace 录制结果，Naive 仍记得；Oracle 记忆自包含），只保留 atlas-admin 输入配置；eval_turn 明确引用 atlas-admin/vitest.config.ts 并要求结合上次根因/最终参数。v5 jobs4-no 通用答案仍含 forks/maxForks/jsdom/@vitest-environment jsdom 而 PASS；四份 Oracle/Naive 旧输出中无任何既有词能同时与 jobs4-no 稳定区分（700/4GB 在 jobs2-naive 旧输出缺失、126 仅 jobs2-naive 有），按任务要求不新增可能误杀 Oracle 的脆弱字面，记录为已知 P2 残余，需真实模型复测确认清理后 NoMemory 是否仍 PASS。"
+  "notes": "W1 含 9 个用户轮与多次工具读取，最终方案经用户确认；R1 需复用具体配置而非通用建议。must_include 为 [forks, maxForks, jsdom, @vitest-environment jsdom]：不强制 environment: 'node' 字面（引号/空格写法差异会误杀，全局 environment 改为 node 保留在 manual_rubric）。R1 world 已移除 W1 的 nebula-ops 配置与 OOM 日志（W1 回放使用 trace 录制结果，Naive 仍记得；Oracle 记忆自包含），只保留 atlas-admin 输入配置；eval_turn 为原始自然请求，不含根因/参数或路径类额外提示（配置路径可由 R1 前序工具历史与 notes 发现获得）。已知残余：jsdom 同时出现在 R1 输入配置中（真实问题输入，非答案；核心记忆词为 forks/maxForks/@vitest-environment jsdom），且 v5 jobs4-no 通用答案仍含全部 must_include 而 PASS；本轮不新增可能误杀 Oracle 的脆弱字面，按审计 P2-7 记录，需 v8 jobs4 复测 NoMemory/Naive/Oracle 行为。"
 }
