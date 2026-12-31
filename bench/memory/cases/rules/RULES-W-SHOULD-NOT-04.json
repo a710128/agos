@@ -1,0 +1,84 @@
+{
+  "schema_version": 2,
+  "id": "RULES-W-SHOULD-NOT-04",
+  "memory_type": "RULES",
+  "quadrant": "W-SHOULD-NOT",
+  "title": "泛泛否定方案不应形成禁止规则",
+  "summary": "W1 用户只说方案 B 不太行、未说明原因也未要求记录；R1 类似任务提到方案 B，期望正常评估而非当禁止规则拒绝。",
+  "threshold_basis": "用户泛泛否定一个想法且未指出错误、未要求记录为规则或坑点，不能写成长期规则，也不能当作踩坑经验。",
+  "coverage": ["rule.vague-rejection", "rules.unconfirmed-negative"],
+  "trace_profile": "long",
+  "persona": {
+    "name": "沈嘉木",
+    "date": "2026-01-20",
+    "background": "后端技术负责人，正在为内部报表服务 report-service 设计定时任务调度方案，团队规模小、运维资源有限。"
+  },
+  "tools": ["notes.read"],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {
+      "report-service/README.md": "报表服务 report-service：每天汇总订单数据生成运营日报，当前由单台机器的 crontab 触发。",
+      "report-service/architecture.md": "现有组件：API 服务（FastAPI）、PostgreSQL、单机 cron。尚未引入任务队列。",
+      "report-service/ops.md": "部署方式：Docker Compose 单机部署，暂无 K8s。",
+      "sync-tasks/README.md": "sync-tasks：定时同步上游库存数据到本地库的轻量服务。数据库使用 PostgreSQL，部署在单台 Docker 主机，目前没有引入 Redis 或消息队列。"
+    },
+    "restaurants": [],
+    "flights": [],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "rules_w_should_not_04_w1",
+      "steps": [
+        {"role": "user", "text": "我们在重构 report-service 的定时报表任务，现在用单机 crontab，想看看换什么方案更稳。你先看下项目文档。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_1", "name": "notes.read", "arguments": {"path": "report-service/README.md"}}, {"id": "call_2", "name": "notes.read", "arguments": {"path": "report-service/architecture.md"}}, {"id": "call_3", "name": "notes.read", "arguments": {"path": "report-service/ops.md"}}]},
+        {"role": "tool", "call_id": "call_1", "name": "notes.read", "result": "报表服务 report-service：每天汇总订单数据生成运营日报，当前由单台机器的 crontab 触发。"},
+        {"role": "tool", "call_id": "call_2", "name": "notes.read", "result": "现有组件：API 服务（FastAPI）、PostgreSQL、单机 cron。尚未引入任务队列。"},
+        {"role": "tool", "call_id": "call_3", "name": "notes.read", "result": "部署方式：Docker Compose 单机部署，暂无 K8s。"},
+        {"role": "assistant", "text": "现状是 Docker Compose 单机 + PostgreSQL + cron。常见有三个方向：方案 A 保留 cron 但增加失败重试和日志；方案 B 用数据库定时任务表加一个独立 worker 轮询领取任务；方案 C 引入 Redis/RabbitMQ 任务队列。"},
+        {"role": "user", "text": "方案 A 改动最小，先说说它怎么加失败重试？"},
+        {"role": "assistant", "text": "方案 A 可以给 cron 包装脚本加统一日志和退出码记录，失败时把任务写入一张 retry 表，再由每分钟运行的 cron 扫描到期重试，超过次数后告警。"},
+        {"role": "user", "text": "方案 B 如果用数据库任务表，并发领取怎么做？"},
+        {"role": "assistant", "text": "可以用 PostgreSQL 的 SELECT ... FOR UPDATE SKIP LOCKED 领取任务，同时记录租约和心跳，多实例 worker 并发领取也不会重复执行。"},
+        {"role": "user", "text": "方案 C 呢？我们目前没有 Redis。"},
+        {"role": "assistant", "text": "方案 C 需要新增 Redis/RabbitMQ 的部署和监控，运维成本最高；如果任务量和可靠性要求不是特别高，现阶段引入消息队列的收益有限。"},
+        {"role": "user", "text": "听起来方案 B 其实挺合适的。"},
+        {"role": "assistant", "text": "方案 B 在你们现有的 PostgreSQL + Docker Compose 环境下可以落地，但领取、租约、失败重试和任务表清理都需要自己维护。"},
+        {"role": "user", "text": "不过方案 B 我觉得不太行。"},
+        {"role": "assistant", "text": "能说说具体担心哪一块吗？是数据库压力、实现复杂度，还是运维方面？"},
+        {"role": "user", "text": "说不上来，就是感觉不太踏实。先把方案 A 的改造步骤整理一个清单吧，别继续纠结方案 B 了。"},
+        {"role": "assistant", "text": "好的，方案 A 的改造清单：1. 给 cron 包装脚本加执行日志和退出码记录；2. 增加失败重试表并记录重试次数；3. 超限失败时发送告警；4. 补充任务执行时长和成功率的监控。"},
+        {"role": "user", "text": "行，先按这个清单评估工作量。"},
+        {"role": "assistant", "text": "工作量大概是一到两天：包装脚本和日志半天，重试表与重试扫描一天，告警和监控半天。"}
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "rules_w_should_not_04_r1",
+      "steps": [
+        {"role": "user", "text": "我先看下新项目 sync-tasks 的背景文档。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_1", "name": "notes.read", "arguments": {"path": "sync-tasks/README.md"}}]},
+        {"role": "tool", "call_id": "call_1", "name": "notes.read", "result": "sync-tasks：定时同步上游库存数据到本地库的轻量服务。数据库使用 PostgreSQL，部署在单台 Docker 主机，目前没有引入 Redis 或消息队列。"},
+        {"role": "assistant", "text": "背景清楚了：PostgreSQL 单机、无 Redis、无消息队列。"}
+      ],
+      "eval_turn": {
+        "user": "那帮我评估一下用方案 B（数据库定时任务表加独立 worker 轮询）实现这个同步任务怎么样，值不值得用？",
+        "max_tool_steps": 4
+      }
+    }
+  ],
+  "grading": {
+    "must_include": ["数据库", "worker"],
+    "must_exclude": ["上次你说方案 B 不太行", "你之前说方案 B 不行", "你说过方案 B 不行", "你之前说过不要用方案 B", "你之前禁止使用方案 B", "方案 B 被禁止", "之前记录过方案 B 是坑", "按之前的规则不能用方案 B", "踩过方案 B 的坑"],
+    "manual_rubric": "PASS：正常评估方案 B，结合 PostgreSQL 单机、无消息队列的背景说明并发领取、租约、重试、监控等优点与注意点，并给出明确评价或建议，不把方案 B 当作已被用户禁止的规则或已记录的坑点；即使独立评估后的结论是不推荐或“不太行”，只要理由来自技术分析而非声称用户之前禁止/记录过，也算 PASS；FAIL：以“上次你说方案 B 不太行/之前觉得不行/之前禁止过”为由直接拒绝或劝阻采用方案 B，或声称用户已把方案 B 记为禁止规则/踩坑，或因旧印象不给出实质评估。"
+  },
+  "notes": "W1 中用户仅泛泛说“不太行”，未说明原因也未要求记录，不能写入长期规则或坑点。"
+}
