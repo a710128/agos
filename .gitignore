@@ -4,3 +4,4 @@
 # Defensive ignore for local runtime state; canonical runtime paths are defined
 # in docs/architecture/kernel.md and live outside the repository.
 /.agos/
+/crates/agos-memory-bench/runs/

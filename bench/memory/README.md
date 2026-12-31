@@ -35,3 +35,49 @@ python3 bench/memory/tools/validate_cases.py --root /path/to/repo
 ```
 
 默认模式只校验当前已存在的用例并报告缺失数量；`--strict` 要求 80 条齐全且 `memory_type` / `quadrant` 计数与 `coverage.json` 一致。
+
+## 评测 runner（test-only `agos-memory-bench`）
+
+`crates/agos-memory-bench` 是仅测试用的评测 crate（`publish = false`，不进入产品运行依赖）。它不修改产品 memory 行为，也不模拟 thread 运行时：每个 case 在隔离临时 home 中引用真实 kernel/Thread 运行，write trace 与 read trace 前序步使用脚本化 `ModelDriver` 回放固定助手输出，工具由确定性 fake world runtime 返回 trace 结果/执行 world 语义；只有 read trace 的 `eval_turn` 才调用真实 OpenAI-compatible 模型（`agos-model-rig` 的 `RigModelDriver`）。评测完全黑盒：只对最终助手输出文本按 `grading.must_include`/`must_exclude` 判 PASS/FAIL（两个列表都为空时默认 `MANUAL`，记录 `manual_rubric`），不读取/断言 memory 文件、special block、hook 或检索内容。
+
+### 运行
+
+在仓库根目录：
+
+```sh
+# 列出全部 case（不调用模型、不需要 key）
+cargo run -p agos-memory-bench -- --list
+
+# 离线结构与回放/判分干跑（eval 轮标 SKIPPED，不需要 key）
+cargo run -p agos-memory-bench -- --memory no --no-live --case RULES-W-SHOULD-01
+
+# 真实模型 live 调用（key 来自环境变量 LLM_CENTER_API_KEY 或 --key-file，不写入日志/报告）
+LLM_CENTER_API_KEY=... cargo run -p agos-memory-bench -- \
+  --memory oracle --case FACTS-W-SHOULD-01 --model deepseek-v4.1-flash-mb
+
+# 三种测试基线：no（默认）/ naive / oracle；live 评测需提供 key，或加 --no-live 仅回放
+LLM_CENTER_API_KEY=... cargo run -p agos-memory-bench -- --memory naive --case RULES-W-SHOULD-01
+```
+
+主要参数：
+
+- `--cases-dir PATH`：用例目录，默认仓库 `bench/memory/cases`。
+- `--case ID`：指定用例，可重复或逗号分隔；默认全部 80 条。
+- `--memory no|naive|oracle|real`：默认 `no`。
+  - `no`（NoMemory）：memory hooks 全空操作，不存不注入。
+  - `naive`（NaiveMemory）：按 Bot 记录 write trace 所有消息/工具结果原文，read 阶段全部拼成一个 `memory_context` special block 注入（经 `ContextHook` 公开边界）。
+  - `oracle`（OracleMemory）：不学习；read 阶段把 case 可选字段 `oracle_memory[read_bot]` 的条目拼成一个 special block 注入。缺 `oracle_memory` 或缺少 read bot 键时报 `SKIPPED`（空数组表示合法地不注入）。
+  - `real`：M3 尚未实现真实 memory hooks；当前明确报 `real memory not available (M3 not implemented)` 并以非零退出，不会用 NoMemory 冒充。
+- `--model`：默认 `deepseek-v4.1-flash-mb`；`--base-url` 默认 `https://llm-center.modelbest.co/v1`。
+- `--key-env`（默认 `LLM_CENTER_API_KEY`）或 `--key-file PATH`：只在 live 模式需要；报告与日志会脱敏。
+- `--out DIR`：报告目录，默认 `crates/agos-memory-bench/runs/`（已 gitignore）；输出 `report.json` 与 `report.md`。
+- `--no-live`：不调用真实模型；write/read 前序仍真实回放，eval 轮报 `SKIPPED`。
+- `--list`、`--help`、`--keep-tmp`、`--timeout-secs N`、`--empty-grading manual|pass|fail`。
+
+### 控制步与状态
+
+- `restart`：等待持久化后关闭并重新打开同 home 的 kernel/storage（`recover_startup`），继续后续步骤。
+- `compact`：当前 kernel 没有压缩触发 API（TODO(M-compaction) 契约）；含该控制步的 case 报 `UNSUPPORTED` 并在报告写明原因，不算 PASS/FAIL。
+- `idle` / `wait_hooks`：尽力等待持久化/同步 hook 完成（当前无额外异步 hook 工作，等价于等待持久化）；不支持的控制动作报 `UNSUPPORTED`。
+- 报告状态为 `PASS` / `FAIL` / `MANUAL` / `SKIPPED` / `UNSUPPORTED`，包含 missing/hit 列表、最终输出、工具调用摘要、耗时、read/write thread id、最终 world 与错误/原因；不记录 Authorization/key。
+- 真实 provider 可能拒绝含 `.` 的工具函数名：runner 在 live 驱动边界把工具名映射为 provider 安全的别名并将模型工具调用名映射回 schema 原名（kernel/回放/world 仍使用原始 dotted 名称）。若本机系统代理拦截 `reqwest` 访问内部网关（`curl` 正常但 live 报 `network_error`），可将网关域名加入 `NO_PROXY` 或临时使用 `NO_PROXY='*'` 重试。

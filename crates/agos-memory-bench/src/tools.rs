@@ -1,0 +1,374 @@
+//! Deterministic world tool runtime with scripted-replay result overrides.
+//!
+//! Spec: docs/architecture/repository.md, docs/architecture/tools.md
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use agos_domain::{ErrorInfo, ThreadId};
+use agos_thread::{ToolSpec, ToolWaitability};
+use agos_tools::{
+    FreshIdempotencyGuard, ToolInvocation, ToolInvocationResult, ToolInvoker, ToolRegistry,
+    ToolRuntime, canonical_json,
+};
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::case::Trace;
+use crate::world::World;
+
+/// Tool execution phase recorded in reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolPhase {
+    /// Write trace replay.
+    WriteReplay,
+    /// Read trace pre-step replay.
+    ReadReplay,
+    /// Read trace eval turn (live or scripted eval).
+    Eval,
+}
+
+impl ToolPhase {
+    /// Stable report label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WriteReplay => "write_replay",
+            Self::ReadReplay => "read_replay",
+            Self::Eval => "eval",
+        }
+    }
+}
+
+/// One tool call summary recorded for the report.
+#[derive(Debug, Clone, Serialize)]
+pub struct ToolCallLog {
+    /// Replay/eval phase label.
+    pub phase: String,
+    /// Owning thread id (runtime identifier).
+    pub thread_id: String,
+    /// Tool name.
+    pub name: String,
+    /// Tool input JSON.
+    pub input: Value,
+    /// Tool result content (clipped for report size).
+    pub result: String,
+    /// Whether a recorded trace result replaced the world semantics.
+    pub replayed: bool,
+}
+
+struct ReplayState {
+    active: bool,
+    phase: ToolPhase,
+    results: BTreeMap<(String, String), VecDeque<String>>,
+}
+
+/// Shared per-case world and tool-call log state.
+pub struct ToolState {
+    world: Mutex<World>,
+    replay: Mutex<ReplayState>,
+    log: Mutex<Vec<ToolCallLog>>,
+}
+
+impl ToolState {
+    /// Construct fresh state from a case's initial world.
+    pub fn new(world: World) -> Self {
+        Self {
+            world: Mutex::new(world),
+            replay: Mutex::new(ReplayState {
+                active: false,
+                phase: ToolPhase::WriteReplay,
+                results: BTreeMap::new(),
+            }),
+            log: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Snapshot current world JSON.
+    pub fn world_snapshot(&self) -> Value {
+        let world = self.world.lock().unwrap_or_else(PoisonError::into_inner);
+        serde_json::to_value(&*world).unwrap_or(Value::Null)
+    }
+
+    /// Clone recorded tool calls.
+    pub fn calls(&self) -> Vec<ToolCallLog> {
+        self.log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Count recorded tool calls in one phase.
+    pub fn call_count_in_phase(&self, phase: &str) -> usize {
+        self.log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|entry| entry.phase == phase)
+            .count()
+    }
+
+    /// Load recorded tool results for one trace and enable replay overrides.
+    pub fn load_replay(&self, trace: &Trace, phase: ToolPhase) {
+        let mut call_args: BTreeMap<String, (String, Value)> = BTreeMap::new();
+        for step in &trace.steps {
+            if step.role == "assistant" {
+                for call in &step.tool_calls {
+                    call_args.insert(call.id.clone(), (call.name.clone(), call.arguments.clone()));
+                }
+            }
+        }
+        let mut results: BTreeMap<(String, String), VecDeque<String>> = BTreeMap::new();
+        for step in &trace.steps {
+            if step.role != "tool" {
+                continue;
+            }
+            let Some(call_id) = step.call_id.as_deref() else {
+                continue;
+            };
+            let (name, arguments) = call_args
+                .get(call_id)
+                .cloned()
+                .unwrap_or_else(|| (step.name.clone().unwrap_or_default(), json!({})));
+            let result = match step.result.as_ref() {
+                Some(Value::String(text)) => text.clone(),
+                Some(other) => other.to_string(),
+                None => String::new(),
+            };
+            results
+                .entry((name, canonical_json(&arguments)))
+                .or_default()
+                .push_back(result);
+        }
+        let mut replay = self.replay.lock().unwrap_or_else(PoisonError::into_inner);
+        replay.active = true;
+        replay.phase = phase;
+        replay.results = results;
+    }
+
+    /// Switch to the given phase without replay overrides.
+    pub fn set_phase(&self, phase: ToolPhase) {
+        let mut replay = self.replay.lock().unwrap_or_else(PoisonError::into_inner);
+        replay.active = false;
+        replay.phase = phase;
+        replay.results.clear();
+    }
+
+    /// Disable replay overrides.
+    pub fn clear_replay(&self) {
+        let mut replay = self.replay.lock().unwrap_or_else(PoisonError::into_inner);
+        replay.active = false;
+        replay.results.clear();
+    }
+}
+
+struct WorldToolInvoker {
+    state: Arc<ToolState>,
+}
+
+impl ToolInvoker for WorldToolInvoker {
+    fn invoke(&self, invocation: &ToolInvocation) -> ToolInvocationResult {
+        let key = (
+            invocation.tool_name.clone(),
+            canonical_json(&invocation.input),
+        );
+        let (phase, recorded) = {
+            let mut replay = self
+                .state
+                .replay
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let recorded = if replay.active {
+                replay.results.get_mut(&key).and_then(VecDeque::pop_front)
+            } else {
+                None
+            };
+            (replay.phase, recorded)
+        };
+        let world_result = {
+            let mut world = self
+                .state
+                .world
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            world.execute(&invocation.tool_name, &invocation.input)
+        };
+        let (content, replayed) = match recorded {
+            Some(recorded) => (recorded, true),
+            None => match world_result {
+                Ok(content) => (content, false),
+                Err(message) => {
+                    self.state
+                        .log
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(ToolCallLog {
+                            phase: phase.as_str().to_owned(),
+                            thread_id: invocation.thread_id.to_string(),
+                            name: invocation.tool_name.clone(),
+                            input: invocation.input.clone(),
+                            result: clip(&message),
+                            replayed: false,
+                        });
+                    return ToolInvocationResult::tool_error(
+                        ErrorInfo::non_retryable("unknown_tool", message.clone()),
+                        message,
+                    );
+                }
+            },
+        };
+        self.state
+            .log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(ToolCallLog {
+                phase: phase.as_str().to_owned(),
+                thread_id: invocation.thread_id.to_string(),
+                name: invocation.tool_name.clone(),
+                input: invocation.input.clone(),
+                result: clip(&content),
+                replayed,
+            });
+        ToolInvocationResult::ok(Value::String(content.clone()), content)
+    }
+}
+
+fn clip(text: &str) -> String {
+    const LIMIT: usize = 800;
+    if text.chars().count() <= LIMIT {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(LIMIT).collect();
+    out.push_str("…[truncated]");
+    out
+}
+
+/// Construct a ToolRuntime exposing the deterministic world tools.
+pub fn build_tool_runtime(names: &[String], state: Arc<ToolState>) -> ToolRuntime {
+    let unique: BTreeSet<&str> = names.iter().map(String::as_str).collect();
+    let mut registry = ToolRegistry::new();
+    for name in unique {
+        let (schema, description) = tool_definition(name);
+        let spec =
+            ToolSpec::new(name, schema, ToolWaitability::NonWaitable).with_description(description);
+        registry.register_invoker(
+            spec,
+            Arc::new(WorldToolInvoker {
+                state: Arc::clone(&state),
+            }),
+        );
+    }
+    ToolRuntime::new(registry, Arc::new(FreshIdempotencyGuard))
+}
+
+/// Thread id helper used by log assertions.
+pub fn thread_id_string(thread_id: &ThreadId) -> String {
+    thread_id.to_string()
+}
+
+fn tool_definition(name: &str) -> (Value, String) {
+    let schema = match name {
+        "calendar.list_events" => json!({
+            "type": "object",
+            "properties": {"date": {"type": "string"}},
+            "required": ["date"]
+        }),
+        "calendar.create_event" => json!({
+            "type": "object",
+            "properties": {
+                "title": {"type": "string"},
+                "start": {"type": "string"},
+                "end": {"type": "string"},
+                "attendees": {"type": "array", "items": {"type": "string"}}
+            },
+            "required": ["title", "start", "end"]
+        }),
+        "contacts.lookup" => json!({
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "required": ["query"]
+        }),
+        "email.search" => json!({
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "required": ["query"]
+        }),
+        "email.send" => json!({
+            "type": "object",
+            "properties": {
+                "to": {"type": "string"},
+                "subject": {"type": "string"},
+                "body": {"type": "string"}
+            },
+            "required": ["to", "subject", "body"]
+        }),
+        "weather.get" => json!({
+            "type": "object",
+            "properties": {
+                "city": {"type": "string"},
+                "date": {"type": "string"}
+            },
+            "required": ["city", "date"]
+        }),
+        "notes.read" => json!({
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"]
+        }),
+        "notes.write" => json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "content": {"type": "string"}
+            },
+            "required": ["path", "content"]
+        }),
+        "restaurant.search" => json!({
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "tags": {"type": "array", "items": {"type": "string"}}
+            },
+            "required": ["query"]
+        }),
+        "restaurant.order" => json!({
+            "type": "object",
+            "properties": {
+                "restaurant": {"type": "string"},
+                "items": {},
+                "note": {"type": "string"}
+            },
+            "required": ["restaurant", "items"]
+        }),
+        "travel.search_flights" => json!({
+            "type": "object",
+            "properties": {
+                "from": {"type": "string"},
+                "to": {"type": "string"},
+                "date": {"type": "string"}
+            }
+        }),
+        "travel.book_flight" => json!({
+            "type": "object",
+            "properties": {
+                "flight_id": {"type": "string"},
+                "passenger": {"type": "string"}
+            },
+            "required": ["flight_id", "passenger"]
+        }),
+        "orders.get" => json!({
+            "type": "object",
+            "properties": {"id": {"type": "string"}},
+            "required": ["id"]
+        }),
+        "orders.refund" => json!({
+            "type": "object",
+            "properties": {
+                "order_id": {"type": "string"},
+                "reason": {"type": "string"}
+            },
+            "required": ["order_id"]
+        }),
+        _ => json!({"type": "object", "additionalProperties": true}),
+    };
+    (schema, format!("Deterministic fake benchmark tool {name}"))
+}

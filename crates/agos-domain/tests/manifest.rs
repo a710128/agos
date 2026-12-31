@@ -635,6 +635,7 @@ fn inv_repo_5_all_workspace_crates_are_unpublished() {
         "agos-cli",
         "agos-domain",
         "agos-kernel",
+        "agos-memory-bench",
         "agos-model",
         "agos-model-rig",
         "agos-protocol",
@@ -1251,8 +1252,8 @@ fn inv_repo_4_9_only_model_rig_may_use_rig_tokio_or_http_and_never_from_l0_l1() 
     // INV-REPO-4, INV-REPO-9, INV-REPO-10: agos-model-rig (L2) is the only
     // crate that may pull rig-core/tokio/HTTP; it may depend only on the L0
     // agos-model workspace crate (plus external rig/HTTP/tokio implementation
-    // deps) and must not be depended on by any L0/L1 or other L2 concrete crate
-    // except the agos-server composition root.
+    // deps) and may be depended on only by the agos-server L2 composition root
+    // and the test-only agos-memory-bench evaluation runner.
     let mut saw_model_rig = false;
     let mut model_rig_dependents = BTreeSet::new();
     for entry in fs::read_dir(workspace_root().join("crates")).expect("crates dir") {
@@ -1360,8 +1361,8 @@ fn inv_repo_4_9_only_model_rig_may_use_rig_tokio_or_http_and_never_from_l0_l1() 
     assert!(saw_model_rig, "agos-model-rig crate must exist");
     assert_eq!(
         model_rig_dependents,
-        BTreeSet::from(["agos-server".to_owned()]),
-        "only agos-server L2 composition root may depend on agos-model-rig"
+        BTreeSet::from(["agos-memory-bench".to_owned(), "agos-server".to_owned()]),
+        "only agos-server and the test-only agos-memory-bench runner may depend on agos-model-rig"
     );
     let model_rig_src = workspace_root().join("crates/agos-model-rig/src");
     let mut scanned = 0_usize;
@@ -1425,6 +1426,7 @@ fn inv_repo_10_l0_l1_l2_layering_and_normal_dev_dependency_separation() {
         "agos-tools",
         "agos-model-rig",
         "agos-testkit",
+        "agos-memory-bench",
     ];
     let mut l12: Vec<&str> = l1.to_vec();
     l12.extend(l2.iter().copied());
@@ -1743,4 +1745,71 @@ fn inv_repo_10_ci_toolchain_deny_and_m2_transition_residue_guards() {
             );
         }
     });
+}
+
+#[test]
+fn inv_repo_9_10_memory_bench_is_test_only_l2_runner() {
+    // INV-REPO-5, INV-REPO-9, INV-REPO-10: agos-memory-bench is a
+    // publish=false L2/test-only benchmark crate outside the product
+    // build/run path. It is intentionally exempt from product-crate dependency
+    // whitelists (repository.md / models.md), but no product crate may depend
+    // on it and its agos-tools dependency stays on the normal non-fake runtime.
+    let manifest = read_manifest("agos-memory-bench");
+    assert!(manifest.contains("name = \"agos-memory-bench\""));
+    assert!(
+        manifest.contains("publish.workspace = true"),
+        "agos-memory-bench must inherit publish=false from the workspace"
+    );
+    let normal_deps = deps(&manifest, "dependencies");
+    assert!(normal_deps.contains("agos-kernel"));
+    assert!(normal_deps.contains("agos-model-rig"));
+    assert!(normal_deps.contains("agos-tools"));
+    assert!(
+        deps(&manifest, "dev-dependencies").is_empty(),
+        "agos-memory-bench must not add dev dependencies"
+    );
+    assert!(
+        deps(&manifest, "build-dependencies").is_empty(),
+        "agos-memory-bench must not add build dependencies"
+    );
+    let tools_line = manifest
+        .lines()
+        .find(|line| line.trim_start().starts_with("agos-tools") && line.contains("../agos-tools"))
+        .expect("agos-memory-bench normal dependency on agos-tools");
+    assert!(
+        !tools_line.contains("test-support") && !tools_line.contains("features"),
+        "agos-memory-bench uses normal agos-tools runtime and must not enable test-support/fake"
+    );
+    assert!(
+        !manifest.contains("[features]"),
+        "agos-memory-bench must not expose features such as test-support"
+    );
+    for entry in fs::read_dir(workspace_root().join("crates")).expect("crates dir") {
+        let path = entry.expect("crate entry").path();
+        let Some(name) = path
+            .file_name()
+            .map(|value| value.to_string_lossy().into_owned())
+        else {
+            continue;
+        };
+        if name == "agos-memory-bench" || !path.join("Cargo.toml").is_file() {
+            continue;
+        }
+        let other = fs::read_to_string(path.join("Cargo.toml")).expect("manifest");
+        for (kind, names) in parse_manifest_dependencies(&other) {
+            assert!(
+                !names.contains("agos-memory-bench"),
+                "{name} [{kind}] must not depend on test-only agos-memory-bench"
+            );
+        }
+    }
+    let lib = fs::read_to_string(workspace_root().join("crates/agos-memory-bench/src/lib.rs"))
+        .expect("bench lib source");
+    assert!(lib.contains("Spec: docs/architecture/repository.md"));
+    assert!(lib.contains("#![forbid(unsafe_code)]"));
+    let memory =
+        fs::read_to_string(workspace_root().join("crates/agos-memory-bench/src/memory.rs"))
+            .expect("bench memory source");
+    assert!(memory.contains("real memory not available (M3 not implemented)"));
+    assert!(memory.contains("KernelConfig::with_context_hook"));
 }
