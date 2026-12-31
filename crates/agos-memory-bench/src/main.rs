@@ -12,9 +12,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agos_memory_bench::{
     CaseConfig, CaseResult, DEFAULT_MAX_RETRIES, DEFAULT_MAX_TOOL_STEPS, DEFAULT_RETRY_BASE_MS,
-    DEFAULT_RETRY_MAX_AFTER_MS, DEFAULT_RETRY_MAX_DELAY_MS, EmptyGradingPolicy, EvalMode,
-    MemoryMode, RetryPolicy, RunReport, Status, connect_real_memory, load_cases_dir,
-    report::write_reports, run_cases, select_cases,
+    DEFAULT_RETRY_MAX_AFTER_MS, DEFAULT_RETRY_MAX_DELAY_MS, DEFAULT_TIMEOUT_SECS,
+    EmptyGradingPolicy, EvalMode, MemoryMode, RetryPolicy, RunReport, Status, connect_real_memory,
+    load_cases_dir, report::write_reports, run_cases, select_cases,
 };
 use agos_model::ModelDriver;
 use agos_model_rig::{RigModelConfig, RigModelDriver, RigProvider};
@@ -41,7 +41,7 @@ Options:
   --out DIR                 Report output directory (default: crates/agos-memory-bench/runs)
   --no-live                 Do not call the real model; eval turns report SKIPPED
   --keep-tmp                Keep per-case temporary home directories
-  --timeout-secs N          Per-turn wait timeout in seconds (default: 120)
+  --timeout-secs N          Per-turn wait timeout in seconds (default: 240)
   --empty-grading POLICY    manual | pass | fail when both grading lists are empty (default: manual)
   --jobs N, -j N            Run up to N cases concurrently (default: 4; 1 is sequential)
   --max-tool-steps N        Cap eval tool-call rounds per case (default: 4; effective min(case, N))
@@ -117,7 +117,7 @@ impl Default for CliOptions {
             out: crate_dir.join("runs"),
             no_live: false,
             keep_tmp: false,
-            timeout_secs: 120,
+            timeout_secs: DEFAULT_TIMEOUT_SECS,
             empty_grading: EmptyGradingPolicy::Manual,
             jobs: DEFAULT_JOBS,
             max_tool_steps: DEFAULT_MAX_TOOL_STEPS,
@@ -504,6 +504,8 @@ mod tests {
         assert_eq!(defaults.retry_base_ms, DEFAULT_RETRY_BASE_MS);
         assert_eq!(defaults.retry_max_delay_ms, DEFAULT_RETRY_MAX_DELAY_MS);
         assert_eq!(defaults.retry_max_after_ms, DEFAULT_RETRY_MAX_AFTER_MS);
+        assert_eq!(defaults.timeout_secs, DEFAULT_TIMEOUT_SECS);
+        assert_eq!(defaults.timeout_secs, 240);
         assert!(defaults.cases_dir.ends_with("bench/memory/cases"));
         assert!(defaults.out.ends_with("runs"));
 
@@ -549,6 +551,24 @@ mod tests {
 
         let short = parse_args(&args(&["-j", "2", "--jobs=3"])).expect("parse jobs");
         assert_eq!(short.jobs, 3);
+    }
+
+    #[test]
+    fn default_timeout_covers_worst_case_default_retry_wait() {
+        let defaults = parse_args(&[]).expect("defaults");
+        let policy = RetryPolicy::default();
+        let max_single_delay_ms =
+            (policy.max_delay_ms as f64 * (1.0 + policy.jitter_fraction)).ceil() as u64;
+        let max_single_delay_ms = max_single_delay_ms
+            .max(policy.max_delay_ms)
+            .max(policy.max_retry_after_ms);
+        let worst_total_ms = u64::from(policy.max_retries) * max_single_delay_ms;
+        assert!(
+            worst_total_ms < defaults.timeout_secs * 1000,
+            "default timeout {}s must cover worst-case default retry waits {}ms",
+            defaults.timeout_secs,
+            worst_total_ms
+        );
     }
 
     #[test]

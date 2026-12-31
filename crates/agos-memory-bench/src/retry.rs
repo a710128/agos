@@ -18,7 +18,8 @@ use serde::Serialize;
 ///
 /// Six retries give seven total attempts; with the 30s delay cap the nominal
 /// backoff sequence is 1/2/4/8/16/30s (61s total, ~49-73s with ±20% jitter),
-/// which spans the provider's 60s RPM window.
+/// which usually spans the provider's 60s RPM window (the jittered sum can
+/// still fall slightly short of 60s).
 pub const DEFAULT_MAX_RETRIES: u32 = 6;
 /// Base delay before the first retry in milliseconds.
 pub const DEFAULT_RETRY_BASE_MS: u64 = 1_000;

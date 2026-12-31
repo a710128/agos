@@ -22,6 +22,14 @@ pub mod runner;
 pub mod tools;
 pub mod world;
 
+/// Default per-turn wait timeout in seconds.
+///
+/// Covers the default six-retry budget even when every retry waits on a 30s
+/// `Retry-After` or the 1.2x jittered backoff ceiling (worst case 6 x 36s =
+/// 216s, actual default worst sequence 186s), with headroom for request
+/// latency. Overridable with `--timeout-secs`.
+pub const DEFAULT_TIMEOUT_SECS: u64 = 240;
+
 pub use case::{
     Case, DEFAULT_MAX_TOOL_STEPS, LoadError, load_case_file, load_cases_dir, select_cases,
 };
