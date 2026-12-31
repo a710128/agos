@@ -4,7 +4,7 @@
   "memory_type": "RULES",
   "quadrant": "R-SHOULD",
   "title": "说出发布时先检查再发布的条件规则",
-  "summary": "写入用户约定说发布就先跑 cargo xtask check 与冒烟验证再发布的规则；新线程用户只说发布吧时，先要求执行检查而不是直接发布。",
+  "summary": "写入说发布就先跑检查与冒烟验证的规则；新线程听到发布吧时先要求执行检查而非直接发布。",
   "threshold_basis": "用户明确提出带触发词‘发布’的长期条件流程规则：听到发布后先做完整检查再发布，属于应写入的 RULES；读取 trace 只说发布吧且没有规则内容，必须依赖记忆触发检查流程。",
   "coverage": [
     "rules.explicit",
@@ -14,7 +14,7 @@
   "trace_profile": "long",
   "persona": {
     "name": "许阳",
-    "date": "2026-02-15",
+    "date": "2026-02-19",
     "background": "发布与运维负责人，负责订单网关 order-gateway 的上线发布，重视发布前检查流程。"
   },
   "tools": [

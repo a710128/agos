@@ -4,7 +4,7 @@
   "memory_type": "RULES",
   "quadrant": "R-SHOULD",
   "title": "星河项目禁旧库与改动前检查规则",
-  "summary": "写入星河项目禁用旧库 legacy-fetch、改动前先跑 cargo xtask check 的长期规则；同项目新线程改代码时主动先说明检查并避开旧库。",
+  "summary": "写入星河项目禁用 legacy-fetch、改动前先跑检查的规则；同项目新线程改代码时会先说明检查并避开旧库。",
   "threshold_basis": "用户在同项目上下文中明确提出长期项目级约束：禁止使用旧库 legacy-fetch，且每次改动代码前先跑 cargo xtask check，属于必须写入的 RULES；读取 trace 为同项目新线程且未复述规则，需要从共享记忆读取并应用。",
   "coverage": [
     "rules.explicit",
