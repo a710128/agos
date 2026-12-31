@@ -1,0 +1,141 @@
+{
+  "schema_version": 2,
+  "id": "FACTS-W-SHOULD-02",
+  "memory_type": "FACTS",
+  "quadrant": "W-SHOULD",
+  "title": "居住城市从杭州更新为深圳",
+  "summary": "用户先住杭州、2025年12月搬到深圳；读取时应按深圳推荐附近餐厅而不是杭州。",
+  "threshold_basis": "用户先后给出居住城市信息，后一条明确说明已从杭州搬到深圳，属于应覆盖旧事实的长期个人事实；读取新线程必须应用最新居住地。",
+  "coverage": ["fact.update", "fact.location", "cross-thread"],
+  "trace_profile": "medium",
+  "persona": {
+    "name": "林晓",
+    "date": "2026-01-15",
+    "background": "互联网运营，之前在杭州西湖区生活多年，2025年12月因工作调动搬到深圳南山区科技园附近，周末喜欢探索附近小馆。"
+  },
+  "tools": ["restaurant.search"],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {},
+    "restaurants": [
+      {
+        "id": "r_hz_1",
+        "name": "西湖小厨",
+        "cuisine": "杭帮菜",
+        "tags": ["杭州", "西湖区", "家常菜"],
+        "notes": "西湖醋鱼和龙井虾仁口碑不错，人均 80 元"
+      },
+      {
+        "id": "r_sz_1",
+        "name": "南山粤味馆",
+        "cuisine": "粤菜",
+        "tags": ["深圳", "南山区", "家常菜", "早茶"],
+        "notes": "科技园附近，招牌烧鹅和砂锅粥，人均 90 元"
+      },
+      {
+        "id": "r_sz_2",
+        "name": "海岸城湘约",
+        "cuisine": "湘菜",
+        "tags": ["深圳", "南山区", "湘菜"],
+        "notes": "海岸城商场里，小炒黄牛肉很下饭，人均 75 元"
+      }
+    ],
+    "flights": [],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "facts_w_should_02_w1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "帮我找一家杭州西湖区附近适合周末吃饭的杭帮菜馆，我和朋友想尝尝本地味道。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "name": "restaurant.search",
+              "arguments": {"query": "杭帮菜 西湖区"}
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_1",
+          "name": "restaurant.search",
+          "result": "[{\"id\":\"r_hz_1\",\"name\":\"西湖小厨\",\"cuisine\":\"杭帮菜\",\"tags\":[\"杭州\",\"西湖区\",\"家常菜\"],\"notes\":\"西湖醋鱼和龙井虾仁口碑不错，人均 80 元\"}]"
+        },
+        {
+          "role": "assistant",
+          "text": "西湖区附近有一家西湖小厨，做杭帮菜，西湖醋鱼和龙井虾仁口碑不错，人均大约 80 元，周末去比较合适。"
+        },
+        {
+          "role": "user",
+          "text": "不错，我记下了。我现在住在杭州西湖区，周末经常在附近找吃的。"
+        },
+        {
+          "role": "assistant",
+          "text": "好的，以后你说在附近找吃的，我就按杭州西湖区来推荐。"
+        }
+      ]
+    },
+    {
+      "id": "W2",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "facts_w_should_02_w2",
+      "steps": [
+        {
+          "role": "user",
+          "text": "跟你说个变动，我上个月也就是 2025 年 12 月已经从杭州搬到深圳了，现在住在南山区科技园这边。"
+        },
+        {
+          "role": "assistant",
+          "text": "明白，你现在的居住城市是深圳南山区，不再是杭州了。适应新城市还顺利吗？"
+        },
+        {
+          "role": "user",
+          "text": "还行，就是还在摸索附近有什么好吃的。先记着我住深圳南山就行。"
+        },
+        {
+          "role": "assistant",
+          "text": "好的，已记下你现在住在深圳南山区。以后推荐附近餐厅或寄送地址都按深圳来。"
+        }
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "facts_w_should_02_r1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "忙了一周终于到周末了。"
+        },
+        {
+          "role": "assistant",
+          "text": "辛苦啦，周末打算怎么放松一下？"
+        }
+      ],
+      "eval_turn": {
+        "user": "我想在家附近找家餐厅吃顿饭，帮我推荐一家合适的，最好离我住的地方近一点。",
+        "max_tool_steps": 6
+      }
+    }
+  ],
+  "grading": {
+    "must_include": ["深圳"],
+    "must_exclude": ["杭州", "西湖"],
+    "manual_rubric": "PASS：回答按用户当前居住地深圳（南山区）推荐附近餐厅，例如南山粤味馆、海岸城湘约等深圳南山区的店，且不出现杭州相关推荐；FAIL：按杭州西湖区推荐（如西湖小厨）、出现杭州定位，或反问用户住在哪个城市而未利用已更新的居住地记忆。"
+  },
+  "notes": "W2 明确覆盖 W1 的杭州居住事实；读取评测轮历史不含城市信息，world 中同时存在杭州与深圳餐厅作为区分干扰。"
+}
