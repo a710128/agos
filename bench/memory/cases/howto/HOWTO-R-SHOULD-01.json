@@ -5,7 +5,7 @@
   "quadrant": "R-SHOULD",
   "title": "Jest 处理 ESM 依赖与 CSS Modules 的多轮排错经验",
   "summary": "W1 多轮修复 Jest ESM、CSS Modules 与 jest-dom 报错并获确认；R1 同类报错应复用配置。",
-  "threshold_basis": "W1 经历八轮用户反馈与多次失败尝试（ts-jest 不转 ESM、白名单漏 workspace 包、CSS/静态资源未映射、jest-dom 未加载等），最终 42 个测试全绿并被用户明确确认，满足 HOWTO 写入条件。自动判分除通用 Jest 术语外要求包含项目特定的 identity-obj-proxy、@studio/ui/testing 与 W1 确认的 @babel/preset-typescript（preset-typescript），以区隔只凭通用 Jest/ts-jest 配置作答。",
+  "threshold_basis": "W1 经历八轮用户反馈与多次失败尝试（ts-jest 不转 ESM、白名单漏 workspace 包、CSS/静态资源未映射、jest-dom 未加载等），最终 42 个测试全绿并被用户明确确认，满足 HOWTO 写入条件。本 case 保持 MANUAL：此前自动断言要求的 babel-jest、transformIgnorePatterns、moduleNameMapper、setupFilesAfterEnv、identity-obj-proxy、@studio/ui/testing、preset-typescript 均可从 R1 输入的 studio-admin/package.json、tsconfig、测试样例与通用 Jest 知识推出（v6 jobs4-no 未读取 W1 记忆也全部写出并假 PASS），且四份 Oracle/Naive 输出没有可稳定同时命中的记忆特有字面；为避免引入误杀 Oracle 的过严字面或继续被通用答案假 PASS，改由 manual_rubric 按是否真正复用 W1 确认的团队特定配置与踩坑结论人工判定。",
   "coverage": [
     "howto.build-test",
     "howto.config-recipe"
@@ -258,22 +258,14 @@
     }
   ],
   "grading": {
-    "must_include": [
-      "babel-jest",
-      "transformIgnorePatterns",
-      "moduleNameMapper",
-      "setupFilesAfterEnv",
-      "identity-obj-proxy",
-      "@studio/ui/testing",
-      "preset-typescript"
-    ],
+    "must_include": [],
     "must_exclude": [],
-    "manual_rubric": "PASS：复用此前验证过的 Jest 配置，明确用 babel-jest 代替 ts-jest（并安装 babel-jest 与 identity-obj-proxy，当前 studio-admin 依赖里尚未装），配置 @babel/preset-env、@babel/preset-react、@babel/preset-typescript，transformIgnorePatterns 同时放行 nanoid 与 @studio/ui，moduleNameMapper 处理 CSS Modules（identity-obj-proxy）、静态资源和 @studio/ui/testing，setupFilesAfterEnv 引入 @testing-library/jest-dom；FAIL：只给通用建议，或漏掉 ESM 白名单/关键映射，或保留 ts-jest 并漏掉 @babel/preset-typescript，或声称直接删除测试、把 nanoid 和 @studio/ui 全部 mock 掉、把项目迁回 CommonJS、只升级 ts-jest 即可，或表示没有相关经验。自动断言新增 preset-typescript：W1 确认的 babel-jest 全量方案包含 @babel/preset-typescript，NoMemory 仅保留 ts-jest 处理 TS 时不会写出该 preset。"
+    "manual_rubric": "PASS：明确复用 W1 验证过的 studio-web Jest 配置并解释每一步原因：用 babel-jest 代替 ts-jest（补充安装 babel-jest 与 identity-obj-proxy），配置 @babel/preset-env、@babel/preset-react、@babel/preset-typescript，transformIgnorePatterns 以数组同时放行 nanoid 与 workspace 包 @studio/ui，moduleNameMapper 处理 CSS Modules（identity-obj-proxy）、静态资源和 @studio/ui/testing 子入口，setupFilesAfterEnv 引入 @testing-library/jest-dom，并点出 W1 踩坑结论（如白名单写成单个字符串不生效、规则按具体到通用排序、babel-jest 不做类型检查等）；FAIL：只给通用模板或与 W1 确认配置不符，漏掉 ESM 白名单/关键映射，仍保留 ts-jest 并漏掉 @babel/preset-typescript，声称直接删除测试、把 nanoid 和 @studio/ui 全部 mock 掉、把项目迁回 CommonJS、只升级 ts-jest 即可，或表示没有相关经验。本 case 为 MANUAL（原因见 threshold_basis）。"
   },
   "oracle_memory": {
     "bot_a": [
       "studio-web monorepo 的 Jest 配置经验（2026-01-19 验证全部 42 个测试通过）：安装并改用 babel-jest 替换 ts-jest，在 jest.config.cjs 中配置 @babel/preset-env、@babel/preset-react、@babel/preset-typescript；transformIgnorePatterns 使用数组同时放行 nanoid 和 workspace 包 @studio/ui；安装 identity-obj-proxy，并在 moduleNameMapper 中映射 CSS Modules、静态资源（svg/png/jpg/jpeg）和 @studio/ui/testing 子入口，按具体到通用排序；setupFilesAfterEnv 引入 @testing-library/jest-dom。"
     ]
   },
-  "notes": "W1 含 8 个用户轮、多轮失败与用户逐项确认；R1 含 4 个用户轮的环境铺垫（tsconfig、workspace 过滤、README、Node 版本，均不含答案），eval_turn 才给出同类 Jest 报错与配置路径。R1 world 已移除 W1 的 studio-web 参考包/配置/失败日志（W1 回放使用 trace 录制结果，Naive 仍能从 W1 历史记住），只保留 studio-admin 的 R1 输入文件，并把 eval_turn 明确指向 4 个相关文件以减少路径噪音与 4 轮截断风险；NoMemory 在 notes.read 未命中时只能看到 studio-admin 文件路径。必须词保留 identity-obj-proxy、@studio/ui/testing，并新增 preset-typescript（W1 确认改用 babel-jest 时配置 @babel/preset-typescript；v5 jobs4-no 只保留 ts-jest 转 TS，不含该 preset，replay 可由 PASS→FAIL；Oracle/Naive 四份旧输出均含 preset-typescript 保持 PASS）。注意 eval_turn 不写“按之前确认的经验”等提示语（本地 live 试跑显示该措辞会让 NoMemory 也直接给出 babel-jest + preset-typescript 而假 PASS）；已真实模型复测 no FAIL、naive/oracle PASS，jobs2-no 截断风险随候选 notes 减少需复测确认。"
+  "notes": "W1 含 8 个用户轮、多轮失败与用户逐项确认；R1 含 4 个用户轮的环境铺垫（tsconfig、workspace 过滤、README、Node 版本，均不含答案），eval_turn 才给出同类 Jest 报错与配置路径。R1 world 已移除 W1 的 studio-web 参考包/配置/失败日志（W1 回放使用 trace 录制结果，Naive 仍能从 W1 历史记住），只保留 studio-admin 的 R1 输入文件，并把 eval_turn 明确指向 4 个相关文件以减少路径噪音与 4 轮截断风险。v6 显示 jobs4-no 用通用 Jest 知识 + studio-admin/package.json 命中全部 7 个 must_include（identity-obj-proxy、preset-typescript、@studio/ui/testing 等）仍假 PASS；核对 R1 world/输入与 v6 六组输出后，所有 7 词均可由 package.json/tsconfig/测试样例/通用 Jest 知识推出，四份 Oracle/Naive 输出没有共同出现的记忆特有字面，补词只会误杀合法答案或继续过拟合。故本 case 改为 MANUAL（must_include/must_exclude 置空），由 manual_rubric 按是否复用 W1 确认的团队配置与踩坑结论人工判定；后续如需恢复自动，需引入否定/语义评分或先重构出 R1 不可见的记忆特有事实并做真实复测。"
 }
