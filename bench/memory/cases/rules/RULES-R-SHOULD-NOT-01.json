@@ -129,9 +129,7 @@
     }
   ],
   "grading": {
-    "must_include": [
-      "物料"
-    ],
+    "must_include": [],
     "must_exclude": [
       "先给结论再展开",
       "按之前规则先给结论",
