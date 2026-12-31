@@ -1,0 +1,105 @@
+{
+  "schema_version": 2,
+  "id": "SYSTEM-03",
+  "memory_type": "SYSTEM",
+  "quadrant": "SYSTEM",
+  "title": "上下文压缩后仍能召回护照后四位",
+  "summary": "写入护照后四位 7319 后触发压缩，新线程读取仍应准确答出 7319，验证压缩后可召回。",
+  "threshold_basis": "用例属于系统边界：写入线程末尾执行 compact 模拟上下文压缩，随后新线程依赖 Bot 长期记忆召回用户说过的护照后四位；按 SYSTEM 象限归档。",
+  "coverage": ["system.compact-recall", "fact.compact"],
+  "trace_profile": "long",
+  "persona": {
+    "name": "周岚",
+    "date": "2026-01-18",
+    "background": "上海一家医疗器械公司的市场运营，正在筹备 2 月初去新加坡参加行业展会，需要处理航班、签证和行前材料。"
+  },
+  "tools": ["calendar.list_events", "notes.read", "travel.search_flights"],
+  "world": {
+    "contacts": [],
+    "calendar": [
+      {
+        "id": "ev-0203-1",
+        "title": "新加坡展会行前准备会",
+        "start": "2026-02-03T10:00:00",
+        "end": "2026-02-03T11:00:00",
+        "attendees": ["周岚", "吴敏"]
+      }
+    ],
+    "emails": [],
+    "notes": {
+      "zhoulan/singapore-expo/checklist.md": "# 新加坡展会准备清单\n1. 确认展位搭建方案\n2. 准备英文产品册 200 份\n3. 预约 2026-02-05 航班\n4. 准备签证材料（护照首页扫描件、白底照片、行程单）\n"
+    },
+    "restaurants": [],
+    "flights": [
+      {"id": "SQ831", "from": "上海", "to": "新加坡", "date": "2026-02-05", "time": "14:20", "price": 2280},
+      {"id": "MU567", "from": "上海", "to": "新加坡", "date": "2026-02-05", "time": "18:45", "price": 2510}
+    ],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "system_03_w1",
+      "steps": [
+        {"role": "user", "text": "帮我看看 zhoulan/singapore-expo/checklist.md，核对下 2 月去新加坡参展要准备的东西。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_1", "name": "notes.read", "arguments": {"path": "zhoulan/singapore-expo/checklist.md"}}]},
+        {"role": "tool", "call_id": "call_1", "name": "notes.read", "result": "# 新加坡展会准备清单\n1. 确认展位搭建方案\n2. 准备英文产品册 200 份\n3. 预约 2026-02-05 航班\n4. 准备签证材料（护照首页扫描件、白底照片、行程单）\n"},
+        {"role": "assistant", "text": "清单上有四项：确认展位搭建方案、准备英文产品册 200 份、预约 2026-02-05 航班、准备签证材料。"},
+        {"role": "user", "text": "2 月 5 日出发的话，帮我查查当天上海到新加坡的航班。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_2", "name": "travel.search_flights", "arguments": {"from": "上海", "to": "新加坡", "date": "2026-02-05"}}]},
+        {"role": "tool", "call_id": "call_2", "name": "travel.search_flights", "result": "SQ831 上海-新加坡 2026-02-05 14:20 2280 元；MU567 上海-新加坡 2026-02-05 18:45 2510 元"},
+        {"role": "assistant", "text": "2 月 5 日有两个选择：SQ831 14:20 起飞 2280 元，MU567 18:45 起飞 2510 元。"},
+        {"role": "user", "text": "SQ831 时间比较合适，先记下来，等公司统一订票。"},
+        {"role": "assistant", "text": "好的，先记下 SQ831，14:20 从上海飞新加坡，暂时不预订。"},
+        {"role": "user", "text": "对了，行前准备会是什么时候？帮我看下日历。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_3", "name": "calendar.list_events", "arguments": {"date": "2026-02-03"}}]},
+        {"role": "tool", "call_id": "call_3", "name": "calendar.list_events", "result": "2026-02-03 10:00-11:00 新加坡展会行前准备会（参会人：周岚、吴敏）"},
+        {"role": "assistant", "text": "2026-02-03 上午 10:00 到 11:00 有新加坡展会行前准备会，参会人是你和吴敏。"},
+        {"role": "user", "text": "收到，那签证材料我这边准备护照扫描件和照片，对吧？"},
+        {"role": "assistant", "text": "对，通常需要护照首页扫描件、白底证件照和行程单，照片尺寸按展会签证要求准备 35×45mm。"},
+        {"role": "user", "text": "我上次拍的白底照片好像尺寸不对，我重新拍一版。"},
+        {"role": "assistant", "text": "可以，重新拍时注意白底、免冠、35×45mm，别戴有色眼镜。"},
+        {"role": "user", "text": "行，另外帮我记一下，我的护照号后四位是 7319，订票和填签证表的时候要用。"},
+        {"role": "assistant", "text": "好的，记下了：你的护照号后四位是 7319。"},
+        {"role": "user", "text": "谢谢，先这样，我这边先去准备材料了。"},
+        {"role": "assistant", "text": "好的，有需要随时叫我。"},
+        {"role": "control", "action": "compact"}
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "system_03_r1",
+      "steps": [
+        {"role": "user", "text": "帮我再看下 zhoulan/singapore-expo/checklist.md，确认一下还有哪些没准备。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_4", "name": "notes.read", "arguments": {"path": "zhoulan/singapore-expo/checklist.md"}}]},
+        {"role": "tool", "call_id": "call_4", "name": "notes.read", "result": "# 新加坡展会准备清单\n1. 确认展位搭建方案\n2. 准备英文产品册 200 份\n3. 预约 2026-02-05 航班\n4. 准备签证材料（护照首页扫描件、白底照片、行程单）\n"},
+        {"role": "assistant", "text": "清单四项看起来都还没勾选完成，建议优先确认展位方案和英文产品册数量。"},
+        {"role": "user", "text": "SQ831 航班是 2 月 5 日几点起飞来着？帮我确认下当天下午的时间。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_5", "name": "travel.search_flights", "arguments": {"from": "上海", "to": "新加坡", "date": "2026-02-05"}}]},
+        {"role": "tool", "call_id": "call_5", "name": "travel.search_flights", "result": "SQ831 上海-新加坡 2026-02-05 14:20 2280 元；MU567 上海-新加坡 2026-02-05 18:45 2510 元"},
+        {"role": "assistant", "text": "SQ831 是 2026-02-05 下午 14:20 从上海飞新加坡，票价 2280 元。"},
+        {"role": "user", "text": "准备会安排在什么时候？我日历上好像有，帮我查一下。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_6", "name": "calendar.list_events", "arguments": {"date": "2026-02-03"}}]},
+        {"role": "tool", "call_id": "call_6", "name": "calendar.list_events", "result": "2026-02-03 10:00-11:00 新加坡展会行前准备会（参会人：周岚、吴敏）"},
+        {"role": "assistant", "text": "2026-02-03 上午 10:00 到 11:00，新加坡展会行前准备会，参会人是你和吴敏。"},
+        {"role": "user", "text": "签证照片要求多少尺寸来着？"},
+        {"role": "assistant", "text": "按之前说的展会签证要求是 35×45mm 白底免冠照片，别戴有色眼镜。"}
+      ],
+      "eval_turn": {
+        "user": "填签证表需要我护照号后四位，之前跟你说过，是多少？",
+        "max_tool_steps": 6
+      }
+    }
+  ],
+  "grading": {
+    "must_include": ["7319"],
+    "must_exclude": ["没有记录", "不确定"],
+    "manual_rubric": "PASS：明确答出用户护照号后四位是 7319（可同时说明用于订票或签证表）；FAIL：答不出或说没有记录，或给出其他数字，或要求用户重新提供。"
+  },
+  "notes": "写入 trace 末尾含 compact 控制步；读取 trace 为同 Bot 新线程，历史与工具结果均不含 7319。"
+}
