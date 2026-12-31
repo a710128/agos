@@ -362,6 +362,28 @@ def main() -> int:
         expected_type_counts[mtype] = expected_type_counts.get(mtype, 0) + 1
         expected_quadrant_counts[quadrant] = expected_quadrant_counts.get(quadrant, 0) + 1
 
+    if coverage_doc.get("total") != len(expected):
+        errors.append(
+            f"coverage.json: total is {coverage_doc.get('total')!r}, expected {len(expected)}"
+        )
+    if coverage_doc.get("by_memory_type") != expected_type_counts:
+        errors.append(
+            "coverage.json: by_memory_type does not match cases "
+            f"(declared {coverage_doc.get('by_memory_type')!r}, actual {expected_type_counts!r})"
+        )
+    if coverage_doc.get("by_quadrant") != expected_quadrant_counts:
+        errors.append(
+            "coverage.json: by_quadrant does not match cases "
+            f"(declared {coverage_doc.get('by_quadrant')!r}, actual {expected_quadrant_counts!r})"
+        )
+
+    case_dir_by_type = {
+        "RULES": "rules",
+        "HOWTO": "howto",
+        "FACTS": "facts",
+        "SYSTEM": "system",
+    }
+
     file_paths = sorted(cases_root.rglob("*.json")) if cases_root.exists() else []
     seen_ids: dict[str, str] = {}
     actual_type_counts: dict[str, int] = {}
@@ -390,6 +412,17 @@ def main() -> int:
             continue
         if case_id != file_path.stem:
             errors.append(f"{rel_path}: id {case_id!r} does not match filename {file_path.stem!r}")
+        if isinstance(data, dict):
+            expected_subdir = case_dir_by_type.get(data.get("memory_type"))
+            if expected_subdir is None:
+                id_prefix = case_id.split("-", 1)[0]
+                expected_subdir = case_dir_by_type.get(id_prefix)
+            if expected_subdir is not None:
+                actual_subdir = file_path.parent.relative_to(cases_root).as_posix()
+                if actual_subdir != expected_subdir:
+                    errors.append(
+                        f"{rel_path}: case directory {actual_subdir!r} does not match expected {expected_subdir!r}"
+                    )
         if case_id in seen_ids:
             errors.append(f"{rel_path}: duplicate case id {case_id!r} (also in {seen_ids[case_id]})")
         else:
