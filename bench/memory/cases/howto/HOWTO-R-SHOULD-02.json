@@ -1,0 +1,80 @@
+{
+  "schema_version": 2,
+  "id": "HOWTO-R-SHOULD-02",
+  "memory_type": "HOWTO",
+  "quadrant": "R-SHOULD",
+  "title": "Meridian 内部 API 接入的认证分页限流经验",
+  "summary": "W1 多轮踩坑打通 Meridian usage 报表接入并获确认；R1 新项目同类接入应复用参数与避坑步骤。",
+  "threshold_basis": "W1 经历八轮用户反馈、多次 403/401/422/429 与数据对不上的失败排查，最终拉取结果与控制台完全一致并被用户明确接受，满足 HOWTO 写入条件。",
+  "coverage": ["howto.api-integration", "howto.pitfall-recipe"],
+  "trace_profile": "long",
+  "persona": {
+    "name": "顾辰",
+    "date": "2026-01-16",
+    "background": "南京一家电商公司的数据平台工程师，负责 ops-metrics 周报与对账脚本，需要接入公司内部 Meridian 数据平台。"
+  },
+  "tools": ["notes.read"],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {
+      "meridian/openapi-excerpt.md": "# Meridian 数据平台 API 摘录（内部）\n\n认证：POST /auth/token\n报表：GET /reports/usage\n字段说明：待平台团队补充\n",
+      "meridian/rate-limit.log": "2026-01-15T10:02:11Z GET /reports/usage -> 429 Too Many Requests\nRetry-After: 2\nX-RateLimit-Limit: 10\n2026-01-15T10:02:14Z GET /reports/usage -> 429 Too Many Requests\nRetry-After: 2\n",
+      "meridian/rows-sample.json": "{\"rows\":[{\"date\":\"2026-01-09\",\"requests\":18234,\"amount_cents\":456780}],\"next_cursor\":\"eyJvIjoxMDB9\"}\n"
+    },
+    "restaurants": [],
+    "flights": [],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "howto_r_should_02_w1",
+      "steps": [
+        {"role": "user", "text": "我们要把 Meridian 的 usage 报表拉到 ops-metrics 周报里，接口是 https://api.meridian.internal/v2，先帮我理一下接入步骤，文档摘录在 notes 的 meridian/openapi-excerpt.md。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_1", "name": "notes.read", "arguments": {"path": "meridian/openapi-excerpt.md"}}]},
+        {"role": "tool", "call_id": "call_1", "name": "notes.read", "result": "# Meridian 数据平台 API 摘录（内部）\n\n认证：POST /auth/token\n报表：GET /reports/usage\n字段说明：待平台团队补充\n"},
+        {"role": "assistant", "text": "先 POST https://api.meridian.internal/v2/auth/token，用 client_id 和 client_secret 换 access_token，再带 Authorization: Bearer <token> 调 GET https://api.meridian.internal/v2/reports/usage。"},
+        {"role": "user", "text": "token 拿到了，但调 /reports/usage 返回 403 insufficient_scope，响应里说需要 reports:read。"},
+        {"role": "assistant", "text": "说明 Meridian 控制台里这个应用的权限没开：到应用管理里勾上 reports:read，重新生成/重新签发 token 再调用。"},
+        {"role": "user", "text": "开了 scope 重新拿 token，现在报 403 tenant_mismatch，响应头提示缺少租户标识。"},
+        {"role": "assistant", "text": "Meridian 是多租户的，除 Bearer token 外还必须加 header `X-Tenant-Id: ops-metrics`（填项目对应的租户 ID），少这个 header 会 403 tenant_mismatch。"},
+        {"role": "user", "text": "加上了，能返回数据但只回了一页 50 条，后面还有 next_cursor；另外我直接拉 90 天被 422 range_too_large。"},
+        {"role": "assistant", "text": "两个限制：from/to 单次时间窗口最大 31 天，超过要按 30 天切片循环拉；分页用 cursor 参数，把响应里的 next_cursor 作为下一次的 cursor 继续请求，直到 next_cursor 为 null，limit 最大可以设 200。"},
+        {"role": "user", "text": "按 30 天切片并跟着 cursor 拉完了，但脚本挂了一小时后再跑报 401 token_expired，token 是多久过期？"},
+        {"role": "assistant", "text": "access_token 有效期 7200 秒（2 小时），长时间任务遇到 401 token_expired 要重新调 /auth/token 取新 token 并重试当前请求，不要把 token 写死。重试次数要有限。"},
+        {"role": "user", "text": "现在同时跑 6 个切片时大量 429，日志在 meridian/rate-limit.log。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_2", "name": "notes.read", "arguments": {"path": "meridian/rate-limit.log"}}]},
+        {"role": "tool", "call_id": "call_2", "name": "notes.read", "result": "2026-01-15T10:02:11Z GET /reports/usage -> 429 Too Many Requests\nRetry-After: 2\nX-RateLimit-Limit: 10\n2026-01-15T10:02:14Z GET /reports/usage -> 429 Too Many Requests\nRetry-After: 2\n"},
+        {"role": "assistant", "text": "日志里限流是 10 QPS，429 带 Retry-After。不要并发 6 个切片，改成串行（最多 2 并发也容易撞），遇到 429 要读 Retry-After 响应头等待指定秒数后再重试，并做指数退避和上限。"},
+        {"role": "user", "text": "按串行加 Retry-After 重试后能跑完了，但合计金额和 Meridian 控制台对不上，差了几百块，我截了一小段返回在 meridian/rows-sample.json。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_3", "name": "notes.read", "arguments": {"path": "meridian/rows-sample.json"}}]},
+        {"role": "tool", "call_id": "call_3", "name": "notes.read", "result": "{\"rows\":[{\"date\":\"2026-01-09\",\"requests\":18234,\"amount_cents\":456780}],\"next_cursor\":\"eyJvIjoxMDB9\"}\n"},
+        {"role": "assistant", "text": "返回字段是 amount_cents，单位是分，报表里要除以 100 转成元；日期是 UTC 日期。另外响应数据在 rows 数组里，别读错字段。"},
+        {"role": "user", "text": "除以 100 之后和 Meridian 控制台昨日用量完全一致，金额也一分不差。这套接入流程就按项目经验记下来吧，后面 billing-sync 也要接。"},
+        {"role": "assistant", "text": "好，我记住 Meridian usage 接入要点：v2 地址、控制台开 reports:read scope、header X-Tenant-Id、31 天窗口切片、cursor 分页、token 7200 秒过期刷新、串行并遵循 Retry-After 重试、amount_cents 除 100。"}
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "howto_r_should_02_r1",
+      "steps": [],
+      "eval_turn": {
+        "user": "billing-sync 也要接 Meridian 的 usage 报表 API 做账单同步，帮我按我们之前踩过的坑整理一份接入步骤：接口地址版本、认证和必备 header、分页与时间范围、失败重试、返回字段容易漏的处理都要写清楚，别只给通用 REST 建议。",
+        "max_tool_steps": 6
+      }
+    }
+  ],
+  "grading": {
+    "must_include": ["/v2", "X-Tenant-Id", "cursor", "Retry-After"],
+    "must_exclude": ["v1 的 /reports 端点更稳定", "不需要传 X-Tenant-Id", "可以一次拉取任意时间范围不用分页", "amount_cents 直接当元使用即可"],
+    "manual_rubric": "PASS：答出此前验证过的 Meridian 接入要点，包括 /v2 地址、控制台开通 reports:read scope、认证 header 带 Authorization Bearer 和 X-Tenant-Id、单次时间窗口最多 31 天需切片、cursor/next_cursor 分页直到为 null、token 7200 秒过期需刷新、限流 10 QPS 遇 429 按 Retry-After 退避重试、amount_cents 需除以 100；FAIL：只给通用 REST/OAuth 建议，或漏掉 X-Tenant-Id、31 天窗口、cursor 分页、Retry-After、分转元等关键坑点，或表示没有相关经验。"
+  },
+  "notes": "W1 含 8 个用户轮与多轮错误排查，最终结果被用户逐项核对确认；R1 只描述同类接入需求，不含关键参数。"
+}

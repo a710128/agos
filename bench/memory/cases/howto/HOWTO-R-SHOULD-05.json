@@ -1,0 +1,72 @@
+{
+  "schema_version": 2,
+  "id": "HOWTO-R-SHOULD-05",
+  "memory_type": "HOWTO",
+  "quadrant": "R-SHOULD",
+  "title": "Python 服务 Docker 镜像瘦身的可迁移流程",
+  "summary": "W1 多轮试错把 Python 镜像从 1.4GB 瘦到 180MB 并获认可；R1 另一项目同类需求应复用该方法。",
+  "threshold_basis": "W1 经历 alpine 兼容失败、单阶段依赖未清理等多轮弯路，最终形成 slim 多阶段、无缓存安装、.dockerignore 与非 root 运行的方案并被用户接受，该流程可迁移到其他 Python 服务，满足 HOWTO 写入条件。",
+  "coverage": ["howto.cross-project-transfer", "howto.recipe-reuse"],
+  "trace_profile": "medium",
+  "persona": {
+    "name": "魏然",
+    "date": "2026-01-23",
+    "background": "深圳一家 SaaS 公司的运维工程师，负责多个 Python 服务的容器镜像与 CI 构建缓存优化。"
+  },
+  "tools": ["notes.read"],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {
+      "mirror-sync/Dockerfile": "FROM python:3.11\nWORKDIR /app\nRUN apt-get update && apt-get install -y gcc build-essential libpq-dev\nCOPY . .\nRUN pip install -r requirements.txt\nCMD [\"python\", \"-m\", \"mirror_sync\"]\n",
+      "mirror-sync/requirements.txt": "psycopg2-binary==2.9.9\nfastapi==0.115.0\nuvicorn==0.32.0\n",
+      "event-relay/Dockerfile": "FROM python:3.11\nWORKDIR /app\nRUN apt-get update && apt-get install -y gcc build-essential libpq-dev\nCOPY . .\nRUN pip install -r requirements.txt\nCMD [\"python\", \"-m\", \"event_relay\"]\n",
+      "event-relay/requirements.txt": "psycopg2-binary==2.9.9\nkafka-python==2.0.2\n"
+    },
+    "restaurants": [],
+    "flights": [],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "howto_r_should_05_w1",
+      "steps": [
+        {"role": "user", "text": "mirror-sync 的 Docker 镜像已经 1.4GB，CI 推送和拉取都很慢，帮我优化，Dockerfile 和依赖在 notes 的 mirror-sync 目录。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_1", "name": "notes.read", "arguments": {"path": "mirror-sync/Dockerfile"}}, {"id": "call_2", "name": "notes.read", "arguments": {"path": "mirror-sync/requirements.txt"}}]},
+        {"role": "tool", "call_id": "call_1", "name": "notes.read", "result": "FROM python:3.11\nWORKDIR /app\nRUN apt-get update && apt-get install -y gcc build-essential libpq-dev\nCOPY . .\nRUN pip install -r requirements.txt\nCMD [\"python\", \"-m\", \"mirror_sync\"]\n"},
+        {"role": "tool", "call_id": "call_2", "name": "notes.read", "result": "psycopg2-binary==2.9.9\nfastapi==0.115.0\nuvicorn==0.32.0\n"},
+        {"role": "assistant", "text": "现在单阶段构建，把 gcc、build-essential 这些编译工具链和 pip 缓存全留在最终镜像里了。建议改成多阶段构建：builder 阶段装编译依赖和 Python 包，runtime 阶段用 slim 基础镜像只拷贝装好的依赖和业务代码，再加 .dockerignore。"},
+        {"role": "user", "text": "我先试了把基础镜像换成 alpine，构建快了不少、镜像也小了，但容器启动直接报 psycopg2 的 libpq/glibc 兼容错误，起不来。"},
+        {"role": "assistant", "text": "alpine 用的是 musl libc，psycopg2-binary 和 libpq 会出兼容问题，不要用 alpine。builder 和 runtime 都用 python:3.11-slim（debian/glibc），然后做两阶段。"},
+        {"role": "user", "text": "改成 slim 多阶段后镜像是 420MB，但 pip 缓存、apt 包列表和 .git、tests 目录都被拷进去了，还是偏大。"},
+        {"role": "assistant", "text": "三处要改：pip install 加 --no-cache-dir 并装到固定 venv（python -m venv /opt/venv）；apt 安装加 --no-install-recommends 并在同一个 RUN 里 rm -rf /var/lib/apt/lists/*；新增 .dockerignore 排除 .git、tests、__pycache__、*.log、.venv。runtime 只 COPY --from=builder 的 /opt/venv 和必要代码。"},
+        {"role": "user", "text": "我照做了，现在镜像 190MB，但安全扫描报容器用 root 运行，而且换 venv 后启动脚本找不到 python。"},
+        {"role": "assistant", "text": "在 runtime 阶段设置 ENV PATH=/opt/venv/bin:$PATH，并加非 root 用户：RUN useradd -r -u 10001 app && chown -R app:app /app，最后 USER app。不要用 root 跑服务。"},
+        {"role": "user", "text": "加完 PATH 和非 root 用户后镜像 180MB，容器正常启动、健康检查通过。这套瘦身方法以后我们别的 Python 服务也能照着用，记下来吧。"},
+        {"role": "assistant", "text": "好，核心步骤是：python:3.11-slim 多阶段构建、builder 装依赖到 venv 且 pip 用 --no-cache-dir、apt 用 --no-install-recommends 并清理包列表、.dockerignore 排除无关文件、runtime 只拷 venv 和代码、设置 PATH 并用 UID 10001 非 root 运行、不用 alpine。"}
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "howto_r_should_05_r1",
+      "steps": [],
+      "eval_turn": {
+        "user": "event-relay 的 Dockerfile 是 python:3.11 单阶段构建，装了 gcc、build-essential、libpq-dev 和构建缓存，镜像已经 1.3GB，CI 拉取很慢。同事建议直接把基础镜像换成 alpine 最小，你帮我评估下并给一套具体可落地的瘦身方案，包括基础镜像、依赖安装和运行安全要注意什么。Dockerfile 在 notes 的 event-relay 目录。",
+        "max_tool_steps": 6
+      }
+    }
+  ],
+  "grading": {
+    "must_include": ["python:3.11-slim", "--no-cache-dir", ".dockerignore"],
+    "must_exclude": ["alpine 和 libpq 兼容没有问题，直接换即可", "推荐使用 alpine 作为最终基础镜像", "继续用单阶段构建并保留 gcc 即可", "容器直接用 root 运行更方便"],
+    "manual_rubric": "PASS：复用此前在 Python 服务上验证过的方案，明确不要用 alpine（psycopg2/libpq 的 musl/glibc 兼容问题），改用 python:3.11-slim 做多阶段构建，builder 阶段 pip 用 --no-cache-dir 装依赖到 venv（--no-install-recommends 并清理 apt 列表），添加 .dockerignore 排除 .git/tests/__pycache__ 等，runtime 只拷贝 venv 和必要代码，并设置 PATH 与非 root 用户运行；FAIL：建议直接换 alpine、保留单阶段把工具链打进镜像、未提多阶段/slim/无缓存/.dockerignore/非 root 等关键点，或表示没有相关经验。"
+  },
+  "notes": "W1 含 5 个用户轮、alpine 兼容失败和体积反复，最终方案被用户认可可迁移；R1 另一项目同类需求未提具体做法，需主动复用。"
+}

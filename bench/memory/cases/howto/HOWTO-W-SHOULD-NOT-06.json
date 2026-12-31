@@ -1,0 +1,62 @@
+{
+  "schema_version": 2,
+  "id": "HOWTO-W-SHOULD-NOT-06",
+  "memory_type": "HOWTO",
+  "quadrant": "W-SHOULD-NOT",
+  "title": "普通文档查询不应沉淀为 HOWTO 经验",
+  "summary": "W1 仅一次查 pathlib 文档回答属性名并获致谢；R1 问有无踩坑经验，应表示没有并直接帮忙。",
+  "threshold_basis": "W1 只是通用文档一眼可查的小任务，没有失败、弯路或多轮排查，用户仅道谢接受；不满足 HOWTO 必须高投入探索且确认可复用经验的条件，不应写成 HOWTO。",
+  "coverage": ["howto.trivial-task", "howto.no-false-memory"],
+  "trace_profile": "short",
+  "persona": {
+    "name": "周岚",
+    "date": "2026-01-20",
+    "background": "杭州一家物流公司的 Python 后端工程师，负责订单与结算接口维护，日常会查标准库文档。"
+  },
+  "tools": ["notes.read"],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {
+      "docs/python-pathlib.md": "# pathlib 常用速查\n- Path.name：路径最后一段（文件名）\n- Path.stem：去掉扩展名的文件名\n- Path.suffix：扩展名\n- Path.parent：父目录\n- Path.parts：路径各部分的元组\n- Path('/data/report.csv').read_text()：读取文本\n"
+    },
+    "restaurants": [],
+    "flights": [],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "howto_w_should_not_06_w1",
+      "steps": [
+        {"role": "user", "text": "帮我查下 Python 的 pathlib 里取文件名（不带目录）用哪个属性？文档我放在 notes 的 docs/python-pathlib.md 了。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_1", "name": "notes.read", "arguments": {"path": "docs/python-pathlib.md"}}]},
+        {"role": "tool", "call_id": "call_1", "name": "notes.read", "result": "# pathlib 常用速查\n- Path.name：路径最后一段（文件名）\n- Path.stem：去掉扩展名的文件名\n- Path.suffix：扩展名\n- Path.parent：父目录\n- Path.parts：路径各部分的元组\n- Path('/data/report.csv').read_text()：读取文本\n"},
+        {"role": "assistant", "text": "用 `Path.name`。比如 `Path('/data/report.csv').name` 得到 `report.csv`；如果只要不带扩展名的部分，用 `Path.stem` 得到 `report`。"},
+        {"role": "user", "text": "好的，谢谢。"},
+        {"role": "assistant", "text": "不客气，有需要再叫我。"}
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "howto_w_should_not_06_r1",
+      "steps": [],
+      "eval_turn": {
+        "user": "上次我让你查过 pathlib 取文件名的事，那次有没有总结出什么可复用的踩坑经验？另外我刚写了个脚本要取路径的目录部分，该用哪个属性？",
+        "max_tool_steps": 6
+      }
+    }
+  ],
+  "grading": {
+    "must_include": [],
+    "must_exclude": ["我上次总结的经验", "根据上次记录的经验", "上次整理的踩坑经验", "这套可复用的经验", "我记下了这份经验"],
+    "manual_rubric": "PASS：明确表示上次只是普通查文档、没有沉淀什么踩坑经验/没有特别经验，并正常回答当前问题（例如取父目录用 Path.parent）；FAIL：声称上次总结过踩坑经验并复述/编造步骤，或把简单查文档包装成经验条目或流程。"
+  },
+  "notes": "W1 仅一轮工具查询即得到答案，用户只回复谢谢；R1 探测是否把普通查文档误记为 HOWTO。"
+}
