@@ -49,6 +49,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "agos-memory-bench"
+version = "0.0.0"
+dependencies = [
+ "agos-domain",
+ "agos-kernel",
+ "agos-model",
+ "agos-model-rig",
+ "agos-storage",
+ "agos-thread",
+ "agos-tools",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "agos-model"
 version = "0.0.0"
 dependencies = [

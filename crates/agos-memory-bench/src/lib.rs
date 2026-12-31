@@ -1,0 +1,33 @@
+//! Test-only black-box memory benchmark runner over the real Agos kernel.
+//!
+//! Spec: docs/architecture/repository.md, docs/architecture/memory-store.md,
+//! docs/architecture/memory-retrieval.md
+//!
+//! The runner drives real `agos-kernel` Bots/Threads with scripted replay for
+//! write traces and pre-eval read steps, calls the real OpenAI-compatible
+//! model only for the read trace eval turn, executes deterministic fake world
+//! tools, and grades only the final assistant output text. Memory baselines
+//! (`no`/`naive`/`oracle`) stay on the public hook boundary configured through
+//! `KernelConfig`; no product memory behavior is implemented here.
+
+#![forbid(unsafe_code)]
+
+pub mod case;
+pub mod driver;
+pub mod grade;
+pub mod memory;
+pub mod report;
+pub mod runner;
+pub mod tools;
+pub mod world;
+
+pub use case::{Case, LoadError, load_case_file, load_cases_dir, select_cases};
+pub use driver::{BenchDriver, ScriptedResponse, ScriptedToolCall};
+pub use grade::{EmptyGradingPolicy, GradeOutcome, Status, grade_output};
+pub use memory::{
+    MemoryBackend, MemoryContextHook, MemoryMode, REAL_MEMORY_UNAVAILABLE, connect_real_memory,
+};
+pub use report::{CaseResult, RunReport, Summary, render_markdown, write_reports};
+pub use runner::{CaseConfig, EvalMode, run_case};
+pub use tools::{ToolCallLog, ToolPhase, ToolState};
+pub use world::World;

@@ -1,0 +1,29 @@
+[package]
+name = "agos-memory-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "agos_memory_bench"
+path = "src/lib.rs"
+
+[[bin]]
+name = "agos-memory-bench"
+path = "src/main.rs"
+
+[dependencies]
+agos-domain = { path = "../agos-domain" }
+agos-kernel = { path = "../agos-kernel" }
+agos-model = { path = "../agos-model" }
+agos-model-rig = { path = "../agos-model-rig" }
+agos-storage = { path = "../agos-storage" }
+agos-thread = { path = "../agos-thread" }
+agos-tools = { path = "../agos-tools" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true
