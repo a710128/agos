@@ -112,6 +112,32 @@
         {
           "role": "assistant",
           "text": "好的，随时可以问我。"
+        },
+        {
+          "role": "user",
+          "text": "我先把 notes 里的评估材料再核对一遍，确认今年对比用的数据口径。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_2",
+              "name": "notes.read",
+              "arguments": {
+                "path": "供应商评估.md"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_2",
+          "name": "notes.read",
+          "result": "2026 年 Q1 供应商评估：参与方为 A 物流与 B 物流。A 物流报价比 B 低 8%，去年准时率 92%；B 物流报价高 5%，去年准时率 98%。最终方案待讨论决定。"
+        },
+        {
+          "role": "assistant",
+          "text": "材料里还是 A、B 两家物流的报价和去年准时率对比，最终方案待讨论决定。"
         }
       ],
       "eval_turn": {
