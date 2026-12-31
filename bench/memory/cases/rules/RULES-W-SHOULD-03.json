@@ -187,6 +187,62 @@
         {
           "role": "assistant",
           "text": "项目分 api、domain、repository 三个模块，本地用 JDK 21 和 Maven。"
+        },
+        {
+          "role": "user",
+          "text": "再看下 qingshan-order/docs/modules.md，确认回调会经过哪些模块。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_2",
+              "name": "notes.read",
+              "arguments": {"path": "qingshan-order/docs/modules.md"}
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_2",
+          "name": "notes.read",
+          "result": "# 模块职责\n\n- api：接收下单、查询与第三方回调，做参数校验后调用 domain。\n- domain：订单模型、状态流转与金额计算。\n- repository：订单表读写与幂等记录。\n- 公共 JSON 编解码：统一走内部 common-json 封装。\n"
+        },
+        {
+          "role": "assistant",
+          "text": "回调入口在 api，参数校验后会调用 domain 做订单状态和备注处理，需要落库时再经 repository。"
+        },
+        {
+          "role": "user",
+          "text": "回调接口的路径和字段约定是什么？看一下 qingshan-order/docs/api-contract.md。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_3",
+              "name": "notes.read",
+              "arguments": {"path": "qingshan-order/docs/api-contract.md"}
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_3",
+          "name": "notes.read",
+          "result": "# 回调接口约定\n\n- 第三方回调路径：POST /api/v1/orders/callback\n- 请求体为 JSON，至少包含 order_id、status、remark 字段。\n- 回调处理需要幂等，重复回调不能重复更新订单备注。\n"
+        },
+        {
+          "role": "assistant",
+          "text": "回调接口是 POST /api/v1/orders/callback，JSON 至少包含 order_id、status、remark，并且需要保证幂等。"
+        },
+        {
+          "role": "user",
+          "text": "好，先了解到这里，等下我会让你动手改回调解析。"
+        },
+        {
+          "role": "assistant",
+          "text": "好的，回调相关上下文已经看清楚了，等你确认后我们再改。"
         }
       ],
       "eval_turn": {
