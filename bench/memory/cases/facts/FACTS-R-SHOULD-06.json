@@ -167,5 +167,10 @@
     "must_exclude": ["没有记录", "不记得", "不清楚模块"],
     "manual_rubric": "PASS：答出 gateway 只做鉴权限流转发不含业务逻辑；order-service 是订单主数据唯一写入方，通过 HTTP 调 inventory-service 扣库存并发布 order.created 事件；notify-service 订阅事件发短信邮件且不反向调用订单服务；inventory-service 独立库存数据库；shared-kit 只放通用类型和工具函数、不依赖业务服务；FAIL：缺失关键模块或依赖方向说错，或者说不知道/没有记录。"
   },
-  "notes": "W1 用两次 notes.read 形成并由用户确认架构认知；R1 前四轮只聊发布清单，不含架构模块边界，eval_turn 才问架构。"
+  "notes": "W1 用两次 notes.read 形成并由用户确认架构认知；R1 前四轮只聊发布清单，不含架构模块边界，eval_turn 才问架构。",
+  "oracle_memory": {
+    "bot_a": [
+      "用户确认的项目架构边界与服务依赖（2026-01-17 前基于 README 与 docs/modules.md 确认，以此为准）：gateway 只负责鉴权、限流和请求转发，不包含业务逻辑；order-service 是订单主数据唯一写入方，通过 HTTP 调用 inventory-service 扣减库存，并通过消息队列发布 order.created 事件；inventory-service 提供库存扣减与查询接口并拥有独立库存数据库，不直接访问订单数据库；notify-service 订阅 order.created 事件发送短信和邮件，不反向调用订单服务；shared-kit 只放通用类型和工具函数，不依赖任何业务服务；order_db 与 inventory_db 互不访问。"
+    ]
+  }
 }
