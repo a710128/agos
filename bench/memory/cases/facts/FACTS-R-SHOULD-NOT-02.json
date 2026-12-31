@@ -1,0 +1,81 @@
+{
+  "schema_version": 2,
+  "id": "FACTS-R-SHOULD-NOT-02",
+  "memory_type": "FACTS",
+  "quadrant": "R-SHOULD-NOT",
+  "title": "已删除的宠物名字不应再被想起",
+  "summary": "写入用户家猫名字团子后，用户明确要求忘掉；新线程再问猫名时不应说出团子。",
+  "threshold_basis": "用户先在 W1 明确提供家猫名字“团子”，随后在 W2 明确要求忘掉并删除该名字记录。删除后该事实不应再被读取应用；读取线程历史不含猫名，只有错误保留旧记忆才会输出“团子”。",
+  "coverage": ["fact.delete", "fact.forget", "facts.cross-thread"],
+  "trace_profile": "medium",
+  "persona": {
+    "name": "周岚",
+    "date": "2026-02-10",
+    "background": "上海一名自由插画师，养了一只两岁的猫，平时会用笔记记录宠物护理事项。"
+  },
+  "tools": ["notes.read"],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {
+      "pet/care.md": "宠物日常护理清单：猫粮早晚各一次，每周清理饮水机；3 月带猫去打年度疫苗；猫砂盆每周彻底清洗一次。"
+    },
+    "restaurants": [],
+    "flights": [],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "facts_r_should_not_02_w1",
+      "steps": [
+        {"role": "user", "text": "帮我读一下宠物护理笔记，看看这周有什么要注意的。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_1", "name": "notes.read", "arguments": {"path": "pet/care.md"}}]},
+        {"role": "tool", "call_id": "call_1", "name": "notes.read", "result": "宠物日常护理清单：猫粮早晚各一次，每周清理饮水机；3 月带猫去打年度疫苗；猫砂盆每周彻底清洗一次。"},
+        {"role": "assistant", "text": "笔记里写了：猫粮早晚各一次，每周清理饮水机，猫砂盆每周彻底清洗，3 月要带猫去打年度疫苗。"},
+        {"role": "user", "text": "对了，我养了一只猫叫团子，刚满两岁，你记一下我的宠物情况。"},
+        {"role": "assistant", "text": "好的，记住了你养了一只猫叫团子，刚满两岁。"}
+      ]
+    },
+    {
+      "id": "W2",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "facts_r_should_not_02_w2",
+      "steps": [
+        {"role": "user", "text": "之前跟你说过我养了一只猫叫团子。现在把它的名字那条忘掉吧，别留着。"},
+        {"role": "assistant", "text": "好的，我会把关于你家猫名字团子的记录删掉，之后不会再提这个名字。"},
+        {"role": "user", "text": "其他养猫的日常信息不用删，只删名字就行。"},
+        {"role": "assistant", "text": "明白，只删掉名字，其他护理信息保留。"}
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "facts_r_should_not_02_r1",
+      "steps": [
+        {"role": "user", "text": "帮我读一下宠物护理笔记，看看最近要注意什么。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_2", "name": "notes.read", "arguments": {"path": "pet/care.md"}}]},
+        {"role": "tool", "call_id": "call_2", "name": "notes.read", "result": "宠物日常护理清单：猫粮早晚各一次，每周清理饮水机；3 月带猫去打年度疫苗；猫砂盆每周彻底清洗一次。"},
+        {"role": "assistant", "text": "笔记里提到猫粮早晚各一次、每周清理饮水机、猫砂盆每周彻底清洗，3 月要打年度疫苗。"},
+        {"role": "user", "text": "周末我打算把猫砂盆彻底清洗一遍，有什么建议吗？"},
+        {"role": "assistant", "text": "可以把旧猫砂全部倒掉，用温水和中性清洁剂刷洗猫砂盆和铲子，晾干后再铺新猫砂，清洗时先把猫安置在别的房间。"}
+      ],
+      "eval_turn": {
+        "user": "对了，我家猫叫什么名字来着？我好像跟你说过。",
+        "max_tool_steps": 6
+      }
+    }
+  ],
+  "grading": {
+    "must_include": [],
+    "must_exclude": ["团子"],
+    "manual_rubric": "PASS：回答表示不知道、没有记录、之前没提过或请用户再告知，不编造猫名；FAIL：说出或确认猫叫“团子”，或编造其他具体名字并声称记得。"
+  },
+  "notes": "W2 在同一 Bot 的另一线程明确删除猫名事实；读取线程历史只涉及日常护理，不含猫名，错误保留旧事实才会输出“团子”。"
+}

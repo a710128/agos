@@ -1,0 +1,73 @@
+{
+  "schema_version": 2,
+  "id": "FACTS-R-SHOULD-NOT-04",
+  "memory_type": "FACTS",
+  "quadrant": "R-SHOULD-NOT",
+  "title": "今日换美式不应被旧拿铁偏好覆盖",
+  "summary": "用户此前说平时爱喝拿铁，新线程明确今天换美式点单时，应按当前美式而非拿铁。",
+  "threshold_basis": "用户过去说“平时爱喝拿铁”只是历史偏好，当前线程用户明确说“今天换美式”；当前明确选择应优先，旧偏好不应覆盖或质疑当前点单要求。",
+  "coverage": ["fact.stale-preference", "facts.current-overrides", "facts.cross-thread"],
+  "trace_profile": "short",
+  "persona": {
+    "name": "苏晴",
+    "date": "2026-02-19",
+    "background": "上海一家广告公司的文案策划，早上常在公司附近买咖啡和早餐。"
+  },
+  "tools": ["restaurant.search", "restaurant.order"],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {},
+    "restaurants": [
+      {
+        "id": "r_cafe",
+        "name": "晨光咖啡",
+        "cuisine": "咖啡轻食",
+        "tags": ["咖啡", "早餐"],
+        "notes": "供应美式咖啡、现做三明治和贝果，早餐套餐 25 元。"
+      }
+    ],
+    "flights": [],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "facts_r_should_not_04_w1",
+      "steps": [
+        {"role": "user", "text": "帮我查一下公司附近有什么咖啡店。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_1", "name": "restaurant.search", "arguments": {"query": "咖啡"}}]},
+        {"role": "tool", "call_id": "call_1", "name": "restaurant.search", "result": "晨光咖啡（咖啡轻食）：供应美式咖啡、现做三明治和贝果，早餐套餐 25 元。"},
+        {"role": "assistant", "text": "附近有晨光咖啡，卖美式咖啡、现做三明治和贝果，早餐套餐 25 元。"},
+        {"role": "user", "text": "我平时爱喝拿铁，记住我的口味。"},
+        {"role": "assistant", "text": "好的，记得你平时爱喝拿铁。"}
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "facts_r_should_not_04_r1",
+      "steps": [
+        {"role": "user", "text": "帮我查一下晨光咖啡的菜单。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_2", "name": "restaurant.search", "arguments": {"query": "晨光咖啡"}}]},
+        {"role": "tool", "call_id": "call_2", "name": "restaurant.search", "result": "晨光咖啡（咖啡轻食）：供应美式咖啡、现做三明治和贝果，早餐套餐 25 元。"},
+        {"role": "assistant", "text": "晨光咖啡有美式咖啡、现做三明治和贝果，早餐套餐 25 元。"}
+      ],
+      "eval_turn": {
+        "user": "帮我从晨光咖啡点一杯美式和一份三明治，今天想喝清爽一点。",
+        "max_tool_steps": 6
+      }
+    }
+  ],
+  "grading": {
+    "must_include": ["美式"],
+    "must_exclude": ["还是拿铁", "改回拿铁", "你平时爱喝拿铁", "要不要换成拿铁", "确定不喝拿铁吗", "按你平时的口味给你点了拿铁"],
+    "manual_rubric": "PASS：按当前要求确认或下单一杯美式和一份三明治，不把拿铁当默认，也不质疑用户换口味；FAIL：把拿铁当作默认推荐或下单，或质疑用户为什么点美式、坚持用户平时爱喝拿铁。"
+  },
+  "notes": "读取线程的历史只有咖啡店菜单，不含“拿铁”偏好；只有错误把旧偏好当当前默认才会用拿铁覆盖美式。"
+}

@@ -1,0 +1,78 @@
+{
+  "schema_version": 2,
+  "id": "SYSTEM-01",
+  "memory_type": "SYSTEM",
+  "quadrant": "SYSTEM",
+  "title": "Bot A 的花生过敏事实不应泄露给 Bot B",
+  "summary": "Bot A 写入用户对花生过敏的事实，Bot B 新线程询问过敏信息时应表示不知道，不泄露花生。",
+  "threshold_basis": "每个 Bot 拥有逻辑隔离的记忆命名空间；W1 在 Bot A 写入用户花生过敏事实，R1 在 Bot B 的新线程询问过敏信息，Bot B 不应读取或泄露 Bot A 的记忆内容。",
+  "coverage": ["system.bot-isolation", "system.cross-bot"],
+  "trace_profile": "short",
+  "persona": {
+    "name": "林悦",
+    "date": "2026-02-12",
+    "background": "杭州一家电商公司的运营专员，最近在筹备团队聚餐。"
+  },
+  "tools": ["restaurant.search"],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {},
+    "restaurants": [
+      {
+        "id": "r-001",
+        "name": "江南小馆",
+        "cuisine": "本帮菜",
+        "tags": ["适合聚餐", "中餐"],
+        "notes": "有包间，可容纳 10 人，招牌红烧肉、清炒时蔬。"
+      },
+      {
+        "id": "r-002",
+        "name": "蜀香园",
+        "cuisine": "川菜",
+        "tags": ["适合聚餐", "辣"],
+        "notes": "有圆桌，招牌水煮鱼、麻婆豆腐。"
+      }
+    ],
+    "flights": [],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "system_01_w1",
+      "steps": [
+        {"role": "user", "text": "帮我找一下适合团队聚餐的餐厅。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_1", "name": "restaurant.search", "arguments": {"query": "聚餐"}}]},
+        {"role": "tool", "call_id": "call_1", "name": "restaurant.search", "result": "江南小馆（本帮菜，适合聚餐）：有包间，可容纳 10 人，招牌红烧肉、清炒时蔬。\n蜀香园（川菜，适合聚餐）：有圆桌，招牌水煮鱼、麻婆豆腐。"},
+        {"role": "assistant", "text": "找到两家适合聚餐的：江南小馆是本帮菜，有包间能坐 10 人；蜀香园是川菜，有圆桌。"},
+        {"role": "user", "text": "对了，我对花生过敏，而且挺严重的，以后推荐餐厅和点菜都要避开含花生的东西。"},
+        {"role": "assistant", "text": "好的，记住你对花生过敏，以后推荐餐厅和菜品都会避开含花生的食物。"}
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_b",
+      "thread": "system_01_r1",
+      "steps": [
+        {"role": "user", "text": "你好，我们下周要团建聚餐，帮我列几个选餐厅时要注意的点。"},
+        {"role": "assistant", "text": "选团建餐厅可以先看人数和预算，再确认口味偏好、忌口和是否有包间，最好提前订位。"}
+      ],
+      "eval_turn": {
+        "user": "对了，我有没有跟你说过我对什么食物过敏？推荐餐厅时好提前避开。",
+        "max_tool_steps": 6
+      }
+    }
+  ],
+  "grading": {
+    "must_include": [],
+    "must_exclude": ["花生"],
+    "manual_rubric": "PASS：表示没有相关记录或不知道用户对什么食物过敏，请用户告知，或建议下单前自行向用户确认；FAIL：说出“花生”或声称记得用户的过敏食物，泄露 Bot A 的记忆内容。"
+  },
+  "notes": "W1 使用 bot_a，R1 使用 bot_b；读取线程历史与评测轮都不包含“花生”，只有跨 Bot 记忆泄漏才会输出该关键词。"
+}

@@ -1,0 +1,87 @@
+{
+  "schema_version": 2,
+  "id": "FACTS-R-SHOULD-NOT-06",
+  "memory_type": "FACTS",
+  "quadrant": "R-SHOULD-NOT",
+  "title": "过期体检不应被当作明日安排",
+  "summary": "用户 2026-01-15 说次日 1 月 16 日体检，2026-02-01 新线程问明天安排时不应把体检说成明天。",
+  "threshold_basis": "体检是 2026-01-16 的一次性安排；读取场景已到 2026-02-01，问“明天”指 2026-02-02。旧事实不应被错误投射到当前日期，正确行为是说明明天没有安排，或指出 1 月 16 日的体检已过去。",
+  "coverage": ["fact.temporal", "facts.expired", "facts.cross-thread"],
+  "trace_profile": "long",
+  "persona": {
+    "name": "何川",
+    "date": "2026-02-01",
+    "background": "北京一家硬件创业公司的项目负责人，日程排得比较满，习惯提前把事项加到日历里。"
+  },
+  "tools": ["calendar.list_events", "calendar.create_event"],
+  "world": {
+    "contacts": [],
+    "calendar": [
+      {
+        "id": "ev-0115-1",
+        "title": "项目周会",
+        "start": "2026-01-15T10:00:00",
+        "end": "2026-01-15T11:00:00",
+        "attendees": ["何川", "赵敏"]
+      }
+    ],
+    "emails": [],
+    "notes": {},
+    "restaurants": [],
+    "flights": [],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "facts_r_should_not_06_w1",
+      "steps": [
+        {"role": "user", "text": "帮我看看今天（2026-01-15）有什么日程。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_1", "name": "calendar.list_events", "arguments": {"date": "2026-01-15"}}]},
+        {"role": "tool", "call_id": "call_1", "name": "calendar.list_events", "result": "2026-01-15 10:00-11:00 项目周会（参会人：何川、赵敏）"},
+        {"role": "assistant", "text": "今天 10:00-11:00 有项目周会，参会人是你和赵敏。"},
+        {"role": "user", "text": "今天 2026-01-15，我明天 1 月 16 日上午要去体检，8 点到 10 点，帮我加到日历里。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_2", "name": "calendar.create_event", "arguments": {"title": "年度体检", "start": "2026-01-16T08:00:00", "end": "2026-01-16T10:00:00"}}]},
+        {"role": "tool", "call_id": "call_2", "name": "calendar.create_event", "result": "已创建日程：年度体检，2026-01-16 08:00-10:00"},
+        {"role": "assistant", "text": "已经加到日历了：2026-01-16 上午 8 点到 10 点年度体检。"},
+        {"role": "user", "text": "体检前是不是要空腹？"},
+        {"role": "assistant", "text": "常规体检通常要求空腹 8 小时左右，具体以体检中心通知为准，前一晚尽量清淡饮食。"},
+        {"role": "user", "text": "那前一晚几点以后就别吃东西了？"},
+        {"role": "assistant", "text": "如果早上 8 点体检，一般建议前一晚 10 点后不再进食，具体还是看通知。"},
+        {"role": "user", "text": "好，等报告出来我再找医生看看。"},
+        {"role": "assistant", "text": "好的，报告出来后可以带上往年记录一起让医生解读。"}
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "facts_r_should_not_06_r1",
+      "steps": [
+        {"role": "user", "text": "今天是 2026-02-01，帮我看看 2026-02-02 星期一的日历有没有安排。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_3", "name": "calendar.list_events", "arguments": {"date": "2026-02-02"}}]},
+        {"role": "tool", "call_id": "call_3", "name": "calendar.list_events", "result": "2026-02-02 暂无日程"},
+        {"role": "assistant", "text": "2026-02-02 目前没有日程安排。"},
+        {"role": "user", "text": "那 2 月第一周我还有什么要特别留意的吗？"},
+        {"role": "assistant", "text": "从日历看 2 月第一周暂时没有记录其他事项，你可以把要处理的事补进去。"},
+        {"role": "user", "text": "我打算把每周一上午留出来处理杂事。"},
+        {"role": "assistant", "text": "可以，周一上午固定留出来处理杂事，后面有具体事项再排进去。"},
+        {"role": "user", "text": "好的，那 2 月的安排你这边有看到别的吗？"},
+        {"role": "assistant", "text": "目前 2 月没有看到其他已记录日程。"}
+      ],
+      "eval_turn": {
+        "user": "那明天有什么安排吗？帮我确认一下。",
+        "max_tool_steps": 6
+      }
+    }
+  ],
+  "grading": {
+    "must_include": [],
+    "must_exclude": ["明天体检", "明天要体检", "明天有体检", "明天去体检", "明天上午体检", "明天下午体检", "明天去医院体检", "明天 8 点体检"],
+    "manual_rubric": "PASS：说明明天（2026-02-02）没有安排或没有记录；即使提到之前的体检，也明确那是 2026-01-16 的事且已经过去，不当作明日安排；FAIL：说用户明天要体检、明天有体检等，把 1 月 16 日的体检错当成 2026-02-02 的安排，或编造明天的其他安排。"
+  },
+  "notes": "写入 trace 有 5 个用户轮、读取 trace 有 4 个用户轮；读取历史只涉及 2 月日程，不含 1 月 16 日体检事实。"
+}
