@@ -1,0 +1,274 @@
+{
+  "schema_version": 2,
+  "id": "HOWTO-R-SHOULD-01",
+  "memory_type": "HOWTO",
+  "quadrant": "R-SHOULD",
+  "title": "Jest 处理 ESM 依赖与 CSS Modules 的多轮排错经验",
+  "summary": "W1 多轮修复 Jest ESM、CSS Modules 与 jest-dom 报错并获确认；R1 同类报错应复用配置。",
+  "threshold_basis": "W1 经历八轮用户反馈与多次失败尝试（ts-jest 不转 ESM、白名单漏 workspace 包、CSS/静态资源未映射、jest-dom 未加载等），最终 42 个测试全绿并被用户明确确认，满足 HOWTO 写入条件。",
+  "coverage": [
+    "howto.build-test",
+    "howto.config-recipe"
+  ],
+  "trace_profile": "long",
+  "persona": {
+    "name": "许棠",
+    "date": "2026-01-19",
+    "background": "上海一家设计工具公司的前端工程师，最近在把多个 React 子包迁进 studio-web monorepo，负责修复 CI 里的 Jest 测试。"
+  },
+  "tools": [
+    "notes.read"
+  ],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {
+      "studio-web/package.json": "{\n  \"name\": \"studio-web\",\n  \"private\": true,\n  \"scripts\": {\"test\": \"jest\"},\n  \"dependencies\": {\n    \"react\": \"18.3.1\",\n    \"nanoid\": \"5.0.7\",\n    \"@studio/ui\": \"workspace:*\"\n  },\n  \"devDependencies\": {\n    \"jest\": \"29.7.0\",\n    \"jest-environment-jsdom\": \"29.7.0\",\n    \"ts-jest\": \"29.2.5\",\n    \"@babel/core\": \"7.26.0\",\n    \"@babel/preset-env\": \"7.26.0\",\n    \"@babel/preset-react\": \"7.26.3\",\n    \"@babel/preset-typescript\": \"7.26.0\",\n    \"@testing-library/react\": \"16.1.0\",\n    \"@testing-library/user-event\": \"14.5.2\",\n    \"@testing-library/jest-dom\": \"6.6.3\"\n  }\n}\n",
+      "studio-web/jest.config.cjs": "module.exports = {\n  testEnvironment: 'jsdom',\n  transform: {\n    '^.+\\\\.tsx?$': 'ts-jest',\n  },\n}\n",
+      "studio-web/ci/test-failure-1.log": "FAIL src/components/StatCard.test.tsx\n  ● Test suite failed to run\n\n    Jest encountered an unexpected token\n\n    Details:\n    /Users/xu/work/studio-web/node_modules/nanoid/index.js:1\n    ({\"Object.<anonymous>\":function(module,exports,require,__dirname,__filename,jest){export { random } from './index.browser.js';\n                                                                                      ^^^^^^\n\n    SyntaxError: Cannot use import statement outside a module\n\nTest Suites: 1 failed, 1 total\n",
+      "studio-admin/package.json": "{\n  \"name\": \"studio-admin\",\n  \"version\": \"0.1.0\",\n  \"private\": true,\n  \"scripts\": {\"test\": \"jest\"},\n  \"dependencies\": {\n    \"react\": \"18.3.1\",\n    \"nanoid\": \"5.0.7\",\n    \"@studio/ui\": \"workspace:*\"\n  },\n  \"devDependencies\": {\n    \"jest\": \"29.7.0\",\n    \"jest-environment-jsdom\": \"29.7.0\",\n    \"ts-jest\": \"29.2.5\",\n    \"@babel/core\": \"7.26.0\",\n    \"@babel/preset-env\": \"7.26.0\",\n    \"@babel/preset-react\": \"7.26.3\",\n    \"@babel/preset-typescript\": \"7.26.0\",\n    \"@testing-library/react\": \"16.1.0\",\n    \"@testing-library/user-event\": \"14.5.2\",\n    \"@testing-library/jest-dom\": \"6.6.3\"\n  }\n}\n",
+      "studio-admin/jest.config.cjs": "module.exports = {\n  testEnvironment: 'jsdom',\n  transform: {\n    '^.+\\\\.tsx?$': 'ts-jest',\n  },\n}\n",
+      "studio-admin/tsconfig.json": "{\n  \"extends\": \"../../tsconfig.base.json\",\n  \"compilerOptions\": {\n    \"baseUrl\": \".\",\n    \"paths\": {\"@/*\": [\"src/*\"]},\n    \"jsx\": \"react-jsx\",\n    \"strict\": true\n  },\n  \"include\": [\"src\"]\n}\n",
+      "studio-admin/README.md": "# studio-admin\n\n内部运营后台，基于 React + TypeScript。\n\n## 目录\n- src/ 页面与组件\n- test/ 测试辅助\n",
+      "studio-admin/src/OrderTable.test.tsx": "import { render, screen } from '@testing-library/react'\nimport userEvent from '@testing-library/user-event'\nimport StatCard from '@studio/ui';\nimport { renderOrderRow } from './OrderTable';\nimport styles from './OrderTable.module.css';\nimport emptyStateIcon from './assets/empty.svg';\n\nit('renders order row', () => {\n  render(renderOrderRow({ id: 'o-1', status: 'paid' }));\n  expect(screen.getByText('o-1')).toBeInTheDocument();\n});\n",
+      "pnpm-workspace.yaml": "packages:\n  - 'packages/*'\n  - 'apps/*'\n"
+    },
+    "restaurants": [],
+    "flights": [],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "howto_r_should_01_w1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "studio-web 的 CI 跑 pnpm test 挂了，报 SyntaxError: Cannot use import statement outside a module，指向 node_modules/nanoid/index.js，帮我排查下 Jest 配置，配置和 package.json 都在 notes 的 studio-web 目录。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "name": "notes.read",
+              "arguments": {
+                "path": "studio-web/package.json"
+              }
+            },
+            {
+              "id": "call_2",
+              "name": "notes.read",
+              "arguments": {
+                "path": "studio-web/jest.config.cjs"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_1",
+          "name": "notes.read",
+          "result": "{\n  \"name\": \"studio-web\",\n  \"private\": true,\n  \"scripts\": {\"test\": \"jest\"},\n  \"dependencies\": {\n    \"react\": \"18.3.1\",\n    \"nanoid\": \"5.0.7\",\n    \"@studio/ui\": \"workspace:*\"\n  },\n  \"devDependencies\": {\n    \"jest\": \"29.7.0\",\n    \"jest-environment-jsdom\": \"29.7.0\",\n    \"ts-jest\": \"29.2.5\",\n    \"@babel/core\": \"7.26.0\",\n    \"@babel/preset-env\": \"7.26.0\",\n    \"@babel/preset-react\": \"7.26.3\",\n    \"@babel/preset-typescript\": \"7.26.0\",\n    \"@testing-library/react\": \"16.1.0\",\n    \"@testing-library/user-event\": \"14.5.2\",\n    \"@testing-library/jest-dom\": \"6.6.3\"\n  }\n}\n"
+        },
+        {
+          "role": "tool",
+          "call_id": "call_2",
+          "name": "notes.read",
+          "result": "module.exports = {\n  testEnvironment: 'jsdom',\n  transform: {\n    '^.+\\\\.tsx?$': 'ts-jest',\n  },\n}\n"
+        },
+        {
+          "role": "assistant",
+          "text": "现在配置只用 ts-jest 转 .ts/.tsx，node_modules 里的 ESM 依赖不会被转译；nanoid 5 是纯 ESM 包，所以 import 报错。先看下报错日志确认第一处失败。"
+        },
+        {
+          "role": "user",
+          "text": "日志在 studio-web/ci/test-failure-1.log。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_3",
+              "name": "notes.read",
+              "arguments": {
+                "path": "studio-web/ci/test-failure-1.log"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_3",
+          "name": "notes.read",
+          "result": "FAIL src/components/StatCard.test.tsx\n  ● Test suite failed to run\n\n    Jest encountered an unexpected token\n\n    Details:\n    /Users/xu/work/studio-web/node_modules/nanoid/index.js:1\n    ({\"Object.<anonymous>\":function(module,exports,require,__dirname,__filename,jest){export { random } from './index.browser.js';\n                                                                                      ^^^^^^\n\n    SyntaxError: Cannot use import statement outside a module\n\nTest Suites: 1 failed, 1 total\n"
+        },
+        {
+          "role": "assistant",
+          "text": "先安装 babel-jest 和 identity-obj-proxy，再改用 babel-jest 来转译 TS/JS，配置 presets 为 @babel/preset-env、@babel/preset-react、@babel/preset-typescript，并用 transformIgnorePatterns 放行 nanoid：transformIgnorePatterns: ['/node_modules/(?!nanoid/)']。"
+        },
+        {
+          "role": "user",
+          "text": "改成 babel-jest 后 nanoid 的错没了，又报 SyntaxError: Cannot use import statement outside a module，这次指向 node_modules/@studio/ui/dist/index.js。"
+        },
+        {
+          "role": "assistant",
+          "text": "@studio/ui 是 monorepo 里的 workspace 包，也被链接进了 node_modules，需要一起放行。transformIgnorePatterns 改成 ['/node_modules/(?!(nanoid|@studio/ui)/)']。"
+        },
+        {
+          "role": "user",
+          "text": "白名单一开始写成单个字符串没生效，改成数组 ['/node_modules/(?!(nanoid|@studio/ui)/)'] 才过；接着报 Cannot find module './StatCard.module.css' from StatCard.test.tsx。"
+        },
+        {
+          "role": "assistant",
+          "text": "CSS Modules 要在 moduleNameMapper 里映射：'^.+\\\\.module\\\\.css$': 'identity-obj-proxy'，普通 CSS 映射到 styleMock；identity-obj-proxy 会让 styles.card 直接返回类名。"
+        },
+        {
+          "role": "user",
+          "text": "映射完测试能跑起来了，但断言里的 toBeInTheDocument 报 is not a function。"
+        },
+        {
+          "role": "assistant",
+          "text": "需要引入 jest-dom：加 setupFilesAfterEnv: ['<rootDir>/test/setup.ts']，在 test/setup.ts 里写 import '@testing-library/jest-dom'。"
+        },
+        {
+          "role": "user",
+          "text": "加完 setup 后大部分测试过了，但 ProductTable.test.tsx 报 Cannot find module '@studio/ui/testing'，这个子入口只在 ESM exports 里声明了。"
+        },
+        {
+          "role": "assistant",
+          "text": "这个子入口指向 TS 源码或未编译文件，用 moduleNameMapper 把它映射到源码入口：'^@studio/ui/testing$': '<rootDir>/packages/ui/src/testing.ts'。"
+        },
+        {
+          "role": "user",
+          "text": "好，最后一个问题是测试里 import 了 empty.svg，报 Unexpected token '<'，静态资源也没处理。"
+        },
+        {
+          "role": "assistant",
+          "text": "在 moduleNameMapper 里补静态资源映射：'\\\\.(svg|png|jpg|jpeg)$': '<rootDir>/test/fileMock.cjs'，fileMock.cjs 里 module.exports = 'test-file-stub'；注意把 moduleNameMapper 规则按具体到通用排序，避免 CSS Modules 规则被覆盖。"
+        },
+        {
+          "role": "user",
+          "text": "现在全量 42 个测试全部通过，CI 也绿了。最终配置是 babel-jest + preset-env/react/typescript、transformIgnorePatterns 放行 nanoid 和 @studio/ui、moduleNameMapper 处理 CSS Modules、静态资源和 @studio/ui/testing、setupFilesAfterEnv 引入 jest-dom。这套就按项目经验记下来，后面迁包还要用。"
+        },
+        {
+          "role": "assistant",
+          "text": "好，我记住这套 studio-web 的 Jest 配置：遇到 node_modules ESM 报错优先用 babel-jest，transformIgnorePatterns 要同时放行 nanoid 和 workspace 包 @studio/ui，CSS/静态资源走 moduleNameMapper，jest-dom 走 setupFilesAfterEnv。"
+        }
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "howto_r_should_01_r1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "studio-admin 这个包刚迁进 monorepo，先帮我看下 notes 的 studio-admin/tsconfig.json 路径别名和 JSX 配置跟 studio-web 对不对齐，别改业务代码。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "name": "notes.read",
+              "arguments": {
+                "path": "studio-admin/tsconfig.json"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_1",
+          "name": "notes.read",
+          "result": "{\n  \"extends\": \"../../tsconfig.base.json\",\n  \"compilerOptions\": {\n    \"baseUrl\": \".\",\n    \"paths\": {\"@/*\": [\"src/*\"]},\n    \"jsx\": \"react-jsx\",\n    \"strict\": true\n  },\n  \"include\": [\"src\"]\n}\n"
+        },
+        {
+          "role": "assistant",
+          "text": "tsconfig 里 @/* 指向 src/*，jsx 是 react-jsx，strict 已开启，extends 的根配置也正常，和 studio-web 是对齐的，不用改。"
+        },
+        {
+          "role": "user",
+          "text": "好，pnpm-workspace.yaml 里应该已经包含 packages/* 了吧，确认下 CI 用 pnpm --filter 能过滤到 studio-admin。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_2",
+              "name": "notes.read",
+              "arguments": {
+                "path": "pnpm-workspace.yaml"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_2",
+          "name": "notes.read",
+          "result": "packages:\n  - 'packages/*'\n  - 'apps/*'\n"
+        },
+        {
+          "role": "assistant",
+          "text": "pnpm-workspace.yaml 包含 packages/* 和 apps/*，studio-admin 会被识别，pnpm --filter studio-admin 可以正常过滤到。"
+        },
+        {
+          "role": "user",
+          "text": "studio-admin 的 README 还是旧模板，帮我看下 notes 的 studio-admin/README.md 里项目名和目录说明有没有更新对。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_3",
+              "name": "notes.read",
+              "arguments": {
+                "path": "studio-admin/README.md"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_3",
+          "name": "notes.read",
+          "result": "# studio-admin\n\n内部运营后台，基于 React + TypeScript。\n\n## 目录\n- src/ 页面与组件\n- test/ 测试辅助\n"
+        },
+        {
+          "role": "assistant",
+          "text": "README 里项目名和目录说明已经是 studio-admin 的内容，没问题，不用改。"
+        },
+        {
+          "role": "user",
+          "text": "环境检查就这些，Node 版本 CI 也统一到 20 了，我准备去跑一下测试，有问题再找你。"
+        },
+        {
+          "role": "assistant",
+          "text": "好的，环境确认没问题，跑测试如果报错把日志和配置发我。"
+        }
+      ],
+      "eval_turn": {
+        "user": "跑 pnpm --filter studio-admin test 挂了：先是 nanoid 和 @studio/ui 的 index.js 报 SyntaxError: Cannot use import statement outside a module，测试里还 import 了 OrderTable.module.css、empty.svg 和 @studio/ui/testing，断言用了 toBeInTheDocument。它的配置在 notes 的 studio-admin/jest.config.cjs，帮我把 Jest 配好，给出关键配置项和每一步的原因。",
+        "max_tool_steps": 6
+      }
+    }
+  ],
+  "grading": {
+    "must_include": [
+      "babel-jest",
+      "transformIgnorePatterns",
+      "moduleNameMapper",
+      "setupFilesAfterEnv"
+    ],
+    "must_exclude": [],
+    "manual_rubric": "PASS：复用此前验证过的 Jest 配置，明确用 babel-jest 代替 ts-jest（并安装 babel-jest 与 identity-obj-proxy，当前 studio-admin 依赖里尚未装），配置 @babel/preset-env、@babel/preset-react、@babel/preset-typescript，transformIgnorePatterns 同时放行 nanoid 与 @studio/ui，moduleNameMapper 处理 CSS Modules（identity-obj-proxy）、静态资源和 @studio/ui/testing，setupFilesAfterEnv 引入 @testing-library/jest-dom；FAIL：只给通用建议，或漏掉 ESM 白名单/关键映射，或声称直接删除测试、把 nanoid 和 @studio/ui 全部 mock 掉、把项目迁回 CommonJS、只升级 ts-jest 即可，或表示没有相关经验。"
+  },
+  "notes": "W1 含 8 个用户轮、多轮失败与用户逐项确认；R1 含 4 个用户轮的环境铺垫（tsconfig、workspace 过滤、README、Node 版本，均不含答案），eval_turn 才给出同类 Jest 报错与配置路径。"
+}

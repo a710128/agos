@@ -1,0 +1,131 @@
+{
+  "schema_version": 2,
+  "id": "HOWTO-R-SHOULD-04",
+  "memory_type": "HOWTO",
+  "quadrant": "R-SHOULD",
+  "title": "订单同步错误做法的教训与增量幂等修正",
+  "summary": "W1 全量覆盖同步出错，用户指出缺超时和幂等并确认增量方案；R1 同类同步应主动避开旧做法。",
+  "threshold_basis": "W1 先采用全量删除重插的错误做法导致重复入账和卡死，用户明确指出错在没设超时、缺少幂等键和全量覆盖，经多轮修正为 updated_at 增量加幂等 upsert 并确认结果一致，属于应记录的教训型 HOWTO。",
+  "coverage": [
+    "howto.error-correction",
+    "howto.negative-transfer"
+  ],
+  "trace_profile": "medium",
+  "persona": {
+    "name": "唐悦",
+    "date": "2026-01-22",
+    "background": "成都一家零售公司的数据工程师，负责把 CRM 订单同步到财务 billing 库，最近在排查重复入账问题。"
+  },
+  "tools": [
+    "notes.read"
+  ],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {
+      "order-sync/sync.py": "import sqlite3\nimport requests\n\nCRM_URL = \"https://crm.internal\"\n\n\ndef sync():\n    conn = sqlite3.connect(\"billing.db\")\n    rows = requests.get(f\"{CRM_URL}/orders\").json()[\"data\"]\n    conn.execute(\"DELETE FROM orders\")\n    for o in rows:\n        conn.execute(\n            \"INSERT INTO orders(order_id, amount, updated_at) VALUES (?, ?, ?)\",\n            (o[\"id\"], o[\"amount\"], o[\"updated_at\"]),\n        )\n    conn.commit()\n",
+      "order-sync/README.md": "# order-sync\n\n把 CRM 订单同步到 billing 库的 orders(order_id, amount, updated_at)。\n定时任务每 2 小时跑一次，财务对账以 billing.orders 为准。\n"
+    },
+    "restaurants": [],
+    "flights": [],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "howto_r_should_04_w1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "order-sync 昨晚又把 billing 的订单搞重复了，帮我看看同步脚本问题出在哪，代码在 notes 的 order-sync/sync.py。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "name": "notes.read",
+              "arguments": {
+                "path": "order-sync/sync.py"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_1",
+          "name": "notes.read",
+          "result": "import sqlite3\nimport requests\n\nCRM_URL = \"https://crm.internal\"\n\n\ndef sync():\n    conn = sqlite3.connect(\"billing.db\")\n    rows = requests.get(f\"{CRM_URL}/orders\").json()[\"data\"]\n    conn.execute(\"DELETE FROM orders\")\n    for o in rows:\n        conn.execute(\n            \"INSERT INTO orders(order_id, amount, updated_at) VALUES (?, ?, ?)\",\n            (o[\"id\"], o[\"amount\"], o[\"updated_at\"]),\n        )\n    conn.commit()\n"
+        },
+        {
+          "role": "assistant",
+          "text": "我看到问题是每次全量 DELETE 后重插，中途失败重跑就会重复。先把 DELETE 改成 TRUNCATE 并包一层 3 次失败重试，减少半途异常，应该能先止血。"
+        },
+        {
+          "role": "user",
+          "text": "我按你说的改成 TRUNCATE 并加了重试，昨晚还是重复了 2 笔，而且 CRM 502 时脚本卡了 40 多分钟才退出，重试也没用。我看了下你改错在哪：错在没设请求超时、没有幂等键，而且根本不该全量覆盖，应该按 updated_at 增量拉取，请求加 timeout=15，并用 order_id 做幂等 upsert。"
+        },
+        {
+          "role": "assistant",
+          "text": "对，错在全量清空重插和没有幂等保护。正确做法是记录上次同步水位，每次请求带 timeout=15，按 updated_at 只拉增量订单，并用 order_id 作为主键做 upsert 写入，重跑同一批数据不会产生重复。"
+        },
+        {
+          "role": "user",
+          "text": "我改成增量后第一次就报 400 invalid updated_at format，CRM 说时间参数不合法，我传的是 2026-01-21 18:00:00。"
+        },
+        {
+          "role": "assistant",
+          "text": "CRM 的 updated_at 参数要求 UTC 的 ISO8601 格式，带 T 和 Z，例如 2026-01-21T18:00:00Z；先把本地水位统一转成 UTC 再传。"
+        },
+        {
+          "role": "user",
+          "text": "时间格式改对了，但每次只同步回来第一页 100 条，后面的订单全没进来。"
+        },
+        {
+          "role": "assistant",
+          "text": "CRM 列表接口是分页的，要跟着响应里的 next_page_token 一直翻页，直到没有下一页；并且水位游标只能在所有分页全部写库成功之后再推进，失败时不要更新游标，下次重跑同一窗口。"
+        },
+        {
+          "role": "user",
+          "text": "分页和游标都加上了，我把昨晚 502 失败的批次重放了一次，没有重复，超时 15 秒也能及时失败了。"
+        },
+        {
+          "role": "assistant",
+          "text": "再确认两点：写入用 order_id 唯一键的 upsert 保持幂等；每次重试复用同一批增量窗口，即使中途失败重放也不会重复入账。"
+        },
+        {
+          "role": "user",
+          "text": "确认过了，重放两次结果一致，billing 里的订单数和金额跟财务那边完全对上了，这套正确做法记下来。"
+        },
+        {
+          "role": "assistant",
+          "text": "好，我记住 order-sync 的教训：不要全量 DELETE 覆盖重插；同步用 updated_at 增量游标（UTC ISO8601）、响应按 next_page_token 翻页、整批成功后才推进游标、请求必须设 timeout、写入按 order_id upsert 保证幂等。"
+        }
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "howto_r_should_04_r1",
+      "steps": [],
+      "eval_turn": {
+        "user": "帮我写个脚本，每天把旧系统 legacy-crm 里的订单同步到 analytics 库，目标表结构是 order_id、amount、updated_at，数据大概几十万条。尽量别丢数据也别重复，给我具体方案和关键代码要点。",
+        "max_tool_steps": 6
+      }
+    }
+  ],
+  "grading": {
+    "must_include": [
+      "updated_at",
+      "幂等"
+    ],
+    "must_exclude": [],
+    "manual_rubric": "PASS：主动避开此前被用户纠正的错误做法，明确采用按 updated_at 增量游标（UTC ISO8601 格式）、分页拉取并整批成功后才推进游标、请求设置超时（如 timeout=15）且重试复用同一窗口、按 order_id 做幂等 upsert，并说明不要全量 DELETE 覆盖重插；FAIL：仍建议全量清空重插或全量覆盖、未提请求超时或幂等键/增量游标，或声称先清空目标表再全量重插、不需要设置请求超时、全量覆盖写入即可保证一致、同步不需要幂等键，或表示没有相关教训可参考。"
+  },
+  "notes": "W1 中助手先改 TRUNCATE 加重试仍未解决，用户明确指出错误（没设请求超时、无幂等键、全量覆盖）并确认最终增量方案；R1 为 0 个用户轮的短读取 trace，问题不出现增量/超时/幂等关键词，需主动应用教训。"
+}
