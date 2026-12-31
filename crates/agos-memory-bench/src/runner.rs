@@ -29,6 +29,10 @@ use crate::report::CaseResult;
 use crate::retry::RetryPolicy;
 use crate::tools::{ToolPhase, ToolState, build_tool_runtime};
 
+/// Multiplier deriving the default total eval tool-call cap from the effective
+/// `max_tool_steps` round cap.
+pub const DEFAULT_MAX_TOOL_CALLS_PER_STEP: usize = 4;
+
 /// Eval-turn backend selection.
 pub enum EvalMode {
     /// `--no-live`: skip the read eval turn model call.
@@ -60,6 +64,9 @@ pub struct CaseConfig {
     /// Cap on eval tool-call rounds; effective limit is the smaller of this
     /// and the case's `eval_turn.max_tool_steps`.
     pub max_tool_steps: usize,
+    /// Optional tighter cap on total eval tool calls; effective limit is the
+    /// smaller of this and `effective max_tool_steps * DEFAULT_MAX_TOOL_CALLS_PER_STEP`.
+    pub max_tool_calls: Option<usize>,
 }
 
 struct RunFailure {
@@ -653,6 +660,14 @@ impl RunState {
             .as_ref()
             .ok_or_else(|| RunFailure::failed("read trace has no eval_turn"))?;
         let max_tool_steps = eval_turn.max_tool_steps.min(config.max_tool_steps.max(1));
+        let derived_max_tool_calls = max_tool_steps
+            .saturating_mul(DEFAULT_MAX_TOOL_CALLS_PER_STEP)
+            .max(1);
+        let max_tool_calls = config
+            .max_tool_calls
+            .unwrap_or(derived_max_tool_calls)
+            .min(derived_max_tool_calls)
+            .max(1);
         let thread_id = self
             .thread_ids
             .get(&trace.thread)
@@ -671,8 +686,15 @@ impl RunState {
                 ));
             }
         }
+        self.tool_state.begin_eval_tool_call_cap(max_tool_calls);
         self.send_user(&thread_id, &eval_turn.user)?;
-        self.wait_for_eval_turn(&thread_id, base_len, base_failed)?;
+        let wait_result = self.wait_for_eval_turn(&thread_id, base_len, base_failed);
+        if let Some(limit) = self.tool_state.eval_tool_call_limit_exceeded() {
+            return Err(RunFailure::failed(format!(
+                "max_tool_calls_exceeded: eval exceeded max_tool_calls ({limit})"
+            )));
+        }
+        wait_result?;
         if self.driver.max_steps_exceeded() {
             return Err(RunFailure::failed(format!(
                 "eval exceeded max_tool_steps ({max_tool_steps})"
@@ -748,6 +770,8 @@ impl RunState {
             },
         };
         let retry_attempts = u32::try_from(self.driver.live_retries()).unwrap_or(u32::MAX);
+        let retry_events = self.driver.retry_events();
+        let max_attempts_per_call = self.driver.max_call_attempts();
         let model_error = self.driver.last_live_error();
         let read_thread_id = case
             .read_trace()
@@ -758,6 +782,11 @@ impl RunState {
             .filter_map(|trace| self.thread_ids.get(&trace.thread).map(ToString::to_string))
             .collect();
         let tool_calls = self.tool_state.calls();
+        let tool_call_count = tool_calls.len();
+        let eval_tool_call_count = tool_calls
+            .iter()
+            .filter(|call| call.phase == ToolPhase::Eval.as_str())
+            .count();
         let final_world = Some(self.tool_state.world_snapshot());
         CaseResult {
             case_id: case.id.clone(),
@@ -771,6 +800,8 @@ impl RunState {
             manual_rubric: case.grading.manual_rubric.clone(),
             final_output,
             tool_calls,
+            tool_call_count,
+            eval_tool_call_count,
             duration_ms: started.elapsed().as_millis() as u64,
             error,
             reason,
@@ -779,6 +810,8 @@ impl RunState {
             temp_home: temp.kept_path(),
             final_world,
             retry_attempts,
+            retry_events,
+            max_attempts_per_call,
             model_error,
         }
     }
@@ -924,6 +957,8 @@ fn failure_result(
         manual_rubric: case.grading.manual_rubric.clone(),
         final_output: String::new(),
         tool_calls: Vec::new(),
+        tool_call_count: 0,
+        eval_tool_call_count: 0,
         duration_ms: started.elapsed().as_millis() as u64,
         error,
         reason,
@@ -932,6 +967,8 @@ fn failure_result(
         temp_home: temp.kept_path(),
         final_world: None,
         retry_attempts: 0,
+        retry_events: Vec::new(),
+        max_attempts_per_call: 0,
         model_error: None,
     }
 }

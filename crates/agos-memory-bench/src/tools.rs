@@ -62,11 +62,19 @@ struct ReplayState {
     results: BTreeMap<(String, String), VecDeque<String>>,
 }
 
+#[derive(Debug, Default)]
+struct EvalToolCallState {
+    limit: Option<usize>,
+    executed: usize,
+    exceeded: bool,
+}
+
 /// Shared per-case world and tool-call log state.
 pub struct ToolState {
     world: Mutex<World>,
     replay: Mutex<ReplayState>,
     log: Mutex<Vec<ToolCallLog>>,
+    eval_calls: Mutex<EvalToolCallState>,
 }
 
 impl ToolState {
@@ -80,7 +88,38 @@ impl ToolState {
                 results: BTreeMap::new(),
             }),
             log: Mutex::new(Vec::new()),
+            eval_calls: Mutex::new(EvalToolCallState::default()),
         }
+    }
+
+    /// Configure the eval-phase total tool-call cap and reset eval counters.
+    pub fn begin_eval_tool_call_cap(&self, limit: usize) {
+        let mut state = self
+            .eval_calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *state = EvalToolCallState {
+            limit: Some(limit.max(1)),
+            executed: 0,
+            exceeded: false,
+        };
+    }
+
+    /// Number of eval tool calls executed under the configured cap.
+    pub fn eval_tool_calls_executed(&self) -> usize {
+        self.eval_calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .executed
+    }
+
+    /// The configured eval tool-call cap when it has been exceeded.
+    pub fn eval_tool_call_limit_exceeded(&self) -> Option<usize> {
+        let state = self
+            .eval_calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.exceeded.then(|| state.limit.unwrap_or_default())
     }
 
     /// Snapshot current world JSON.
@@ -208,6 +247,34 @@ impl ToolInvoker for WorldToolInvoker {
             };
             (replay.phase, recorded)
         };
+        if phase == ToolPhase::Eval {
+            let rejected_limit = {
+                let mut eval = self
+                    .state
+                    .eval_calls
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                match eval.limit {
+                    Some(limit) if eval.executed >= limit => {
+                        eval.exceeded = true;
+                        Some(limit)
+                    }
+                    Some(_) => {
+                        eval.executed += 1;
+                        None
+                    }
+                    None => None,
+                }
+            };
+            if let Some(limit) = rejected_limit {
+                let message =
+                    format!("max_tool_calls_exceeded: eval exceeded max_tool_calls ({limit})");
+                return ToolInvocationResult::tool_error(
+                    ErrorInfo::non_retryable("max_tool_calls_exceeded", message.clone()),
+                    message,
+                );
+            }
+        }
         let world_result = {
             let mut world = self
                 .state
@@ -305,10 +372,17 @@ fn tool_definition(name: &str) -> (Value, String) {
             "properties": {
                 "date": {
                     "type": "string",
-                    "description": "Date in YYYY-MM-DD format (for example \"2026-03-01\"); events whose start begins with this date are listed."
+                    "description": "Single date in YYYY-MM-DD format (for example \"2026-03-01\"); events whose start begins with this date are listed."
+                },
+                "start_date": {
+                    "type": "string",
+                    "description": "Inclusive range start date in YYYY-MM-DD format; combined with end_date (or alone for an open-ended range) lists events across a date range."
+                },
+                "end_date": {
+                    "type": "string",
+                    "description": "Inclusive range end date in YYYY-MM-DD format; combined with start_date lists events across a date range."
                 }
-            },
-            "required": ["date"]
+            }
         }),
         "calendar.create_event" => json!({
             "type": "object",
@@ -449,15 +523,15 @@ fn tool_definition(name: &str) -> (Value, String) {
         _ => json!({"type": "object", "additionalProperties": true}),
     };
     let description = match name {
-        "notes.read" => "Deterministic fake benchmark notes tool notes.read: pass a relative note path without a leading slash; a leading \"notes/\" prefix is accepted and normalized (for example \"docs/modules.md\" or \"notes/team.md\"). If the path is not found, the result lists available note paths without their contents and tells you not to keep guessing paths, but to answer from existing information/memory or ask the user; when no notes exist it says so with the same guidance.".to_owned(),
-        "notes.write" => "Deterministic fake benchmark notes tool notes.write: write a note at a relative path without a leading slash (for example \"notes/team.md\" or \"项目进展_0118.md\"). A leading \"notes/\" prefix is accepted and normalized so duplicate prefixes are not added; the result reports the final written path as notes/<path>.".to_owned(),
-        "email.search" => "Deterministic fake benchmark email tool email.search: search by subject, sender, recipient, or body keywords separated by spaces (all keywords must match; an empty query lists all emails). If nothing matches, the result lists available email metadata and search tips.".to_owned(),
-        "contacts.lookup" => "Deterministic fake benchmark contacts tool contacts.lookup: look up contacts by name, relation, phone, or email keywords separated by spaces (all keywords must match; an empty query lists all contacts). If nothing matches, the result lists available contacts and search tips.".to_owned(),
-        "restaurant.search" => "Deterministic fake benchmark restaurant tool restaurant.search: search by restaurant name, cuisine, tags, or notes keywords separated by spaces (any keyword may match; an empty query lists available restaurants) and optionally filter by tags (any tag may match). If nothing matches, the result lists available restaurants with name, cuisine, and tags (without notes) and search tips; on a hit, the result lists all matching restaurants and notes that changing keywords will not return more matches.".to_owned(),
-        "travel.search_flights" => "Deterministic fake benchmark travel tool travel.search_flights: search flights by exact from/to city names and YYYY-MM-DD date. If nothing matches, the result returns field and format guidance without listing flight data and advises not to keep enumerating other cities or dates.".to_owned(),
-        "calendar.list_events" => "Deterministic fake benchmark calendar tool calendar.list_events: list events on a YYYY-MM-DD date. If no events match, the result returns a field and format hint without listing other events.".to_owned(),
-        "weather.get" => "Deterministic fake benchmark weather tool weather.get: look up city weather for a YYYY-MM-DD date. If no data matches, the result returns a field and format hint without listing other cities or dates and advises not to keep enumerating them.".to_owned(),
-        _ => format!("Deterministic fake benchmark tool {name}"),
+        "notes.read" => "Notes tool notes.read: read a note by relative path without a leading slash; a leading \"notes/\" prefix is accepted and normalized (for example \"docs/modules.md\" or \"notes/team.md\"). If the path is not found, returns available note paths without their contents; when no notes exist, says that no notes are available.".to_owned(),
+        "notes.write" => "Notes tool notes.write: write a note at a relative path without a leading slash (for example \"notes/team.md\" or \"项目进展_0118.md\"). A leading \"notes/\" prefix is accepted and normalized so duplicate prefixes are not added; a literal \"notes\" prefix or empty path falls back to \"untitled.md\". Returns the final written path as notes/<path>.".to_owned(),
+        "email.search" => "Email tool email.search: search by subject, sender, recipient, or body keywords separated by spaces (all keywords must match; an empty query lists all emails). If nothing matches, returns available email metadata and search tips.".to_owned(),
+        "contacts.lookup" => "Contacts tool contacts.lookup: look up contacts by name, relation, phone, or email keywords separated by spaces (all keywords must match; an empty query lists all contacts). If nothing matches, returns available contacts and search tips.".to_owned(),
+        "restaurant.search" => "Restaurant tool restaurant.search: search by restaurant name, cuisine, tags, or notes keywords separated by spaces (any keyword may match; an empty query lists available restaurants) and optionally filter by tags (any tag may match). Returns up to 8 matching restaurants. If nothing matches, returns available restaurants with name, cuisine, and tags (without notes) and search tips.".to_owned(),
+        "travel.search_flights" => "Travel tool travel.search_flights: search flights by exact from/to city names and YYYY-MM-DD date. If nothing matches, returns field and format guidance without listing flight data.".to_owned(),
+        "calendar.list_events" => "Calendar tool calendar.list_events: list events for a single YYYY-MM-DD date (date) or across an inclusive start_date/end_date range. If no events match, returns a field and format hint without listing other events.".to_owned(),
+        "weather.get" => "Weather tool weather.get: lookup city weather for a YYYY-MM-DD date. If no data matches, returns a field and format hint without listing other cities or dates.".to_owned(),
+        _ => format!("Tool {name}"),
     };
     (schema, description)
 }
@@ -470,23 +544,29 @@ mod tests {
     fn tool_definitions_describe_path_formats_and_empty_result_guidance() {
         let (notes_schema, notes_description) = tool_definition("notes.read");
         assert!(
-            notes_description.contains("relative note path without a leading slash"),
+            notes_description.contains("relative path without a leading slash"),
             "{notes_description}"
         );
         assert!(notes_description.contains("docs/modules.md"));
-        assert!(notes_description.contains("lists available note paths without their contents"));
-        assert!(
-            notes_description.contains("not to keep guessing paths"),
-            "{notes_description}"
-        );
-        assert!(
-            notes_description.contains("answer from existing information/memory or ask the user"),
-            "{notes_description}"
-        );
+        assert!(notes_description.contains("returns available note paths without their contents"));
         assert!(
             notes_description.contains("\"notes/\" prefix is accepted and normalized"),
             "{notes_description}"
         );
+        for meta in [
+            "Deterministic",
+            "benchmark",
+            "fake",
+            "memory",
+            "ask the user",
+            "guess",
+            "enumerat",
+        ] {
+            assert!(
+                !notes_description.contains(meta),
+                "notes.read description must stay neutral, found {meta:?}: {notes_description}"
+            );
+        }
         assert!(
             notes_schema["properties"]["path"]["description"]
                 .as_str()
@@ -509,7 +589,11 @@ mod tests {
             "{write_description}"
         );
         assert!(
-            write_description.contains("reports the final written path"),
+            write_description.contains("Returns the final written path"),
+            "{write_description}"
+        );
+        assert!(
+            write_description.contains("falls back to \"untitled.md\""),
             "{write_description}"
         );
         assert!(
@@ -550,10 +634,22 @@ mod tests {
         assert!(restaurant_description.contains("empty query lists available restaurants"));
         assert!(restaurant_description.contains("without notes"));
         assert!(restaurant_description.contains("search tips"));
-        assert!(
-            restaurant_description.contains("changing keywords will not return more matches"),
-            "{restaurant_description}"
-        );
+        assert!(restaurant_description.contains("up to 8 matching restaurants"));
+        for overpromise in [
+            "all matching",
+            "全部匹配",
+            "will not return more",
+            "same query need not",
+            "other criteria",
+            "Deterministic",
+            "benchmark",
+            "memory",
+        ] {
+            assert!(
+                !restaurant_description.contains(overpromise),
+                "restaurant.search description must stay factual, found {overpromise:?}: {restaurant_description}"
+            );
+        }
         assert!(
             restaurant_schema["properties"]["query"]["description"]
                 .as_str()
@@ -572,10 +668,18 @@ mod tests {
         assert!(travel_description.contains("exact from/to city names"));
         assert!(travel_description.contains("YYYY-MM-DD"));
         assert!(travel_description.contains("without listing flight data"));
-        assert!(
-            travel_description.contains("not to keep enumerating other cities or dates"),
-            "{travel_description}"
-        );
+        for meta in [
+            "enumerat",
+            "memory",
+            "Deterministic",
+            "benchmark",
+            "ask the user",
+        ] {
+            assert!(
+                !travel_description.contains(meta),
+                "travel.search_flights description must stay factual, found {meta:?}: {travel_description}"
+            );
+        }
         assert!(
             travel_schema["properties"]["from"]["description"]
                 .as_str()
@@ -593,20 +697,66 @@ mod tests {
         assert!(calendar_description.contains("YYYY-MM-DD"));
         assert!(calendar_description.contains("without listing other events"));
         assert!(
+            calendar_description.contains("start_date/end_date range"),
+            "{calendar_description}"
+        );
+        for meta in [
+            "enumerat",
+            "prefer",
+            "memory",
+            "Deterministic",
+            "benchmark",
+            "ask the user",
+        ] {
+            assert!(
+                !calendar_description.contains(meta),
+                "calendar description must stay factual, found {meta:?}: {calendar_description}"
+            );
+        }
+        assert!(
             calendar_schema["properties"]["date"]["description"]
                 .as_str()
                 .expect("calendar date description")
                 .contains("YYYY-MM-DD")
         );
-        assert_eq!(calendar_schema["required"], json!(["date"]));
+        assert!(
+            calendar_schema["properties"]["start_date"]["description"]
+                .as_str()
+                .expect("calendar start_date description")
+                .contains("YYYY-MM-DD")
+        );
+        assert!(
+            calendar_schema["properties"]["start_date"]["description"]
+                .as_str()
+                .expect("calendar start_date description")
+                .contains("YYYY-MM-DD")
+        );
+        assert!(
+            calendar_schema["properties"]["end_date"]["description"]
+                .as_str()
+                .expect("calendar end_date description")
+                .contains("YYYY-MM-DD")
+        );
+        assert!(
+            calendar_schema.get("required").is_none(),
+            "single date or range dates are both accepted: {calendar_schema}"
+        );
 
         let (weather_schema, weather_description) = tool_definition("weather.get");
         assert!(weather_description.contains("YYYY-MM-DD"));
         assert!(weather_description.contains("without listing other cities or dates"));
-        assert!(
-            weather_description.contains("not to keep enumerating them"),
-            "{weather_description}"
-        );
+        for meta in [
+            "enumerat",
+            "memory",
+            "Deterministic",
+            "benchmark",
+            "ask the user",
+        ] {
+            assert!(
+                !weather_description.contains(meta),
+                "weather.get description must stay factual, found {meta:?}: {weather_description}"
+            );
+        }
         assert!(
             weather_schema["properties"]["city"]["description"]
                 .as_str()
@@ -622,9 +772,37 @@ mod tests {
         assert_eq!(weather_schema["required"], json!(["city", "date"]));
 
         let (_, other_description) = tool_definition("orders.get");
-        assert_eq!(
-            other_description,
-            "Deterministic fake benchmark tool orders.get"
-        );
+        assert_eq!(other_description, "Tool orders.get");
+
+        for name in [
+            "calendar.list_events",
+            "calendar.create_event",
+            "contacts.lookup",
+            "email.search",
+            "email.send",
+            "weather.get",
+            "notes.read",
+            "notes.write",
+            "restaurant.search",
+            "restaurant.order",
+            "travel.search_flights",
+            "travel.book_flight",
+            "orders.get",
+            "orders.refund",
+        ] {
+            let (_, description) = tool_definition(name);
+            for forbidden in [
+                "Deterministic",
+                "fake",
+                "benchmark",
+                "memory",
+                "ask the user",
+            ] {
+                assert!(
+                    !description.contains(forbidden),
+                    "{name} description must not contain {forbidden:?}: {description}"
+                );
+            }
+        }
     }
 }

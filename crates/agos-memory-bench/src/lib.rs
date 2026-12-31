@@ -42,9 +42,9 @@ pub use memory::{
 pub use report::{CaseResult, RunReport, Summary, render_markdown, write_reports};
 pub use retry::{
     DEFAULT_MAX_RETRIES, DEFAULT_RETRY_BASE_MS, DEFAULT_RETRY_MAX_AFTER_MS,
-    DEFAULT_RETRY_MAX_DELAY_MS, ModelErrorInfo, RetryPolicy, RetrySleeper, ThreadSleeper,
-    is_retryable_error,
+    DEFAULT_RETRY_MAX_DELAY_MS, ModelErrorInfo, RetryAttemptRecord, RetryPolicy, RetrySleeper,
+    ThreadSleeper, is_retryable_error,
 };
-pub use runner::{CaseConfig, EvalMode, run_case, run_cases};
+pub use runner::{CaseConfig, DEFAULT_MAX_TOOL_CALLS_PER_STEP, EvalMode, run_case, run_cases};
 pub use tools::{ToolCallLog, ToolPhase, ToolState};
 pub use world::World;

@@ -166,6 +166,10 @@ pub struct Grading {
     /// Every string must appear in the final output.
     #[serde(default)]
     pub must_include: Vec<String>,
+    /// Optional OR groups: every inner group must have at least one string
+    /// appear in the final output.
+    #[serde(default)]
+    pub must_include_any: Vec<Vec<String>>,
     /// No string may appear in the final output.
     #[serde(default)]
     pub must_exclude: Vec<String>,
@@ -380,6 +384,20 @@ impl Case {
                 "case {}: all write traces must precede the read trace",
                 self.id
             )));
+        }
+        for (group_index, group) in self.grading.must_include_any.iter().enumerate() {
+            if group.is_empty() {
+                return Err(LoadError::new(format!(
+                    "case {}: grading.must_include_any[{group_index}] must not be empty",
+                    self.id
+                )));
+            }
+            if group.iter().any(|needle| needle.is_empty()) {
+                return Err(LoadError::new(format!(
+                    "case {}: grading.must_include_any[{group_index}] needles must be non-empty",
+                    self.id
+                )));
+            }
         }
         Ok(())
     }
@@ -604,6 +622,18 @@ mod tests {
         let mut invalid = case.clone();
         invalid.schema_version = 1;
         assert!(invalid.validate().is_err());
+
+        let mut invalid = case.clone();
+        invalid.grading.must_include_any = vec![vec![]];
+        assert!(invalid.validate().is_err());
+
+        let mut invalid = case.clone();
+        invalid.grading.must_include_any = vec![vec![String::new()]];
+        assert!(invalid.validate().is_err());
+
+        let mut valid = case;
+        valid.grading.must_include_any = vec![vec!["a".to_owned(), "b".to_owned()]];
+        valid.validate().expect("valid must_include_any group");
     }
 
     #[test]

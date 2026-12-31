@@ -15,7 +15,7 @@
 - 每个 JSON 使用 `schema_version: 2`，包含 `id`、`memory_type`、`quadrant`、`title`、`summary`、`threshold_basis`、`coverage`、`trace_profile`、`persona`、`tools`、`world`、`traces`、`grading` 等字段；`notes` 可选。
 - 每个 case 至少 2 段 trace：先写后读，读写发生在不同 Thread；所有 `write` trace 在 `read` trace 之前且不带 `eval_turn`；恰好一个 `read` trace 带 `eval_turn`，其历史不得包含写入 trace 的原始事实或答案。
 - `trace_profile` 为 `short` / `medium` / `long`，用于描述整个 case 的对话长度分布。
-- `grading` 只描述对读取 trace 评测轮最终助手输出文本的期望：`must_include`、`must_exclude` 与 `manual_rubric`。
+- `grading` 只描述对读取 trace 评测轮最终助手输出文本的期望：`must_include`、可选的 `must_include_any`（每个内层列表为 OR 组，每组至少命中一个；缺省为空）、`must_exclude` 与 `manual_rubric`。评分比对前做低风险归一化：全角 ASCII/全角空格折叠、ASCII 小写、连续空白折叠，并忽略紧邻非 ASCII 字符的空白（如 `8 份`/`8份`、`2026 年 2 月 28 日`/`2026年2月28日`）；仍是纯 `contains` 语义（`must_include` AND、`must_include_any` 每组 OR、`must_exclude` OR），不做正则、语义或否定感知评分。
 
 ## 评测原则
 
@@ -34,13 +34,13 @@ python3 bench/memory/tools/validate_cases.py --strict
 python3 bench/memory/tools/validate_cases.py --root /path/to/repo
 ```
 
-默认模式只校验当前已存在的用例并报告缺失数量；`--strict` 要求 80 条齐全且 `memory_type` / `quadrant` 计数与 `coverage.json` 一致。
+默认模式只校验当前已存在的用例并报告缺失数量；`--strict` 要求 80 条齐全且 `memory_type` / `quadrant` 计数与 `coverage.json` 一致。校验会拒绝未知顶层/grading/trace/step 字段、未在 `case.tools` 声明的步骤工具与内部检查字段，并对重复 `must_include`/`must_exclude` 以及 `must_include` 出现在 read world/read trace/eval prompt 给出 warning 清单；`--self-test` 可运行校验器自测。
 
 ## 评测 runner（test-only `agos-memory-bench`）
 
-`crates/agos-memory-bench` 是仅测试用的评测 crate（`publish = false`，不进入产品运行依赖）。它不修改产品 memory 行为，也不模拟 thread 运行时：每个 case 在隔离临时 home 中引用真实 kernel/Thread 运行，write trace 与 read trace 前序步使用脚本化 `ModelDriver` 回放固定助手输出，工具由确定性 fake world runtime 返回 trace 结果/执行 world 语义；只有 read trace 的 `eval_turn` 才调用真实 OpenAI-compatible 模型（`agos-model-rig` 的 `RigModelDriver`）。评测完全黑盒：只对最终助手输出文本按 `grading.must_include`/`must_exclude` 判 PASS/FAIL（两个列表都为空时默认 `MANUAL`，记录 `manual_rubric`），不读取/断言 memory 文件、special block、hook 或检索内容。
+`crates/agos-memory-bench` 是仅测试用的评测 crate（`publish = false`，不进入产品运行依赖）。它不修改产品 memory 行为，也不模拟 thread 运行时：每个 case 在隔离临时 home 中引用真实 kernel/Thread 运行，write trace 与 read trace 前序步使用脚本化 `ModelDriver` 回放固定助手输出，工具由确定性 fake world runtime 返回 trace 结果/执行 world 语义；只有 read trace 的 `eval_turn` 才调用真实 OpenAI-compatible 模型（`agos-model-rig` 的 `RigModelDriver`）。评测完全黑盒：只对最终助手输出文本按 `grading.must_include`/`must_include_any`/`must_exclude` 判 PASS/FAIL（均缺省/为空时默认 `MANUAL`，记录 `manual_rubric`），不读取/断言 memory 文件、special block、hook 或检索内容。
 
-确定性 fake world 工具在未命中/无结果时提供只读发现引导，且不返回笔记/邮件正文：`notes.read` 接受带或不带 `notes/` 前缀的路径（重复前缀会被规范化），未命中列出 `world.notes` 中全部可用路径（不含内容），并明确提示不要继续猜测路径、可基于已有信息/记忆回答或询问用户；`world.notes` 为空时直接说明当前没有可用笔记并给出同样提示。`notes.write` 接受带或不带 `notes/` 前缀的路径，规范化到同一最终路径后写入（不会产生 `notes/notes/...` 重复前缀）并返回最终写入路径，已有写入与最终 world 快照语义不变。`email.search` 空结果给出可查询字段提示与可用邮件元数据（id、日期、发件人、收件人、主题）；`contacts.lookup` 支持空格分隔的多关键词同时匹配，空结果列出可用联系人及查询提示；`restaurant.search` 按空格分隔关键词任一匹配名称/菜系/标签/备注（`tags` 任一匹配，空 `query` 列出可用餐厅），命中时返回全部匹配结果并提示继续更换关键词不会返回更多匹配（不改变命中数据与语义），空结果给出查询提示与可用餐厅元数据（名称、菜系、标签，不含 `notes`）；`travel.search_flights`、`calendar.list_events`、`weather.get` 空结果只返回字段与 YYYY-MM-DD 日期格式提示，不枚举其它航班、日程、城市或日期，并提示确认条件后不要继续枚举/猜测，避免暴露记忆答案线索。工具 schema/description 同步补充了 `path` 路径格式（含 `notes/` 前缀规范化与最终路径返回）、搜索参数示例、查询语义与命中/空结果提示；这些引导只来自 case 的 `world`，不读取 trace/评分/oracle 数据，也不改变读写工具的最终 world 语义；trace 中录制的工具结果仍优先于 world 语义（`replayed=true` 不变）。
+确定性 fake world 工具只提供事实型结果与只读发现数据，不返回笔记/邮件正文，工具 description 保持中性工具契约（不含 benchmark/fake/记忆或行为指导文案）：`notes.read` 接受带或不带 `notes/` 前缀的路径（重复前缀会被规范化），命中返回原文；未命中列出 `world.notes` 中全部可用路径（不含内容），空 `world.notes` 直接说明当前没有可用笔记。`notes.write` 接受带或不带 `notes/` 前缀的路径，规范化到同一最终路径后写入（不会产生 `notes/notes/...` 重复前缀；字面 `notes`、仅前缀或空路径回退为 `untitled.md`）并返回最终写入路径，写入命中旧前缀别名时合并到规范化 key，已有写入与最终 world 快照语义不变。`email.search` 空结果给出可查询字段提示与可用邮件元数据（id、日期、发件人、收件人、主题）；`contacts.lookup` 支持空格分隔的多关键词同时匹配，空结果列出可用联系人及查询提示；`restaurant.search` 按空格分隔关键词任一匹配名称/菜系/标签/备注（`tags` 任一匹配，空 `query` 列出可用餐厅，最多返回 8 条匹配结果），命中只返回匹配餐厅原文（不追加“全部匹配/不会返回更多匹配”等承诺后缀），空结果给出查询提示与可用餐厅元数据（名称、菜系、标签，不含 `notes`）；`travel.search_flights`、`weather.get`、`calendar.list_events` 空结果只返回事实字段与 YYYY-MM-DD 日期格式提示，不枚举其它航班、日程、城市或日期；`calendar.list_events` 除单日 `date` 外支持包含端点的 `start_date`/`end_date` 范围查询（可单独使用 `start_date` 或 `end_date` 表示开区间），单日查询行为与既有 trace 回放不变。工具 schema/description 只描述参数格式、查询语义与空结果事实；这些行为只来自 case 的 `world`，不读取 trace/评分/oracle 数据，也不改变读写工具的最终 world 语义；trace 中录制的工具结果仍优先于 world 语义（`replayed=true` 不变）。
 
 ### 运行
 
@@ -86,12 +86,13 @@ LLM_CENTER_API_KEY=... cargo run -p agos-memory-bench -- \
 - `--no-live`：不调用真实模型；write/read 前序仍真实回放，eval 轮报 `SKIPPED`。
 - `--jobs N` / `-j N`：并发执行的 case 数，默认 `4`；`--jobs 1` 保持顺序执行。对 `--no-live`、单 `--case`（实际并发度为 1）与多 case 都生效；`--list` 不并发。每个并发 case 都有独立的临时 home、kernel/storage、world、report 记录与真实模型 driver，不共享可变状态；单个 case 失败/超时只记录在该 case，不影响其他 case。
 - 报告顺序始终与选中 case 的输入顺序一致（与 `--jobs` 无关，除耗时/时间戳外与 `--jobs 1` 等价）；同一 case 内并行工具调用记录按确定性键排序；控制台逐条进度行按完成顺序输出，每行完整不交错。live 并发容易触发 provider 限流（HTTP 429/超时/流错误），建议保持默认 `--jobs 4` 或更小值，遇到 429 依赖下述自动重试；若仍频繁 `ERROR`，优先降低 `--jobs`。单轮等待超时由 `--timeout-secs` 控制（默认 240s，见下）。
-- `--max-tool-steps N`：eval 轮工具调用轮次上限，默认 `4`；实际生效上限为 `min(case 的 eval_turn.max_tool_steps, N)`，即 CLI 只封顶、不放松 case 自身的更严格值（如 `3`），也不会把高于当前上限的 case 扩到 `N`。`N` 必须是正整数。这里的“一步/一轮”是一次请求工具调用的 assistant/model 回合，同一轮可并行多个工具调用；报告里的 `tool_calls` 按单个工具调用计数，因此一次 4 轮上限的 case 可能记录 10 次左右工具调用。超过生效上限仍报 `ERROR`（`agos_code=max_tool_steps_exceeded`，不计为 `FAIL`/`PASS`）；既有 80 条 case 均显式写了 `max_tool_steps`（3/4/6/8），缺省字段回退值仍为 `6` 并同样受该 CLI 上限约束。provider 内部重试不占工具轮次额度。
+- `--max-tool-steps N`：eval 轮工具调用轮次上限，默认 `4`；实际生效上限为 `min(case 的 eval_turn.max_tool_steps, N)`，即 CLI 只封顶、不放松 case 自身的更严格值（如 `3`），也不会把高于当前上限的 case 扩到 `N`。`N` 必须是正整数。这里的“一步/一轮”是一次请求工具调用的 assistant/model 回合，同一轮可并行多个工具调用；报告里的 `tool_calls` 按单个工具调用计数（另见 `tool_call_count`、`eval_tool_call_count`）。超过生效上限仍报 `ERROR`（`agos_code=max_tool_steps_exceeded`，不计为 `FAIL`/`PASS`）；live 驱动在第 `max_tool_steps+1` 个（最终允许的）模型请求若仍返回工具调用会直接报 `max_tool_steps_exceeded`，不执行该轮工具副作用。既有 80 条 case 均显式写了 `max_tool_steps`（3/4/6/8），缺省字段回退值仍为 `6` 并同样受该 CLI 上限约束。provider 内部重试不占工具轮次额度。
+- `--max-tool-calls N`：单次 eval 的总工具调用数上限（跨所有轮次统计实际执行的单个工具调用），`N` 必须是正整数；缺省时按生效 `max_tool_steps * 4` 派生（默认 CLI 4 轮 → 16 次，3 轮 case → 12 次），CLI 显式值只能进一步收紧、不能突破派生上限。超过上限后的工具调用不执行其 world 语义并返回 `tool_error`（`agos_code=max_tool_calls_exceeded`），本轮 eval 最终报 `ERROR`（错误文本含 `max_tool_calls_exceeded: eval exceeded max_tool_calls (<N>)`，不计为 `FAIL`/`PASS`），从而封堵单轮多并行调用绕过轮次上限；被拒绝的调用不计入 `tool_calls`/`eval_tool_call_count`。provider 内部重试不占工具调用额度。
 - `--max-retries N`：单次 live eval 模型调用在首次尝试失败后的最大重试次数，默认 `6`（总尝试最多 7 次）；`0` 表示不重试但仍会把可重试错误折算为 `retry_exhausted` 的 `ERROR`。其他可重试错误（超时/网络临时错误/5xx 等）共用该次数上限。
 - `--retry-base-ms MS`：指数退避基础延迟，默认 `1000`；第 r 次失败后的基础延迟为 `min(base * 2^(r-1), max_delay)` 并叠加确定性 ±20% 抖动。
 - `--retry-max-delay-ms MS`：指数退避基础延迟上限，默认 `30000`。默认 6 次重试的名义基础延迟为 `1/2/4/8/16/30s`（合计 61s，±20% 独立抖动范围约 49–73s），通常可跨过 provider 的 60s RPM 限流窗口（抖动下总和存在少量不足 60s 的概率）；HTTP 429 仍遵循同一退避公式并取 `max(退避延迟, 钳制后 Retry-After)`。
 - `--retry-max-after-ms MS`：provider `Retry-After`/`retry_after_ms` 提示的钳制上限，默认 `30000`；实际延迟取退避延迟与钳制后 `Retry-After` 的较大值（`retry_after` 更小或更大都不会绕过指数退避，也不会突破该钳制）。
-- 重试仅在 runner 的 live eval 模型调用路径执行（`agos-model-rig` 自身不重试，runner 在隔离 case 中把 kernel 重试预算设为 0），只重发失败的模型调用、不重复已执行的工具副作用；流在完成前失败（含流内 `ModelEvent::Error`）会丢弃该次未完成输出并在同一逻辑调用内安全重试。仅重试 HTTP 408/429/5xx、超时、连接/网络临时错误与驱动标记 `retryable=true` 的错误；HTTP 400/401/403/413/422、上下文溢出、取消与未知未分类错误不重试，直接 `ERROR`。重试次数不占用工具轮次/`max_tool_steps` 额度。
+- 重试仅在 runner 的 live eval 模型调用路径执行（`agos-model-rig` 自身不重试，runner 在隔离 case 中把 kernel 重试预算设为 0），只重发失败的模型调用、不重复已执行的工具副作用；流在完成前失败（含流内 `ModelEvent::Error`）会丢弃该次未完成输出并在同一逻辑调用内安全重试。仅重试 HTTP 408/429/5xx、超时、连接/网络临时错误与驱动标记 `retryable=true` 的错误；HTTP 400/401/403/413/422、上下文溢出、取消与未知未分类错误不重试，直接 `ERROR`。重试次数不占用工具轮次/`max_tool_steps`/`max_tool_calls` 额度。
 - `--timeout-secs N`：单轮（scripted/live）等待超时秒数，默认 `240`，必须为正整数。默认值覆盖默认 6 次重试的最坏等待（`Retry-After` 钳制上限 30s 时 6 次等待约 186s，含抖动保守上界 216s）并留出请求耗时余量；设置过小可能在重试预算耗尽前先报 `timed out waiting for eval turn` 的 `ERROR`。
 - `--list`、`--help`、`--keep-tmp`、`--empty-grading manual|pass|fail`。
 
@@ -102,7 +103,7 @@ LLM_CENTER_API_KEY=... cargo run -p agos-memory-bench -- \
 - `idle` / `wait_hooks`：尽力等待持久化/同步 hook 完成（当前无额外异步 hook 工作，等价于等待持久化）；不支持的控制动作报 `UNSUPPORTED`。
 - 报告状态为 `PASS` / `FAIL` / `ERROR` / `MANUAL` / `SKIPPED` / `UNSUPPORTED`：
   - `PASS` / `FAIL` / `MANUAL`：只由最终助手输出的黑盒 grading 判定（判分条件不变）。
-  - `ERROR`：provider 或 runner 错误（不可重试错误、重试耗尽、`max_tool_steps` 超限、回放/基础设施错误等），不计为 grading `FAIL`；报告保留结构化 `model_error`（`kind`、`message`、`agos_code`、`http_status`、`provider_code`、`retryable`、`retry_after_ms`、`timeout`、`attempts`、`retry_exhausted`）与总 `retry_attempts`。
+  - `ERROR`：provider 或 runner 错误（不可重试错误、重试耗尽、`max_tool_steps`/`max_tool_calls` 超限、回放/基础设施错误等），不计为 grading `FAIL`；报告保留结构化 `model_error`（`kind`、`message`、`agos_code`、`http_status`、`provider_code`、`retryable`、`retry_after_ms`、`timeout`、`attempts`、`retry_exhausted`）与 case 累计 `retry_attempts`（eval 阶段所有 live 调用的重试等待次数之和，不是单次调用 attempts）。为保留成功重试前的逐次失败信息，每个 case 还记录 `retry_events`（按时间顺序的失败尝试列表：`call_index`、`attempt`、`kind`、`message`、`agos_code`、`http_status`、`provider_code`、`retryable`、`retry_after_ms`、`timeout`、`rate_limited`、`network_error`、`retried`、`retry_delay_ms`；成功重试前的失败也会保留，终态不可重试/耗尽错误作为最后一次失败尝试记录）与 `max_attempts_per_call`（单个逻辑 live eval 调用最大 attempts，未调用 live 时为 0）。工具观测字段包括 `tool_calls` 列表及其计数 `tool_call_count`（全部 phase）与 `eval_tool_call_count`（eval phase）；`ERROR` 文本中 `max_tool_calls_exceeded` 表示总工具调用封顶，`max_tool_steps_exceeded` 表示轮次封顶。
   - `SKIPPED` / `UNSUPPORTED`：未调用真实模型或不支持的控制步。
   报告包含 missing/hit 列表、最终输出、工具调用摘要、耗时、read/write thread id、最终 world 与错误/原因；不记录 Authorization/key（错误文本同样脱敏）。汇总表分别统计各状态；存在 `FAIL` / `ERROR` / `UNSUPPORTED` 时进程返回非零退出码。
 - 真实 provider 可能拒绝含 `.` 的工具函数名：runner 在 live 驱动边界把工具名映射为 provider 安全的别名并将模型工具调用名映射回 schema 原名（kernel/回放/world 仍使用原始 dotted 名称）。若本机系统代理拦截 `reqwest` 访问内部网关（`curl` 正常但 live 报 `network_error`），可将网关域名加入 `NO_PROXY` 或临时使用 `NO_PROXY='*'` 重试。

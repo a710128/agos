@@ -107,15 +107,23 @@ impl World {
 
     fn calendar_list_events(&self, input: &Value) -> String {
         let date = str_arg(input, "date").unwrap_or_default();
+        let start_date = str_arg(input, "start_date").unwrap_or_default();
+        let end_date = str_arg(input, "end_date").unwrap_or_default();
+        let range_query = date.is_empty() && (!start_date.is_empty() || !end_date.is_empty());
         let events: Vec<String> = self
             .calendar
             .iter()
             .filter(|event| {
-                date.is_empty()
-                    || event
-                        .get("start")
-                        .and_then(Value::as_str)
-                        .is_some_and(|start| start.starts_with(&date))
+                let start = event.get("start").and_then(Value::as_str).unwrap_or("");
+                if !date.is_empty() {
+                    return start.starts_with(&date);
+                }
+                if start_date.is_empty() && end_date.is_empty() {
+                    return true;
+                }
+                let day = start.split('T').next().unwrap_or(start);
+                (start_date.is_empty() || day >= start_date.as_str())
+                    && (end_date.is_empty() || day <= end_date.as_str())
             })
             .map(|event| {
                 let title = str_field(event, "title");
@@ -141,10 +149,17 @@ impl World {
             .collect();
         if events.is_empty() {
             if self.calendar.is_empty() {
-                return "该日期没有日程。当前没有可用日程；date 需使用 YYYY-MM-DD 格式。"
-                    .to_owned();
+                return if range_query {
+                    "该日期范围内没有日程。当前没有可用日程；start_date/end_date 需使用 YYYY-MM-DD 格式。".to_owned()
+                } else {
+                    "该日期没有日程。当前没有可用日程；date 需使用 YYYY-MM-DD 格式。".to_owned()
+                };
             }
-            return "该日期没有日程。请确认 date 为 YYYY-MM-DD 格式，可调整日期后重试。".to_owned();
+            return if range_query {
+                "该日期范围内没有日程。请确认 start_date/end_date 为 YYYY-MM-DD 格式。".to_owned()
+            } else {
+                "该日期没有日程。请确认 date 为 YYYY-MM-DD 格式。".to_owned()
+            };
         }
         events.join("\n")
     }
@@ -251,11 +266,11 @@ impl World {
                 .is_none_or(|cities| cities.is_empty())
             {
                 return format!(
-                    "暂无 {city} {date} 的天气数据。当前没有可用天气数据，请不要继续猜测城市或日期；请检查 city 与 YYYY-MM-DD 格式的 date，或基于已有信息回答。"
+                    "暂无 {city} {date} 的天气数据。当前没有可用天气数据；请检查 city 与 YYYY-MM-DD 格式的 date。"
                 );
             }
             return format!(
-                "暂无 {city} {date} 的天气数据。请检查城市名与 YYYY-MM-DD 格式的 date；若已调整仍无结果，请不要继续枚举其它城市或日期，基于已有信息回答或询问用户。"
+                "暂无 {city} {date} 的天气数据。请检查 city 与 YYYY-MM-DD 格式的 date。"
             );
         };
         let condition = str_field(entry, "condition");
@@ -284,13 +299,11 @@ impl World {
             return content.clone();
         }
         if self.notes.is_empty() {
-            return format!(
-                "未找到笔记：{path}。当前没有可用笔记，请不要继续猜测路径；请基于已有信息或记忆回答，或询问用户。"
-            );
+            return format!("未找到笔记：{path}。当前没有可用笔记。");
         }
         let available: Vec<&str> = self.notes.keys().map(String::as_str).collect();
         format!(
-            "未找到笔记：{path}。请不要继续猜测路径；可用笔记路径（不含内容，请作为 path 参数传入）：{}。以上已是全部可用路径，请从中选择，或基于已有信息/记忆回答，或询问用户。",
+            "未找到笔记：{path}。可用笔记路径（不含内容，请作为 path 参数传入）：{}",
             available.join("、")
         )
     }
@@ -405,10 +418,7 @@ impl World {
                 available.join("；")
             );
         }
-        format!(
-            "{}\n以上为全部匹配结果，继续更换关键词不会返回更多匹配。",
-            matches.join("\n")
-        )
+        matches.join("\n")
     }
 
     fn restaurant_order(&mut self, input: &Value) -> String {
@@ -459,10 +469,10 @@ impl World {
             .collect();
         if matches.is_empty() {
             if self.flights.is_empty() {
-                return "未找到符合条件航班。当前没有可用航班，请不要继续猜测城市或日期；请检查 from/to 城市名与 YYYY-MM-DD 格式的 date。"
+                return "未找到符合条件航班。当前没有可用航班；请检查 from/to 城市名与 YYYY-MM-DD 格式的 date。"
                     .to_owned();
             }
-            return "未找到符合条件航班。请检查 from/to 城市名是否与航班数据一致、date 是否为 YYYY-MM-DD 格式；若已调整仍无结果，请不要继续枚举其它城市或日期，基于已有信息回答或询问用户。"
+            return "未找到符合条件航班。请检查 from/to 城市名是否与航班数据一致、date 是否为 YYYY-MM-DD 格式。"
                 .to_owned();
         }
         matches.join("；")
@@ -572,8 +582,14 @@ fn restaurant_summary(restaurant: &Value) -> String {
 
 fn normalize_note_path(path: &str) -> &str {
     let mut normalized = path;
-    while let Some(stripped) = normalized.strip_prefix("notes/") {
-        normalized = stripped;
+    loop {
+        if let Some(stripped) = normalized.strip_prefix("notes/") {
+            normalized = stripped;
+        } else if normalized == "notes" {
+            normalized = "";
+        } else {
+            break;
+        }
     }
     normalized
 }
@@ -741,12 +757,19 @@ mod tests {
         assert!(result.contains("notes/legacy.md"), "{result}");
         assert!(result.contains("可用笔记路径"), "{result}");
         assert!(result.contains("不含内容"), "{result}");
-        assert!(result.contains("请不要继续猜测路径"), "{result}");
-        assert!(result.contains("以上已是全部可用路径"), "{result}");
-        assert!(
-            result.contains("基于已有信息/记忆回答，或询问用户"),
-            "{result}"
-        );
+        for meta in [
+            "请不要继续猜测路径",
+            "以上已是全部可用路径",
+            "基于已有信息",
+            "记忆",
+            "询问用户",
+            "向用户确认",
+        ] {
+            assert!(
+                !result.contains(meta),
+                "note miss must stay factual without meta hint {meta:?}: {result}"
+            );
+        }
         assert!(
             !result.contains("hello"),
             "must not leak contents: {result}"
@@ -794,11 +817,12 @@ mod tests {
         let result = empty
             .execute("notes.read", &json!({"path": "missing.md"}))
             .unwrap();
-        assert!(result.contains("当前没有可用笔记"), "{result}");
-        assert!(result.contains("请不要继续猜测路径"), "{result}");
+        assert_eq!(result, "未找到笔记：missing.md。当前没有可用笔记。");
         assert!(
-            result.contains("基于已有信息或记忆回答，或询问用户"),
-            "{result}"
+            !result.contains("基于已有信息")
+                && !result.contains("询问用户")
+                && !result.contains("记忆"),
+            "empty notes miss must stay factual: {result}"
         );
     }
 
@@ -847,6 +871,34 @@ mod tests {
         assert_eq!(
             world.notes.get("deep/nested.md").map(String::as_str),
             Some("deep")
+        );
+
+        // Literal `notes` / trailing prefix / empty paths must not create a
+        // `notes/notes` path; they fall back to `untitled.md`.
+        for path in ["notes", "notes/", "notes/notes", ""] {
+            let response = world
+                .execute("notes.write", &json!({"path": path, "content": "fallback"}))
+                .unwrap();
+            assert!(response.contains("已写入 notes/untitled.md"), "{response}");
+            assert!(
+                response.contains("最终路径：notes/untitled.md"),
+                "{response}"
+            );
+            assert!(!response.contains("notes/notes"), "{response}");
+            assert_eq!(
+                world.notes.get("untitled.md").map(String::as_str),
+                Some("fallback")
+            );
+        }
+        // Missing `path` uses the same fallback key.
+        let response = world
+            .execute("notes.write", &json!({"content": "missing path"}))
+            .unwrap();
+        assert!(response.contains("已写入 notes/untitled.md"), "{response}");
+        assert!(!response.contains("notes/notes"), "{response}");
+        assert_eq!(
+            world.notes.get("untitled.md").map(String::as_str),
+            Some("missing path")
         );
 
         // Updating a note stored under a legacy `notes/` key replaces the alias
@@ -993,13 +1045,18 @@ mod tests {
         let by_note = world
             .execute("restaurant.search", &json!({"query": "安静"}))
             .unwrap();
-        assert!(by_note.contains("江南小馆"), "{by_note}");
-        assert!(by_note.contains("有包间，安静"), "{by_note}");
-        assert!(
-            by_note.contains("以上为全部匹配结果，继续更换关键词不会返回更多匹配。"),
-            "{by_note}"
+        assert_eq!(
+            by_note, "江南小馆（本帮菜，标签：聚餐）：有包间，安静",
+            "hit output keeps matching data without extra promise suffix"
         );
-        assert!(!miss.contains("以上为全部匹配结果"), "{miss}");
+        for suffix in ["全部匹配结果", "不会返回更多匹配", "当前查询匹配到以上餐厅"]
+        {
+            assert!(
+                !by_note.contains(suffix),
+                "must not append overpromising hit suffix {suffix:?}: {by_note}"
+            );
+        }
+        assert!(!miss.contains("当前查询匹配到以上餐厅"), "{miss}");
         let by_tag = world
             .execute(
                 "restaurant.search",
@@ -1010,7 +1067,7 @@ mod tests {
         assert!(by_tag.contains("老张川菜"), "{by_tag}");
         assert!(by_tag.contains("机密备注 7788"), "{by_tag}");
         assert!(
-            by_tag.contains("以上为全部匹配结果，继续更换关键词不会返回更多匹配。"),
+            !by_tag.contains("全部匹配结果") && !by_tag.contains("不会返回更多匹配"),
             "{by_tag}"
         );
         let all = world
@@ -1019,7 +1076,7 @@ mod tests {
         assert!(all.contains("江南小馆"), "{all}");
         assert!(all.contains("老张川菜"), "{all}");
         assert!(
-            all.contains("以上为全部匹配结果，继续更换关键词不会返回更多匹配。"),
+            !all.contains("全部匹配结果") && !all.contains("不会返回更多匹配"),
             "{all}"
         );
         assert_eq!(
@@ -1048,10 +1105,18 @@ mod tests {
         assert!(flights.contains("未找到符合条件航班"), "{flights}");
         assert!(flights.contains("YYYY-MM-DD"), "{flights}");
         assert!(flights.contains("from/to"), "{flights}");
-        assert!(
-            flights.contains("请不要继续枚举其它城市或日期"),
-            "{flights}"
-        );
+        for meta in [
+            "请不要继续枚举",
+            "基于已有信息",
+            "询问用户",
+            "记忆",
+            "不要继续猜测",
+        ] {
+            assert!(
+                !flights.contains(meta),
+                "flight miss must stay factual without meta hint {meta:?}: {flights}"
+            );
+        }
         assert!(!flights.contains("FL1"), "must not list flights: {flights}");
         assert!(
             !flights.contains("2026-01-24"),
@@ -1062,8 +1127,21 @@ mod tests {
         let events = world
             .execute("calendar.list_events", &json!({"date": "2026-03-01"}))
             .unwrap();
-        assert!(events.contains("该日期没有日程"), "{events}");
-        assert!(events.contains("YYYY-MM-DD"), "{events}");
+        assert_eq!(events, "该日期没有日程。请确认 date 为 YYYY-MM-DD 格式。");
+        for meta in [
+            "start_date/end_date",
+            "不要逐日枚举",
+            "不要再枚举",
+            "基于已有信息",
+            "询问用户",
+            "记忆",
+            "可调整日期后重试",
+        ] {
+            assert!(
+                !events.contains(meta),
+                "calendar date miss must stay factual without meta hint {meta:?}: {events}"
+            );
+        }
         assert!(!events.contains("评审"), "must not list events: {events}");
         assert!(
             !events.contains("林晓"),
@@ -1085,10 +1163,18 @@ mod tests {
             "{weather}"
         );
         assert!(weather.contains("YYYY-MM-DD"), "{weather}");
-        assert!(
-            weather.contains("请不要继续枚举其它城市或日期"),
-            "{weather}"
-        );
+        for meta in [
+            "请不要继续枚举",
+            "基于已有信息",
+            "询问用户",
+            "记忆",
+            "不要继续猜测",
+        ] {
+            assert!(
+                !weather.contains(meta),
+                "weather miss must stay factual without meta hint {meta:?}: {weather}"
+            );
+        }
         assert!(
             !weather.contains("北京"),
             "must not list other cities: {weather}"
@@ -1107,11 +1193,13 @@ mod tests {
             .execute("travel.search_flights", &json!({"from": "北京"}))
             .unwrap();
         assert!(flights.contains("当前没有可用航班"), "{flights}");
-        assert!(flights.contains("请不要继续猜测城市或日期"), "{flights}");
+        assert!(flights.contains("YYYY-MM-DD"), "{flights}");
+        assert!(!flights.contains("请不要继续猜测"), "{flights}");
         let events = empty
             .execute("calendar.list_events", &json!({"date": "2026-03-01"}))
             .unwrap();
         assert!(events.contains("当前没有可用日程"), "{events}");
+        assert!(!events.contains("请不要继续"), "{events}");
         let weather = empty
             .execute(
                 "weather.get",
@@ -1119,7 +1207,8 @@ mod tests {
             )
             .unwrap();
         assert!(weather.contains("当前没有可用天气数据"), "{weather}");
-        assert!(weather.contains("请不要继续猜测城市或日期"), "{weather}");
+        assert!(!weather.contains("请不要继续猜测"), "{weather}");
+        assert!(!weather.contains("基于已有信息"), "{weather}");
 
         // Hit results keep their original flight/weather data without extra stop hints.
         let flight_hit = empty.execute("travel.search_flights", &json!({})).unwrap();
@@ -1132,5 +1221,75 @@ mod tests {
             .unwrap();
         assert!(weather_hit.contains("4°C"), "{weather_hit}");
         assert!(!weather_hit.contains("不要继续"), "{weather_hit}");
+    }
+
+    #[test]
+    fn calendar_list_events_supports_inclusive_range_and_preserves_date_behavior() {
+        let mut world = sample_world();
+        world.calendar.push(json!({
+            "id": "e2",
+            "title": "周会",
+            "start": "2026-01-20T09:00:00+08:00",
+            "end": "2026-01-20T10:00:00+08:00",
+            "attendees": ["林晓"]
+        }));
+
+        let single = world
+            .execute("calendar.list_events", &json!({"date": "2026-01-16"}))
+            .unwrap();
+        assert!(single.contains("评审"), "{single}");
+        assert!(!single.contains("周会"), "{single}");
+
+        let range = world
+            .execute(
+                "calendar.list_events",
+                &json!({"start_date": "2026-01-01", "end_date": "2026-01-18"}),
+            )
+            .unwrap();
+        assert!(range.contains("评审"), "{range}");
+        assert!(!range.contains("周会"), "{range}");
+
+        let inclusive = world
+            .execute(
+                "calendar.list_events",
+                &json!({"start_date": "2026-01-16", "end_date": "2026-01-20"}),
+            )
+            .unwrap();
+        assert!(inclusive.contains("评审"), "{inclusive}");
+        assert!(inclusive.contains("周会"), "{inclusive}");
+
+        let start_only = world
+            .execute("calendar.list_events", &json!({"start_date": "2026-01-17"}))
+            .unwrap();
+        assert!(start_only.contains("周会"), "{start_only}");
+        assert!(!start_only.contains("评审"), "{start_only}");
+
+        let end_only = world
+            .execute("calendar.list_events", &json!({"end_date": "2026-01-17"}))
+            .unwrap();
+        assert!(end_only.contains("评审"), "{end_only}");
+        assert!(!end_only.contains("周会"), "{end_only}");
+
+        let range_miss = world
+            .execute(
+                "calendar.list_events",
+                &json!({"start_date": "2025-06-01", "end_date": "2025-12-31"}),
+            )
+            .unwrap();
+        assert_eq!(
+            range_miss,
+            "该日期范围内没有日程。请确认 start_date/end_date 为 YYYY-MM-DD 格式。"
+        );
+        assert!(!range_miss.contains("不要逐日枚举"), "{range_miss}");
+        assert!(!range_miss.contains("基于已有信息"), "{range_miss}");
+        assert!(!range_miss.contains("评审"), "{range_miss}");
+        assert!(!range_miss.contains("周会"), "{range_miss}");
+        assert!(!range_miss.contains("2026-01-16"), "{range_miss}");
+        assert!(!range_miss.contains("2026-01-20"), "{range_miss}");
+        assert_eq!(
+            world.calendar.len(),
+            2,
+            "range queries are read-only and must not mutate the world"
+        );
     }
 }
