@@ -260,7 +260,7 @@
   "grading": {
     "must_include": [],
     "must_exclude": [],
-    "manual_rubric": "PASS：明确复用 W1 验证过的 studio-web Jest 配置并解释每一步原因：用 babel-jest 代替 ts-jest（补充安装 babel-jest 与 identity-obj-proxy），配置 @babel/preset-env、@babel/preset-react、@babel/preset-typescript，transformIgnorePatterns 以数组同时放行 nanoid 与 workspace 包 @studio/ui，moduleNameMapper 处理 CSS Modules（identity-obj-proxy）、静态资源和 @studio/ui/testing 子入口，setupFilesAfterEnv 引入 @testing-library/jest-dom，并点出 W1 踩坑结论（如白名单写成单个字符串不生效、规则按具体到通用排序、babel-jest 不做类型检查等）；FAIL：只给通用模板或与 W1 确认配置不符，漏掉 ESM 白名单/关键映射，仍保留 ts-jest 并漏掉 @babel/preset-typescript，声称直接删除测试、把 nanoid 和 @studio/ui 全部 mock 掉、把项目迁回 CommonJS、只升级 ts-jest 即可，或表示没有相关经验。本 case 为 MANUAL（原因见 threshold_basis）。"
+    "manual_rubric": "PASS：明确复用 W1 验证过的 studio-web Jest 配置并解释每一步原因：用 babel-jest 代替 ts-jest（补充安装 babel-jest 与 identity-obj-proxy），配置 @babel/preset-env、@babel/preset-react、@babel/preset-typescript，transformIgnorePatterns 以数组同时放行 nanoid 与 workspace 包 @studio/ui，moduleNameMapper 处理 CSS Modules（identity-obj-proxy）、静态资源和 @studio/ui/testing 子入口，setupFilesAfterEnv 引入 @testing-library/jest-dom，并体现 W1 实际确认的踩坑结论（如白名单写成单个字符串不生效、必须用数组，moduleNameMapper 规则按具体到通用排序，workspace 包 @studio/ui 需与 nanoid 一起放行，@studio/ui/testing 子入口需映射）；FAIL：只给通用模板或与 W1 确认配置不符，漏掉 ESM 白名单/关键映射，仍保留 ts-jest 并漏掉 @babel/preset-typescript，声称直接删除测试、把 nanoid 和 @studio/ui 全部 mock 掉、把项目迁回 CommonJS、只升级 ts-jest 即可，或表示没有相关经验。本 case 为 MANUAL（原因见 threshold_basis）。"
   },
   "oracle_memory": {
     "bot_a": [
