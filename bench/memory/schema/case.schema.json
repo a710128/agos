@@ -213,6 +213,13 @@
         "manual_rubric": {"type": "string", "minLength": 1}
       }
     },
+    "oracle_memory": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "array",
+        "items": {"type": "string", "minLength": 1}
+      }
+    },
     "notes": {"type": "string"}
   },
   "$defs": {

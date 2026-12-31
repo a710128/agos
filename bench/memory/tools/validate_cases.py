@@ -298,6 +298,37 @@ def validate_case(data: Any, path: str, errors: list[str], warnings: list[str]) 
         if not isinstance(rubric, str) or not rubric.strip():
             errors.append(f"{path}: grading.manual_rubric must be a non-empty string")
 
+    if "oracle_memory" in data:
+        oracle_memory = data["oracle_memory"]
+        if not isinstance(oracle_memory, dict):
+            errors.append(f"{path}: oracle_memory must be an object")
+        else:
+            for bot, entries in oracle_memory.items():
+                if not isinstance(bot, str) or not bot:
+                    errors.append(f"{path}.oracle_memory: keys must be non-empty strings")
+                    continue
+                if not isinstance(entries, list):
+                    errors.append(f"{path}.oracle_memory.{bot}: value must be a list of strings")
+                    continue
+                for index, entry in enumerate(entries):
+                    if not isinstance(entry, str) or not entry.strip():
+                        errors.append(
+                            f"{path}.oracle_memory.{bot}[{index}]: entries must be non-empty strings"
+                        )
+            if isinstance(traces, list):
+                trace_bots = {
+                    trace.get("bot")
+                    for trace in traces
+                    if isinstance(trace, dict)
+                    and isinstance(trace.get("bot"), str)
+                    and trace.get("bot")
+                }
+                for bot in sorted(trace_bots):
+                    if bot not in oracle_memory:
+                        errors.append(
+                            f"{path}.oracle_memory: missing key for bot {bot!r} appearing in traces"
+                        )
+
     if "notes" in data and not isinstance(data["notes"], str):
         warnings.append(f"{path}: notes is not a string")
 

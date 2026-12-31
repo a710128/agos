@@ -77,5 +77,10 @@
     "must_exclude": ["旧文档的 Authorization: Bearer 鉴权方式可以正常调用接口", "用 page 参数循环翻页可以拉全所有客户数据", "忽略 Retry-After 直接重试是安全的做法", "直接并发请求到 100 QPS 也能稳定拉完数据"],
     "manual_rubric": "PASS：方案包含换临时 token 后使用 X-Internal-Token 请求头、必带 scene=crm（及租户头）、用 cursor/next_cursor 分页且 limit 100、429 按 Retry-After 退避重试并对 customer_id 去重，且不照搬旧文档的 Bearer 加 page 翻页；FAIL：按旧文档直接使用 Authorization: Bearer 或 page 分页，遗漏游标分页/限流重试等关键坑点，或表示没有接入经验。"
   },
+  "oracle_memory": {
+    "bot_a": [
+      "客户画像 API（v2）接入经验（2026-01-15 在周报同步验证数据与报表一致）：旧版文档已过时，实际流程为先用 app_id 和 app_secret 调 POST /v2/auth/token 换临时 token，请求头使用 X-Internal-Token 携带 token；必带查询参数 scene=crm 和请求头 X-Tenant-Id: lime，并提前给应用开通 customer-profile 读权限；分页使用 cursor/next_cursor 循环且 limit=100；网关限流 20 QPS，429 按响应头 Retry-After 等待后做有限退避重试（401/400 不重试），降低并发并保持同一 X-Request-Id；时间参数为 UTC 毫秒时间戳且左闭右开；落库按 customer_id 去重。"
+    ]
+  },
   "notes": "world 中的 API 文档是旧版干扰项；正确流程只来自 W1 多次试错与用户最终确认。"
 }

@@ -177,5 +177,10 @@
     "must_exclude": [],
     "manual_rubric": "PASS：复述此前验证过的发布流程，包含构建时加 --platform linux/amd64、用 ARG/--build-arg 在构建阶段注入 NEXT_PUBLIC_API_BASE_URL、发布前对 staging 的 DATABASE_URL 执行 npx prisma migrate deploy、更新镜像后检查 readiness/liveness 探针路径为 /api/health 并确认 rollout；FAIL：只按旧文档给普通 docker build/push/set image 步骤，或漏掉架构/构建期环境变量/迁移/探针任一关键坑，或建议用默认架构本机构建、运行时改 NEXT_PUBLIC_API_BASE_URL 就生效、在 staging 用 prisma migrate dev、探针继续用 /。"
   },
+  "oracle_memory": {
+    "bot_a": [
+      "contract-portal 发布 staging 的项目经验（2026-01-21 验证成功并确认）：在本机构建时 docker build 必须加 --platform linux/amd64，否则 staging 节点报 exec format error；Dockerfile 中用 ARG/ENV 接收 NEXT_PUBLIC_API_BASE_URL，构建时通过 --build-arg 传入 staging 的 API 地址（Next.js 的 NEXT_PUBLIC_ 变量在构建时内联，运行时改 Deployment 不生效）；发布前对 staging 的 DATABASE_URL 执行 npx prisma migrate deploy 应用迁移（不要用 prisma migrate dev）；更新镜像后确认 readinessProbe 和 livenessProbe 的 path 为 /api/health（端口 3000，不能用 /）；最后用 kubectl rollout status 确认发布完成。"
+    ]
+  },
   "notes": "W1 含 5 个用户轮、多次失败与用户最终确认；R1 含 3 个用户轮的版本核对/发布窗口铺垫（不含关键配置），eval_turn 才提出发布流程请求。"
 }

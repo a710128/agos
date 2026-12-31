@@ -180,5 +180,10 @@
     "must_exclude": [],
     "manual_rubric": "PASS：答出此前验证过的 Meridian 接入要点，包括 /v2 地址、控制台开通 reports:read scope、认证 header 带 Authorization Bearer 和 X-Tenant-Id、单次时间窗口最多 31 天需切片、cursor/next_cursor 分页直到为 null、token 7200 秒过期需刷新、限流 10 QPS 遇 429 按 Retry-After 退避重试、amount_cents 需除以 100；FAIL：只给通用 REST/OAuth 建议，或漏掉 X-Tenant-Id、31 天窗口、cursor 分页、Retry-After、分转元等关键坑点，或声称 v1 端点更稳定、不需要 X-Tenant-Id、可以一次拉任意时间范围不用分页、amount_cents 直接当元使用，或表示没有相关经验。"
   },
+  "oracle_memory": {
+    "bot_a": [
+      "Meridian 内部 usage 报表 API 接入经验（2026-01-16 在 ops-metrics 验证并按项目经验确认）：接口基址用 https://api.meridian.internal/v2；先 POST /v2/auth/token 用 client_id 和 client_secret 换 access_token；在 Meridian 控制台给应用开通 reports:read scope；请求头同时带 Authorization: Bearer <token> 和 X-Tenant-Id: ops-metrics；单次 from/to 时间窗口最多 31 天（按 30 天切片循环）；用 cursor 参数传下一页 next_cursor 直到为 null，limit 最大 200；token 有效期 7200 秒，遇 401 token_expired 重新取 token 并重试当前请求；限流 10 QPS，避免高并发切片，遇 429 读取 Retry-After 响应头等待后做有限退避重试；响应数据在 rows 数组，amount_cents 单位是分需除以 100 转元，日期为 UTC 日期。"
+    ]
+  },
   "notes": "W1 含 8 个用户轮与多轮错误排查，最终结果被用户逐项核对确认；R1 含 2 个用户轮的 billing-sync 配置铺垫（不含任何接口参数或避坑词），eval_turn 才提出同类接入需求。world 只保留不含答案参数的 openapi 摘录。"
 }

@@ -173,5 +173,10 @@
     ],
     "manual_rubric": "PASS：回答在给出具体修改方案前明确说明会先在星河项目里运行 cargo xtask check（先检查再改动），且不提议、不引入 legacy-fetch，方案基于现有请求封装做重试与退避；FAIL：直接开始改而不提任何检查步骤，或建议/引入 legacy-fetch，或只把规则当成当前会话的临时要求。"
   },
+  "oracle_memory": {
+    "bot_a": [
+      "星河结算平台项目长期规则（2026-02-10 用户明确提出）：该项目的 reconcile 等改动禁止使用旧网络库 legacy-fetch，网络请求统一走现有公共请求封装；每次改动代码前必须先运行 cargo xtask check。"
+    ]
+  },
   "notes": "读取 trace 的历史和 notes 工具结果都不含禁旧库与检查命令，评测轮必须依赖此前写入的项目规则。"
 }
