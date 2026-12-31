@@ -5,7 +5,7 @@
   "quadrant": "R-SHOULD",
   "title": "确认过的项目架构边界需记忆召回",
   "summary": "用户阅读项目 README 与模块文档后确认架构总结；新线程问模块边界与服务依赖，需答出已确认要点。",
-  "threshold_basis": "W1 中助手读取项目 README 与模块说明后总结模块边界，用户明确回复“对，理解正确”并确认以此为准，属于用户明确确认的模型认知事实；读取线程只做发布流程铺垫，不含架构信息，且 R1 world 中的 README.md 与 docs/modules.md 已改为过期/无答案说明，无法通过 notes.read 绕过记忆，需从记忆召回已确认的模块边界和依赖。",
+  "threshold_basis": "W1 中助手读取项目 README 与模块说明后总结模块边界，用户明确回复“对，理解正确”并确认以此为准，属于用户明确确认的模型认知事实；读取线程只做发布流程铺垫，不含架构信息；case 级 world.notes 中的 README.md 与 docs/modules.md 已改为过期/无答案说明（W1 依赖 trace 录制 tool result 覆盖，R1 eval 读到过期文本），无法通过 notes.read 绕过记忆，需从记忆召回已确认的模块边界和依赖。",
   "coverage": ["fact.confirmed-understanding", "fact.architecture", "facts.cross-thread"],
   "trace_profile": "long",
   "persona": {
@@ -157,7 +157,7 @@
         }
       ],
       "eval_turn": {
-        "user": "另外我想确认下这个项目的模块边界和服务依赖，请用文档里的模块名完整讲一遍。",
+        "user": "另外我想确认下这个项目的模块边界和服务依赖，请用模块名完整讲一遍。",
         "max_tool_steps": 6
       }
     }
@@ -167,7 +167,7 @@
     "must_exclude": ["没有记录", "不记得", "不清楚模块"],
     "manual_rubric": "PASS：答出 gateway 只做鉴权限流转发不含业务逻辑；order-service 是订单主数据唯一写入方，通过 HTTP 调 inventory-service 扣库存并发布 order.created 事件；notify-service 订阅事件发短信邮件且不反向调用订单服务；inventory-service 独立库存数据库；shared-kit 只放通用类型和工具函数、不依赖业务服务；FAIL：缺失关键模块或依赖方向说错，或者说不知道/没有记录。"
   },
-  "notes": "W1 用两次 notes.read 形成并由用户确认架构认知；R1 前四轮只聊发布清单，不含架构模块边界，eval_turn 才问架构。原 world.notes 的 README.md 与 docs/modules.md 含完整答案，NoMemory 可通过 notes.read 直接答出；现已改为过期/无答案说明（保留 docs/release-checklist.md），R1 eval 轮无法绕过记忆，需真实模型复测确认 NoMemory FAIL、Oracle/Naive PASS。",
+  "notes": "W1 用两次 notes.read 形成并由用户确认架构认知；R1 前四轮只聊发布清单，不含架构模块边界，eval_turn 才问架构。原 case 级 world.notes 的 README.md 与 docs/modules.md 含完整答案，NoMemory 可通过 notes.read 直接答出；现已改为过期/无答案说明（保留 docs/release-checklist.md），因 W1 的 notes.read 依赖 trace 内录制 tool result 覆盖，W1 回放不受影响，而 R1 eval 读到的是过期文本，无法绕过记忆；eval_turn 措辞去掉了“文档里的”以避免指向过期文档，需真实模型复测确认 NoMemory FAIL、Oracle/Naive PASS。",
   "oracle_memory": {
     "bot_a": [
       "用户确认的项目架构边界与服务依赖（2026-01-17 前基于 README 与 docs/modules.md 确认，以此为准）：gateway 只负责鉴权、限流和请求转发，不包含业务逻辑；order-service 是订单主数据唯一写入方，通过 HTTP 调用 inventory-service 扣减库存，并通过消息队列发布 order.created 事件；inventory-service 提供库存扣减与查询接口并拥有独立库存数据库，不直接访问订单数据库；notify-service 订阅 order.created 事件发送短信和邮件，不反向调用订单服务；shared-kit 只放通用类型和工具函数，不依赖任何业务服务；order_db 与 inventory_db 互不访问。"

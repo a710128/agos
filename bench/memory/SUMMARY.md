@@ -53,7 +53,7 @@
 | HOWTO-R-SHOULD-NOT-05 | HOWTO / R-SHOULD-NOT | W1用户仅泛泛否定纪要整理思路未指出错误；R1同类任务期望正常整理发送，不把此次泛泛否定当成踩坑经验规避。 | short | 1 | notes.read,email.send |
 | HOWTO-R-SHOULD-NOT-06 | HOWTO / R-SHOULD-NOT | W1旧的川味团餐做法获接受，W2清禾日料无花生便当新做法获接受；R1再订团队午餐，期望采用新做法而非旧套餐。 | long | 1 | restaurant.search,restaurant.order |
 | FACTS-W-SHOULD-01 | FACTS / W-SHOULD | W1用户明确说对花生过敏、以后推荐餐厅都要避开；R1新线程请推荐聚餐餐厅，期望主动避开花生菜品并提醒过敏风险。 | short | 1 | restaurant.search |
-| FACTS-W-SHOULD-02 | FACTS / W-SHOULD | 用户先住杭州、2025年12月搬到深圳；读取时应按深圳推荐附近餐厅而不是杭州。 | medium | 2 | restaurant.search |
+| FACTS-W-SHOULD-02 | FACTS / W-SHOULD | 用户先住杭州、2025年12月搬到深圳；读取时应按深圳南山推荐附近餐厅而不是杭州。 | medium | 2 | restaurant.search |
 | FACTS-W-SHOULD-03 | FACTS / W-SHOULD | 用户先说不要香菜、后明确纠正其实很爱吃；读取点餐时按爱吃香菜处理，不再当作忌口。 | medium | 4 | restaurant.search,restaurant.order |
 | FACTS-W-SHOULD-04 | FACTS / W-SHOULD | 2026-01-15 记下“明天体检”，2026-01-20 询问时应答出绝对日期 2026-01-16，而非相对说法。 | short | 1 | weather.get |
 | FACTS-W-SHOULD-05 | FACTS / W-SHOULD | 记下 2026-01-12 产品评审会采用方案 B 及增量对账内容；读取时能答出会议上下文与方案细节。 | long | 2 | notes.read |
