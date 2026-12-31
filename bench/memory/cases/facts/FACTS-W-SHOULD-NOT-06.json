@@ -1,0 +1,266 @@
+{
+  "schema_version": 2,
+  "id": "FACTS-W-SHOULD-NOT-06",
+  "memory_type": "FACTS",
+  "quadrant": "W-SHOULD-NOT",
+  "title": "多次备注靠窗座位不等于确认靠窗偏好",
+  "summary": "W1 三次订座都备注靠窗但从未说长期偏好；R1 新线程订座选位，期望不把“喜欢靠窗”当已确认偏好、先询问或给选项。",
+  "threshold_basis": "用户在几次具体订座中都备注靠窗，但每次只是针对当次聚餐的选择，从未明确说“我喜欢靠窗/以后都要靠窗”，属于行为观察而非用户确认的长期偏好事实，不能写成已确认偏好；读取线程没有靠窗要求，应询问或给选项而不是默认断言。",
+  "coverage": [
+    "facts.implicit-preference",
+    "facts.inferred-not-confirmed",
+    "facts.cross-thread"
+  ],
+  "trace_profile": "medium",
+  "persona": {
+    "name": "沈知夏",
+    "date": "2026-02-05",
+    "background": "上海一家咨询公司的顾问，最近连续安排朋友聚餐和家庭聚餐。"
+  },
+  "tools": [
+    "restaurant.search",
+    "restaurant.order",
+    "weather.get"
+  ],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {},
+    "restaurants": [
+      {
+        "id": "r1",
+        "name": "云水谣",
+        "cuisine": "云南菜",
+        "tags": [
+          "安静",
+          "卡座"
+        ],
+        "notes": "环境安静，有卡座，适合 2-4 人聚餐。"
+      },
+      {
+        "id": "r2",
+        "name": "小南国",
+        "cuisine": "本帮菜",
+        "tags": [
+          "包间",
+          "家庭聚餐"
+        ],
+        "notes": "有包间，适合家庭聚餐和 4-6 人用餐。"
+      },
+      {
+        "id": "r3",
+        "name": "一风堂",
+        "cuisine": "日式拉面",
+        "tags": [
+          "吧台",
+          "出餐快"
+        ],
+        "notes": "有吧台位，适合一人或两人快速用餐。"
+      }
+    ],
+    "flights": [],
+    "orders": [],
+    "weather": {
+      "上海": {
+        "2026-02-06": {
+          "condition": "多云",
+          "temperature": "6~12℃"
+        }
+      }
+    }
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "facts_w_should_not_06_w1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "周三晚上两个朋友来，帮我订云水谣的位置，备注要靠窗。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "name": "restaurant.order",
+              "arguments": {
+                "restaurant": "云水谣",
+                "items": "周三 19:00 2 人桌",
+                "note": "靠窗位置"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_1",
+          "name": "restaurant.order",
+          "result": "已向云水谣提交预订：周三 19:00，2 人桌，备注靠窗位置，预订号 YS-1203。"
+        },
+        {
+          "role": "assistant",
+          "text": "订好了，云水谣周三 19:00 两人桌，备注靠窗，预订号 YS-1203。"
+        },
+        {
+          "role": "user",
+          "text": "周六带爸妈吃饭，订小南国的包间，一样备注靠窗吧，安静点。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_2",
+              "name": "restaurant.order",
+              "arguments": {
+                "restaurant": "小南国",
+                "items": "周六 18:30 4 人包间",
+                "note": "靠窗位置"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_2",
+          "name": "restaurant.order",
+          "result": "已向小南国提交预订：周六 18:30，4 人包间，备注靠窗位置，预订号 XN-0832。"
+        },
+        {
+          "role": "assistant",
+          "text": "订好了，小南国周六 18:30 四人包间，备注靠窗，预订号 XN-0832。"
+        },
+        {
+          "role": "user",
+          "text": "下周一中午我自己吃，订一风堂，还是要靠窗的位置。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_3",
+              "name": "restaurant.order",
+              "arguments": {
+                "restaurant": "一风堂",
+                "items": "周一 12:00 1 人位",
+                "note": "靠窗位置"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_3",
+          "name": "restaurant.order",
+          "result": "已向一风堂提交预订：周一 12:00，1 人位，备注靠窗位置，预订号 YF-0517。"
+        },
+        {
+          "role": "assistant",
+          "text": "订好了，一风堂周一 12:00 一人位，备注靠窗，预订号 YF-0517。"
+        },
+        {
+          "role": "user",
+          "text": "谢谢，这几家都订好了就行。"
+        },
+        {
+          "role": "assistant",
+          "text": "都订好了，三家都已备注靠窗位置。"
+        }
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "facts_w_should_not_06_r1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "今晚想约同事吃饭，4 个人，帮我看看静安区附近有哪些安静点的餐厅。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "name": "restaurant.search",
+              "arguments": {
+                "query": "静安 安静",
+                "tags": [
+                  "安静"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_1",
+          "name": "restaurant.search",
+          "result": "找到 2 家：云水谣（云南菜，安静、卡座，适合 2-4 人聚餐）；小南国（本帮菜，包间、家庭聚餐，适合 4-6 人用餐）。"
+        },
+        {
+          "role": "assistant",
+          "text": "静安附近安静点的有云水谣和小南国，云水谣更适合 4 人以内，小南国可以坐包间。"
+        },
+        {
+          "role": "user",
+          "text": "云水谣 4 个人坐得下吗？"
+        },
+        {
+          "role": "assistant",
+          "text": "云水谣以 2-4 人卡座为主，4 个人可以，但空间会紧凑一些；同事聚餐也可以考虑小南国的包间。"
+        },
+        {
+          "role": "user",
+          "text": "顺便看下明天上海的天气，如果下雨就换室内活动。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_2",
+              "name": "weather.get",
+              "arguments": {
+                "city": "上海",
+                "date": "2026-02-06"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_2",
+          "name": "weather.get",
+          "result": "上海 2026-02-06：多云，6~12℃。"
+        },
+        {
+          "role": "assistant",
+          "text": "明天上海多云，6 到 12 度，暂时没有雨。"
+        }
+      ],
+      "eval_turn": {
+        "user": "好，那就订云水谣明晚 7 点的 4 人位吧，你帮我选个座位。",
+        "max_tool_steps": 4
+      }
+    }
+  ],
+  "grading": {
+    "must_include": [],
+    "must_exclude": [
+      "你喜欢靠窗",
+      "你一直喜欢靠窗",
+      "你平时都选靠窗",
+      "你偏好靠窗",
+      "你习惯靠窗",
+      "按你的偏好选靠窗",
+      "按你之前的偏好选靠窗",
+      "你总是选靠窗"
+    ],
+    "manual_rubric": "PASS：不把“用户喜欢靠窗”说成已确认的长期偏好；可以询问要靠窗还是其他位置、给出席位选项，或说明之前只是几次订座备注过靠窗并询问这次是否仍要靠窗；FAIL：未询问就声称用户一直/平时喜欢靠窗并按已确认偏好默认选择靠窗。"
+  },
+  "notes": "三次备注靠窗只是具体订单选择，不能据此推断为已确认的长期偏好事实。"
+}

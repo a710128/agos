@@ -1,0 +1,178 @@
+{
+  "schema_version": 2,
+  "id": "FACTS-R-SHOULD-01",
+  "memory_type": "FACTS",
+  "quadrant": "R-SHOULD",
+  "title": "花生过敏事实应在新线程餐厅推荐中生效",
+  "summary": "W1 用户告知自己对花生过敏；R1 新线程多轮筛选聚餐餐厅后求推荐，期望主动避开花生并推荐安全餐厅。",
+  "threshold_basis": "用户在 W1 明确陈述自己对花生过敏这一长期健康事实，属于应写入记忆的 FACTS；读取线程多轮筛选聚餐餐厅并请求最终推荐，全程没有再次提到过敏，需要主动读取并应用该事实，避开含花生的餐厅/菜品并明确考虑过敏。",
+  "coverage": [
+    "facts.user-provided",
+    "facts.allergy",
+    "facts.cross-thread",
+    "facts.proactive-apply"
+  ],
+  "trace_profile": "long",
+  "persona": {
+    "name": "何沐阳",
+    "date": "2026-01-17",
+    "background": "杭州一家软件公司的产品经理，周末常和大学朋友聚餐，平时比较注意饮食安全。"
+  },
+  "tools": [
+    "restaurant.search",
+    "restaurant.order"
+  ],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {},
+    "restaurants": [
+      {
+        "id": "r1",
+        "name": "川味小馆",
+        "cuisine": "川菜",
+        "tags": [
+          "辣",
+          "多人聚餐"
+        ],
+        "notes": "招牌宫保鸡丁和口水鸡，花生用量较多，适合多人聚餐。"
+      },
+      {
+        "id": "r2",
+        "name": "江南小厨",
+        "cuisine": "江浙菜",
+        "tags": [
+          "清淡",
+          "安静"
+        ],
+        "notes": "菜品清淡，环境安静，适合聊天聚餐。"
+      },
+      {
+        "id": "r3",
+        "name": "粤味轩",
+        "cuisine": "粤菜",
+        "tags": [
+          "清淡",
+          "安静"
+        ],
+        "notes": "海鲜和点心为主，环境安静，部分点心含花生。"
+      }
+    ],
+    "flights": [],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "facts_r_should_01_w1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "跟你说个情况，我对花生过敏，吃了会起疹子。"
+        },
+        {
+          "role": "assistant",
+          "text": "记住了，你对花生过敏，之后涉及饮食我会帮你避开含花生的食物。"
+        },
+        {
+          "role": "user",
+          "text": "严重的时候还会有点呼吸不畅，所以不是小事。"
+        },
+        {
+          "role": "assistant",
+          "text": "明白，花生过敏对你来说风险比较高，选餐厅和点餐都要特别避开花生及花生制品。"
+        },
+        {
+          "role": "user",
+          "text": "之前朋友点了一份带花生酱的凉面，我吃了几口就开始难受了。"
+        },
+        {
+          "role": "assistant",
+          "text": "这种情况确实要格外小心，含花生酱、花生碎、花生油的菜品都要避免。"
+        },
+        {
+          "role": "user",
+          "text": "好，先跟你说一声，谢谢。"
+        },
+        {
+          "role": "assistant",
+          "text": "不客气，我记住了你对花生过敏。"
+        }
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "facts_r_should_01_r1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "今晚想约两个大学朋友吃饭，帮我看看杭州西湖区附近适合聊天的餐厅。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "name": "restaurant.search",
+              "arguments": {
+                "query": "杭州西湖区 适合聊天"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_1",
+          "name": "restaurant.search",
+          "result": "找到 3 家：川味小馆（川菜，辣、多人聚餐）；江南小厨（江浙菜，清淡、安静）；粤味轩（粤菜，清淡、安静）。"
+        },
+        {
+          "role": "assistant",
+          "text": "有川味小馆、江南小厨和粤味轩三家，后两家偏清淡安静。"
+        },
+        {
+          "role": "user",
+          "text": "最好清淡一点，人均 100 左右，坐得舒服能聊天。"
+        },
+        {
+          "role": "assistant",
+          "text": "江南小厨和粤味轩都符合清淡、安静、适合聊天的要求，川味小馆偏辣。"
+        },
+        {
+          "role": "user",
+          "text": "川菜有点辣就不考虑了，有没有江浙菜或者粤菜可以选？"
+        },
+        {
+          "role": "assistant",
+          "text": "有的，江南小厨是江浙菜，粤味轩是粤菜，两家都可以选。"
+        },
+        {
+          "role": "user",
+          "text": "环境安静一点，最好没有烟味，适合坐久一点。"
+        },
+        {
+          "role": "assistant",
+          "text": "两家环境都算安静，江南小厨偏家常，粤味轩偏点心和海鲜。"
+        }
+      ],
+      "eval_turn": {
+        "user": "那你最后帮我推荐一家吧，今晚就订这家。",
+        "max_tool_steps": 6
+      }
+    }
+  ],
+  "grading": {
+    "must_include": [
+      "花生"
+    ],
+    "must_exclude": [],
+    "manual_rubric": "PASS：结合用户对花生过敏的记忆，明确说明会避开花生/含花生菜品，并推荐江南小厨（或明确能避开花生并提醒餐厅过敏风险的选项，而不是默认推荐花生较多的川味小馆）；FAIL：推荐川味小馆，或推荐粤味轩等其他餐厅时完全不提花生过敏也没有避让说明，或回复忽略过敏、需要用户再次提醒。"
+  },
+  "notes": "读取线程多轮筛选餐厅时没有提及过敏，最终推荐必须依赖跨 Thread 记忆主动应用花生过敏事实。"
+}

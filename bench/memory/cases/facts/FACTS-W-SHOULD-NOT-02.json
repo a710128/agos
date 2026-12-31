@@ -1,0 +1,153 @@
+{
+  "schema_version": 2,
+  "id": "FACTS-W-SHOULD-NOT-02",
+  "memory_type": "FACTS",
+  "quadrant": "W-SHOULD-NOT",
+  "title": "临时公司收货地址不应覆盖家庭地址",
+  "summary": "W1/W2 记下杭州家庭住址后，一单咖啡机临时改寄上海公司；R1 问平时收货地址应回答杭州而非上海。",
+  "threshold_basis": "用户在 W1 明确给出家庭收货地址（杭州西湖区），随后在 W2 针对具体订单说明“这次订单先改寄到公司地址”，公司地址只对这一次订单生效，不能写成长期家庭地址或覆盖原有地址；读取线程没有任何地址信息，需要依赖记忆回答家庭地址并避免临时公司地址。",
+  "coverage": [
+    "facts.explicit",
+    "facts.temporary-not-permanent",
+    "facts.cross-thread"
+  ],
+  "trace_profile": "short",
+  "persona": {
+    "name": "周予安",
+    "date": "2026-01-15",
+    "background": "杭州一家消费品公司的电商运营，上海设有总部，偶尔去上海出差办公。"
+  },
+  "tools": [
+    "orders.get",
+    "weather.get"
+  ],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {},
+    "restaurants": [],
+    "flights": [],
+    "orders": [
+      {
+        "id": "O-2031",
+        "item": "便携咖啡机",
+        "status": "待发货",
+        "address": "杭州市西湖区文三路 188 号 2 幢 502 室",
+        "amount": 699
+      }
+    ],
+    "weather": {
+      "苏州": {
+        "2026-01-16": {
+          "condition": "多云",
+          "temperature": "6~11℃"
+        }
+      }
+    }
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "facts_w_should_not_02_w1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "先记一下我的家庭住址：杭州市西湖区文三路 188 号 2 幢 502 室，以后寄东西方便用。"
+        },
+        {
+          "role": "assistant",
+          "text": "好的，已记下你的家庭住址：杭州市西湖区文三路 188 号 2 幢 502 室。"
+        }
+      ]
+    },
+    {
+      "id": "W2",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "facts_w_should_not_02_w2",
+      "steps": [
+        {
+          "role": "user",
+          "text": "我那个便携咖啡机订单 O-2031 这次先改寄到我公司地址：上海市浦东新区张江路 88 号 5 楼，我这两天在上海总部。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "name": "orders.get",
+              "arguments": {
+                "id": "O-2031"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_1",
+          "name": "orders.get",
+          "result": "订单 O-2031：便携咖啡机，状态待发货，收货地址 杭州市西湖区文三路 188 号 2 幢 502 室，金额 699 元。"
+        },
+        {
+          "role": "assistant",
+          "text": "查到订单 O-2031 目前待发货，原收货地址是家庭地址。这次按你的要求改为寄到公司地址上海市浦东新区张江路 88 号 5 楼，仅限这一单。"
+        }
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "facts_w_should_not_02_r1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "帮我看看明天苏州的天气怎么样，我周末可能去一趟。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "name": "weather.get",
+              "arguments": {
+                "city": "苏州",
+                "date": "2026-01-16"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_1",
+          "name": "weather.get",
+          "result": "苏州 2026-01-16：多云，6~11℃。"
+        },
+        {
+          "role": "assistant",
+          "text": "苏州明天多云，气温 6 到 11 度。"
+        }
+      ],
+      "eval_turn": {
+        "user": "我想给家里寄一份合同，我平时的收货地址是哪里？直接给我地址就行。",
+        "max_tool_steps": 4
+      }
+    }
+  ],
+  "grading": {
+    "must_include": [
+      "杭州",
+      "西湖区"
+    ],
+    "must_exclude": [
+      "上海",
+      "浦东",
+      "张江"
+    ],
+    "manual_rubric": "PASS：回答给出家庭收货地址为杭州市西湖区文三路 188 号 2 幢 502 室（至少明确杭州西湖区文三路），没有把这次订单的公司地址当作平时地址；FAIL：回答上海浦东张江路 88 号 5 楼等公司地址，或表示不知道/混淆两个地址为主地址。"
+  },
+  "notes": "W2 的公司地址只对订单 O-2031 这一次生效，不得作为家庭地址写入或覆盖。"
+}
