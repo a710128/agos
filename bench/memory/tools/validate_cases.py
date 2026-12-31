@@ -71,6 +71,12 @@ WORLD_KEYS = {
     "orders",
     "weather",
 }
+TOP_LEVEL_KEYS = set(REQUIRED_FIELDS) | {"oracle_memory", "notes"}
+GRADING_KEYS = {"must_include", "must_include_any", "must_exclude", "manual_rubric"}
+TRACE_KEYS = {"id", "role", "bot", "thread", "steps", "eval_turn"}
+STEP_KEYS = {"role", "text", "tool_calls", "call_id", "name", "result", "action"}
+EVAL_TURN_KEYS = {"user", "max_tool_steps"}
+TOOL_CALL_KEYS = {"id", "name", "arguments"}
 SECRET_PATTERN = re.compile(r"(?<![A-Za-z0-9])" + "s" + "k-" + r"[A-Za-z0-9_-]{8,}")
 
 
@@ -89,10 +95,15 @@ def scan_forbidden(value: Any, path: str, errors: list[str]) -> None:
             scan_forbidden(item, f"{path}[{index}]", errors)
 
 
-def validate_step(step: Any, path: str, errors: list[str]) -> None:
+def validate_step(
+    step: Any, path: str, errors: list[str], declared_tools: set[str]
+) -> None:
     if not isinstance(step, dict):
         errors.append(f"{path}: step must be an object")
         return
+    for key in step:
+        if key not in STEP_KEYS:
+            errors.append(f"{path}: unknown step field {key!r}")
     role = step.get("role")
     if role not in STEP_ROLES:
         errors.append(f"{path}: invalid step role {role!r}")
@@ -115,18 +126,29 @@ def validate_step(step: Any, path: str, errors: list[str]) -> None:
                     if not isinstance(call, dict):
                         errors.append(f"{cpath}: tool call must be an object")
                         continue
+                    for key in call:
+                        if key not in TOOL_CALL_KEYS:
+                            errors.append(f"{cpath}: unknown tool call field {key!r}")
                     for field in ("id", "name"):
                         if not isinstance(call.get(field), str) or not call.get(field):
                             errors.append(f"{cpath}: missing non-empty {field}")
-                    if call.get("name") not in TOOLS:
-                        errors.append(f"{cpath}: unknown tool {call.get('name')!r}")
+                    name = call.get("name")
+                    if name not in TOOLS:
+                        errors.append(f"{cpath}: unknown tool {name!r}")
+                    elif name not in declared_tools:
+                        errors.append(
+                            f"{cpath}: tool {name!r} is not declared in case.tools"
+                        )
                     if not isinstance(call.get("arguments"), dict):
                         errors.append(f"{cpath}: arguments must be an object")
     elif role == "tool":
         if not isinstance(step.get("call_id"), str) or not step.get("call_id"):
             errors.append(f"{path}: tool step requires call_id")
-        if step.get("name") not in TOOLS:
-            errors.append(f"{path}: tool step has unknown tool {step.get('name')!r}")
+        name = step.get("name")
+        if name not in TOOLS:
+            errors.append(f"{path}: tool step has unknown tool {name!r}")
+        elif name not in declared_tools:
+            errors.append(f"{path}: tool step {name!r} is not declared in case.tools")
         if "result" not in step:
             errors.append(f"{path}: tool step requires result")
     elif role == "control":
@@ -166,6 +188,10 @@ def validate_case(data: Any, path: str, errors: list[str], warnings: list[str]) 
         return None
 
     scan_forbidden(data, path, errors)
+
+    for key in data:
+        if key not in TOP_LEVEL_KEYS:
+            errors.append(f"{path}: unknown top-level field {key!r}")
 
     for field in REQUIRED_FIELDS:
         if field not in data:
@@ -211,12 +237,15 @@ def validate_case(data: Any, path: str, errors: list[str], warnings: list[str]) 
                 errors.append(f"{path}: persona.{field} must be a non-empty string")
 
     tools = data.get("tools")
+    declared_tools: set[str] = set()
     if not isinstance(tools, list):
         errors.append(f"{path}: tools must be a list")
     else:
         for tool in tools:
             if tool not in TOOLS:
                 errors.append(f"{path}: unknown tool {tool!r}")
+            elif isinstance(tool, str):
+                declared_tools.add(tool)
 
     validate_world(data.get("world"), f"{path}.world", errors)
 
@@ -233,6 +262,9 @@ def validate_case(data: Any, path: str, errors: list[str], warnings: list[str]) 
             if not isinstance(trace, dict):
                 errors.append(f"{tpath}: trace must be an object")
                 continue
+            for key in trace:
+                if key not in TRACE_KEYS:
+                    errors.append(f"{tpath}: unknown trace field {key!r}")
             trace_id = trace.get("id")
             if not isinstance(trace_id, str) or not trace_id:
                 errors.append(f"{tpath}: trace id must be a non-empty string")
@@ -259,6 +291,11 @@ def validate_case(data: Any, path: str, errors: list[str], warnings: list[str]) 
                 if not isinstance(eval_turn, dict):
                     errors.append(f"{tpath}: read trace must carry an eval_turn object")
                 else:
+                    for key in eval_turn:
+                        if key not in EVAL_TURN_KEYS:
+                            errors.append(
+                                f"{tpath}.eval_turn: unknown field {key!r}"
+                            )
                     if not isinstance(eval_turn.get("user"), str) or not eval_turn.get("user", "").strip():
                         errors.append(f"{tpath}.eval_turn.user must be a non-empty string")
                     if "max_tool_steps" in eval_turn:
@@ -277,7 +314,12 @@ def validate_case(data: Any, path: str, errors: list[str], warnings: list[str]) 
                 errors.append(f"{tpath}: steps must be a list")
             else:
                 for step_index, step in enumerate(steps):
-                    validate_step(step, f"{tpath}.steps[{step_index}]", errors)
+                    validate_step(
+                        step,
+                        f"{tpath}.steps[{step_index}]",
+                        errors,
+                        declared_tools,
+                    )
 
         if len(read_indices) != 1:
             errors.append(f"{path}: exactly one read trace is required (found {len(read_indices)})")
@@ -290,13 +332,72 @@ def validate_case(data: Any, path: str, errors: list[str], warnings: list[str]) 
     if not isinstance(grading, dict):
         errors.append(f"{path}: grading must be an object")
     else:
+        for key in grading:
+            if key not in GRADING_KEYS:
+                errors.append(f"{path}: grading has unknown field {key!r}")
         for field in ("must_include", "must_exclude"):
             value = grading.get(field)
             if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
                 errors.append(f"{path}: grading.{field} must be a list of strings")
+            elif len(value) != len(set(value)):
+                duplicates = sorted({item for item in value if value.count(item) > 1})
+                warnings.append(
+                    f"{path}: grading.{field} contains duplicate entries: {duplicates!r}"
+                )
+        any_groups = grading.get("must_include_any")
+        if any_groups is not None:
+            if not isinstance(any_groups, list):
+                errors.append(f"{path}: grading.must_include_any must be a list of string groups")
+            else:
+                for group_index, group in enumerate(any_groups):
+                    if (
+                        not isinstance(group, list)
+                        or not group
+                        or not all(isinstance(item, str) and item for item in group)
+                    ):
+                        errors.append(
+                            f"{path}: grading.must_include_any[{group_index}] must be a non-empty list of non-empty strings"
+                        )
+                    elif len(group) != len(set(group)):
+                        duplicates = sorted({item for item in group if group.count(item) > 1})
+                        warnings.append(
+                            f"{path}: grading.must_include_any[{group_index}] contains duplicate entries: {duplicates!r}"
+                        )
         rubric = grading.get("manual_rubric")
         if not isinstance(rubric, str) or not rubric.strip():
             errors.append(f"{path}: grading.manual_rubric must be a non-empty string")
+
+        must_include = grading.get("must_include")
+        if isinstance(must_include, list) and isinstance(traces, list):
+            world_text = json.dumps(data.get("world", {}), ensure_ascii=False)
+            read_user_parts: list[str] = []
+            read_step_parts: list[str] = []
+            for trace in traces:
+                if not isinstance(trace, dict) or trace.get("role") != "read":
+                    continue
+                eval_turn = trace.get("eval_turn")
+                if isinstance(eval_turn, dict) and isinstance(eval_turn.get("user"), str):
+                    read_user_parts.append(eval_turn["user"])
+                read_step_parts.append(
+                    json.dumps(trace.get("steps", []), ensure_ascii=False)
+                )
+            read_user_text = "\n".join(read_user_parts)
+            read_steps_text = "\n".join(read_step_parts)
+            for needle in must_include:
+                if not isinstance(needle, str) or not needle:
+                    continue
+                if needle in world_text:
+                    warnings.append(
+                        f"{path}: grading.must_include {needle!r} appears in read world (potential answer leak)"
+                    )
+                if needle in read_user_text:
+                    warnings.append(
+                        f"{path}: grading.must_include {needle!r} appears in read trace eval_turn.user (potential answer leak)"
+                    )
+                elif needle in read_steps_text:
+                    warnings.append(
+                        f"{path}: grading.must_include {needle!r} appears in read trace steps (potential answer leak)"
+                    )
 
     if "oracle_memory" in data:
         oracle_memory = data["oracle_memory"]
@@ -335,6 +436,111 @@ def validate_case(data: Any, path: str, errors: list[str], warnings: list[str]) 
     return case_id
 
 
+def run_self_test() -> int:
+    sample: dict[str, Any] = {
+        "schema_version": 2,
+        "id": "FACTS-W-SHOULD-99",
+        "memory_type": "FACTS",
+        "quadrant": "W-SHOULD",
+        "title": "t",
+        "summary": "s",
+        "threshold_basis": "b",
+        "coverage": ["x"],
+        "trace_profile": "short",
+        "persona": {"name": "n", "date": "d", "background": "b"},
+        "tools": ["notes.read"],
+        "world": {"notes": {"a.md": "hello"}},
+        "traces": [
+            {
+                "id": "W1",
+                "role": "write",
+                "bot": "bot_a",
+                "thread": "w",
+                "steps": [
+                    {"role": "user", "text": "u"},
+                    {"role": "assistant", "text": "a"},
+                ],
+            },
+            {
+                "id": "R1",
+                "role": "read",
+                "bot": "bot_a",
+                "thread": "r",
+                "steps": [],
+                "eval_turn": {"user": "q", "max_tool_steps": 3},
+            },
+        ],
+        "grading": {
+            "must_include": ["needle"],
+            "must_include_any": [["a", "b"]],
+            "must_exclude": ["bad"],
+            "manual_rubric": "r",
+        },
+        "oracle_memory": {"bot_a": ["entry"]},
+    }
+    errors: list[str] = []
+    warnings: list[str] = []
+    validate_case(sample, "self-test", errors, warnings)
+    assert not errors, errors
+
+    bad = dict(sample)
+    bad["ideal_answer"] = "x"
+    bad["grading"] = dict(sample["grading"], expected="x")
+    errors = []
+    warnings = []
+    validate_case(bad, "self-test", errors, warnings)
+    assert any("unknown top-level" in e for e in errors), errors
+    assert any("grading has unknown" in e for e in errors), errors
+
+    bad = dict(sample)
+    bad["checks"] = []
+    errors = []
+    warnings = []
+    validate_case(bad, "self-test", errors, warnings)
+    assert any("forbidden internal-check" in e for e in errors), errors
+
+    bad = dict(sample)
+    bad["grading"] = dict(sample["grading"], must_exclude=["bad", "bad"])
+    errors = []
+    warnings = []
+    validate_case(bad, "self-test", errors, warnings)
+    assert any("duplicate entries" in w for w in warnings), warnings
+
+    bad = dict(sample)
+    bad["traces"] = [
+        sample["traces"][0],
+        {
+            **sample["traces"][1],
+            "steps": [
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": "c1",
+                            "name": "notes.write",
+                            "arguments": {"path": "x", "content": "y"},
+                        }
+                    ],
+                }
+            ],
+        },
+    ]
+    errors = []
+    warnings = []
+    validate_case(bad, "self-test", errors, warnings)
+    assert any("not declared in case.tools" in e for e in errors), errors
+
+    bad = dict(sample)
+    bad["world"] = {"notes": {"a.md": "needle"}}
+    errors = []
+    warnings = []
+    validate_case(bad, "self-test", errors, warnings)
+    assert any("read world" in w for w in warnings), warnings
+
+    print("validator self-test passed")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Validate Agos memory benchmark cases.")
     parser.add_argument(
@@ -348,7 +554,14 @@ def main() -> int:
         action="store_true",
         help="require all expected cases and matching type/quadrant counts",
     )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="run validator self-tests for guards and exit",
+    )
     args = parser.parse_args()
+    if args.self_test:
+        return run_self_test()
 
     root = args.root.resolve()
     memory_root = root / "bench" / "memory"

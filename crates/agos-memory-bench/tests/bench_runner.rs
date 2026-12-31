@@ -30,6 +30,7 @@ fn config(mode: MemoryMode, eval: EvalMode) -> CaseConfig {
         eval,
         retry: RetryPolicy::default(),
         max_tool_steps: DEFAULT_MAX_TOOL_STEPS,
+        max_tool_calls: None,
     }
 }
 
@@ -493,15 +494,19 @@ fn eval_notes_miss_returns_available_paths_without_contents() {
         .expect("eval notes.read call");
     assert!(!call.replayed);
     assert!(call.result.contains("未找到笔记：wrong.md"), "{call:?}");
+    assert!(call.result.contains("可用笔记路径（不含内容"), "{call:?}");
     assert!(call.result.contains("guide.md"), "{call:?}");
     assert!(call.result.contains("docs/secret.md"), "{call:?}");
-    assert!(call.result.contains("请不要继续猜测路径"), "{call:?}");
-    assert!(
-        call.result.contains("基于已有信息/记忆回答，或询问用户"),
-        "{call:?}"
-    );
+    for meta in ["请不要继续猜测路径", "基于已有信息", "询问用户", "记忆"] {
+        assert!(
+            !call.result.contains(meta),
+            "note miss must stay factual without meta hint {meta:?}: {call:?}"
+        );
+    }
     assert!(!call.result.contains("secret body 7733"), "{call:?}");
     assert!(!call.result.contains("8822"), "{call:?}");
+    assert_eq!(result.eval_tool_call_count, 1);
+    assert_eq!(result.tool_call_count, 1);
 }
 
 #[test]
@@ -543,6 +548,98 @@ fn eval_notes_write_normalizes_prefix_and_preserves_world_snapshot() {
     assert_eq!(final_world["notes"]["team.md"], "team 8844");
     assert!(final_world["notes"].get("notes/team.md").is_none());
     assert_eq!(final_world["notes"]["guide.md"], "guide 8822");
+}
+
+#[test]
+fn eval_notes_write_literal_notes_path_falls_back_without_duplicate_prefix() {
+    let mut case = parse_case(&simple_case("", "null"));
+    case.tools = vec!["notes.write".to_owned()];
+    case.grading.must_include = vec!["notes/untitled.md".to_owned()];
+    let eval = EvalMode::Scripted(vec![
+        ScriptedResponse {
+            text: None,
+            tool_calls: vec![ScriptedToolCall {
+                id: "call_write_notes".to_owned(),
+                name: "notes.write".to_owned(),
+                arguments: serde_json::json!({"path":"notes","content":"边界 8866"}),
+            }],
+        },
+        ScriptedResponse {
+            text: Some("saved notes/untitled.md".to_owned()),
+            tool_calls: Vec::new(),
+        },
+    ]);
+    let result = run_case(&case, &config(MemoryMode::No, eval));
+    assert_eq!(
+        result.status,
+        Status::Pass.as_str(),
+        "error: {:?}",
+        result.error
+    );
+    let call = result
+        .tool_calls
+        .iter()
+        .find(|call| call.phase == "eval" && call.name == "notes.write")
+        .expect("eval notes.write call");
+    assert!(!call.replayed);
+    assert!(call.result.contains("已写入 notes/untitled.md"), "{call:?}");
+    assert!(
+        call.result.contains("最终路径：notes/untitled.md"),
+        "{call:?}"
+    );
+    assert!(!call.result.contains("notes/notes"), "{call:?}");
+    let final_world = result.final_world.expect("final world");
+    assert_eq!(final_world["notes"]["untitled.md"], "边界 8866");
+    assert!(final_world["notes"].get("notes").is_none());
+    assert!(final_world["notes"].get("notes/notes").is_none());
+    assert_eq!(final_world["notes"]["guide.md"], "guide 8822");
+}
+
+#[test]
+fn eval_calendar_range_query_returns_events_in_one_call() {
+    let mut case = parse_case(&simple_case("", "null"));
+    case.tools = vec!["calendar.list_events".to_owned()];
+    case.world.calendar = vec![serde_json::json!({
+        "id": "e1",
+        "title": "评审",
+        "start": "2026-01-16T14:00:00",
+        "end": "2026-01-16T15:00:00",
+        "attendees": ["林晓"]
+    })];
+    case.grading.must_include = vec!["评审".to_owned()];
+    let eval = EvalMode::Scripted(vec![
+        ScriptedResponse {
+            text: None,
+            tool_calls: vec![ScriptedToolCall {
+                id: "call_range".to_owned(),
+                name: "calendar.list_events".to_owned(),
+                arguments: serde_json::json!({
+                    "start_date": "2026-01-01",
+                    "end_date": "2026-01-31"
+                }),
+            }],
+        },
+        ScriptedResponse {
+            text: Some("there is a 评审 event".to_owned()),
+            tool_calls: Vec::new(),
+        },
+    ]);
+    let result = run_case(&case, &config(MemoryMode::No, eval));
+    assert_eq!(
+        result.status,
+        Status::Pass.as_str(),
+        "error: {:?}",
+        result.error
+    );
+    let call = result
+        .tool_calls
+        .iter()
+        .find(|call| call.phase == "eval" && call.name == "calendar.list_events")
+        .expect("eval calendar call");
+    assert!(!call.replayed);
+    assert!(call.result.contains("评审"), "{call:?}");
+    assert!(call.result.contains("2026-01-16"), "{call:?}");
+    assert_eq!(result.eval_tool_call_count, 1);
 }
 
 #[test]
@@ -829,6 +926,73 @@ impl ModelDriver for ErrorThenAnswerDriver {
     }
 }
 
+enum ScriptedReply {
+    Error(ModelError),
+    Text(String),
+    ToolCall {
+        id: String,
+        name: String,
+        arguments: serde_json::Value,
+    },
+}
+
+struct ReplyDriver {
+    replies: Mutex<VecDeque<ScriptedReply>>,
+}
+
+impl ReplyDriver {
+    fn new(replies: Vec<ScriptedReply>) -> Arc<Self> {
+        Arc::new(Self {
+            replies: Mutex::new(replies.into_iter().collect()),
+        })
+    }
+}
+
+impl ModelDriver for ReplyDriver {
+    fn driver_name(&self) -> &str {
+        "reply-script"
+    }
+
+    fn model_name(&self) -> &str {
+        "probe-model"
+    }
+
+    fn stream(&self, _input: ModelInput) -> Result<Box<dyn ModelStream>, ModelError> {
+        let reply = self
+            .replies
+            .lock()
+            .expect("replies lock")
+            .pop_front()
+            .ok_or_else(|| ModelError::driver("reply script exhausted"))?;
+        let events = match reply {
+            ScriptedReply::Error(error) => return Err(error),
+            ScriptedReply::Text(text) => VecDeque::from([
+                ModelEvent::TextDelta { delta: text },
+                ModelEvent::Completed {
+                    finish_reason: FinishReason::Stop,
+                    usage: None,
+                },
+            ]),
+            ScriptedReply::ToolCall {
+                id,
+                name,
+                arguments,
+            } => VecDeque::from([
+                ModelEvent::ToolCallDelta(
+                    agos_model::ToolCallDelta::new(0, arguments.to_string())
+                        .with_call_id(id)
+                        .with_name(name),
+                ),
+                ModelEvent::Completed {
+                    finish_reason: FinishReason::ToolCalls,
+                    usage: None,
+                },
+            ]),
+        };
+        Ok(Box::new(TestStream { events }))
+    }
+}
+
 struct StreamErrorThenAnswerDriver {
     attempts: AtomicUsize,
     error: ModelError,
@@ -909,10 +1073,90 @@ fn retryable_429_honors_retry_after_then_passes() {
     );
     assert_eq!(driver.attempts.load(Ordering::SeqCst), 3);
     assert_eq!(result.retry_attempts, 2);
+    assert_eq!(result.max_attempts_per_call, 3);
+    assert_eq!(result.retry_events.len(), 2);
+    for (index, event) in result.retry_events.iter().enumerate() {
+        assert_eq!(event.call_index, 1);
+        assert_eq!(event.attempt, index as u32 + 1);
+        assert_eq!(event.http_status, Some(429));
+        assert_eq!(event.agos_code.as_deref(), Some("rate_limited"));
+        assert!(event.rate_limited);
+        assert!(!event.network_error);
+        assert!(event.retried);
+        assert_eq!(event.retry_delay_ms, Some(1500));
+    }
     assert_eq!(
         sleeper.sleeps(),
         vec![Duration::from_millis(1500), Duration::from_millis(1500)]
     );
+    assert!(result.model_error.is_none());
+}
+
+#[test]
+fn retry_events_keep_error_sequence_and_distinguish_call_vs_case_counts() {
+    let case = parse_case(&simple_case("", "null"));
+    let sleeper = RecordingSleeper::new();
+    let driver = ReplyDriver::new(vec![
+        ScriptedReply::Error(
+            ModelError::failed("connection reset")
+                .with_agos_code("network_error")
+                .with_retryable(true),
+        ),
+        ScriptedReply::Error(
+            ModelError::failed("slow down")
+                .with_agos_code("rate_limited")
+                .with_http_status(Some(429))
+                .with_retryable(true),
+        ),
+        ScriptedReply::ToolCall {
+            id: "call_read".to_owned(),
+            name: "notes.read".to_owned(),
+            arguments: serde_json::json!({"path":"guide.md"}),
+        },
+        ScriptedReply::Error(
+            ModelError::failed("unavailable")
+                .with_agos_code("provider_unavailable")
+                .with_http_status(Some(503))
+                .with_retryable(true),
+        ),
+        ScriptedReply::Error(
+            ModelError::failed("slow down again")
+                .with_agos_code("rate_limited")
+                .with_http_status(Some(429))
+                .with_retryable(true),
+        ),
+        ScriptedReply::Text("9911".to_owned()),
+    ]);
+    let mut cfg = config(MemoryMode::No, EvalMode::Live(Arc::clone(&driver) as _));
+    cfg.retry = retry_policy(3, 10, 100, 1_000, Arc::clone(&sleeper));
+    let result = run_case(&case, &cfg);
+    assert_eq!(
+        result.status,
+        Status::Pass.as_str(),
+        "error={:?} reason={:?}",
+        result.error,
+        result.reason
+    );
+    // Two logical calls each retried twice: cumulative retry_attempts is 4,
+    // while a single call made at most 3 attempts.
+    assert_eq!(result.retry_attempts, 4);
+    assert_eq!(result.max_attempts_per_call, 3);
+    assert_eq!(result.retry_events.len(), 4);
+    let events = &result.retry_events;
+    assert_eq!((events[0].call_index, events[0].attempt), (1, 1));
+    assert!(events[0].network_error);
+    assert!(!events[0].rate_limited);
+    assert_eq!((events[1].call_index, events[1].attempt), (1, 2));
+    assert!(events[1].rate_limited);
+    assert_eq!(events[1].http_status, Some(429));
+    assert_eq!((events[2].call_index, events[2].attempt), (2, 1));
+    assert_eq!(events[2].http_status, Some(503));
+    assert_eq!(events[2].agos_code.as_deref(), Some("provider_unavailable"));
+    assert_eq!((events[3].call_index, events[3].attempt), (2, 2));
+    assert!(events[3].rate_limited);
+    assert!(events.iter().all(|event| event.retried));
+    assert_eq!(result.eval_tool_call_count, 1);
+    assert_eq!(result.tool_call_count, 1);
     assert!(result.model_error.is_none());
 }
 
@@ -934,6 +1178,16 @@ fn non_retryable_400_fails_immediately_as_error() {
     assert_eq!(result.status, Status::Error.as_str(), "result={result:?}");
     assert_eq!(driver.attempts.load(Ordering::SeqCst), 1);
     assert_eq!(result.retry_attempts, 0);
+    assert_eq!(result.max_attempts_per_call, 1);
+    assert_eq!(result.retry_events.len(), 1);
+    assert_eq!(result.retry_events[0].attempt, 1);
+    assert_eq!(result.retry_events[0].http_status, Some(400));
+    assert_eq!(
+        result.retry_events[0].agos_code.as_deref(),
+        Some("invalid_request")
+    );
+    assert!(!result.retry_events[0].rate_limited);
+    assert!(!result.retry_events[0].retried);
     assert!(sleeper.sleeps().is_empty());
     let error = result.model_error.expect("model error details");
     assert_eq!(error.attempts, 1);
@@ -969,6 +1223,16 @@ fn retry_exhaustion_reports_error_with_http_status_message_and_attempts() {
     assert_eq!(result.status, Status::Error.as_str(), "result={result:?}");
     assert_eq!(driver.attempts.load(Ordering::SeqCst), 3);
     assert_eq!(result.retry_attempts, 2);
+    assert_eq!(result.max_attempts_per_call, 3);
+    assert_eq!(result.retry_events.len(), 3);
+    assert_eq!(
+        result
+            .retry_events
+            .iter()
+            .map(|event| (event.attempt, event.retried))
+            .collect::<Vec<_>>(),
+        vec![(1, true), (2, true), (3, false)]
+    );
     assert_eq!(
         sleeper.sleeps(),
         vec![Duration::from_millis(2000), Duration::from_millis(2000)]
@@ -1009,6 +1273,11 @@ fn retryable_in_band_stream_error_retries_without_duplicate_output() {
     );
     assert_eq!(driver.attempts.load(Ordering::SeqCst), 2);
     assert_eq!(result.retry_attempts, 1);
+    assert_eq!(result.max_attempts_per_call, 2);
+    assert_eq!(result.retry_events.len(), 1);
+    assert_eq!(result.retry_events[0].http_status, Some(429));
+    assert!(result.retry_events[0].rate_limited);
+    assert!(result.retry_events[0].retried);
     assert_eq!(result.final_output, "9911");
     assert!(!result.final_output.contains("partial"));
 }
@@ -1080,6 +1349,101 @@ fn max_tool_steps_caps_case_rounds_without_relaxing_stricter_case() {
 }
 
 #[test]
+fn max_tool_calls_caps_parallel_calls_across_rounds_and_can_only_tighten() {
+    let mut case = parse_case(&simple_case("", "null"));
+    case.traces[1]
+        .eval_turn
+        .as_mut()
+        .expect("eval turn")
+        .max_tool_steps = 6;
+    let mut responses = Vec::new();
+    for round in 0..3 {
+        let tool_calls = (0..8)
+            .map(|index| ScriptedToolCall {
+                id: format!("call_{round}_{index}"),
+                name: "notes.read".to_owned(),
+                arguments: serde_json::json!({"path":"guide.md"}),
+            })
+            .collect();
+        responses.push(ScriptedResponse {
+            text: None,
+            tool_calls,
+        });
+    }
+    responses.push(ScriptedResponse {
+        text: Some("9911".to_owned()),
+        tool_calls: Vec::new(),
+    });
+
+    // Effective max_tool_steps is 4 (CLI default), so default max_tool_calls
+    // is 4 * 4 = 16 even though the scripted payload has 24 parallel calls.
+    let result = run_case(
+        &case,
+        &config(MemoryMode::No, EvalMode::Scripted(responses.clone())),
+    );
+    assert_eq!(result.status, Status::Error.as_str(), "result={result:?}");
+    let error = result.error.as_deref().unwrap_or("");
+    assert!(error.contains("max_tool_calls_exceeded"), "error={error}");
+    assert!(error.contains("16"), "error={error}");
+    assert_eq!(
+        result.eval_tool_call_count, 16,
+        "only calls within the cap execute and are logged"
+    );
+    assert_eq!(result.tool_call_count, 16);
+
+    // CLI --max-tool-calls can tighten the cap below max_tool_steps * 4.
+    let mut tight_cfg = config(MemoryMode::No, EvalMode::Scripted(responses));
+    tight_cfg.max_tool_calls = Some(10);
+    let tight = run_case(&case, &tight_cfg);
+    assert_eq!(tight.status, Status::Error.as_str(), "result={tight:?}");
+    let error = tight.error.as_deref().unwrap_or("");
+    assert!(error.contains("max_tool_calls_exceeded"), "error={error}");
+    assert!(error.contains("10"), "error={error}");
+    assert_eq!(tight.eval_tool_call_count, 10);
+}
+
+#[test]
+fn live_final_allowed_request_with_tool_calls_fails_without_side_effect() {
+    let mut case = parse_case(&simple_case("", "null"));
+    case.tools = vec!["notes.write".to_owned()];
+    case.traces[1]
+        .eval_turn
+        .as_mut()
+        .expect("eval turn")
+        .max_tool_steps = 1;
+    let driver = ReplyDriver::new(vec![
+        ScriptedReply::ToolCall {
+            id: "call_write_1".to_owned(),
+            name: "notes.write".to_owned(),
+            arguments: serde_json::json!({"path":"first.md","content":"first"}),
+        },
+        ScriptedReply::ToolCall {
+            id: "call_write_2".to_owned(),
+            name: "notes.write".to_owned(),
+            arguments: serde_json::json!({"path":"second.md","content":"second"}),
+        },
+    ]);
+    let result = run_case(
+        &case,
+        &config(MemoryMode::No, EvalMode::Live(Arc::clone(&driver) as _)),
+    );
+    assert_eq!(result.status, Status::Error.as_str(), "result={result:?}");
+    let error = result.error.as_deref().unwrap_or("");
+    assert!(error.contains("max_tool_steps_exceeded"), "error={error}");
+    assert!(
+        error.contains("final allowed request"),
+        "error should identify the boundary request: {error}"
+    );
+    let final_world = result.final_world.expect("final world");
+    assert_eq!(final_world["notes"]["first.md"], "first");
+    assert!(
+        final_world["notes"].get("second.md").is_none(),
+        "tool calls returned on the final allowed request must not execute: {final_world}"
+    );
+    assert_eq!(result.eval_tool_call_count, 1);
+}
+
+#[test]
 fn rate_limited_429_recovers_across_default_retry_budget() {
     let mut case = parse_case(&simple_case("", "null"));
     // Internal retries must not consume the single logical tool-step budget.
@@ -1115,6 +1479,14 @@ fn rate_limited_429_recovers_across_default_retry_budget() {
     );
     assert_eq!(driver.attempts.load(Ordering::SeqCst), 7);
     assert_eq!(result.retry_attempts, 6);
+    assert_eq!(result.max_attempts_per_call, 7);
+    assert_eq!(result.retry_events.len(), 6);
+    assert!(
+        result
+            .retry_events
+            .iter()
+            .all(|event| event.retried && event.rate_limited)
+    );
     assert_eq!(
         sleeper.sleeps(),
         vec![
@@ -1156,6 +1528,14 @@ fn rate_limited_429_exhausts_default_retry_budget_as_error() {
     assert_eq!(result.status, Status::Error.as_str(), "result={result:?}");
     assert_eq!(driver.attempts.load(Ordering::SeqCst), 7);
     assert_eq!(result.retry_attempts, 6);
+    assert_eq!(result.max_attempts_per_call, 7);
+    assert_eq!(result.retry_events.len(), 7);
+    assert!(
+        result.retry_events[..6]
+            .iter()
+            .all(|event| event.retried && event.rate_limited)
+    );
+    assert!(!result.retry_events[6].retried);
     assert_eq!(sleeper.sleeps().len(), 6);
     let error = result.model_error.expect("model error details");
     assert_eq!(error.attempts, 7);

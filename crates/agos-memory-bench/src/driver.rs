@@ -13,7 +13,7 @@ use agos_model::{
 use serde_json::Value;
 
 use crate::case::Step;
-use crate::retry::{ModelErrorInfo, RetryPolicy, is_retryable_error};
+use crate::retry::{ModelErrorInfo, RetryAttemptRecord, RetryPolicy, is_retryable_error};
 
 /// One scripted tool call produced during trace replay.
 #[derive(Debug, Clone, PartialEq)]
@@ -68,6 +68,8 @@ struct DriverState {
     max_steps_exceeded: bool,
     last_live_error: Option<ModelErrorInfo>,
     live_retries: u64,
+    retry_events: Vec<RetryAttemptRecord>,
+    max_call_attempts: u32,
 }
 
 /// Model driver that replays scripted trace responses and can switch to a
@@ -92,6 +94,8 @@ impl BenchDriver {
                 max_steps_exceeded: false,
                 last_live_error: None,
                 live_retries: 0,
+                retry_events: Vec::new(),
+                max_call_attempts: 0,
             }),
             live,
             model_name: model_name.into(),
@@ -126,6 +130,8 @@ impl BenchDriver {
         state.max_steps_exceeded = false;
         state.last_live_error = None;
         state.live_retries = 0;
+        state.retry_events.clear();
+        state.max_call_attempts = 0;
     }
 
     /// Number of logical live model calls issued in the current live phase.
@@ -143,6 +149,17 @@ impl BenchDriver {
         self.lock().last_live_error.clone()
     }
 
+    /// Failed live attempt records in attempt order for the current live phase.
+    pub fn retry_events(&self) -> Vec<RetryAttemptRecord> {
+        self.lock().retry_events.clone()
+    }
+
+    /// Maximum attempts made by any single logical live model call (`0` when
+    /// no live model call was attempted).
+    pub fn max_call_attempts(&self) -> u32 {
+        self.lock().max_call_attempts
+    }
+
     /// Whether the live request limit was exceeded.
     pub fn max_steps_exceeded(&self) -> bool {
         self.lock().max_steps_exceeded
@@ -156,6 +173,30 @@ impl BenchDriver {
     fn record_live_error(&self, error: &ModelError, attempts: u32, retry_exhausted: bool) {
         self.lock().last_live_error =
             Some(ModelErrorInfo::from_error(error, attempts, retry_exhausted));
+    }
+
+    fn record_attempt(
+        &self,
+        error: &ModelError,
+        call_index: u32,
+        attempt: u32,
+        retried: bool,
+        retry_delay_ms: Option<u64>,
+    ) {
+        let mut state = self.lock();
+        state.max_call_attempts = state.max_call_attempts.max(attempt);
+        state.retry_events.push(RetryAttemptRecord::from_error(
+            error,
+            call_index,
+            attempt,
+            retried,
+            retry_delay_ms,
+        ));
+    }
+
+    fn record_call_success(&self, attempt: u32) {
+        let mut state = self.lock();
+        state.max_call_attempts = state.max_call_attempts.max(attempt);
     }
 
     fn attempt_live(
@@ -199,7 +240,7 @@ impl ModelDriver for BenchDriver {
     }
 
     fn stream(&self, input: ModelInput) -> Result<Box<dyn ModelStream>, ModelError> {
-        let live = {
+        let (live, call_index, is_final_request) = {
             let mut state = self.lock();
             match state.mode {
                 DriverMode::Scripted => {
@@ -224,9 +265,13 @@ impl ModelDriver for BenchDriver {
                             ModelError::driver(message).with_agos_code("max_tool_steps_exceeded")
                         );
                     }
-                    self.live
+                    let call_index = u32::try_from(state.live_requests).unwrap_or(u32::MAX);
+                    let is_final_request = state.live_requests >= state.live_limit;
+                    let live = self
+                        .live
                         .clone()
-                        .ok_or_else(|| ModelError::driver("live model driver is not configured"))?
+                        .ok_or_else(|| ModelError::driver("live model driver is not configured"))?;
+                    (live, call_index, is_final_request)
                 }
             }
         };
@@ -263,9 +308,26 @@ impl ModelDriver for BenchDriver {
                 return Err(ModelError::cancelled());
             }
             match Self::attempt_live(&live, &adapted, &aliases) {
-                Ok(events) => return Ok(Box::new(BufferedStream::new(events))),
+                Ok(events) => {
+                    self.record_call_success(attempt);
+                    if is_final_request
+                        && events
+                            .iter()
+                            .any(|event| matches!(event, ModelEvent::ToolCallDelta(_)))
+                    {
+                        self.lock().max_steps_exceeded = true;
+                        let message = format!(
+                            "eval max_tool_steps exceeded (tool calls returned on final allowed request {call_index})"
+                        );
+                        return Err(
+                            ModelError::driver(message).with_agos_code("max_tool_steps_exceeded")
+                        );
+                    }
+                    return Ok(Box::new(BufferedStream::new(events)));
+                }
                 Err(error) => {
                     if !is_retryable_error(&error) {
+                        self.record_attempt(&error, call_index, attempt, false, None);
                         let returned = if error.retryable() {
                             error.clone().with_retryable(false)
                         } else {
@@ -275,6 +337,7 @@ impl ModelDriver for BenchDriver {
                         return Err(returned);
                     }
                     if attempt >= max_attempts {
+                        self.record_attempt(&error, call_index, attempt, false, None);
                         let exhausted = retry_exhausted_error(&error, attempt);
                         self.record_live_error(&error, attempt, true);
                         return Err(exhausted);
@@ -286,6 +349,7 @@ impl ModelDriver for BenchDriver {
                             .wrapping_add(u64::from(attempt)),
                         error.retry_after_ms(),
                     );
+                    self.record_attempt(&error, call_index, attempt, true, Some(delay_ms));
                     {
                         let mut state = self.lock();
                         state.live_retries += 1;

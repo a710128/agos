@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::retry::ModelErrorInfo;
+use crate::retry::{ModelErrorInfo, RetryAttemptRecord};
 use crate::tools::ToolCallLog;
 
 /// One case x memory mode result.
@@ -36,6 +36,10 @@ pub struct CaseResult {
     pub final_output: String,
     /// Tool call summaries.
     pub tool_calls: Vec<ToolCallLog>,
+    /// Total recorded tool calls across all phases.
+    pub tool_call_count: usize,
+    /// Recorded tool calls during the eval phase.
+    pub eval_tool_call_count: usize,
     /// Wall-clock duration in milliseconds.
     pub duration_ms: u64,
     /// Error text for ERROR runs (provider/runner errors, never grading FAIL).
@@ -50,8 +54,15 @@ pub struct CaseResult {
     pub temp_home: Option<String>,
     /// Final deterministic world snapshot.
     pub final_world: Option<Value>,
-    /// Total retry sleeps performed during the live eval phase.
+    /// Total retry sleeps performed across live eval model calls in the case
+    /// (cumulative case-level count, not a per-call attempt count).
     pub retry_attempts: u32,
+    /// Failed live eval model attempts in chronological attempt order, kept
+    /// even when a later attempt succeeds.
+    pub retry_events: Vec<RetryAttemptRecord>,
+    /// Maximum attempts made by any single logical live eval model call (`0`
+    /// when no live eval model call ran).
+    pub max_attempts_per_call: u32,
     /// Structured terminal live eval model error metadata, if any.
     pub model_error: Option<ModelErrorInfo>,
 }
@@ -78,6 +89,8 @@ impl CaseResult {
             manual_rubric: case.grading.manual_rubric.clone(),
             final_output: String::new(),
             tool_calls: Vec::new(),
+            tool_call_count: 0,
+            eval_tool_call_count: 0,
             duration_ms: 0,
             error: is_error.then_some(message.clone()),
             reason: (!is_error).then_some(message),
@@ -86,6 +99,8 @@ impl CaseResult {
             temp_home: None,
             final_world: None,
             retry_attempts: 0,
+            retry_events: Vec::new(),
+            max_attempts_per_call: 0,
             model_error: None,
         }
     }
@@ -291,6 +306,31 @@ pub fn render_markdown(report: &RunReport) -> String {
         if result.retry_attempts > 0 {
             out.push_str(&format!("- Retry attempts: {}\n", result.retry_attempts));
         }
+        if result.max_attempts_per_call > 0 {
+            out.push_str(&format!(
+                "- Max attempts per call: {}\n",
+                result.max_attempts_per_call
+            ));
+        }
+        for event in &result.retry_events {
+            out.push_str(&format!(
+                "- Retry event: call={} attempt={} kind={} agos_code={:?} http_status={:?} provider_code={:?} retryable={} timeout={} rate_limited={} network_error={} retried={} retry_delay_ms={:?} retry_after_ms={:?} message={}\n",
+                event.call_index,
+                event.attempt,
+                event.kind,
+                event.agos_code,
+                event.http_status,
+                event.provider_code,
+                event.retryable,
+                event.timeout,
+                event.rate_limited,
+                event.network_error,
+                event.retried,
+                event.retry_delay_ms,
+                event.retry_after_ms,
+                event.message,
+            ));
+        }
         if let Some(reason) = &result.reason {
             out.push_str(&format!("- Reason: {reason}\n"));
         }
@@ -321,7 +361,10 @@ pub fn render_markdown(report: &RunReport) -> String {
             ));
         }
         out.push_str(&format!("- Manual rubric: {}\n", result.manual_rubric));
-        out.push_str(&format!("- Tool calls: {}\n", result.tool_calls.len()));
+        out.push_str(&format!(
+            "- Tool calls: {} (eval: {})\n",
+            result.tool_call_count, result.eval_tool_call_count
+        ));
         for call in &result.tool_calls {
             out.push_str(&format!(
                 "  - [{}] `{}` `{}` -> {}\n",
@@ -364,6 +407,8 @@ mod tests {
             manual_rubric: "rubric".to_owned(),
             final_output: "contains sk-secret-key".to_owned(),
             tool_calls: Vec::new(),
+            tool_call_count: 0,
+            eval_tool_call_count: 0,
             duration_ms: 5,
             error: None,
             reason: None,
@@ -372,6 +417,8 @@ mod tests {
             temp_home: None,
             final_world: None,
             retry_attempts: 0,
+            retry_events: Vec::new(),
+            max_attempts_per_call: 0,
             model_error: None,
         };
         let report = RunReport::new(

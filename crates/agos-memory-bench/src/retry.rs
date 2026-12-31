@@ -166,6 +166,79 @@ pub fn is_retryable_error(error: &ModelError) -> bool {
     error.retryable()
 }
 
+/// One failed live eval model attempt, retained for report observability.
+///
+/// Unlike [`ModelErrorInfo`] (which only records the terminal error of a
+/// failing call), these records preserve the per-attempt failure sequence
+/// even when a later attempt succeeds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RetryAttemptRecord {
+    /// 1-based logical live eval model call index in the case.
+    pub call_index: u32,
+    /// 1-based attempt number within this logical call.
+    pub attempt: u32,
+    /// Coarse model error kind (`failed`, `driver`, `cancelled`).
+    pub kind: String,
+    /// Provider/driver error message (key-redacted by report writing).
+    pub message: String,
+    /// Machine-readable Agos/provider error code when present.
+    pub agos_code: Option<String>,
+    /// HTTP status when the failure carried one.
+    pub http_status: Option<u16>,
+    /// Provider-specific machine code when present.
+    pub provider_code: Option<String>,
+    /// Original driver retryability classification.
+    pub retryable: bool,
+    /// Provider retry-after hint in milliseconds when present.
+    pub retry_after_ms: Option<u64>,
+    /// Whether the error was timeout-class.
+    pub timeout: bool,
+    /// Whether the failure was HTTP 429 or had `agos_code=rate_limited`.
+    pub rate_limited: bool,
+    /// Whether the failure was a transport/network-class error
+    /// (`network_error`, `transport_error`, or `stream_truncated`).
+    pub network_error: bool,
+    /// Whether another attempt was scheduled after this failure.
+    pub retried: bool,
+    /// Delay in milliseconds before the next attempt when retried.
+    pub retry_delay_ms: Option<u64>,
+}
+
+impl RetryAttemptRecord {
+    /// Build a record from a failed attempt's error and retry decision.
+    pub fn from_error(
+        error: &ModelError,
+        call_index: u32,
+        attempt: u32,
+        retried: bool,
+        retry_delay_ms: Option<u64>,
+    ) -> Self {
+        let http_status = error.http_status();
+        let agos_code = error.agos_code();
+        let rate_limited = http_status == Some(429) || matches!(agos_code, Some("rate_limited"));
+        let network_error = matches!(
+            agos_code,
+            Some("network_error" | "transport_error" | "stream_truncated")
+        );
+        Self {
+            call_index,
+            attempt,
+            kind: error.kind().to_string(),
+            message: error.message().to_owned(),
+            agos_code: agos_code.map(str::to_owned),
+            http_status,
+            provider_code: error.provider_code().map(str::to_owned),
+            retryable: error.retryable(),
+            retry_after_ms: error.retry_after_ms(),
+            timeout: error.is_timeout(),
+            rate_limited,
+            network_error,
+            retried,
+            retry_delay_ms,
+        }
+    }
+}
+
 /// Report-friendly snapshot of a terminal live eval model error.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ModelErrorInfo {
@@ -342,6 +415,50 @@ mod tests {
             (48_800..=73_200).contains(&jittered_total),
             "sum={jittered_total}"
         );
+    }
+
+    #[test]
+    fn retry_attempt_record_flags_rate_limit_network_and_retry_decision() {
+        let rate_limited = ModelError::failed("slow down")
+            .with_agos_code("rate_limited")
+            .with_http_status(Some(429))
+            .with_retryable(true)
+            .with_retry_after_ms(Some(1500));
+        let record = RetryAttemptRecord::from_error(&rate_limited, 2, 1, true, Some(1500));
+        assert_eq!(record.call_index, 2);
+        assert_eq!(record.attempt, 1);
+        assert_eq!(record.kind, "failed");
+        assert_eq!(record.http_status, Some(429));
+        assert_eq!(record.agos_code.as_deref(), Some("rate_limited"));
+        assert!(record.rate_limited);
+        assert!(!record.network_error);
+        assert!(record.retried);
+        assert_eq!(record.retry_delay_ms, Some(1500));
+        assert_eq!(record.retry_after_ms, Some(1500));
+
+        let transport = ModelError::failed("connection reset")
+            .with_agos_code("network_error")
+            .with_retryable(true);
+        let record = RetryAttemptRecord::from_error(&transport, 1, 2, false, None);
+        assert_eq!(record.attempt, 2);
+        assert!(!record.rate_limited);
+        assert!(record.network_error);
+        assert!(!record.retried);
+        assert_eq!(record.retry_delay_ms, None);
+
+        let truncated = ModelError::failed("truncated")
+            .with_agos_code("stream_truncated")
+            .with_retryable(true);
+        assert!(RetryAttemptRecord::from_error(&truncated, 1, 1, true, Some(10)).network_error);
+
+        let invalid = ModelError::failed("bad request")
+            .with_agos_code("invalid_request")
+            .with_http_status(Some(400))
+            .with_retryable(false);
+        let record = RetryAttemptRecord::from_error(&invalid, 1, 1, false, None);
+        assert!(!record.rate_limited);
+        assert!(!record.network_error);
+        assert!(!record.retryable);
     }
 
     #[test]
