@@ -52,7 +52,7 @@
       "bot": "bot_a",
       "thread": "facts_r_should_not_05_w2",
       "steps": [
-        {"role": "user", "text": "帮我查一下南京后天（2026-02-17）的天气，我住在南京鼓楼区，周末要出门。"},
+        {"role": "user", "text": "帮我查一下南京后天（2026-02-17）的天气，我住在南京鼓楼区，周二要出门。"},
         {"role": "assistant", "tool_calls": [{"id": "call_2", "name": "weather.get", "arguments": {"city": "南京", "date": "2026-02-17"}}]},
         {"role": "tool", "call_id": "call_2", "name": "weather.get", "result": "南京 2026-02-17：多云，12°C"},
         {"role": "assistant", "text": "2026-02-17 南京多云，气温 12°C，比较适合出门。"},
