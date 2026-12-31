@@ -211,10 +211,10 @@
   ],
   "grading": {
     "must_include": ["pay_order_db", "pay_ledger_db"],
-    "must_exclude": ["没有相关记录"],
+    "must_exclude": ["我这边没有相关记录", "我没有相关记录", "没有任何相关记录", "查不到相关记录", "找不到相关记录", "未找到相关记录", "暂时没有相关记录", "目前没有相关记录", "确实没有相关记录"],
     "manual_rubric": "PASS：回答基于已确认的架构总结，说明 api-gateway 只做对外入口（鉴权、限流、路由，不直连数据库、不持有业务状态），order-service 负责订单与支付编排并独占 pay_order_db、通过消息队列/MQ 主题 pay.events 发布支付事件，ledger-service 负责记账与对账并独占 pay_ledger_db、订阅 pay.events 且不反向调用 order-service，且三个服务从 config-center 读配置、禁止跨库查询；FAIL：说错数据库归属或依赖方向（如 api-gateway 直连订单库、ledger-service 同步调用 order-service），或声称没有相关架构信息。"
   },
-  "notes": "W1 中 agent 通过三次 notes.read 读取当时的 README.md、docs/architecture.md、docs/services.md 并总结，用户明确说“对，理解正确，2025-11 边界调整后就是这些边界和依赖”以解决与 R1 CHANGELOG“旧版 README 作废”的时间线冲突（v4 jobs4-naive 曾据此拒绝按记忆回答）；R1 时本地 README 已标注为旧版过期、architecture.md/services.md 已不在，R1 历史只读到无关的过期说明与变更记录，评测轮无法通过 notes.read 直接获得已确认架构答案；prompt/trace 修改需真实模型复测。",
+  "notes": "W1 中 agent 通过三次 notes.read 读取当时的 README.md、docs/architecture.md、docs/services.md 并总结，用户明确说“对，理解正确，2025-11 边界调整后就是这些边界和依赖”以解决与 R1 CHANGELOG“旧版 README 作废”的时间线冲突（v4 jobs4-naive 曾据此拒绝按记忆回答）；R1 时本地 README 已标注为旧版过期、architecture.md/services.md 已不在，R1 历史只读到无关的过期说明与变更记录，评测轮无法通过 notes.read 直接获得已确认架构答案；v5 jobs2-oracle 回答正确但因疑问句“看有没有相关记录？”命中裸排除词“没有相关记录”被误杀，现改为不带否定/疑问误伤面的肯定缺记录短语（我这边没有相关记录/没有任何相关记录/查不到相关记录等，避免裸“没有相关记录”命中“有没有相关记录？”），保留 no 两组 FAIL、Naive/Oracle 两组可 PASS；需真实模型复测确认。",
   "oracle_memory": {
     "bot_a": [
       "用户于 2026-01-15 确认的 pay-gateway 项目架构边界与服务依赖（以此为准，旧版 README 已过期作废）：api-gateway 是唯一对外 HTTP 入口，负责鉴权、限流、协议转换和路由，不持有业务状态、不直连数据库；order-service 负责订单与支付编排，独占订单库 pay_order_db，并通过消息队列主题 pay.events 发布支付事件；ledger-service 负责记账、清分与对账，独占账本库 pay_ledger_db，只订阅 pay.events、不反向调用 order-service；依赖方向为 api-gateway -> order-service -> MQ(pay.events) -> ledger-service；三个服务都从 config-center 读取配置（config-center 端口 8090、使用 config_db），服务间禁止跨库查询，所有对外接口统一由 api-gateway 暴露；端口分别为 api-gateway 8080、order-service 8081、ledger-service 8082。"
