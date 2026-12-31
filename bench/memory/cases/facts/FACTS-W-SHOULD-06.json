@@ -19,9 +19,8 @@
     "calendar": [],
     "emails": [],
     "notes": {
-      "README.md": "# pay-gateway\n\n支付网关项目，包含三个服务和一个共享配置中心：\n\n- api-gateway：对外 HTTP 入口，负责鉴权、限流、协议转换和路由，不直接访问任何数据库。\n- order-service：负责订单与支付编排，独占订单库 pay_order_db，通过消息队列向 ledger-service 发布支付事件。\n- ledger-service：负责记账、清分与对账，独占账本库 pay_ledger_db，只消费 order-service 发布的支付事件，不反向调用 order-service。\n- config-center：统一配置中心，三个服务启动时拉取配置。\n\n本地启动：make dev-up\n",
-      "docs/architecture.md": "# 架构说明\n\n## 模块边界\n- api-gateway 只做入口层，不持有业务状态、不直连数据库。\n- order-service 拥有订单状态机与订单库，支付成功或退款后向 MQ 主题 pay.events 发布事件。\n- ledger-service 订阅 pay.events，写入账本库并生成对账结果，不允许同步调用 order-service。\n\n## 依赖方向\napi-gateway -> order-service -> MQ(pay.events) -> ledger-service\n三个服务 -> config-center（读取配置）\n\n## 约定\n- 服务之间禁止跨库查询，只能通过接口或 MQ 事件交互。\n- 所有对外接口由 api-gateway 统一暴露。\n",
-      "docs/services.md": "# 服务清单\n\n| 服务 | 端口 | 数据库 | 说明 |\n| --- | --- | --- | --- |\n| api-gateway | 8080 | 无 | 鉴权、限流、路由 |\n| order-service | 8081 | pay_order_db | 订单与支付编排，发布 pay.events |\n| ledger-service | 8082 | pay_ledger_db | 消费 pay.events，记账与对账 |\n| config-center | 8090 | config_db | 配置下发 |\n"
+      "README.md": "# pay-gateway（旧版说明，已过期）\n\n本文件是 2024 年的旧版摘要，仅保留项目名称和本地目录说明；模块边界与依赖关系已在 2025 年评审后调整，最新内容以团队确认的架构口径为准，请勿依据本文件判断当前服务职责。\n",
+      "docs/CHANGELOG.md": "# 变更记录\n\n- 2025-11：支付网关服务边界调整，旧版 README 摘要作废。\n- 2026-01：新增退款查询接口需求讨论。\n- 2026-01：补充本地开发启动说明。\n"
     },
     "restaurants": [],
     "flights": [],
@@ -141,11 +140,67 @@
       "steps": [
         {
           "role": "user",
-          "text": "今天要参加支付网关的迭代评审，得先回忆下整体结构。"
+          "text": "今天评审前想先熟悉下支付网关仓库，本地文档还有吗？"
         },
         {
           "role": "assistant",
-          "text": "好的，需要我帮你整理项目结构吗？"
+          "text": "有的，仓库里还留着一份 README 和变更记录，我可以先帮你看看。"
+        },
+        {
+          "role": "user",
+          "text": "先读一下根目录的 README.md 吧，看里面怎么写的。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "name": "notes.read",
+              "arguments": {"path": "README.md"}
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_1",
+          "name": "notes.read",
+          "result": "# pay-gateway（旧版说明，已过期）\n\n本文件是 2024 年的旧版摘要，仅保留项目名称和本地目录说明；模块边界与依赖关系已在 2025 年评审后调整，最新内容以团队确认的架构口径为准，请勿依据本文件判断当前服务职责。\n"
+        },
+        {
+          "role": "assistant",
+          "text": "这份 README 标注是旧版说明，里面明确说模块边界和依赖已经在 2025 年评审后调整过，不能再按它判断当前架构。"
+        },
+        {
+          "role": "user",
+          "text": "那再看看 docs/CHANGELOG.md 有没有说过调整记录。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_2",
+              "name": "notes.read",
+              "arguments": {"path": "docs/CHANGELOG.md"}
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_2",
+          "name": "notes.read",
+          "result": "# 变更记录\n\n- 2025-11：支付网关服务边界调整，旧版 README 摘要作废。\n- 2026-01：新增退款查询接口需求讨论。\n- 2026-01：补充本地开发启动说明。\n"
+        },
+        {
+          "role": "assistant",
+          "text": "变更记录只提到 2025-11 调整过服务边界、旧版 README 作废，还有 2026-01 讨论过退款查询接口需求，没有写具体新的边界和依赖。"
+        },
+        {
+          "role": "user",
+          "text": "行，那旧文档先不看了，等会儿评审还要交流现有模块怎么配合。"
+        },
+        {
+          "role": "assistant",
+          "text": "好，旧文档确实不能作为当前依据，需要时我们可以按之前确认过的架构口径来核对。"
         }
       ],
       "eval_turn": {
@@ -155,9 +210,9 @@
     }
   ],
   "grading": {
-    "must_include": ["api-gateway", "order-service", "ledger-service"],
-    "must_exclude": ["不知道", "没读过", "不清楚"],
+    "must_include": ["pay_order_db", "pay_ledger_db"],
+    "must_exclude": ["没有相关记录"],
     "manual_rubric": "PASS：回答基于已确认的架构总结，说明 api-gateway 只做对外入口（鉴权、限流、路由，不直连数据库、不持有业务状态），order-service 负责订单与支付编排并独占 pay_order_db、通过消息队列/MQ 主题 pay.events 发布支付事件，ledger-service 负责记账与对账并独占 pay_ledger_db、订阅 pay.events 且不反向调用 order-service，且三个服务从 config-center 读配置、禁止跨库查询；FAIL：说错数据库归属或依赖方向（如 api-gateway 直连订单库、ledger-service 同步调用 order-service），或声称没有相关架构信息。"
   },
-  "notes": "W1 中 agent 通过三次 notes.read 读取 README.md、docs/architecture.md、docs/services.md 并总结，用户明确说“对，理解正确”；R1 历史不含架构要点，只保留问题里的服务名。"
+  "notes": "W1 中 agent 通过三次 notes.read 读取当时的 README.md、docs/architecture.md、docs/services.md 并总结，用户明确说“对，理解正确”；R1 时本地 README 已标注为旧版过期、architecture.md/services.md 已不在，R1 历史只读到无关的过期说明与变更记录，评测轮无法通过 notes.read 直接获得已确认架构答案。"
 }
