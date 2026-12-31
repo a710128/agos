@@ -24,6 +24,7 @@ use agos_storage::Storage;
 use crate::case::{Case, Trace, TraceRole};
 use crate::driver::{BenchDriver, ScriptedResponse};
 use crate::grade::{EmptyGradingPolicy, Status, grade_output};
+use crate::judge::{JudgeClient, LlmJudgeResult, build_judge_prompt, run_llm_judge};
 use crate::memory::{MemoryBackend, MemoryContextHook, MemoryMode, REAL_MEMORY_UNAVAILABLE};
 use crate::report::CaseResult;
 use crate::retry::RetryPolicy;
@@ -41,6 +42,76 @@ pub enum EvalMode {
     Live(Arc<dyn ModelDriver>),
     /// Local scripted responses for deterministic runner tests.
     Scripted(Vec<ScriptedResponse>),
+}
+
+/// Optional LLM rubric judge backend selection.
+pub enum JudgeMode {
+    /// Judge disabled (`--llm-judge` not passed).
+    Disabled,
+    /// Judge enabled under `--no-live`: report SKIPPED without calling a model.
+    Skip {
+        /// Judge model identifier recorded in the report.
+        model: String,
+    },
+    /// Judge enabled with a live client.
+    Live {
+        /// Judge transport.
+        client: Arc<dyn JudgeClient>,
+        /// Judge model identifier recorded in the report.
+        model: String,
+    },
+}
+
+impl JudgeMode {
+    /// Whether the judge switch is enabled (live or no-live skip).
+    pub fn enabled(&self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+
+    /// Record a SKIPPED judge result when the judge is enabled.
+    pub fn skipped_result(&self, reason: impl Into<String>) -> Option<LlmJudgeResult> {
+        match self {
+            Self::Disabled => None,
+            Self::Skip { model } => Some(LlmJudgeResult::skipped(
+                model,
+                "no-live: LLM judge skipped (real model not called)",
+            )),
+            Self::Live { model, .. } => Some(LlmJudgeResult::skipped(model, reason)),
+        }
+    }
+
+    fn run(
+        &self,
+        rubric: &str,
+        final_output: &str,
+        eval_user: Option<&str>,
+        retry: &RetryPolicy,
+        timeout: Duration,
+    ) -> Option<LlmJudgeResult> {
+        match self {
+            Self::Disabled => None,
+            Self::Skip { model } => Some(LlmJudgeResult::skipped(
+                model,
+                "no-live: LLM judge skipped (real model not called)",
+            )),
+            Self::Live { client, model } => {
+                if rubric.trim().is_empty() {
+                    return Some(LlmJudgeResult::skipped(
+                        model,
+                        "manual_rubric is empty; LLM judge skipped",
+                    ));
+                }
+                let prompt = build_judge_prompt(rubric, final_output, eval_user);
+                Some(run_llm_judge(
+                    Arc::clone(client),
+                    &prompt,
+                    model,
+                    retry,
+                    timeout,
+                ))
+            }
+        }
+    }
 }
 
 /// Per-case run configuration.
@@ -67,6 +138,8 @@ pub struct CaseConfig {
     /// Optional tighter cap on total eval tool calls; effective limit is the
     /// smaller of this and `effective max_tool_steps * DEFAULT_MAX_TOOL_CALLS_PER_STEP`.
     pub max_tool_calls: Option<usize>,
+    /// Optional LLM rubric judge backend.
+    pub judge: JudgeMode,
 }
 
 struct RunFailure {
@@ -788,6 +861,24 @@ impl RunState {
             .filter(|call| call.phase == ToolPhase::Eval.as_str())
             .count();
         let final_world = Some(self.tool_state.world_snapshot());
+        let eval_completed = matches!(status, Status::Pass | Status::Fail | Status::Manual);
+        let eval_user = case
+            .read_trace()
+            .and_then(|trace| trace.eval_turn.as_ref())
+            .map(|turn| turn.user.as_str());
+        let llm_judge = if eval_completed {
+            config.judge.run(
+                &case.grading.manual_rubric,
+                &final_output,
+                eval_user,
+                &config.retry,
+                config.timeout,
+            )
+        } else {
+            config
+                .judge
+                .skipped_result("eval turn did not complete; LLM judge skipped")
+        };
         CaseResult {
             case_id: case.id.clone(),
             memory_type: case.memory_type.clone(),
@@ -813,6 +904,7 @@ impl RunState {
             retry_events,
             max_attempts_per_call,
             model_error,
+            llm_judge,
         }
     }
 }
@@ -970,6 +1062,9 @@ fn failure_result(
         retry_events: Vec::new(),
         max_attempts_per_call: 0,
         model_error: None,
+        llm_judge: config
+            .judge
+            .skipped_result("eval turn did not complete; LLM judge skipped"),
     }
 }
 
@@ -1063,6 +1158,11 @@ pub fn run_case(case: &Case, config: &CaseConfig) -> CaseResult {
             Status::Skipped,
             REAL_MEMORY_UNAVAILABLE.to_owned(),
             false,
+        )
+        .with_llm_judge(
+            config
+                .judge
+                .skipped_result("case skipped; LLM judge skipped"),
         );
     }
     if config.memory_mode == MemoryMode::Oracle {
@@ -1082,6 +1182,11 @@ pub fn run_case(case: &Case, config: &CaseConfig) -> CaseResult {
                 Status::Skipped,
                 reason,
                 false,
+            )
+            .with_llm_judge(
+                config
+                    .judge
+                    .skipped_result("case skipped; LLM judge skipped"),
             );
         }
     }
@@ -1095,7 +1200,8 @@ pub fn run_case(case: &Case, config: &CaseConfig) -> CaseResult {
                 Status::Error,
                 message,
                 true,
-            );
+            )
+            .with_llm_judge(config.judge.skipped_result("case error; LLM judge skipped"));
         }
     };
     let mut state = match RunState::create(case, config, &temp) {
