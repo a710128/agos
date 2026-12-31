@@ -11,8 +11,9 @@ use std::time::Duration;
 use agos_domain::FinishReason;
 use agos_memory_bench::case::Case;
 use agos_memory_bench::{
-    CaseConfig, CaseResult, EmptyGradingPolicy, EvalMode, MemoryMode, ScriptedResponse,
-    ScriptedToolCall, Status, load_cases_dir, run_case, run_cases, select_cases,
+    CaseConfig, CaseResult, EmptyGradingPolicy, EvalMode, MemoryMode, NAIVE_MEMORY_HEADER,
+    RetryPolicy, RetrySleeper, ScriptedResponse, ScriptedToolCall, Status, load_cases_dir,
+    run_case, run_cases, select_cases,
 };
 use agos_model::{ModelDriver, ModelError, ModelEvent, ModelInput, ModelStream};
 use agos_model_rig::RigProvider;
@@ -26,6 +27,7 @@ fn config(mode: MemoryMode, eval: EvalMode) -> CaseConfig {
         timeout: Duration::from_secs(10),
         empty_grading: EmptyGradingPolicy::Manual,
         eval,
+        retry: RetryPolicy::default(),
     }
 }
 
@@ -358,7 +360,7 @@ fn baselines_inject_only_through_hooks_and_only_eval_uses_live_driver() {
     assert_eq!(result.status, "FAIL");
     assert_eq!(probe.inputs.lock().expect("inputs").len(), 1);
 
-    // NaiveMemory: records write history verbatim and injects it before eval.
+    // NaiveMemory (plan B): records write history and injects it as confirmed facts before eval.
     let probe = ProbeDriver::new(true);
     let result = run_case(
         &case,
@@ -366,7 +368,9 @@ fn baselines_inject_only_through_hooks_and_only_eval_uses_live_driver() {
     );
     assert_eq!(result.status, "PASS");
     assert_eq!(probe.inputs.lock().expect("inputs").len(), 1);
-    assert!(probe.inputs.lock().expect("inputs")[0].contains("agos_memory_context"));
+    let naive_input = &probe.inputs.lock().expect("inputs")[0];
+    assert!(naive_input.contains("agos_memory_context"));
+    assert!(naive_input.contains(NAIVE_MEMORY_HEADER));
 
     // OracleMemory: ignores write learning and injects case oracle entries.
     let probe = ProbeDriver::new(true);
@@ -417,7 +421,10 @@ fn naive_records_tool_results_verbatim() {
         result.tool_calls
     );
     let injected = &probe.inputs.lock().expect("inputs")[0];
+    assert!(injected.contains(NAIVE_MEMORY_HEADER));
     assert!(injected.contains("raw tool result 7733"));
+    assert!(!injected.contains("[tool_call]"));
+    assert!(!injected.contains("[tool_result]"));
     assert!(result.tool_calls.iter().any(|call| {
         call.phase == "write_replay" && call.name == "notes.read" && call.replayed
     }));
@@ -502,4 +509,272 @@ fn replay_groups_split_assistant_text_toolcalls_and_trailing_tool() {
             .iter()
             .any(|call| call.phase == "write_replay" && call.name == "notes.read")
     );
+}
+
+struct RecordingSleeper {
+    sleeps: Mutex<Vec<Duration>>,
+}
+
+impl RecordingSleeper {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            sleeps: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn sleeps(&self) -> Vec<Duration> {
+        self.sleeps.lock().expect("sleeps").clone()
+    }
+}
+
+impl RetrySleeper for RecordingSleeper {
+    fn sleep(&self, duration: Duration) {
+        self.sleeps.lock().expect("sleeps").push(duration);
+    }
+}
+
+fn retry_policy(
+    max_retries: u32,
+    base_delay_ms: u64,
+    max_delay_ms: u64,
+    max_retry_after_ms: u64,
+    sleeper: Arc<RecordingSleeper>,
+) -> RetryPolicy {
+    RetryPolicy {
+        max_retries,
+        base_delay_ms,
+        max_delay_ms,
+        max_retry_after_ms,
+        jitter_fraction: 0.0,
+        sleeper,
+    }
+}
+
+struct ErrorThenAnswerDriver {
+    attempts: AtomicUsize,
+    failures: usize,
+    error: ModelError,
+    answer: String,
+}
+
+impl ErrorThenAnswerDriver {
+    fn new(failures: usize, error: ModelError, answer: &str) -> Arc<Self> {
+        Arc::new(Self {
+            attempts: AtomicUsize::new(0),
+            failures,
+            error,
+            answer: answer.to_owned(),
+        })
+    }
+}
+
+impl ModelDriver for ErrorThenAnswerDriver {
+    fn driver_name(&self) -> &str {
+        "flaky"
+    }
+
+    fn model_name(&self) -> &str {
+        "probe-model"
+    }
+
+    fn stream(&self, _input: ModelInput) -> Result<Box<dyn ModelStream>, ModelError> {
+        let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+        if attempt <= self.failures {
+            return Err(self.error.clone());
+        }
+        let events = VecDeque::from([
+            ModelEvent::TextDelta {
+                delta: self.answer.clone(),
+            },
+            ModelEvent::Completed {
+                finish_reason: FinishReason::Stop,
+                usage: None,
+            },
+        ]);
+        Ok(Box::new(TestStream { events }))
+    }
+}
+
+struct StreamErrorThenAnswerDriver {
+    attempts: AtomicUsize,
+    error: ModelError,
+    answer: String,
+}
+
+impl StreamErrorThenAnswerDriver {
+    fn new(error: ModelError, answer: &str) -> Arc<Self> {
+        Arc::new(Self {
+            attempts: AtomicUsize::new(0),
+            error,
+            answer: answer.to_owned(),
+        })
+    }
+}
+
+impl ModelDriver for StreamErrorThenAnswerDriver {
+    fn driver_name(&self) -> &str {
+        "stream-flaky"
+    }
+
+    fn model_name(&self) -> &str {
+        "probe-model"
+    }
+
+    fn stream(&self, _input: ModelInput) -> Result<Box<dyn ModelStream>, ModelError> {
+        let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+        let events = if attempt == 1 {
+            VecDeque::from([
+                ModelEvent::TextDelta {
+                    delta: "partial before stream error".to_owned(),
+                },
+                ModelEvent::Error(self.error.clone()),
+            ])
+        } else {
+            VecDeque::from([
+                ModelEvent::TextDelta {
+                    delta: self.answer.clone(),
+                },
+                ModelEvent::Completed {
+                    finish_reason: FinishReason::Stop,
+                    usage: None,
+                },
+            ])
+        };
+        Ok(Box::new(TestStream { events }))
+    }
+}
+
+#[test]
+fn retryable_429_honors_retry_after_then_passes() {
+    let mut case = parse_case(&simple_case("", "null"));
+    // max_tool_steps=1 allows one logical model call; internal retries must
+    // not consume the tool-step/live-call budget.
+    case.traces[1]
+        .eval_turn
+        .as_mut()
+        .expect("eval turn")
+        .max_tool_steps = 1;
+    let sleeper = RecordingSleeper::new();
+    let driver = ErrorThenAnswerDriver::new(
+        2,
+        ModelError::failed("rate limited by provider")
+            .with_agos_code("rate_limited")
+            .with_http_status(Some(429))
+            .with_retryable(true)
+            .with_retry_after_ms(Some(1500)),
+        "9911",
+    );
+    let mut cfg = config(MemoryMode::No, EvalMode::Live(Arc::clone(&driver) as _));
+    cfg.retry = retry_policy(3, 100, 5_000, 30_000, Arc::clone(&sleeper));
+    let result = run_case(&case, &cfg);
+    assert_eq!(
+        result.status,
+        Status::Pass.as_str(),
+        "error={:?}",
+        result.error
+    );
+    assert_eq!(driver.attempts.load(Ordering::SeqCst), 3);
+    assert_eq!(result.retry_attempts, 2);
+    assert_eq!(
+        sleeper.sleeps(),
+        vec![Duration::from_millis(1500), Duration::from_millis(1500)]
+    );
+    assert!(result.model_error.is_none());
+}
+
+#[test]
+fn non_retryable_400_fails_immediately_as_error() {
+    let case = parse_case(&simple_case("", "null"));
+    let sleeper = RecordingSleeper::new();
+    let driver = ErrorThenAnswerDriver::new(
+        5,
+        ModelError::failed("bad request payload")
+            .with_agos_code("invalid_request")
+            .with_http_status(Some(400))
+            .with_retryable(false),
+        "9911",
+    );
+    let mut cfg = config(MemoryMode::No, EvalMode::Live(Arc::clone(&driver) as _));
+    cfg.retry = retry_policy(3, 100, 5_000, 30_000, Arc::clone(&sleeper));
+    let result = run_case(&case, &cfg);
+    assert_eq!(result.status, Status::Error.as_str(), "result={result:?}");
+    assert_eq!(driver.attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(result.retry_attempts, 0);
+    assert!(sleeper.sleeps().is_empty());
+    let error = result.model_error.expect("model error details");
+    assert_eq!(error.attempts, 1);
+    assert_eq!(error.http_status, Some(400));
+    assert_eq!(error.agos_code.as_deref(), Some("invalid_request"));
+    assert!(error.message.contains("bad request payload"));
+    assert!(!error.retry_exhausted);
+    assert!(
+        result
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("invalid_request")
+    );
+}
+
+#[test]
+fn retry_exhaustion_reports_error_with_http_status_message_and_attempts() {
+    let case = parse_case(&simple_case("", "null"));
+    let sleeper = RecordingSleeper::new();
+    let driver = ErrorThenAnswerDriver::new(
+        10,
+        ModelError::failed("rate limited by provider")
+            .with_agos_code("rate_limited")
+            .with_http_status(Some(429))
+            .with_retryable(true)
+            .with_retry_after_ms(Some(2000)),
+        "9911",
+    );
+    let mut cfg = config(MemoryMode::No, EvalMode::Live(Arc::clone(&driver) as _));
+    cfg.retry = retry_policy(2, 100, 5_000, 30_000, Arc::clone(&sleeper));
+    let result = run_case(&case, &cfg);
+    assert_eq!(result.status, Status::Error.as_str(), "result={result:?}");
+    assert_eq!(driver.attempts.load(Ordering::SeqCst), 3);
+    assert_eq!(result.retry_attempts, 2);
+    assert_eq!(
+        sleeper.sleeps(),
+        vec![Duration::from_millis(2000), Duration::from_millis(2000)]
+    );
+    let error = result.model_error.expect("model error details");
+    assert_eq!(error.attempts, 3);
+    assert_eq!(error.http_status, Some(429));
+    assert_eq!(error.agos_code.as_deref(), Some("rate_limited"));
+    assert!(error.retryable);
+    assert!(error.retry_exhausted);
+    assert!(error.message.contains("rate limited by provider"));
+    let text = result.error.as_deref().unwrap_or("");
+    assert!(text.contains("retry_exhausted"), "error={text}");
+    assert!(text.contains("3 attempt"), "error={text}");
+    assert!(text.contains("http_status=Some(429)"), "error={text}");
+    assert!(text.contains("rate limited by provider"), "error={text}");
+}
+
+#[test]
+fn retryable_in_band_stream_error_retries_without_duplicate_output() {
+    let case = parse_case(&simple_case("", "null"));
+    let sleeper = RecordingSleeper::new();
+    let driver = StreamErrorThenAnswerDriver::new(
+        ModelError::failed("stream interrupted")
+            .with_agos_code("rate_limited")
+            .with_http_status(Some(429))
+            .with_retryable(true),
+        "9911",
+    );
+    let mut cfg = config(MemoryMode::No, EvalMode::Live(Arc::clone(&driver) as _));
+    cfg.retry = retry_policy(2, 10, 100, 1_000, Arc::clone(&sleeper));
+    let result = run_case(&case, &cfg);
+    assert_eq!(
+        result.status,
+        Status::Pass.as_str(),
+        "error={:?}",
+        result.error
+    );
+    assert_eq!(driver.attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(result.retry_attempts, 1);
+    assert_eq!(result.final_output, "9911");
+    assert!(!result.final_output.contains("partial"));
 }

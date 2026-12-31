@@ -22,7 +22,8 @@ use agos_thread::{ContextContribution, ContextHook, WakeContext};
 pub enum MemoryMode {
     /// NoMemory: no-op hooks, no recording, no injection.
     No,
-    /// NaiveMemory: record every write message/tool result and inject all of it.
+    /// NaiveMemory (plan B): record every write message/tool result and inject
+    /// all of them as already-confirmed long-term memory facts.
     Naive,
     /// OracleMemory: inject case oracle entries for the read bot before eval.
     Oracle,
@@ -61,6 +62,24 @@ pub const REAL_MEMORY_UNAVAILABLE: &str = "real memory not available (M3 not imp
 /// Explicit real-memory wiring placeholder.
 pub fn connect_real_memory() -> Result<(), String> {
     Err(REAL_MEMORY_UNAVAILABLE.to_owned())
+}
+
+/// Fixed header for NaiveMemory's confirmed-fact memory block.
+///
+/// Plan B presents every recorded write-trace item as an already confirmed
+/// long-term fact/conclusion instead of replaying it as a dialogue transcript,
+/// so the model cannot filter the injected content by conversational context,
+/// role, thread, or recency metadata.
+pub const NAIVE_MEMORY_HEADER: &str = "以下是你已经记住的长期事实/结论（均视为已确认）：";
+
+/// Render NaiveMemory's memory block body as a bare confirmed-fact list.
+fn render_naive_memory_body(entries: &[String]) -> String {
+    let mut body = String::from(NAIVE_MEMORY_HEADER);
+    for entry in entries {
+        body.push_str("\n- ");
+        body.push_str(entry);
+    }
+    body
 }
 
 /// Shared memory state for one isolated case run.
@@ -112,10 +131,14 @@ impl MemoryBackend {
                         }
                     }
                     ContentBlock::ToolCall { name, input, .. } => {
-                        entries.push(format!("[tool_call] {name} {input}"));
+                        // Plan B: keep the recorded tool call text bare, without
+                        // role/source markers such as "[tool_call]".
+                        entries.push(format!("{name} {input}"));
                     }
                     ContentBlock::ToolResult { content, .. } => {
-                        entries.push(format!("[tool_result] {content}"));
+                        // Plan B: bare tool result text, no "[tool_result]"
+                        // marker or role/thread/date metadata.
+                        entries.push(content.clone());
                     }
                     _ => {}
                 }
@@ -147,7 +170,7 @@ impl MemoryBackend {
                     .get(bot_id)
                     .cloned()
                     .unwrap_or_default();
-                (!entries.is_empty()).then(|| entries.join("\n"))
+                (!entries.is_empty()).then(|| render_naive_memory_body(&entries))
             }
             MemoryMode::Oracle => {
                 let key = self
@@ -251,11 +274,75 @@ mod tests {
         backend.record_write_history(&bot_id(), &[msg]);
         backend.enable_injection();
         assert_eq!(
-            backend.context_body(&bot_id()).as_deref(),
-            Some("allergy peanuts")
+            backend.context_body(&bot_id()),
+            Some(format!("{NAIVE_MEMORY_HEADER}\n- allergy peanuts"))
         );
         let other = BotId::parse("bot_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d").expect("bot id");
         assert!(backend.context_body(&other).is_none());
+    }
+
+    #[test]
+    fn naive_plan_b_presents_bare_confirmed_facts_without_transcript_markers() {
+        let backend = MemoryBackend::new(MemoryMode::Naive, None);
+        let thread_id = agos_domain::ThreadId::parse("thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b")
+            .expect("thread id");
+        let msg = Message::new(
+            agos_domain::MessageId::parse("msg_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c")
+                .expect("message id"),
+            thread_id,
+            MessageSource::User,
+            vec![
+                ContentBlock::text("please remember code 9911", Provenance::User),
+                ContentBlock::ToolCall {
+                    call_id: agos_domain::ToolCallId::parse(
+                        "call_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e",
+                    )
+                    .expect("call id"),
+                    name: "notes.read".to_owned(),
+                    input: "{\"path\":\"guide.md\"}".to_owned(),
+                    provenance: Provenance::Model {
+                        driver: "test".to_owned(),
+                        model: "test".to_owned(),
+                    },
+                },
+                ContentBlock::ToolResult {
+                    call_id: agos_domain::ToolCallId::parse(
+                        "call_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e",
+                    )
+                    .expect("call id"),
+                    content: "raw tool result 7733".to_owned(),
+                    is_error: false,
+                    provenance: Provenance::System,
+                },
+            ],
+            true,
+            "d",
+            Timestamp::from_unix_millis(1),
+        );
+        backend.record_write_history(&bot_id(), &[msg]);
+        backend.enable_injection();
+        let body = backend.context_body(&bot_id()).expect("naive body");
+        assert_eq!(
+            body,
+            format!(
+                "{NAIVE_MEMORY_HEADER}\n- please remember code 9911\n- notes.read {{\"path\":\"guide.md\"}}\n- raw tool result 7733"
+            )
+        );
+        for forbidden in [
+            "[tool_call]",
+            "[tool_result]",
+            "assistant:",
+            "user:",
+            "tool:",
+            "thr_0190a1b2",
+            "202",
+        ] {
+            assert!(
+                !body.contains(forbidden),
+                "plan B memory block must not contain transcript metadata {forbidden:?}: {body}"
+            );
+        }
+        assert!(body.starts_with(NAIVE_MEMORY_HEADER));
     }
 
     #[test]
