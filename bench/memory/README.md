@@ -57,6 +57,10 @@ LLM_CENTER_API_KEY=... cargo run -p agos-memory-bench -- \
 
 # 三种测试基线：no（默认）/ naive / oracle；live 评测需提供 key，或加 --no-live 仅回放
 LLM_CENTER_API_KEY=... cargo run -p agos-memory-bench -- --memory naive --case RULES-W-SHOULD-01
+
+# 并发执行多 case（默认 4 路；--jobs 1 等价于顺序执行；-j 为别名）
+LLM_CENTER_API_KEY=... cargo run -p agos-memory-bench -- \
+  --memory oracle --jobs 4 --case FACTS-W-SHOULD-01,RULES-W-SHOULD-01
 ```
 
 主要参数：
@@ -72,6 +76,8 @@ LLM_CENTER_API_KEY=... cargo run -p agos-memory-bench -- --memory naive --case R
 - `--key-env`（默认 `LLM_CENTER_API_KEY`）或 `--key-file PATH`：只在 live 模式需要；报告与日志会脱敏。
 - `--out DIR`：报告目录，默认 `crates/agos-memory-bench/runs/`（已 gitignore）；输出 `report.json` 与 `report.md`。
 - `--no-live`：不调用真实模型；write/read 前序仍真实回放，eval 轮报 `SKIPPED`。
+- `--jobs N` / `-j N`：并发执行的 case 数，默认 `4`；`--jobs 1` 保持顺序执行。对 `--no-live`、单 `--case`（实际并发度为 1）与多 case 都生效；`--list` 不并发。每个并发 case 都有独立的临时 home、kernel/storage、world、report 记录与真实模型 driver，不共享可变状态；单个 case 失败/超时只记录在该 case，不影响其他 case。
+- 报告顺序始终与选中 case 的输入顺序一致（与 `--jobs` 无关，除耗时/时间戳外与 `--jobs 1` 等价）；同一 case 内并行工具调用记录按确定性键排序；控制台逐条进度行按完成顺序输出，每行完整不交错。live 并发可能触发 provider 限流（如 429），建议先用默认 4 或更小值，必要时降低 `--jobs`；单轮超时仍由 `--timeout-secs` 控制。
 - `--list`、`--help`、`--keep-tmp`、`--timeout-secs N`、`--empty-grading manual|pass|fail`。
 
 ### 控制步与状态

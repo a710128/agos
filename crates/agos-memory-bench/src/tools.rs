@@ -89,12 +89,36 @@ impl ToolState {
         serde_json::to_value(&*world).unwrap_or(Value::Null)
     }
 
-    /// Clone recorded tool calls.
+    /// Clone recorded tool calls in deterministic report order.
+    ///
+    /// Parallel tool calls within one step can finish in any order; sorting by
+    /// phase then call identity keeps reports identical across runs and
+    /// `--jobs` values.
     pub fn calls(&self) -> Vec<ToolCallLog> {
-        self.log
+        let mut calls = self
+            .log
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .clone();
+        calls.sort_by(|left, right| {
+            (
+                phase_rank(&left.phase),
+                &left.thread_id,
+                &left.name,
+                canonical_json(&left.input),
+                &left.result,
+                left.replayed,
+            )
+                .cmp(&(
+                    phase_rank(&right.phase),
+                    &right.thread_id,
+                    &right.name,
+                    canonical_json(&right.input),
+                    &right.result,
+                    right.replayed,
+                ))
+        });
+        calls
     }
 
     /// Count recorded tool calls in one phase.
@@ -229,6 +253,15 @@ impl ToolInvoker for WorldToolInvoker {
                 replayed,
             });
         ToolInvocationResult::ok(Value::String(content.clone()), content)
+    }
+}
+
+fn phase_rank(phase: &str) -> u8 {
+    match phase {
+        "write_replay" => 0,
+        "read_replay" => 1,
+        "eval" => 2,
+        _ => 3,
     }
 }
 

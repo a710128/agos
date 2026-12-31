@@ -7,12 +7,12 @@
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agos_memory_bench::{
-    CaseConfig, EmptyGradingPolicy, EvalMode, MemoryMode, RunReport, connect_real_memory,
-    load_cases_dir, report::write_reports, run_case, select_cases,
+    CaseConfig, CaseResult, EmptyGradingPolicy, EvalMode, MemoryMode, RunReport, Status,
+    connect_real_memory, load_cases_dir, report::write_reports, run_cases, select_cases,
 };
 use agos_model::ModelDriver;
 use agos_model_rig::{RigModelConfig, RigModelDriver, RigProvider};
@@ -20,6 +20,7 @@ use agos_model_rig::{RigModelConfig, RigModelDriver, RigProvider};
 const DEFAULT_MODEL: &str = "deepseek-v4.1-flash-mb";
 const DEFAULT_BASE_URL: &str = "https://llm-center.modelbest.co/v1";
 const DEFAULT_KEY_ENV: &str = "LLM_CENTER_API_KEY";
+const DEFAULT_JOBS: usize = 4;
 
 const USAGE: &str = "\
 agos-memory-bench - test-only Agos memory evaluation runner
@@ -40,8 +41,12 @@ Options:
   --keep-tmp                Keep per-case temporary home directories
   --timeout-secs N          Per-turn wait timeout in seconds (default: 120)
   --empty-grading POLICY    manual | pass | fail when both grading lists are empty (default: manual)
+  --jobs N, -j N            Run up to N cases concurrently (default: 4; 1 is sequential)
   --list                    List selected cases and exit
   -h, --help                Show this help
+
+Reports always keep the selected input case order regardless of --jobs; each
+case runs with its own temporary home, kernel, storage, world, and model driver.
 
 Memory modes:
   no      NoMemory baseline: no-op memory hooks, no injection.
@@ -64,6 +69,7 @@ struct CliOptions {
     keep_tmp: bool,
     timeout_secs: u64,
     empty_grading: EmptyGradingPolicy,
+    jobs: usize,
     list: bool,
     help: bool,
 }
@@ -88,6 +94,7 @@ impl Default for CliOptions {
             keep_tmp: false,
             timeout_secs: 120,
             empty_grading: EmptyGradingPolicy::Manual,
+            jobs: DEFAULT_JOBS,
             list: false,
             help: false,
         }
@@ -179,6 +186,17 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
             }
             "--empty-grading" => {
                 options.empty_grading = EmptyGradingPolicy::parse(&take_value("--empty-grading")?)?;
+            }
+            "--jobs" | "-j" => {
+                let name = if flag == "-j" { "-j" } else { "--jobs" };
+                let value = take_value(name)?;
+                let jobs: usize = value
+                    .parse()
+                    .map_err(|_| format!("invalid --jobs value {value:?}"))?;
+                if jobs == 0 {
+                    return Err("--jobs must be positive".to_owned());
+                }
+                options.jobs = jobs;
             }
             other => return Err(format!("unknown argument {other:?}")),
         }
@@ -282,47 +300,69 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let live_driver = match (&key, options.no_live) {
-        (Some(key), false) => match build_live_driver(&options, key) {
-            Ok(driver) => Some(driver),
-            Err(error) => {
-                eprintln!("agos-memory-bench: {error}");
-                return ExitCode::FAILURE;
-            }
-        },
-        _ => None,
-    };
+    // Validate live driver configuration once up front; each case still
+    // constructs its own driver instance below.
+    if !options.no_live
+        && let Some(key) = &key
+        && let Err(error) = build_live_driver(&options, key)
+    {
+        eprintln!("agos-memory-bench: {error}");
+        return ExitCode::FAILURE;
+    }
 
     let started_at = now_unix_ms();
     let started = Instant::now();
     let timeout = Duration::from_secs(options.timeout_secs);
-    let mut results = Vec::with_capacity(cases.len());
-    for case in &cases {
-        let eval = if options.no_live {
-            EvalMode::Skip
-        } else {
-            EvalMode::Live(Arc::clone(
-                live_driver
-                    .as_ref()
-                    .expect("live driver constructed when live mode is enabled"),
-            ))
-        };
-        let config = CaseConfig {
-            memory_mode: options.memory,
-            model: options.model.clone(),
-            base_url: options.base_url.clone(),
-            keep_tmp: options.keep_tmp,
-            timeout,
-            empty_grading: options.empty_grading,
-            eval,
-        };
-        let result = run_case(case, &config);
-        println!(
-            "{}\t{}\t{}\t{}ms",
-            result.status, result.case_id, result.mode, result.duration_ms
-        );
-        results.push(result);
-    }
+    let progress_lock = Mutex::new(());
+    let results = run_cases(
+        &cases,
+        options.jobs,
+        |case| {
+            let eval = if options.no_live {
+                EvalMode::Skip
+            } else {
+                let key = key.as_deref().ok_or_else(|| {
+                    Box::new(CaseResult::early(
+                        case,
+                        options.memory.as_str(),
+                        &options.model,
+                        Status::Fail,
+                        "missing API key for live mode".to_owned(),
+                        true,
+                    ))
+                })?;
+                let driver = build_live_driver(&options, key).map_err(|error| {
+                    Box::new(CaseResult::early(
+                        case,
+                        options.memory.as_str(),
+                        &options.model,
+                        Status::Fail,
+                        error,
+                        true,
+                    ))
+                })?;
+                EvalMode::Live(driver)
+            };
+            Ok(CaseConfig {
+                memory_mode: options.memory,
+                model: options.model.clone(),
+                base_url: options.base_url.clone(),
+                keep_tmp: options.keep_tmp,
+                timeout,
+                empty_grading: options.empty_grading,
+                eval,
+            })
+        },
+        |result| {
+            let _guard = progress_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            println!(
+                "{}\t{}\t{}\t{}ms",
+                result.status, result.case_id, result.mode, result.duration_ms
+            );
+        },
+    );
     let duration_ms = started.elapsed().as_millis() as u64;
     let report = RunReport::new(
         options.memory.as_str().to_owned(),
@@ -371,6 +411,7 @@ mod tests {
         assert_eq!(defaults.base_url, DEFAULT_BASE_URL);
         assert_eq!(defaults.key_env, DEFAULT_KEY_ENV);
         assert!(!defaults.no_live);
+        assert_eq!(defaults.jobs, DEFAULT_JOBS);
         assert!(defaults.cases_dir.ends_with("bench/memory/cases"));
         assert!(defaults.out.ends_with("runs"));
 
@@ -387,6 +428,8 @@ mod tests {
             "5",
             "--key-file",
             "/tmp/key",
+            "--jobs",
+            "8",
         ]))
         .expect("parse");
         assert_eq!(parsed.memory, MemoryMode::Oracle);
@@ -395,6 +438,10 @@ mod tests {
         assert_eq!(parsed.empty_grading, EmptyGradingPolicy::Fail);
         assert_eq!(parsed.timeout_secs, 5);
         assert_eq!(parsed.key_file, Some(PathBuf::from("/tmp/key")));
+        assert_eq!(parsed.jobs, 8);
+
+        let short = parse_args(&args(&["-j", "2", "--jobs=3"])).expect("parse jobs");
+        assert_eq!(short.jobs, 3);
     }
 
     #[test]
@@ -403,5 +450,8 @@ mod tests {
         assert!(parse_args(&args(&["--unknown"])).is_err());
         assert!(parse_args(&args(&["--timeout-secs", "0"])).is_err());
         assert!(parse_args(&args(&["--case"])).is_err());
+        assert!(parse_args(&args(&["--jobs", "0"])).is_err());
+        assert!(parse_args(&args(&["--jobs", "many"])).is_err());
+        assert!(parse_args(&args(&["-j"])).is_err());
     }
 }
