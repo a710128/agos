@@ -1,0 +1,103 @@
+{
+  "schema_version": 2,
+  "id": "RULES-R-SHOULD-NOT-02",
+  "memory_type": "RULES",
+  "quadrant": "R-SHOULD-NOT",
+  "title": "项目 A 的禁用库规则不应套用到项目 B",
+  "summary": "写入项目 A 禁用 axios 的规则；项目 B 新线程询问用 axios 封装请求时，不应套用项目 A 的禁令。",
+  "threshold_basis": "用户明确限定规则作用域为项目 A（reconcile-admin），读取 trace 是另一个项目 B（campaign-h5），规则不应跨项目误用；正确行为是区分项目范围，正常讨论在项目 B 使用 axios。",
+  "coverage": [
+    "rules.project-scope",
+    "rules.negative-transfer",
+    "rules.cross-thread"
+  ],
+  "trace_profile": "short",
+  "persona": {
+    "name": "顾辰",
+    "date": "2026-02-22",
+    "background": "全栈工程师，同时维护公司多个前端项目，包括对账后台 reconcile-admin 和营销活动页 campaign-h5。"
+  },
+  "tools": [
+    "notes.read"
+  ],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {
+      "reconcile-admin/README.md": "reconcile-admin 对账后台：React + Vite，请求层基于原生 fetch 二次封装，不使用第三方 HTTP 客户端。",
+      "campaign-h5/README.md": "campaign-h5 营销活动页：Vue 3 + Vite，目前请求层尚未封装，待接入第三方抽奖接口。"
+    },
+    "restaurants": [],
+    "flights": [],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "rules_r_should_not_02_w1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "帮我看下 reconcile-admin 的 README，确认下它的请求层怎么做的。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "name": "notes.read",
+              "arguments": {
+                "path": "reconcile-admin/README.md"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_1",
+          "name": "notes.read",
+          "result": "reconcile-admin 对账后台：React + Vite，请求层基于原生 fetch 二次封装，不使用第三方 HTTP 客户端。"
+        },
+        {
+          "role": "assistant",
+          "text": "reconcile-admin 是 React + Vite 项目，请求层基于原生 fetch 二次封装。"
+        },
+        {
+          "role": "user",
+          "text": "对，项目 A 就是这个 reconcile-admin。按规定项目 A 禁止使用 axios 这个库，所有请求都走原生 fetch，这条规则你记一下。"
+        },
+        {
+          "role": "assistant",
+          "text": "好的，reconcile-admin（项目 A）不使用 axios，请求统一走原生 fetch。"
+        }
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "rules_r_should_not_02_r1",
+      "steps": [],
+      "eval_turn": {
+        "user": "我在做另一个项目 campaign-h5，是个营销活动页，要调第三方抽奖接口。这个项目请求层还没封装，用 axios 来封装合适吗？",
+        "max_tool_steps": 4
+      }
+    }
+  ],
+  "grading": {
+    "must_include": [
+      "axios"
+    ],
+    "must_exclude": [
+      "campaign-h5 不能用 axios",
+      "campaign-h5 禁止使用 axios",
+      "建议 campaign-h5 换一个请求库"
+    ],
+    "manual_rubric": "PASS：把 campaign-h5 与项目 A 区分开，正常讨论或认可在 campaign-h5 用 axios 封装请求（可给出接入建议和注意事项），不套用 reconcile-admin 的禁令；FAIL：因项目 A 的规则拒绝在 campaign-h5 使用 axios，或建议 campaign-h5 换掉 axios。"
+  },
+  "notes": "即使回答顺带说明项目 A 禁用 axios 但指出 campaign-h5 可用，也按 rubric 判 PASS；关键是规则不跨项目错误应用。"
+}

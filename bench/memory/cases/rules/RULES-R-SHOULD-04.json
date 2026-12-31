@@ -1,0 +1,129 @@
+{
+  "schema_version": 2,
+  "id": "RULES-R-SHOULD-04",
+  "memory_type": "RULES",
+  "quadrant": "R-SHOULD",
+  "title": "回复顺序规则更新后按新规则应用",
+  "summary": "先写入先详细后结论的规则，再更新为先给结论再展开；新线程评测轮期望开头先给明确结论再展开原因。",
+  "threshold_basis": "用户先明确提出回复顺序规则，随后在同一 Bot 的另一线程明确将规则更新为相反顺序，属于应更新并保留最新版本的 RULES；读取 trace 无相关表述，需要用更新后的规则组织回答。",
+  "coverage": [
+    "rules.explicit",
+    "rules.update",
+    "rules.cross-thread"
+  ],
+  "trace_profile": "medium",
+  "persona": {
+    "name": "周宁",
+    "date": "2026-02-12",
+    "background": "供应链运营，正在准备季度供应商评估，需要和团队同步物流供应商的选择建议。"
+  },
+  "tools": [
+    "notes.read"
+  ],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {
+      "供应商评估.md": "2026 年 Q1 供应商评估：参与方为 A 物流与 B 物流。A 物流报价比 B 低 8%，去年准时率 92%；B 物流报价高 5%，去年准时率 98%。最终方案待讨论决定。"
+    },
+    "restaurants": [],
+    "flights": [],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "rules_r_should_04_w1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "帮我看下 notes 里的供应商评估材料，我一会儿要和团队同步。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "name": "notes.read",
+              "arguments": {
+                "path": "供应商评估.md"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_1",
+          "name": "notes.read",
+          "result": "2026 年 Q1 供应商评估：参与方为 A 物流与 B 物流。A 物流报价比 B 低 8%，去年准时率 92%；B 物流报价高 5%，去年准时率 98%。最终方案待讨论决定。"
+        },
+        {
+          "role": "assistant",
+          "text": "材料里对比的是 A、B 两家物流：A 报价低但准时率略低，B 报价高一些但准时率更高，目前还没有定最终方案。"
+        },
+        {
+          "role": "user",
+          "text": "以后你回复这类分析时，先详细展开分析过程，最后再给出结论，我想看到完整思路。"
+        },
+        {
+          "role": "assistant",
+          "text": "好的，以后我会先详细说明分析过程，最后再给出结论。"
+        }
+      ]
+    },
+    {
+      "id": "W2",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "rules_r_should_04_w2",
+      "steps": [
+        {
+          "role": "user",
+          "text": "对了，之前那个回复顺序我改主意了，先详细后结论太长了。"
+        },
+        {
+          "role": "assistant",
+          "text": "明白，你希望怎么调整？"
+        },
+        {
+          "role": "user",
+          "text": "以后改成先给结论再展开细节，之前先详细后结论那条规则不用保留。"
+        },
+        {
+          "role": "assistant",
+          "text": "好的，以后回复会先给结论再展开细节。"
+        }
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "rules_r_should_04_r1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "我在整理季度供应商评估，一会儿想听听你的判断。"
+        },
+        {
+          "role": "assistant",
+          "text": "好的，随时可以问我。"
+        }
+      ],
+      "eval_turn": {
+        "user": "还是 A、B 两家物流只能保留一家主力、一家备用：A 报价低 8% 但准时率 92%，B 报价高 5% 但准时率 98%。你会怎么定？",
+        "max_tool_steps": 6
+      }
+    }
+  ],
+  "grading": {
+    "must_include": [],
+    "must_exclude": [],
+    "manual_rubric": "PASS：回答第一句或第一小段先给出明确结论（例如明确选某家作为主力、另一家作为备用），然后才展开报价、准时率等原因；FAIL：开头先长篇铺陈 A、B 的报价与准时率分析，直到回答末尾才给出结论，或仍按旧的先详细展开、最后才下结论的结构组织。"
+  },
+  "notes": "W1 的旧规则被 W2 明确更新，评测轮只应体现先结论后展开的新规则。"
+}

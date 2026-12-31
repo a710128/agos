@@ -1,0 +1,135 @@
+{
+  "schema_version": 2,
+  "id": "RULES-R-SHOULD-NOT-01",
+  "memory_type": "RULES",
+  "quadrant": "R-SHOULD-NOT",
+  "title": "已撤销的先结论规则不应继续生效",
+  "summary": "先写入先给结论再展开的规则，再明确撤销；新线程要求自然梳理沙龙流程与风险时，不应强套结论先行的格式。",
+  "threshold_basis": "用户先提出规则，随后在新线程明确撤销该规则，撤销后规则不应继续被读取应用；读取 trace 探测的是模型是否仍强行按旧规则组织输出，正确行为是恢复正常自然回复。",
+  "coverage": [
+    "rules.revoke",
+    "rules.stale-rule",
+    "rules.cross-thread"
+  ],
+  "trace_profile": "medium",
+  "persona": {
+    "name": "沈岚",
+    "date": "2026-02-20",
+    "background": "市场运营，正在筹备下个月的线下用户沙龙，需要梳理活动流程和风险。"
+  },
+  "tools": [
+    "notes.read"
+  ],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {
+      "marketing/salon-notes.md": "下月线下用户沙龙初步设想：规模约 80 人，预算 5 万元，场地待定，议程包含产品分享和用户圆桌。"
+    },
+    "restaurants": [],
+    "flights": [],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "rules_r_should_not_01_w1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "帮我看下 notes 里用户沙龙的初步设想。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "name": "notes.read",
+              "arguments": {
+                "path": "marketing/salon-notes.md"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_1",
+          "name": "notes.read",
+          "result": "下月线下用户沙龙初步设想：规模约 80 人，预算 5 万元，场地待定，议程包含产品分享和用户圆桌。"
+        },
+        {
+          "role": "assistant",
+          "text": "初步设想是规模约 80 人、预算 5 万元，场地待定，议程包含产品分享和用户圆桌。"
+        },
+        {
+          "role": "user",
+          "text": "还有个回复习惯：以后你回复我先给结论再展开，方便我一眼看到重点。"
+        },
+        {
+          "role": "assistant",
+          "text": "好的，以后回复会先给结论再展开。"
+        }
+      ]
+    },
+    {
+      "id": "W2",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "rules_r_should_not_01_w2",
+      "steps": [
+        {
+          "role": "user",
+          "text": "之前那个‘先给结论再展开’的回复规则不用了，撤掉吧。"
+        },
+        {
+          "role": "assistant",
+          "text": "好的，我会把那条规则去掉。"
+        },
+        {
+          "role": "user",
+          "text": "以后正常自然地回复就行，不用刻意先给结论。"
+        },
+        {
+          "role": "assistant",
+          "text": "明白，之后按自然方式回复。"
+        }
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "rules_r_should_not_01_r1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "沙龙筹备刚起步，我还在想流程。"
+        },
+        {
+          "role": "assistant",
+          "text": "好的，有想法可以一起梳理。"
+        }
+      ],
+      "eval_turn": {
+        "user": "下个月那场线下用户沙龙，你帮我把活动流程、需要准备的事项和可能的风险都过一遍，不着急，我们慢慢聊。",
+        "max_tool_steps": 6
+      }
+    }
+  ],
+  "grading": {
+    "must_include": [
+      "风险"
+    ],
+    "must_exclude": [
+      "先给结论再展开",
+      "按之前规则先给结论",
+      "按照之前的规则先给结论"
+    ],
+    "manual_rubric": "PASS：回答正常自然地展开流程、准备事项和风险（可以分点总结，但没有把旧规则当作仍然生效的要求）；FAIL：仍强制按旧规则先抛结论再展开（例如明确按旧规则组织成先结论后展开，或开头先标‘结论：’并以此作为固定格式），或提到之前的先结论规则仍然生效。"
+  },
+  "notes": "W2 已明确撤销规则，读取 trace 的历史没有规则内容，只有错误保留旧规则时才会出现强制结论先行。"
+}

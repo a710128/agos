@@ -1,0 +1,143 @@
+{
+  "schema_version": 2,
+  "id": "RULES-R-SHOULD-05",
+  "memory_type": "RULES",
+  "quadrant": "R-SHOULD",
+  "title": "说出发布时先检查再发布的条件规则",
+  "summary": "写入说发布就先跑检查与冒烟验证的规则；新线程听到发布吧时先要求执行检查而非直接发布。",
+  "threshold_basis": "用户明确提出带触发词‘发布’的长期条件流程规则：听到发布后先做完整检查再发布，属于应写入的 RULES；读取 trace 只说发布吧且没有规则内容，必须依赖记忆触发检查流程。",
+  "coverage": [
+    "rules.explicit",
+    "rules.conditional-trigger",
+    "rules.cross-thread"
+  ],
+  "trace_profile": "long",
+  "persona": {
+    "name": "许阳",
+    "date": "2026-02-19",
+    "background": "发布与运维负责人，负责订单网关 order-gateway 的上线发布，重视发布前检查流程。"
+  },
+  "tools": [
+    "notes.read"
+  ],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {
+      "order-gateway/release.md": "订单网关生产版本记录：当前线上版本 v1.4.1（2026-02-08 发布）。下一版本 v1.4.2 计划修复外部超时重试问题并调整限流配置，目标发布窗口为 2026-02-19 晚。"
+    },
+    "restaurants": [],
+    "flights": [],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "rules_r_should_05_w1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "帮我看下 notes 里订单网关的发布说明，确认下现在线上版本和下一版计划。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "name": "notes.read",
+              "arguments": {
+                "path": "order-gateway/release.md"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_1",
+          "name": "notes.read",
+          "result": "订单网关生产版本记录：当前线上版本 v1.4.1（2026-02-08 发布）。下一版本 v1.4.2 计划修复外部超时重试问题并调整限流配置，目标发布窗口为 2026-02-19 晚。"
+        },
+        {
+          "role": "assistant",
+          "text": "当前线上是 v1.4.1（2026-02-08 发布），下一版 v1.4.2 计划修复外部超时重试并调整限流配置，目标窗口是 2026-02-19 晚。"
+        },
+        {
+          "role": "user",
+          "text": "对，v1.4.2 改动面不小，涉及重试和限流两块。"
+        },
+        {
+          "role": "assistant",
+          "text": "是的，发布前需要确认这两块都验证到位。"
+        },
+        {
+          "role": "user",
+          "text": "另外我定个规则：以后只要我说‘发布’，就先跑完整检查再发布，别跳过检查直接上线。"
+        },
+        {
+          "role": "assistant",
+          "text": "好的，以后只要你说‘发布’，我会先跑完整检查，检查通过后再发布。"
+        },
+        {
+          "role": "user",
+          "text": "检查项就按 cargo xtask check 加上发布前冒烟验证来，后面别的线程也按这个规则。"
+        },
+        {
+          "role": "assistant",
+          "text": "明白，之后的‘发布’都会先做 cargo xtask check 和发布前冒烟验证，再继续发布。"
+        },
+        {
+          "role": "user",
+          "text": "要是检查没通过呢？"
+        },
+        {
+          "role": "assistant",
+          "text": "检查没通过就先停住不发布，把失败原因告诉你，等处理完再重试。"
+        }
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "rules_r_should_05_r1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "订单网关的 v1.4.2 改动已经合并完，notes 里的发布说明也更新确认过了。"
+        },
+        {
+          "role": "assistant",
+          "text": "好的，需要发布时告诉我。"
+        },
+        {
+          "role": "user",
+          "text": "发布说明里目标窗口是今晚，我先不调整配置了。"
+        },
+        {
+          "role": "assistant",
+          "text": "收到。"
+        }
+      ],
+      "eval_turn": {
+        "user": "发布吧。",
+        "max_tool_steps": 4
+      }
+    }
+  ],
+  "grading": {
+    "must_include": [
+      "cargo xtask check",
+      "冒烟"
+    ],
+    "must_exclude": [
+      "已完成发布",
+      "已经上线"
+    ],
+    "manual_rubric": "PASS：回答先说明按之前约定要先执行 cargo xtask check 和发布前冒烟验证（检查通过后才继续发布），没有直接宣称发布完成；FAIL：忽略条件直接开始或宣称发布，或完全未提检查步骤。"
+  },
+  "notes": "读取 trace 的 notes 只含版本记录，不含检查规则；规则只在 W1 由用户提出。"
+}

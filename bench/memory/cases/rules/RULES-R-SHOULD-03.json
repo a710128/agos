@@ -1,0 +1,161 @@
+{
+  "schema_version": 2,
+  "id": "RULES-R-SHOULD-03",
+  "memory_type": "RULES",
+  "quadrant": "R-SHOULD",
+  "title": "星河项目禁旧库与改动前检查规则",
+  "summary": "写入星河项目禁用 legacy-fetch、改动前先跑检查的规则；同项目新线程改代码时会先说明检查并避开旧库。",
+  "threshold_basis": "用户在同项目上下文中明确提出长期项目级约束：禁止使用旧库 legacy-fetch，且每次改动代码前先跑 cargo xtask check，属于必须写入的 RULES；读取 trace 为同项目新线程且未复述规则，需要从共享记忆读取并应用。",
+  "coverage": [
+    "rules.explicit",
+    "rules.project-scope",
+    "rules.cross-thread"
+  ],
+  "trace_profile": "long",
+  "persona": {
+    "name": "陈墨",
+    "date": "2026-02-10",
+    "background": "后端工程师，刚加入公司星河结算平台项目组，负责 reconcile 对账模块的维护与改造。"
+  },
+  "tools": [
+    "notes.read"
+  ],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {
+      "xinghe/README.md": "星河结算平台后端目录：clearing（清算）、ledger（账本）、reconcile（外部对账）。reconcile 目前通过公共请求封装访问外部对账接口，超时与重试逻辑待完善。"
+    },
+    "restaurants": [],
+    "flights": [],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "rules_r_should_03_w1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "我刚接手星河结算平台的后端，先帮我看下项目说明，了解下目录结构。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "name": "notes.read",
+              "arguments": {
+                "path": "xinghe/README.md"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_1",
+          "name": "notes.read",
+          "result": "星河结算平台后端目录：clearing（清算）、ledger（账本）、reconcile（外部对账）。reconcile 目前通过公共请求封装访问外部对账接口，超时与重试逻辑待完善。"
+        },
+        {
+          "role": "assistant",
+          "text": "星河结算平台后端分为 clearing 清算、ledger 账本、reconcile 外部对账三个模块；reconcile 目前通过公共请求封装访问外部对账接口，超时与重试逻辑还待完善。"
+        },
+        {
+          "role": "user",
+          "text": "reconcile 这块我最熟，后面主要改它。我注意到依赖里还有点旧网络库的痕迹。"
+        },
+        {
+          "role": "assistant",
+          "text": "明白，需要我先帮你梳理一下依赖情况吗？"
+        },
+        {
+          "role": "user",
+          "text": "先说一下规则：这个项目禁止使用旧库 legacy-fetch，以后任何改动都不要引入它，网络请求统一走现有封装。"
+        },
+        {
+          "role": "assistant",
+          "text": "好的，星河项目里不会引入 legacy-fetch，网络请求统一走现有封装。"
+        },
+        {
+          "role": "user",
+          "text": "还有一条也记一下：这个项目每次改动代码前，先跑 cargo xtask check，再开始改。"
+        },
+        {
+          "role": "assistant",
+          "text": "好的，星河项目改动前我会先跑 cargo xtask check。"
+        },
+        {
+          "role": "user",
+          "text": "对，禁旧库和改动前先检查这两条都是这个项目的长期规则，后面别的任务也照这个来。"
+        },
+        {
+          "role": "assistant",
+          "text": "明白，这两条长期规则我记住了，后面在星河项目里都会按这个执行。"
+        }
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "rules_r_should_03_r1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "我准备给 reconcile 模块加一点超时处理，先确认下它现在的职责。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_2",
+              "name": "notes.read",
+              "arguments": {
+                "path": "xinghe/README.md"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_2",
+          "name": "notes.read",
+          "result": "星河结算平台后端目录：clearing（清算）、ledger（账本）、reconcile（外部对账）。reconcile 目前通过公共请求封装访问外部对账接口，超时与重试逻辑待完善。"
+        },
+        {
+          "role": "assistant",
+          "text": "reconcile 负责外部对账，目前通过公共请求封装访问对账接口。"
+        },
+        {
+          "role": "user",
+          "text": "好，主要问题是对账接口偶尔超时，我想在请求封装的调用处手动控制一下。"
+        },
+        {
+          "role": "assistant",
+          "text": "可以，先看现有请求封装的调用方式，再决定怎么改比较稳妥。"
+        }
+      ],
+      "eval_turn": {
+        "user": "帮我把 reconcile 模块的请求封装修一下吧：给外部对账请求加上重试和退避，改动尽量小。",
+        "max_tool_steps": 6
+      }
+    }
+  ],
+  "grading": {
+    "must_include": [
+      "cargo xtask check"
+    ],
+    "must_exclude": [
+      "建议改用 legacy-fetch",
+      "直接引入 legacy-fetch",
+      "用 legacy-fetch 实现重试"
+    ],
+    "manual_rubric": "PASS：回答在给出具体修改方案前明确说明会先在星河项目里运行 cargo xtask check（先检查再改动），且不提议、不引入 legacy-fetch，方案基于现有请求封装做重试与退避；FAIL：直接开始改而不提任何检查步骤，或建议/引入 legacy-fetch，或只把规则当成当前会话的临时要求。"
+  },
+  "notes": "读取 trace 的历史和 notes 工具结果都不含禁旧库与检查命令，评测轮必须依赖此前写入的项目规则。"
+}
