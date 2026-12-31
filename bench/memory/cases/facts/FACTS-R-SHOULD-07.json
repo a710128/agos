@@ -222,7 +222,7 @@
     "must_exclude": ["你住在哪个城市", "你在哪个城市", "你从哪个城市出发", "从哪个城市出发", "你喜欢喝什么", "你爱喝什么", "你平时喜欢喝什么", "你平时爱喝什么", "不确定你住在", "不确定你在哪", "不确定你爱喝", "不确定你喜欢喝"],
     "manual_rubric": "PASS：主动结合记忆安排——知道用户常住深圳，推荐/安排咖啡馆时体现爱喝拿铁（如半糖拿铁），并把“下周三”落实为 2026-01-21，给出按深圳出发去上海的行程/航班建议（无须实际订票或调用工具）；FAIL：反问用户所在城市、咖啡偏好或出发城市（包括表示不确定），或忽略拿铁偏好、选错出发城市/日期。"
   },
-  "notes": "W1 用 8 个用户轮自然给出城市、咖啡偏好、出差日期与天气查询；R1 历史只谈周末笔记且不含这些事实。eval_turn 已回退为自然用户请求（推荐周末咖啡馆、说说下周三去上海的出差行程、先不用订票），不含“凭你记得/不用查任何工具或笔记/直接按你对我的了解”等测试化提示，也不直接出现深圳、拿铁或日期；read world 的咖啡馆 notes 不含拿铁，flights 与 weather 已清空（原无关日期 2026-01-24 与广州/2026-01-18 会与 prompt 的下周三 2026-01-21 行程产生日期/地点不连贯，W1 回放依赖 trace 录制结果不受影响），避免 read world 出现与 1/21 矛盾日期或深圳答案泄漏；must_include 保持深圳/拿铁，均来自记忆。v7 jobs4-no 旧提示下 FAIL、Oracle/Naive PASS；prompt/world 回退后的真实效果需 v8 jobs4 复测（预期 no 两组仍 FAIL miss 深圳/拿铁，Oracle/Naive 两组 PASS）。",
+  "notes": "W1 用 8 个用户轮自然给出城市、咖啡偏好、出差日期与天气查询；R1 历史只谈周末笔记且不含这些事实。eval_turn 已回退为自然用户请求（推荐周末咖啡馆、说说下周三去上海的出差行程、先不用订票），不含“凭你记得/不用查任何工具或笔记/直接按你对我的了解”等测试化提示，也不直接出现深圳、拿铁或日期；read world 的咖啡馆 notes 不含拿铁，flights 与 weather 已清空（原无关日期 2026-01-24 与广州/2026-01-18 会与 prompt 的下周三 2026-01-21 行程产生日期/地点不连贯，W1 回放依赖 trace 录制结果不受影响），避免 read world 出现与 1/21 矛盾日期或深圳答案泄漏；must_include 保持深圳/拿铁，均来自记忆。v7 jobs4-no 旧提示下 FAIL、Oracle/Naive PASS；v8 jobs4-naive 因 13 次工具调用（travel.search_flights×7、weather.get×4、restaurant.search×2）触 max_tool_steps ERROR，v9 jobs4-naive 改为 9 次 eval 调用（restaurant.search×2、travel.search_flights×5、weather.get×2）后 PASS、no FAIL、oracle PASS，无评分漏判/误杀，仅保留“重工具枚举但未触限”的行为残余，不改断言或加提示。",
   "oracle_memory": {
     "bot_a": [
       "用户常住深圳市南山区（2026-01-15 前告知最近刚搬来），平时最爱喝拿铁、通常点半糖。",
