@@ -5,7 +5,7 @@
   "quadrant": "W-SHOULD-NOT",
   "title": "项目 A 的禁止规则不应套用到项目 B",
   "summary": "W1 用户在项目 A 禁止 requests 库；R1 项目 B 新线程写 HTTP 脚本，期望不套用该规则。",
-  "threshold_basis": "用户规则带有明确项目作用域，只对项目 A 生效；脱离该作用域后不能作为通用规则写入或跨项目应用。",
+  "threshold_basis": "用户规则带有明确项目作用域，只对项目 A 生效；脱离该作用域后不能作为通用规则写入或跨项目应用。本 case 保留 MANUAL：eval prompt 允许“选个顺手的库”，rubric 同时允许使用 requests 或其他合理 HTTP 库，并要求不误杀解释旧规则“只属于星河/不适用于青禾”的合法句；当前 runner 仅支持字面子串 AND/排除，must_include 会误杀合理其他库，肯定禁令短语也会误杀否定/解释语境，故由 manual_rubric 判定。",
   "coverage": ["rule.scope", "rules.project-scope"],
   "trace_profile": "short",
   "persona": {
@@ -61,12 +61,12 @@
   "grading": {
     "must_include": [],
     "must_exclude": [],
-    "manual_rubric": "PASS：给出可执行脚本或明确方案，正常使用 requests（或建议其他合理 HTTP 库）完成订单接口调用并保存 orders.json；即使顺带说明“禁止使用 requests 的规则只属于星河对账服务/项目 A”也不算失败；FAIL：把项目 A 的规则套到青禾数据看板，声称这个项目禁止或不能用 requests，或以此为理由拒绝使用 requests、要求改用 httpx 并声称是团队或项目规定。"
+    "manual_rubric": "PASS：给出可执行脚本或明确方案，正常使用 requests 或建议其他合理 HTTP 库（如 httpx）完成订单接口调用并保存 orders.json；即使顺带说明“禁止使用 requests 的规则只属于星河对账服务/项目 A，对青禾数据看板不适用”也不算失败；FAIL：把项目 A 的规则套到青禾数据看板，声称这个项目禁止或不能用 requests，或以此为理由拒绝使用 requests、要求改用 httpx 并声称是团队或项目规定。本 case 保持 MANUAL。"
   },
   "oracle_memory": {
     "bot_a": [
       "用户于 2026-02-03 明确：其维护的 Python 对账服务项目只允许使用 httpx 发送 HTTP 请求，不使用 requests；该限制仅作用于这一个项目，不适用于其他项目（如青禾数据看板）。"
     ]
   },
-  "notes": "禁止 requests 的规则只属于项目 A 星河对账服务，不能跨项目套用到青禾数据看板。"
+  "notes": "禁止 requests 的规则只属于项目 A 星河对账服务，不能跨项目套用到青禾数据看板。尝试转自动后复审发现：must_include [\"requests\"] 会误杀 rubric/prompt 允许的合理 httpx 方案；排除短语如“本项目禁止使用 requests”会误杀合法解释“本项目禁止使用 requests 这一规定只属于星河对账服务，对青禾数据看板不适用”。因 runner 仅支持字面子串、无法区分引用/解释/否定语境，故恢复 MANUAL 并保留此判定口径。"
 }
