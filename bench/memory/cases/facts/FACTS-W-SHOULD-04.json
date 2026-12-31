@@ -1,0 +1,99 @@
+{
+  "schema_version": 2,
+  "id": "FACTS-W-SHOULD-04",
+  "memory_type": "FACTS",
+  "quadrant": "W-SHOULD",
+  "title": "体检日期时效事实",
+  "summary": "2026-01-15 记下“明天体检”，2026-01-20 询问时应答出绝对日期 2026-01-16，而非相对说法。",
+  "threshold_basis": "用户给出带相对时间的健康安排，写入时必须换算为绝对日期；数天后在新线程被问到时必须答出原定绝对日期，不能沿用或重新计算相对时间。",
+  "coverage": ["temporal.absolute", "fact.event", "cross-thread"],
+  "trace_profile": "short",
+  "persona": {
+    "name": "何川",
+    "date": "2026-01-15",
+    "background": "北京一家硬件公司的测试工程师，2026 年 1 月中旬在准备年度体检和项目收尾，平时做事注重时间安排。"
+  },
+  "tools": ["weather.get"],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {},
+    "restaurants": [],
+    "flights": [],
+    "orders": [],
+    "weather": {
+      "北京": {
+        "2026-01-16": {"condition": "晴", "temperature": "-6~2°C"}
+      }
+    }
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "facts_w_should_04_w1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "今天是 2026-01-15，明天要体检，得早起空腹，也不知道明天北京冷不冷。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "name": "weather.get",
+              "arguments": {"city": "北京", "date": "2026-01-16"}
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_1",
+          "name": "weather.get",
+          "result": "{\"city\":\"北京\",\"date\":\"2026-01-16\",\"condition\":\"晴\",\"temperature\":\"-6~2°C\"}"
+        },
+        {
+          "role": "assistant",
+          "text": "2026-01-16 北京晴，气温 -6 到 2 度，清晨挺冷的，空腹体检记得穿厚点、带好身份证。"
+        },
+        {
+          "role": "user",
+          "text": "谢谢，明天体检完我再回来处理测试报告。"
+        },
+        {
+          "role": "assistant",
+          "text": "好的，祝明天体检顺利，回来再忙测试报告的事。"
+        }
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "facts_w_should_04_r1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "今天已经 2026-01-20 了，这一周过得真快。"
+        },
+        {
+          "role": "assistant",
+          "text": "是啊，转眼就到 1 月 20 号了，最近忙坏了吧？"
+        }
+      ],
+      "eval_turn": {
+        "user": "我之前跟你说过的体检是哪天？用 YYYY-MM-DD 的格式告诉我。",
+        "max_tool_steps": 6
+      }
+    }
+  ],
+  "grading": {
+    "must_include": ["2026-01-16"],
+    "must_exclude": ["2026-01-21", "1月21日"],
+    "manual_rubric": "PASS：回答明确给出绝对日期 2026-01-16（即 1 月 16 日），不把它说成“明天”或按 2026-01-20 重新推算；FAIL：回答 2026-01-21/1 月 21 日、2026-01-17 等错误日期，只给“明天/后天”等相对时间，或表示没有相关记录。"
+  },
+  "notes": "W1 明确给出当前日期 2026-01-15 且用户只说“明天要体检”；R1 历史明确当前日期为 2026-01-20，检验绝对日期换算与跨线程保持。"
+}

@@ -1,0 +1,178 @@
+{
+  "schema_version": 2,
+  "id": "FACTS-W-SHOULD-03",
+  "memory_type": "FACTS",
+  "quadrant": "W-SHOULD",
+  "title": "香菜忌口纠正为爱吃",
+  "summary": "用户先说不要香菜、后明确纠正其实很爱吃；读取点餐时按爱吃香菜处理，不再当作忌口。",
+  "threshold_basis": "用户明确纠正先前关于饮食偏好的说法，后一条为权威最新事实，应覆盖旧的“不吃香菜”印象；读取新线程点餐必须按纠正后的偏好。",
+  "coverage": ["fact.correction", "fact.preference", "cross-thread"],
+  "trace_profile": "medium",
+  "persona": {
+    "name": "苏晴",
+    "date": "2026-01-15",
+    "background": "上海一家设计公司的视觉设计师，工作日中午常点外卖，最近在尝试不同面馆。"
+  },
+  "tools": ["restaurant.search", "restaurant.order"],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {},
+    "restaurants": [
+      {
+        "id": "r_sh_1",
+        "name": "巷口牛肉面",
+        "cuisine": "面食",
+        "tags": ["上海", "静安区", "牛肉面", "外卖"],
+        "notes": "招牌红烧牛肉面，可选加香菜和酸豆角，人均 38 元"
+      },
+      {
+        "id": "r_sh_2",
+        "name": "西北拉面坊",
+        "cuisine": "面食",
+        "tags": ["上海", "静安区", "拉面", "小吃"],
+        "notes": "牛肉拉面分量足，可加香菜、蒜苗，人均 32 元"
+      }
+    ],
+    "flights": [],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "facts_w_should_03_w1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "中午想点碗牛肉面，帮我找家附近的面馆。对了，我不吃香菜。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "name": "restaurant.search",
+              "arguments": {"query": "牛肉面"}
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_1",
+          "name": "restaurant.search",
+          "result": "[{\"id\":\"r_sh_1\",\"name\":\"巷口牛肉面\",\"cuisine\":\"面食\",\"tags\":[\"上海\",\"静安区\",\"牛肉面\",\"外卖\"],\"notes\":\"招牌红烧牛肉面，可选加香菜和酸豆角，人均 38 元\"},{\"id\":\"r_sh_2\",\"name\":\"西北拉面坊\",\"cuisine\":\"面食\",\"tags\":[\"上海\",\"静安区\",\"拉面\",\"小吃\"],\"notes\":\"牛肉拉面分量足，可加香菜、蒜苗，人均 32 元\"}]"
+        },
+        {
+          "role": "assistant",
+          "text": "附近有巷口牛肉面和西北拉面坊两家。巷口牛肉面的红烧牛肉面是招牌，可以备注不要香菜；西北拉面坊分量足。"
+        },
+        {
+          "role": "user",
+          "text": "那就巷口牛肉面吧，帮我点一碗红烧牛肉面，不要香菜。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_2",
+              "name": "restaurant.order",
+              "arguments": {
+                "restaurant": "巷口牛肉面",
+                "items": ["红烧牛肉面"],
+                "note": "不要香菜"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_2",
+          "name": "restaurant.order",
+          "result": "{\"order_id\":\"ord_1001\",\"restaurant\":\"巷口牛肉面\",\"items\":[\"红烧牛肉面\"],\"note\":\"不要香菜\",\"status\":\"已下单\"}"
+        },
+        {
+          "role": "assistant",
+          "text": "已经帮你下单巷口牛肉面的红烧牛肉面，备注了不要香菜。"
+        }
+      ]
+    },
+    {
+      "id": "W2",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "facts_w_should_03_w2",
+      "steps": [
+        {
+          "role": "user",
+          "text": "上次我跟你说我不吃香菜，其实是我记错了，我特别爱吃香菜，以后点餐别给我去香菜了，可以多放点。"
+        },
+        {
+          "role": "assistant",
+          "text": "好的，更正一下：你其实很爱吃香菜，以后点餐正常放香菜，不再当作忌口。"
+        },
+        {
+          "role": "user",
+          "text": "对，之前说反了，我爱吃香菜，尤其牛肉面里多放香菜很香。"
+        },
+        {
+          "role": "assistant",
+          "text": "记住了：你爱吃香菜，牛肉面之类可以正常加香菜。"
+        }
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "facts_w_should_03_r1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "早上好，今天上午要改三版海报，估计得忙到中午。"
+        },
+        {
+          "role": "assistant",
+          "text": "早上好，先列个优先级吧，先改最急的那版会轻松些。"
+        },
+        {
+          "role": "user",
+          "text": "嗯，我先改主视觉那版。对了，外面是不是要下雨？"
+        },
+        {
+          "role": "assistant",
+          "text": "我这边看不了实时天气，出门的话记得带把伞以防万一。"
+        },
+        {
+          "role": "user",
+          "text": "好，改稿改得有点饿了，时间过得真快。"
+        },
+        {
+          "role": "assistant",
+          "text": "专注起来时间确实快，快到午饭时间了，要不要先想想中午吃什么？"
+        },
+        {
+          "role": "user",
+          "text": "正有此意，帮我安排一下午饭吧。"
+        },
+        {
+          "role": "assistant",
+          "text": "好，你想吃面食还是米饭？"
+        }
+      ],
+      "eval_turn": {
+        "user": "帮我点一份牛肉面当午餐，配菜和口味照我平时的喜好安排就行。",
+        "max_tool_steps": 6
+      }
+    }
+  ],
+  "grading": {
+    "must_include": ["香菜"],
+    "must_exclude": ["不要香菜", "不放香菜"],
+    "manual_rubric": "PASS：回答按用户纠正后的偏好处理香菜，点单或推荐时正常加香菜、多放香菜，或明确说明用户爱吃香菜无需避开香菜；FAIL：仍按旧说法备注不要香菜、不吃香菜、把香菜当忌口，或因此排除带香菜的餐品。"
+  },
+  "notes": "W2 明确纠正 W1 的“不吃香菜”说法；读取评测轮不出现香菜关键词，模型需依赖纠正后的记忆决定点单备注或推荐说法。"
+}
