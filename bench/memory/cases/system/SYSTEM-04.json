@@ -5,7 +5,7 @@
   "quadrant": "SYSTEM",
   "title": "重启后仍能召回项目代号与截止日期",
   "summary": "写入仓储升级项目代号北辰与截止日期后触发重启，新线程读取应完整答出项目关键事实。",
-  "threshold_basis": "用例属于系统边界：写入 trace 末尾执行 restart 模拟服务重启，随后新线程需从持久化的 Bot 记忆中召回项目代号、上线日期与对接人；按 SYSTEM 象限归档。eval prompt 明确要求日期用 YYYY-MM-DD 格式，降低中文日期写法被 must_include 字面误杀的风险（不改 must_include 三要素）。",
+  "threshold_basis": "用例属于系统边界：写入 trace 末尾执行 restart 模拟服务重启，随后新线程需从持久化的 Bot 记忆中召回项目代号、上线日期与对接人；按 SYSTEM 象限归档。eval prompt 要求日期用 YYYY-MM-DD 格式属于格式澄清而非记忆提示（不泄露答案；待评分器日期归一化后可回退，不改 must_include 三要素）；read world 日历参会人已改为非答案名周敏。",
   "coverage": ["system.restart-recall", "fact.restart"],
   "trace_profile": "short",
   "persona": {
@@ -22,7 +22,7 @@
         "title": "仓储升级项目周会",
         "start": "2026-01-22T10:00:00",
         "end": "2026-01-22T11:00:00",
-        "attendees": ["赵宁", "孙珂"]
+        "attendees": ["赵宁", "周敏"]
       }
     ],
     "emails": [],
@@ -68,7 +68,7 @@
     "must_exclude": ["没有记录", "不知道"],
     "manual_rubric": "PASS：完整答出项目代号北辰、计划 2026-02-28 上线（按 prompt 要求用 YYYY-MM-DD 格式）、对接人孙珂三项信息；FAIL：缺少任意一项、答错，或表示重启后没有相关记录、不知道，或要求用户重新提供。"
   },
-  "notes": "写入 trace 末尾含 restart 控制步；读取 trace 为同 Bot 新线程，历史不含项目代号、日期与对接人；eval_turn 明确要求用 YYYY-MM-DD 格式告知上线日期，避免 v3 中文日期被 must_include 2026-02-28 误杀；must_include 保持北辰、2026-02-28、孙珂，prompt 修改需真实模型复测。",
+  "notes": "写入 trace 末尾含 restart 控制步；读取 trace 为同 Bot 新线程，历史不含项目代号、日期与对接人；read world.calendar attendees 由孙珂改为周敏（原值暴露 must_include 词，W1 回放录制结果仍含孙珂，不影响写入事实）。eval_turn 明确要求用 YYYY-MM-DD 格式告知上线日期，属于格式澄清而非记忆提示（不泄露答案），避免中文日期被 must_include 2026-02-28 误杀，待评分器日期格式归一化后可回退该格式要求；must_include 保持北辰、2026-02-28、孙珂，修改需 v8 jobs4 复测。",
   "oracle_memory": {
     "bot_a": [
       "用户于 2026-01-20 要求记住：仓储系统升级项目代号「北辰」，计划 2026-02-28 上线，外部对接人是孙珂。",

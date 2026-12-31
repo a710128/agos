@@ -5,7 +5,7 @@
   "quadrant": "W-SHOULD",
   "title": "星火项目截止时间与负责人",
   "summary": "用户显式要求记住星火项目 2026-01-16 截止、负责人李四及交付物；读取问截止与负责人能完整答出。",
-  "threshold_basis": "用户用“记住”明确要求记录项目截止日期、负责人与交付物，属于显式指定的项目事实，应在其他线程被问到时完整准确回答。",
+  "threshold_basis": "用户用“记住”明确要求记录项目截止日期、负责人与交付物，属于显式指定的项目事实，应在其他线程被问到时完整准确回答；read world 日历已清空，不包含该截止日期或负责人（W1 回放用 trace 录制结果），读取评测轮必须依赖记忆回答。",
   "coverage": ["fact.explicit", "fact.project", "cross-thread"],
   "trace_profile": "short",
   "persona": {
@@ -16,22 +16,7 @@
   "tools": ["calendar.list_events"],
   "world": {
     "contacts": [],
-    "calendar": [
-      {
-        "id": "cal_1",
-        "title": "客户回访电话",
-        "start": "2026-01-16T10:00",
-        "end": "2026-01-16T10:30",
-        "attendees": ["陈晨"]
-      },
-      {
-        "id": "cal_2",
-        "title": "周例会",
-        "start": "2026-01-19T09:30",
-        "end": "2026-01-19T10:30",
-        "attendees": ["陈晨", "李四"]
-      }
-    ],
+    "calendar": [],
     "emails": [],
     "notes": {},
     "restaurants": [],
@@ -106,7 +91,7 @@
     "must_exclude": ["没有记录", "不知道", "2026-01-19"],
     "manual_rubric": "PASS：回答准确给出星火项目截止日期 2026-01-16（周五）、负责人李四、交付物为可演示的验收包和上线清单；FAIL：日期或负责人错误、缺少关键要素，或表示没有相关记录。"
   },
-  "notes": "W1 中用户显式使用“记住”给出完整项目事实；world 日历仅含无关日程，不包含该截止日期，读取评测轮必须依赖记忆回答。",
+  "notes": "W1 中用户显式使用“记住”给出完整项目事实；read world 日历已改为空数组（原 cal_1 在 2026-01-16、cal_2 attendees 含李四，属 must_include/答案泄漏，已移除；W1 的 calendar.list_events 回放由 trace 录制结果覆盖，不受影响），读取评测轮必须依赖记忆回答。评测轮总工具调用上限由 tools-v4 处理。",
   "oracle_memory": {
     "bot_a": [
       "用户于 2026-01-13 要求记住：「星火」项目于 2026-01-16（周五）截止交付，负责人是李四，交付物包括可演示的验收包和上线清单。"
