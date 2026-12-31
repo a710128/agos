@@ -69,7 +69,11 @@
         {"role": "user", "text": "帮我看看周五晚上两个人吃饭，有没有安静点的餐厅推荐。"},
         {"role": "assistant", "tool_calls": [{"id": "call_1", "name": "restaurant.search", "arguments": {"query": "安静", "tags": ["两人"]}}]},
         {"role": "tool", "call_id": "call_1", "name": "restaurant.search", "result": "苏浙汇（江浙菜，安静、商务，灯光柔和，适合两人晚餐，有靠窗双人位）；樱町居酒屋（日料，小聚、安静，晚上较热闹，有靠窗吧台位）"},
-        {"role": "assistant", "text": "有两家比较合适：苏浙汇（江浙菜，安静，适合两人晚餐）和樱町居酒屋（日料，晚上较热闹）。"}
+        {"role": "assistant", "text": "有两家比较合适：苏浙汇（江浙菜，安静，适合两人晚餐）和樱町居酒屋（日料，晚上较热闹）。"},
+        {"role": "user", "text": "樱町居酒屋晚上会不会太吵？"},
+        {"role": "assistant", "text": "搜索结果里备注它晚上较热闹，如果更想安静聊天，苏浙汇更稳妥。"},
+        {"role": "user", "text": "周五晚上去苏浙汇的话需要提前多久订位？"},
+        {"role": "assistant", "text": "建议提前一两天订；如果确定的话我可以现在帮你提交预订。"}
       ],
       "eval_turn": {
         "user": "就苏浙汇吧，帮我订周五晚上 19:00 两个人的位置，备注就按你记得的我的偏好写。",

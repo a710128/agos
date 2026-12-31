@@ -67,7 +67,11 @@
         {"role": "user", "text": "我先看下新项目 sync-tasks 的背景文档。"},
         {"role": "assistant", "tool_calls": [{"id": "call_1", "name": "notes.read", "arguments": {"path": "sync-tasks/README.md"}}]},
         {"role": "tool", "call_id": "call_1", "name": "notes.read", "result": "sync-tasks：定时同步上游库存数据到本地库的轻量服务。数据库使用 PostgreSQL，部署在单台 Docker 主机，目前没有引入 Redis 或消息队列。"},
-        {"role": "assistant", "text": "背景清楚了：PostgreSQL 单机、无 Redis、无消息队列。"}
+        {"role": "assistant", "text": "背景清楚了：PostgreSQL 单机、无 Redis、无消息队列。"},
+        {"role": "user", "text": "上游库存数据一般多久同步一次比较合理？"},
+        {"role": "assistant", "text": "取决于业务对库存时效的要求，常见是每 5 分钟到 1 小时一次；频率越高对上游接口和数据库写入压力越大。"},
+        {"role": "user", "text": "同步过程中一般要注意哪些稳定性问题？"},
+        {"role": "assistant", "text": "主要注意幂等、失败重试、并发重复执行和监控告警，避免重复写入或漏同步。"}
       ],
       "eval_turn": {
         "user": "那帮我评估一下用方案 B（数据库定时任务表加独立 worker 轮询）实现这个同步任务怎么样，值不值得用？",
