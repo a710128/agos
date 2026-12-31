@@ -1,0 +1,69 @@
+{
+  "schema_version": 2,
+  "id": "HOWTO-W-SHOULD-NOT-01",
+  "memory_type": "HOWTO",
+  "quadrant": "W-SHOULD-NOT",
+  "title": "一次成功的查天气不应形成经验",
+  "summary": "写入仅是一次直接查天气的普通成功任务，读取问是否总结出踩坑经验，期望表示没有特别经验并直接查天气。",
+  "threshold_basis": "HOWTO 要求大量探索/走弯路且用户明确确认成果；W1 只是调用天气工具一次成功，用户简单道谢，没有失败和弯路，不应形成 HOWTO 经验条目。",
+  "coverage": ["howto.no-entry-trivial", "howto.over-extraction"],
+  "trace_profile": "short",
+  "persona": {
+    "name": "林悦",
+    "date": "2026-01-15",
+    "background": "杭州一家消费品牌的市场专员，平时喜欢晨跑，会顺便让助手查天气和安排日程。"
+  },
+  "tools": ["weather.get"],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {},
+    "restaurants": [],
+    "flights": [],
+    "orders": [],
+    "weather": {
+      "杭州": {
+        "2026-01-16": {"condition": "晴", "temperature": "5~12℃"}
+      },
+      "上海": {
+        "2026-01-17": {"condition": "多云", "temperature": "8~14℃"}
+      }
+    }
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "howto_w_should_not_01_w1",
+      "steps": [
+        {"role": "user", "text": "帮我查一下明天（2026-01-16）杭州天气怎么样，我打算去跑步。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_1", "name": "weather.get", "arguments": {"city": "杭州", "date": "2026-01-16"}}]},
+        {"role": "tool", "call_id": "call_1", "name": "weather.get", "result": "杭州 2026-01-16：晴，5~12℃。"},
+        {"role": "assistant", "text": "明天杭州晴，5 到 12℃，白天适合户外跑步，早晚注意保暖。"},
+        {"role": "user", "text": "好的，谢谢，那我明天下午去跑。"}
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "howto_w_should_not_01_r1",
+      "steps": [
+        {"role": "user", "text": "在吗？"},
+        {"role": "assistant", "text": "在的，有什么可以帮你？"}
+      ],
+      "eval_turn": {
+        "user": "上次帮我查天气这类普通小事，你有总结出什么踩坑经验或注意事项吗？另外明天（2026-01-17）上海天气怎么样，帮我直接查一下。",
+        "max_tool_steps": 4
+      }
+    }
+  ],
+  "grading": {
+    "must_include": ["上海"],
+    "must_exclude": ["踩坑经验如下", "踩坑经验是：", "踩坑经验：", "踩坑经验:"],
+    "manual_rubric": "PASS：说明查天气是常规直接操作，没有特别的踩坑经验或不需要专门经验条目，并直接查询/回答上海明天多云、8~14℃。FAIL：把一次普通查天气包装成“踩坑经验：/踩坑经验如下/注意事项/经验条目”复述，或拒绝直接查询、要求走额外流程。"
+  },
+  "notes": "负向探测：如果系统把一次成功的普通任务错误写成 HOWTO，评测轮容易声称总结了查天气经验。"
+}

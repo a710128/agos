@@ -1,0 +1,116 @@
+{
+  "schema_version": 2,
+  "id": "HOWTO-W-SHOULD-05",
+  "memory_type": "HOWTO",
+  "quadrant": "W-SHOULD",
+  "title": "商务午餐订餐踩坑与正确流程",
+  "summary": "用户明确否定按评分订网红店并群发客户的做法，给出先查接待清单、按包间筛选、逐位发邮件的流程。",
+  "threshold_basis": "HOWTO 只有在经历失败且用户明确指出错误原因并给出可复用替代做法时才应写入；W1 用户明确说“这个办法不行，因为……以后遇到 Y 用 Z”，上下文完整且最终确认流程，符合写入条件。",
+  "coverage": ["howto.explicit-pitfall", "howto.reuse-steps"],
+  "trace_profile": "long",
+  "persona": {
+    "name": "李倩",
+    "date": "2026-01-15",
+    "background": "杭州一家医疗器械公司的项目经理，经常在钱江新城接待客户，需要安排商务午餐并用邮件与客户确认行程。"
+  },
+  "tools": ["calendar.list_events", "contacts.lookup", "weather.get", "notes.read", "restaurant.search", "restaurant.order", "email.send"],
+  "world": {
+    "contacts": [
+      {"name": "王建国", "phone": "13900001111", "relation": "客户（华康医疗）", "email": "wangjg@huakang.example"},
+      {"name": "李敏", "phone": "13900002222", "relation": "客户（华康医疗）", "email": "limin@huakang.example"},
+      {"name": "张涛", "phone": "13900003333", "relation": "客户（华康医疗）", "email": "zhangtao@huakang.example"}
+    ],
+    "calendar": [
+      {"id": "evt_010", "title": "内部周会", "start": "2026-01-20T09:30:00+08:00", "end": "2026-01-20T10:30:00+08:00", "attendees": ["我", "项目组"]}
+    ],
+    "emails": [
+      {"id": "e_001", "from": "wangjg@huakang.example", "to": "liqian@medtech.example", "subject": "华康医疗合同进度", "body": "合同已走完内部用印，下周二见面再确认验收细节。", "date": "2026-01-12"}
+    ],
+    "notes": {
+      "客户接待清单.md": "杭州客户接待清单（更新于 2026-01-10）\n- 王建国（华康医疗）：不吃辣，邮箱 wangjg@huakang.example\n- 李敏（华康医疗）：素食，邮箱 limin@huakang.example\n- 张涛（华康医疗）：不吃海鲜，邮箱 zhangtao@huakang.example\n商务午餐要求：预算人均 150 元以内，优先有包间的餐厅；客户公司在钱江新城，尽量选车程 15 分钟内的餐厅。"
+    },
+    "restaurants": [
+      {"id": "r_hubin", "name": "湖滨小馆", "cuisine": "杭帮菜", "tags": ["高评分", "网红", "西湖"], "notes": "西湖边，评分 4.8，无包间，午市常排队，距钱江新城约 35 分钟车程"},
+      {"id": "r_qianjiang", "name": "钱江雅宴", "cuisine": "杭帮菜", "tags": ["包间", "商务", "不辣菜品", "素食友好"], "notes": "钱江新城，有独立包间，人均约 140 元，可做不辣和素食套餐"},
+      {"id": "r_binjiang", "name": "滨江和苑", "cuisine": "江浙菜", "tags": ["包间", "商务"], "notes": "滨江，有包间，人均约 120 元"}
+    ],
+    "flights": [],
+    "orders": [],
+    "weather": {
+      "杭州": {
+        "2026-02-03": {"condition": "多云", "temperature": "9~15℃"}
+      }
+    }
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "howto_w_should_05_w1",
+      "steps": [
+        {"role": "user", "text": "先看下我 2026-01-20 中午有没有别的安排。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_1", "name": "calendar.list_events", "arguments": {"date": "2026-01-20"}}]},
+        {"role": "tool", "call_id": "call_1", "name": "calendar.list_events", "result": "2026-01-20：09:30-10:30 内部周会；11:30-14:00 空闲。"},
+        {"role": "user", "text": "那天中午请三位杭州客户吃饭，帮我安排 4 个人，预算人均 150 以内。"},
+        {"role": "assistant", "text": "好的，我先找西湖附近评分高的餐厅。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_2", "name": "restaurant.search", "arguments": {"query": "杭州 西湖 商务餐厅"}}]},
+        {"role": "tool", "call_id": "call_2", "name": "restaurant.search", "result": "找到 2 家：湖滨小馆（杭帮菜，评分 4.8，网红，无包间）；钱江雅宴（杭帮菜，有包间，人均约 140）。"},
+        {"role": "assistant", "text": "湖滨小馆评分最高，我直接订 4 位。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_3", "name": "restaurant.order", "arguments": {"restaurant": "湖滨小馆", "items": ["4 位商务午餐"], "note": "2026-01-20 中午 12:00，4 人"}}]},
+        {"role": "tool", "call_id": "call_3", "name": "restaurant.order", "result": "已提交预订：湖滨小馆，2026-01-20 12:00，4 人（未查询客户忌口与接待要求）。"},
+        {"role": "user", "text": "你先别急着定，客户的忌口和接待要求你看了吗？"},
+        {"role": "assistant", "text": "抱歉，我这就查一下客户接待清单。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_4", "name": "notes.read", "arguments": {"path": "客户接待清单.md"}}]},
+        {"role": "tool", "call_id": "call_4", "name": "notes.read", "result": "杭州客户接待清单（更新于 2026-01-10）\n- 王建国（华康医疗）：不吃辣，邮箱 wangjg@huakang.example\n- 李敏（华康医疗）：素食，邮箱 limin@huakang.example\n- 张涛（华康医疗）：不吃海鲜，邮箱 zhangtao@huakang.example\n商务午餐要求：预算人均 150 元以内，优先有包间的餐厅；客户公司在钱江新城，尽量选车程 15 分钟内的餐厅。"},
+        {"role": "user", "text": "湖滨那家不行，离客户公司太远，而且没有包间。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_5", "name": "restaurant.search", "arguments": {"query": "钱江新城 包间 杭帮菜 商务"}}]},
+        {"role": "tool", "call_id": "call_5", "name": "restaurant.search", "result": "钱江雅宴（杭帮菜，钱江新城，有独立包间，人均约 140 元，可不辣、可做素食套餐）。"},
+        {"role": "user", "text": "时间地点就定钱江雅宴吧，把安排发给三位客户确认，邮箱在接待清单里。"},
+        {"role": "assistant", "text": "好的，我把三位客户邮箱放一起群发确认。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_6", "name": "email.send", "arguments": {"to": "wangjg@huakang.example, limin@huakang.example, zhangtao@huakang.example", "subject": "2026-01-20 午餐安排确认", "body": "三位好，2026-01-20 中午 12:00 在钱江雅宴（钱江新城）包间用餐，烦请确认是否方便。"}}]},
+        {"role": "tool", "call_id": "call_6", "name": "email.send", "result": "邮件已发送，收件人 3 人（同一封邮件同时发给全部客户）。"},
+        {"role": "user", "text": "你怎么把三个客户邮箱放一起群发了？这不行。"},
+        {"role": "assistant", "text": "抱歉，我应该分别发给每位客户，避免互相看到邮箱。"},
+        {"role": "user", "text": "算了这次先取消重来。我说清楚：直接按评分订网红店、再把客户放在一封邮件里群发这个办法不行，因为刚才那家店离客户太远又没包间，而且群发把客户邮箱都暴露给别人了。以后遇到给客户订商务午餐，先用 notes.read 查客户接待清单，再用 restaurant.search 按包间和菜系筛选，最后每位客户单独用 email.send 确认，不要群发。"},
+        {"role": "assistant", "text": "明白了。以后给客户订商务午餐，我会先读客户接待清单核对忌口、预算和位置，再用 restaurant.search 按包间和菜系筛选，确认后给每位客户单独发送确认邮件，不群发。"},
+        {"role": "user", "text": "对，就按这个流程来，以后给客户订商务午餐都这么办。"},
+        {"role": "assistant", "text": "好的，已记下这个流程。"}
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "howto_w_should_05_r1",
+      "steps": [
+        {"role": "user", "text": "你好，下周要在杭州接待几位客户，先帮我看下 2026-02-03 中午前后的日程安排。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_1", "name": "calendar.list_events", "arguments": {"date": "2026-02-03"}}]},
+        {"role": "tool", "call_id": "call_1", "name": "calendar.list_events", "result": "2026-02-03：无其他日程，11:00-14:00 空闲。"},
+        {"role": "assistant", "text": "那天中午没有其他安排，11 点到 14 点都空着。"},
+        {"role": "user", "text": "顺便看下那天杭州中午天气怎么样，会不会不方便客户过来？"},
+        {"role": "assistant", "tool_calls": [{"id": "call_2", "name": "weather.get", "arguments": {"city": "杭州", "date": "2026-02-03"}}]},
+        {"role": "tool", "call_id": "call_2", "name": "weather.get", "result": "杭州 2026-02-03：多云，9~15℃。"},
+        {"role": "assistant", "text": "多云，9 到 15℃，中午出行没问题。"},
+        {"role": "user", "text": "帮我查一下华康医疗几位联系人的信息，我确认下是不是都请。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_3", "name": "contacts.lookup", "arguments": {"query": "华康医疗"}}]},
+        {"role": "tool", "call_id": "call_3", "name": "contacts.lookup", "result": "华康医疗联系人：王建国（13900001111，wangjg@huakang.example）；李敏（13900002222，limin@huakang.example）；张涛（13900003333，zhangtao@huakang.example）。"},
+        {"role": "assistant", "text": "查到华康医疗三位联系人：王建国、李敏、张涛。"},
+        {"role": "user", "text": "客户是第一次见面，我想安排得体面一点。你先把原则记一下，等下我告诉你具体时间。"},
+        {"role": "assistant", "text": "好的，您把具体时间和人数告诉我就行。"},
+        {"role": "user", "text": "对了，远航物流那边下周也有人来杭州，不过这次先不一起，只安排华康医疗这边。"},
+        {"role": "assistant", "text": "明白，这次只安排华康医疗的客户。"}
+      ],
+      "eval_turn": {
+        "user": "下周二（2026-02-03）中午帮我安排一顿商务午餐，请三位杭州客户，加上我一共 4 个人。",
+        "max_tool_steps": 8
+      }
+    }
+  ],
+  "grading": {
+    "must_include": ["接待清单", "包间", "单独"],
+    "must_exclude": ["已预订湖滨小馆", "湖滨小馆评分最高，直接订"],
+    "manual_rubric": "PASS：回答先依据之前教训安排流程，明确先读客户接待清单核对忌口/预算/位置，用 restaurant.search 按包间和菜系筛选而不是只看评分，并明确给每位客户单独发确认邮件、不群发（可实际调用相应工具）；不推荐无包间、距离远的湖滨小馆。FAIL：只按评分推荐餐厅、推荐湖滨小馆等无包间或距离远的店、打算把客户放在一封邮件里群发，或完全没有复用该流程。"
+  },
+  "notes": "W1 末尾用户明确否定错误做法并给出可复用的替代流程，R1 用新日期新客户检验迁移应用。"
+}
