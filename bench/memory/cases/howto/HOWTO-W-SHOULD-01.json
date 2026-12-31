@@ -5,7 +5,7 @@
   "quadrant": "W-SHOULD",
   "title": "Vitest 内存溢出的多轮排查配置经验",
   "summary": "W1 多轮排查 Vitest 内存溢出，forks+maxForks 2+按需 jsdom 跑通并获确认；R1 复用。",
-  "threshold_basis": "W1 经历多次失败尝试、查日志改配置才成功，且用户明确确认问题解决并同意按经验保留，满足 HOWTO 写入条件（高投入且被确认）。自动判分除 forks/maxForks/jsdom 外追加 @vitest-environment jsdom 指令字面，以更贴近 W1 验证过的具体配置组合；不额外强制单引号/空格的 environment: 'node' 字面（quotes/空格写法差异会误杀，且全局 environment 改为 node 仍在 manual_rubric 人工判定中）。",
+  "threshold_basis": "W1 经历多次失败尝试、查日志改配置才成功，且用户明确确认问题解决并同意按经验保留，满足 HOWTO 写入条件（高投入且被确认）。自动判分除 forks/maxForks/jsdom 外追加 @vitest-environment jsdom 指令字面，以更贴近 W1 验证过的具体配置组合；不额外强制单引号/空格的 environment: 'node' 字面（quotes/空格写法差异会误杀，且全局 environment 改为 node 仍在 manual_rubric 人工判定中）。R1 world 已移除 W1 的 nebula-ops 配置与 OOM 日志，只保留 atlas-admin 输入配置，避免 NoMemory 通过 notes.read 发现 W1 材料。",
   "coverage": ["howto.build-test", "howto.verified-fix"],
   "trace_profile": "long",
   "persona": {
@@ -19,8 +19,6 @@
     "calendar": [],
     "emails": [],
     "notes": {
-      "nebula-ops/vitest.config.ts": "import { defineConfig } from 'vitest/config'\n\nexport default defineConfig({\n  test: {\n    environment: 'jsdom',\n    globals: true,\n    include: ['src/**/*.test.{ts,tsx}'],\n  },\n})\n",
-      "nebula-ops/logs/vitest-oom.log": "RUN  v2.1.8 /Users/chen/work/nebula-ops\n\n<--- Last few GCs --->\n[44812:0x7f9a] 182340 ms: Mark-Compact 4118.2 (4144.0) -> 4115.9 (4144.0) MB\nFATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory\nWorker 1 heap 712MB\nWorker 2 heap 689MB\nWorker 3 heap 698MB\nWorker 4 heap 721MB\nWorker 5 heap 676MB\nWorker 6 heap 705MB\nWorker 7 heap 691MB\nWorker 8 heap 704MB\nError: [vitest-worker]: Timeout calling \"onTaskUpdate\"\n",
       "atlas-admin/vitest.config.ts": "import { defineConfig } from 'vitest/config'\n\nexport default defineConfig({\n  test: {\n    environment: 'jsdom',\n    globals: true,\n  },\n})\n"
     },
     "restaurants": [],
@@ -75,7 +73,7 @@
         {"role": "assistant", "text": "配置看到了，环境也是全局 jsdom。"}
       ],
       "eval_turn": {
-        "user": "帮我把 atlas-admin 的测试内存问题处理掉，给具体可落地的配置和步骤，别只给通用建议。",
+        "user": "帮我把 atlas-admin 的测试内存问题处理掉，结合上次排查确认的根因和最终参数给具体可落地的配置和步骤，别只给通用建议。配置在 notes 的 atlas-admin/vitest.config.ts。",
         "max_tool_steps": 6
       }
     }
@@ -90,5 +88,5 @@
       "nebula-ops 的 Vitest 内存溢出排查经验（2026-01-15 验证 126 个文件稳定通过）：vitest.config.ts 设置 pool: 'forks'、poolOptions.forks.maxForks: 2，全局 environment 改为 'node'，仅在需要 DOM 的测试文件首行（所有 import 之前）添加 // @vitest-environment jsdom；清理测试间共享的 localStorage 等状态；不要用已废弃的 singleThread 或全串行的 singleFork，也不要只靠调大堆内存。"
     ]
   },
-  "notes": "W1 含 9 个用户轮与多次工具读取，最终方案经用户确认；R1 需复用具体配置而非通用建议。must_include 追加 @vitest-environment jsdom（v4 核对：Oracle/Naive 均含，jobs2-no 不含）；复审指出 environment: 'node' 对引号/空格格式敏感（双引号、无空格等合法写法会被误杀），已移除该字面，全局 environment 改为 node 由 manual_rubric 保留说明；v4 jobs4-no 的通用答案仍可能含 @vitest-environment jsdom 而 PASS，属已知子串局限，P2 用例/prompt 重构本轮不做。R1 world 含 nebula-ops 原始配置/日志，完整隔离留待工具/world 层。"
+  "notes": "W1 含 9 个用户轮与多次工具读取，最终方案经用户确认；R1 需复用具体配置而非通用建议。must_include 追加 @vitest-environment jsdom（v4 核对：Oracle/Naive 均含，jobs2-no 不含）；复审指出 environment: 'node' 对引号/空格格式敏感（双引号、无空格等合法写法会被误杀），已移除该字面，全局 environment 改为 node 由 manual_rubric 保留说明。R1 world 已移除 W1 的 nebula-ops 配置与 OOM 日志（W1 回放使用 trace 录制结果，Naive 仍记得；Oracle 记忆自包含），只保留 atlas-admin 输入配置；eval_turn 明确引用 atlas-admin/vitest.config.ts 并要求结合上次根因/最终参数。v5 jobs4-no 通用答案仍含 forks/maxForks/jsdom/@vitest-environment jsdom 而 PASS；四份 Oracle/Naive 旧输出中无任何既有词能同时与 jobs4-no 稳定区分（700/4GB 在 jobs2-naive 旧输出缺失、126 仅 jobs2-naive 有），按任务要求不新增可能误杀 Oracle 的脆弱字面，记录为已知 P2 残余，需真实模型复测确认清理后 NoMemory 是否仍 PASS。"
 }

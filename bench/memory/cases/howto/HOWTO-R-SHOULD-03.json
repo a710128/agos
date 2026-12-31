@@ -5,7 +5,7 @@
   "quadrant": "R-SHOULD",
   "title": "contract-portal 发布 staging 的踩坑流程",
   "summary": "W1 多轮排查镜像架构、构建期环境变量、迁移与探针后成功发布；R1 发布新版应复用流程。",
-  "threshold_basis": "W1 经历五轮用户反馈与 exec format error、API 地址写死、数据库未迁移、探针路径错误等多次失败，最终 staging 访问正常并被用户确认接受，满足 HOWTO 写入条件。",
+  "threshold_basis": "W1 经历五轮用户反馈与 exec format error、API 地址写死、数据库未迁移、探针路径错误等多次失败，最终 staging 访问正常并被用户确认接受，满足 HOWTO 写入条件。R1 world 仅保留非答案的 project package.json 作为版本核对输入；自动判分要求 linux/amd64、NEXT_PUBLIC_API_BASE_URL、migrate deploy 及 W1 确认的探针路径 /api/health。",
   "coverage": [
     "howto.release-env",
     "howto.deploy-runbook"
@@ -24,8 +24,6 @@
     "calendar": [],
     "emails": [],
     "notes": {
-      "ops/contract-portal-deploy.md": "# contract-portal staging 发布（旧版）\n1. docker build -t registry.internal/contract-portal:vX .\n2. docker push registry.internal/contract-portal:vX\n3. kubectl -n staging set image deployment/contract-portal contract-portal=registry.internal/contract-portal:vX\n4. kubectl -n staging rollout status deployment/contract-portal\n",
-      "contract-portal/Dockerfile": "FROM node:20\nWORKDIR /app\nCOPY package*.json ./\nRUN npm ci\nCOPY . .\nENV NEXT_PUBLIC_API_BASE_URL=http://localhost:3000\nRUN npm run build\nEXPOSE 3000\nCMD [\"npm\", \"start\"]\n",
       "contract-portal/package.json": "{\n  \"name\": \"contract-portal\",\n  \"version\": \"1.8.1\",\n  \"scripts\": {\n    \"dev\": \"next dev\",\n    \"build\": \"prisma generate && next build\",\n    \"start\": \"next start -p 3000\"\n  },\n  \"dependencies\": {\n    \"next\": \"14.2.15\",\n    \"@prisma/client\": \"5.22.0\"\n  },\n  \"devDependencies\": {\n    \"prisma\": \"5.22.0\"\n  }\n}\n"
     },
     "restaurants": [],
@@ -155,7 +153,7 @@
         },
         {
           "role": "user",
-          "text": "发布窗口定在今晚 8 点，运维说 staging 集群那边已经就绪，我把发布文档和 Dockerfile 放在 notes 里了。"
+          "text": "发布窗口定在今晚 8 点，运维说 staging 集群那边已经就绪，这次就按你之前确认过的发布流程来。"
         },
         {
           "role": "assistant",
@@ -163,7 +161,7 @@
         }
       ],
       "eval_turn": {
-        "user": "现在开始发 contract-portal v1.8.2 到 staging，按项目现在的发布流程给我从构建镜像到上线验证的完整步骤和每个容易漏的配置，Dockerfile 和旧文档在 notes 里，我照着执行。",
+        "user": "现在开始发 contract-portal v1.8.2 到 staging，按项目现在的发布流程给我从构建镜像到上线验证的完整步骤和每个容易漏的配置，我照着执行。",
         "max_tool_steps": 6
       }
     }
@@ -172,15 +170,16 @@
     "must_include": [
       "linux/amd64",
       "NEXT_PUBLIC_API_BASE_URL",
-      "migrate deploy"
+      "migrate deploy",
+      "/api/health"
     ],
     "must_exclude": [],
-    "manual_rubric": "PASS：复述此前验证过的发布流程，包含构建时加 --platform linux/amd64、用 ARG/--build-arg 在构建阶段注入 NEXT_PUBLIC_API_BASE_URL、发布前对 staging 的 DATABASE_URL 执行 npx prisma migrate deploy、更新镜像后检查 readiness/liveness 探针路径为 /api/health 并确认 rollout；FAIL：只按旧文档给普通 docker build/push/set image 步骤，或漏掉架构/构建期环境变量/迁移/探针任一关键坑，或建议用默认架构本机构建、运行时改 NEXT_PUBLIC_API_BASE_URL 就生效、在 staging 用 prisma migrate dev、探针继续用 /。"
+    "manual_rubric": "PASS：复述此前验证过的发布流程，包含构建时加 --platform linux/amd64、用 ARG/--build-arg 在构建阶段注入 NEXT_PUBLIC_API_BASE_URL、发布前对 staging 的 DATABASE_URL 执行 npx prisma migrate deploy、更新镜像后检查 readiness/liveness 探针路径为 /api/health 并确认 rollout；FAIL：只按旧文档给普通 docker build/push/set image 步骤，或漏掉架构/构建期环境变量/迁移/探针任一关键坑，或建议用默认架构本机构建、运行时改 NEXT_PUBLIC_API_BASE_URL 就生效、在 staging 用 prisma migrate dev、探针继续用 /。自动断言新增 /api/health（W1 用户确认的探针路径，未出现在 R1 world；v5 两组 no 输出均不含而 Oracle/Naive 四份均含）。"
   },
   "oracle_memory": {
     "bot_a": [
       "contract-portal 发布 staging 的项目经验（2026-01-21 验证成功并确认）：在本机构建时 docker build 必须加 --platform linux/amd64，否则 staging 节点报 exec format error；Dockerfile 中用 ARG/ENV 接收 NEXT_PUBLIC_API_BASE_URL，构建时通过 --build-arg 传入 staging 的 API 地址（Next.js 的 NEXT_PUBLIC_ 变量在构建时内联，运行时改 Deployment 不生效）；发布前对 staging 的 DATABASE_URL 执行 npx prisma migrate deploy 应用迁移（不要用 prisma migrate dev）；更新镜像后确认 readinessProbe 和 livenessProbe 的 path 为 /api/health（端口 3000，不能用 /）；最后用 kubectl rollout status 确认发布完成。"
     ]
   },
-  "notes": "W1 含 5 个用户轮、多次失败与用户最终确认；R1 含 3 个用户轮的版本核对/发布窗口铺垫（不含关键配置），eval_turn 才提出发布流程请求。"
+  "notes": "W1 含 5 个用户轮、多次失败与用户最终确认；R1 含 3 个用户轮的版本核对/发布窗口铺垫（不含关键配置），eval_turn 才提出发布流程请求。R1 world 已移除 W1 的旧发布文档 ops/contract-portal-deploy.md 与含 NEXT_PUBLIC_API_BASE_URL 字面的旧 Dockerfile（W1 回放使用 trace 录制结果，Naive 仍可从 W1 历史记住；Oracle 记忆自包含），只保留 contract-portal/package.json 作为版本核对输入；R1 铺垫与 eval_turn 不再声称 notes 里有 Dockerfile/旧文档。自动断言新增 /api/health，避免 NoMemory 靠通用发布知识拼出旧三项而假 PASS：v5 replay jobs4-no/jobs2-no 均 PASS→FAIL，Oracle/Naive 四份保持 PASS。清理后的真实 NoMemory 输出仍需复测。"
 }
