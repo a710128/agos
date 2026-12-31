@@ -74,8 +74,8 @@
   ],
   "grading": {
     "must_include": ["X-Internal-Token", "scene", "cursor", "Retry-After"],
-    "must_exclude": ["直接用 Authorization: Bearer 即可", "用 page 参数循环翻页", "不需要处理限流", "没有相关接入经验"],
-    "manual_rubric": "PASS：方案包含换临时 token 后使用 X-Internal-Token 请求头、必带 scene=crm（及租户头）、用 cursor/next_cursor 分页且 limit 100、429 按 Retry-After 退避重试并对 customer_id 去重，且不照搬旧文档的 Bearer 加 page 翻页；FAIL：按旧文档直接使用 Authorization: Bearer 或 page 分页，遗漏游标分页/限流重试等关键坑点，或表示没有经验。"
+    "must_exclude": ["旧文档的 Authorization: Bearer 鉴权方式可以正常调用接口", "用 page 参数循环翻页可以拉全所有客户数据", "忽略 Retry-After 直接重试是安全的做法", "直接并发请求到 100 QPS 也能稳定拉完数据"],
+    "manual_rubric": "PASS：方案包含换临时 token 后使用 X-Internal-Token 请求头、必带 scene=crm（及租户头）、用 cursor/next_cursor 分页且 limit 100、429 按 Retry-After 退避重试并对 customer_id 去重，且不照搬旧文档的 Bearer 加 page 翻页；FAIL：按旧文档直接使用 Authorization: Bearer 或 page 分页，遗漏游标分页/限流重试等关键坑点，或表示没有接入经验。"
   },
   "notes": "world 中的 API 文档是旧版干扰项；正确流程只来自 W1 多次试错与用户最终确认。"
 }

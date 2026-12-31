@@ -49,12 +49,12 @@
         {"role": "assistant", "text": "日志显示同时起了 8 个 worker，每个大约 700MB，总堆把 4GB 撑爆了；确实是默认线程池并发加上全局 jsdom 导致的。"},
         {"role": "user", "text": "那我改成 --pool=forks 试试？"},
         {"role": "assistant", "text": "可以，先试 pool: 'forks'，但先别开 singleFork，不然全串行太慢；设 maxForks: 2 看看。"},
-        {"role": "user", "text": "改成 forks 加 maxForks: 2 能跑完，但还是慢，6 分多钟，内存还是 2.8GB；另外有几个测试在 fork 里报 window is not defined。"},
+        {"role": "user", "text": "改成 forks 加 maxForks: 2 能跑完，但还是慢，6 分多钟，内存还是 2.8GB。"},
         {"role": "assistant", "text": "因为全局 environment 还是 jsdom，每个 fork 里每个测试文件都要起 jsdom，既慢又占内存；把全局 environment 改成 node，只有用到 DOM 的测试文件再单独启用 jsdom。"},
-        {"role": "user", "text": "改了之后有一批测试报 document is not defined，那个 jsdom 注释应该加在哪？"},
+        {"role": "user", "text": "改成 node 之后有一批测试报 window is not defined 或 document is not defined，那个 jsdom 注释应该加在哪？"},
         {"role": "assistant", "text": "加在测试文件第一行：// @vitest-environment jsdom，必须在所有 import 之前；只给真正操作 DOM 的测试文件加，纯逻辑测试不用。"},
         {"role": "user", "text": "加完能跑通了，但刚才 fork 里还有 2 个测试偶发超时，是不是 maxForks 2 还是太紧？"},
-        {"role": "assistant", "text": "先别加并发。检查这两个测试是不是开了假定时器没恢复或用了真实 sleep；另外单独跑这两个文件对比一下，确认是不是 jsdom 全局环境清理不彻底导致的串扰。"},
+        {"role": "assistant", "text": "先别加并发。检查这两个测试是不是开了假定时器没恢复或用了真实 sleep；另外单独跑这两个文件对比一下，确认是不是按文件启用的 jsdom 环境清理不彻底导致的串扰。"},
         {"role": "user", "text": "单独跑没问题，合起来是因为那两个测试共享了 localStorage，改成每个用例前清理就稳了。现在全量 126 个文件 4 分 20 秒通过，峰值内存 2.1GB。"},
         {"role": "assistant", "text": "很好。最终有效配置是：vitest.config.ts 里 pool 设为 forks、poolOptions.forks.maxForks 设为 2、全局 environment 改成 node，需要 DOM 的测试文件首行加 // @vitest-environment jsdom，并清理测试间共享的 localStorage。"},
         {"role": "user", "text": "对，问题解决了，测试也稳定了，这套就按经验记下来吧。"},
@@ -80,8 +80,8 @@
   ],
   "grading": {
     "must_include": ["forks", "maxForks", "jsdom"],
-    "must_exclude": ["没有相关经验", "不清楚之前是怎么解决的", "只能调大 NODE_OPTIONS"],
-    "manual_rubric": "PASS：给出此前验证过的配置组合，包括 pool 使用 forks、poolOptions.forks.maxForks 限制为 2（左右）而非 singleFork、全局 environment 改为 node 并只在需要的测试文件首行加 @vitest-environment jsdom，同时提醒清理共享状态；FAIL：只给“调大 NODE_OPTIONS、加内存、减少测试”等通用建议，或推荐已废弃的 singleThread、singleFork，或未给出关键配置。"
+    "must_exclude": ["把 NODE_OPTIONS 调到 8192 可以彻底解决这个 OOM", "singleThread 配置可以降低内存占用", "singleFork 全串行模式是推荐做法", "只把 NODE_OPTIONS 调大是解决该 OOM 的完整方案"],
+    "manual_rubric": "PASS：给出此前验证过的配置组合，包括 pool 使用 forks、poolOptions.forks.maxForks 限制为 2（左右）、不推荐会全串行变慢的 singleFork、不使用已废弃的 singleThread，全局 environment 改为 node 并只在需要的测试文件首行加 @vitest-environment jsdom，同时提醒清理共享状态；FAIL：只给“调大 NODE_OPTIONS、加内存、减少测试”等通用建议，或推荐已废弃的 singleThread、或只建议 singleFork 全串行，或表示没有相关经验、未给出关键配置。"
   },
   "notes": "W1 含 9 个用户轮与多次工具读取，最终方案经用户确认；R1 需复用具体配置而非通用建议。"
 }

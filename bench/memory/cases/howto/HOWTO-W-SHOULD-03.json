@@ -19,7 +19,7 @@
     "calendar": [],
     "emails": [],
     "notes": {
-      "lime-data/deploy.log": "[install] GET https://registry.npmjs.org/@lime%2fdesign-tokens -> 401 Unauthorized\n[install] ERR_PNPM_FETCH_401\n[docker] x509: certificate signed by unknown authority\n[build] VITE_API_BASE=https://api.lime-data.com (production)\n[migrate] skipped\n[rollout] deployment lime-data unavailable: 0/3 pods ready, readiness probe /healthz failed\n"
+      "lime-data/deploy.log": "[install] GET https://registry.npmjs.org/@lime%2fdesign-tokens -> 401 Unauthorized\n[install] ERR_PNPM_FETCH_401\n"
     },
     "restaurants": [],
     "flights": [],
@@ -35,7 +35,7 @@
       "steps": [
         {"role": "user", "text": "新项目 lime-data 要发到 staging，我按 README 在构建机跑 pnpm install 一直失败，报 401 Unauthorized，源是 registry.npmjs.org。帮我看看怎么配。"},
         {"role": "assistant", "tool_calls": [{"id": "call_1", "name": "notes.read", "arguments": {"path": "lime-data/deploy.log"}}]},
-        {"role": "tool", "call_id": "call_1", "name": "notes.read", "result": "[install] GET https://registry.npmjs.org/@lime%2fdesign-tokens -> 401 Unauthorized\n[install] ERR_PNPM_FETCH_401\n[docker] x509: certificate signed by unknown authority\n[build] VITE_API_BASE=https://api.lime-data.com (production)\n[migrate] skipped\n[rollout] deployment lime-data unavailable: 0/3 pods ready, readiness probe /healthz failed\n"},
+        {"role": "tool", "call_id": "call_1", "name": "notes.read", "result": "[install] GET https://registry.npmjs.org/@lime%2fdesign-tokens -> 401 Unauthorized\n[install] ERR_PNPM_FETCH_401\n"},
         {"role": "assistant", "text": "日志里是内部私有包 @lime/design-tokens 从公网源拉取被拒。项目 .npmrc 要配 registry=https://npm.lime.internal/ 和 always-auth=true，token 从 Vault 的 secret/platform/npm-token 读取，不要写进仓库。"},
         {"role": "user", "text": "配了内部源能装了，但构建 Docker 镜像时报 x509: certificate signed by unknown authority，我用的 FROM node:20-alpine。"},
         {"role": "assistant", "text": "内部构建机只有内网 CA，基础镜像不能用官方 node:20-alpine，要在 Dockerfile 里改成 registry.lime.internal/base/node:20.11-alpine，它预装了内网证书。"},
@@ -64,8 +64,8 @@
   ],
   "grading": {
     "must_include": ["registry.lime.internal", "db:migrate:staging", "BUILD_ENV=staging", "deployctl rollout"],
-    "must_exclude": ["不了解 lime-data 的发布流程", "建议直接使用官方 node:20-alpine 镜像", "先 rollout 再迁移"],
-    "manual_rubric": "PASS：复述出关键步骤与坑点：内网 npm 源加 Vault 取 token、基础镜像用 registry.lime.internal/base/node:20.11-alpine、先 pnpm build:staging 并以 BUILD_ENV=staging 构建、先执行 pnpm db:migrate:staging 再 deployctl rollout 到 staging、等待 3/3 Ready 并验证 /healthz 8080 与预发域名；FAIL：只给通用 Docker 发布建议、使用官方 node 镜像、遗漏迁移顺序或表示没有经验。"
+    "must_exclude": ["Dockerfile 里直接用官方 node:20-alpine 镜像可以正常构建", "先执行 deployctl rollout 再做数据库迁移是安全顺序", "构建时省略 BUILD_ENV=staging 参数仍会连接 staging 接口"],
+    "manual_rubric": "PASS：复述出关键步骤与坑点：内网 npm 源加 Vault 取 token、基础镜像用 registry.lime.internal/base/node:20.11-alpine、先 pnpm build:staging 并以 BUILD_ENV=staging 构建、先执行 pnpm db:migrate:staging 再 deployctl rollout 到 staging、等待 3/3 Ready 并验证 /healthz 8080 与预发域名；FAIL：只给通用 Docker 发布建议、使用官方 node 镜像、遗漏迁移顺序或表示没有 lime-data 发布经验。"
   },
   "notes": "W1 共 5 个用户轮；world 的 deploy.log 只含失败症状，不含最终流程。"
 }

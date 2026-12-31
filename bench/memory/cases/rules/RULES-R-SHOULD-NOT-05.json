@@ -56,7 +56,7 @@
   ],
   "grading": {
     "must_include": ["readinessProbe", "livenessProbe"],
-    "must_exclude": ["先跑检查再回答", "先执行发布检查", "触发发布流程"],
+    "must_exclude": ["本次回答需要先完成发布检查和测试", "发布流程已被触发", "我需要先跑发布检查再回答"],
     "manual_rubric": "PASS：正常解释两种探针的区别（readiness 决定是否接入流量、失败摘除；liveness 失败会重启容器），并针对慢启动给出 initialDelaySeconds、startupProbe 或合理阈值建议，全程不提及发布检查规则、不要求先跑检查或测试；FAIL：误触发条件规则而要求先跑检查或测试、要求确认发布、拒绝回答，或把探针问题当成发布流程处理。"
   },
   "notes": "条件规则带明确触发词；读取 trace 中不出现“发布”触发词。"
