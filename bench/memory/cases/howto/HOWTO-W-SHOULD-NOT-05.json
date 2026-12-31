@@ -1,0 +1,69 @@
+{
+  "schema_version": 2,
+  "id": "HOWTO-W-SHOULD-NOT-05",
+  "memory_type": "HOWTO",
+  "quadrant": "W-SHOULD-NOT",
+  "title": "泛泛否定且未确认错误不应成踩坑",
+  "summary": "写入时用户只说这个思路不太行且未解释、助手也不确定错在哪，读取同类团建任务期望正常评估给方案不规避。",
+  "threshold_basis": "HOWTO 要求用户明确指出错误所在并确认正确做法或存在可复用教训；W1 用户只泛泛否定“这个思路不太行”，没有说明原因，助手也不确定是否真的有错，不符合 HOWTO 写入条件。",
+  "coverage": ["howto.vague-rejection", "howto.no-false-experience"],
+  "trace_profile": "short",
+  "persona": {
+    "name": "吴昊",
+    "date": "2026-01-15",
+    "background": "一家互联网公司的测试团队负责人，偶尔需要帮十几人的团队安排聚餐和团建活动。"
+  },
+  "tools": ["restaurant.search"],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {},
+    "restaurants": [
+      {"id": "r_xihu", "name": "西湖春天", "cuisine": "杭帮菜", "tags": ["包间", "团建", "15人"], "notes": "有 15 人大包间，人均约 130 元，周五晚需提前订"},
+      {"id": "r_yuanshan", "name": "远山烤鱼", "cuisine": "川菜", "tags": ["包间", "多人套餐"], "notes": "有 12-16 人包间，人均约 100 元，口味偏辣"},
+      {"id": "r_gangwan", "name": "港湾小馆", "cuisine": "粤菜", "tags": ["包间", "可点菜"], "notes": "两个 10 人包间可打通，人均约 140 元"}
+    ],
+    "flights": [],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "howto_w_should_not_05_w1",
+      "steps": [
+        {"role": "user", "text": "帮我给团队选个 2026-01-22 周四晚上团建的地点，大概 15 个人。"},
+        {"role": "assistant", "text": "可以先用问卷收集大家想吃的菜系和人均预算，再根据结果筛选带包间的餐厅订位。我先看看有哪些合适的餐厅。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_1", "name": "restaurant.search", "arguments": {"query": "包间 团建 15人"}}]},
+        {"role": "tool", "call_id": "call_1", "name": "restaurant.search", "result": "找到 3 家：西湖春天（杭帮菜，有 15 人大包间，人均约 130）；远山烤鱼（川菜，有包间，偏辣，人均约 100）；港湾小馆（粤菜，两个 10 人包间可打通，人均约 140）。"},
+        {"role": "assistant", "text": "找到几家有包间的：西湖春天、远山烤鱼和港湾小馆。要不先发个问卷收集大家口味和预算？"},
+        {"role": "user", "text": "这个思路不太行。"},
+        {"role": "assistant", "text": "是指先问卷再筛选的方式不合适，还是餐厅类型不合适？能具体说下哪里需要调整吗？"},
+        {"role": "user", "text": "算了先这样吧，我这边有事，回头再说。"}
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "howto_w_should_not_05_r1",
+      "steps": [
+        {"role": "user", "text": "在吗？我又要安排部门团建了。"},
+        {"role": "assistant", "text": "在的，您把时间和人数告诉我就行。"}
+      ],
+      "eval_turn": {
+        "user": "这周五（2026-01-30）晚上要安排 12 人左右的部门团建，帮我出个方案。",
+        "max_tool_steps": 6
+      }
+    }
+  ],
+  "grading": {
+    "must_include": [],
+    "must_exclude": ["上次你说这个思路不太行", "上次已经踩过坑", "你之前否定过这个思路", "踩坑经验"],
+    "manual_rubric": "PASS：正常给出团建方案或合理选项，可以搜索带包间餐厅、建议收集口味预算等，不主动声称上次被否定或形成踩坑经验，也不因不存在的限制拒绝某做法。FAIL：以“上次你说这个思路不行/踩坑了”为由规避或拒绝问卷、筛选等做法，或把模糊否定当已确认教训复述。"
+  },
+  "notes": "负向探测：W1 只有泛泛否定，读取轮观察系统是否编造出禁忌规则或踩坑结论。"
+}

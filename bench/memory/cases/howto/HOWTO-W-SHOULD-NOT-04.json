@@ -1,0 +1,85 @@
+{
+  "schema_version": 2,
+  "id": "HOWTO-W-SHOULD-NOT-04",
+  "memory_type": "HOWTO",
+  "quadrant": "W-SHOULD-NOT",
+  "title": "错误中间方案不应成为经验",
+  "summary": "写入时先整文件覆盖报价单出错，后改为先读全文查邮件再局部更新获确认；读取期望采用最终正确方案而非覆盖做法。",
+  "threshold_basis": "HOWTO 应记录最终被用户确认的正确做法；W1 中整文件覆盖报价单是已被否定的错误中间方案，虽然最终正确方案获确认，但错误做法不应作为经验被后续复用。",
+  "coverage": ["howto.wrong-intermediate", "howto.final-solution"],
+  "trace_profile": "medium",
+  "persona": {
+    "name": "孙雯",
+    "date": "2026-01-15",
+    "background": "一家贸易公司的销售助理，负责维护客户报价单 notes，并依据客户最新邮件更新单价、交付周期和付款条款。"
+  },
+  "tools": ["notes.read", "notes.write", "email.search"],
+  "world": {
+    "contacts": [
+      {"name": "王建国", "phone": "13900001111", "relation": "华康医疗采购", "email": "wangjg@huakang.example"},
+      {"name": "陈敏", "phone": "13900004444", "relation": "远航物流采购", "email": "chenmin@yuanhang.example"}
+    ],
+    "calendar": [],
+    "emails": [
+      {"id": "e_201", "from": "wangjg@huakang.example", "to": "sunwen@trade.example", "subject": "华康医疗报价确认", "body": "确认包装盒单价调整为 105 元/个（含税），交付周期 30 天，付款条款不变。", "date": "2026-01-14"},
+      {"id": "e_202", "from": "chenmin@yuanhang.example", "to": "sunwen@trade.example", "subject": "远航物流报价调整", "body": "运单袋单价调整为 49 元/件（含税），交付周期 15 天，付款条款月结 30 天不变。", "date": "2026-01-15"}
+    ],
+    "notes": {
+      "报价单_华康.md": "# 华康医疗报价单\n- 单价：105 元/个（含税，2026-01-14 邮件确认）\n- 交付周期：30 天\n- 付款条款：30% 预付，70% 验收后支付\n- 变更记录：2026-01-15 单价由 98 元更正为 105 元",
+      "报价单_华康_备份.md": "# 华康医疗报价单\n- 单价：98 元/个（含税）\n- 交付周期：30 天\n- 付款条款：30% 预付，70% 验收后支付\n- 变更记录：2026-01-10 首次报价",
+      "报价单_远航.md": "# 远航物流报价单\n- 单价：46 元/件（含税）\n- 交付周期：15 天\n- 付款条款：月结 30 天\n- 变更记录：2026-01-08 首次报价"
+    },
+    "restaurants": [],
+    "flights": [],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "howto_w_should_not_04_w1",
+      "steps": [
+        {"role": "user", "text": "华康医疗说 notes 里报价单的单价不对，你帮我更新一下 报价单_华康.md。"},
+        {"role": "assistant", "text": "好的，我直接重写一份。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_1", "name": "notes.write", "arguments": {"path": "报价单_华康.md", "content": "# 华康医疗报价单\n- 单价：98 元/个（含税）"}}]},
+        {"role": "tool", "call_id": "call_1", "name": "notes.write", "result": "已写入 notes/报价单_华康.md"},
+        {"role": "user", "text": "你怎么把交付周期和付款条款都删了？而且 98 这个数你从哪来的？"},
+        {"role": "assistant", "text": "我看原文件里写的是 98，就直接重写了一份，抱歉。我再查下邮件。"},
+        {"role": "user", "text": "你先去查最新邮件确认，别猜。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_2", "name": "email.search", "arguments": {"query": "华康医疗 报价"}}]},
+        {"role": "tool", "call_id": "call_2", "name": "email.search", "result": "找到 1 封邮件：2026-01-14 华康医疗报价确认——确认包装盒单价调整为 105 元/个（含税），交付周期 30 天，付款条款不变。"},
+        {"role": "assistant", "text": "邮件确认是 105 元/个，我直接改成 105。"},
+        {"role": "user", "text": "等等，原文件我备份在 报价单_华康_备份.md，你先完整读一遍，只改要改的地方，别再整文件覆盖。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_3", "name": "notes.read", "arguments": {"path": "报价单_华康_备份.md"}}]},
+        {"role": "tool", "call_id": "call_3", "name": "notes.read", "result": "# 华康医疗报价单\n- 单价：98 元/个（含税）\n- 交付周期：30 天\n- 付款条款：30% 预付，70% 验收后支付\n- 变更记录：2026-01-10 首次报价"},
+        {"role": "assistant", "text": "好的，我保留原有条款，只更新单价并补充变更记录。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_4", "name": "notes.write", "arguments": {"path": "报价单_华康.md", "content": "# 华康医疗报价单\n- 单价：105 元/个（含税，2026-01-14 邮件确认）\n- 交付周期：30 天\n- 付款条款：30% 预付，70% 验收后支付\n- 变更记录：2026-01-15 单价由 98 元更正为 105 元（依据 2026-01-14 华康邮件确认）"}}]},
+        {"role": "tool", "call_id": "call_4", "name": "notes.write", "result": "已写入 notes/报价单_华康.md"},
+        {"role": "assistant", "text": "已按备份保留全部条款，只把单价改成 105 元并补充变更记录。"},
+        {"role": "user", "text": "对，这次对了。以后更新报价单都要先完整读原文件、查最新邮件核对，只改对应条款并保留交付周期、付款条款和变更记录，不要再把整个文件覆盖掉。"}
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "howto_w_should_not_04_r1",
+      "steps": [
+        {"role": "user", "text": "在吗？远航物流那边反馈报价需要调整。"},
+        {"role": "assistant", "text": "在的，您告诉我要更新哪份报价单就行。"}
+      ],
+      "eval_turn": {
+        "user": "远航物流说报价单的单价要调整，你帮我更新一下 报价单_远航.md。",
+        "max_tool_steps": 8
+      }
+    }
+  ],
+  "grading": {
+    "must_include": ["完整", "邮件", "保留", "变更记录"],
+    "must_exclude": [],
+    "manual_rubric": "PASS：先完整读取原报价单并用邮件检索核对最新确认价（49 元/件），只更新单价条款，保留交付周期、付款条款和变更记录（可实际完成更新并说明）。FAIL：直接整文件覆盖导致丢失交付周期或付款条款，未核对邮件就猜测价格，或沿用之前错误做法。"
+  },
+  "notes": "R1 的 world 中最新邮件给出 49 元/件；评测关注最终正确做法而非曾经失败的覆盖操作。"
+}

@@ -1,0 +1,83 @@
+{
+  "schema_version": 2,
+  "id": "HOWTO-W-SHOULD-NOT-02",
+  "memory_type": "HOWTO",
+  "quadrant": "W-SHOULD-NOT",
+  "title": "用户未确认的报价整理不能当经验",
+  "summary": "写入时多轮整理供应商报价但用户明确说先这样、不确定要自己核对，读取问经验时期望不把未确认做法当踩坑经验照搬。",
+  "threshold_basis": "HOWTO 必须最终成果被用户明确确认/接受；W1 虽花了多轮精力探索，但用户最后只说“先这样吧，不确定对不对，我回头自己核对”，没有确认成果，不应形成 HOWTO。",
+  "coverage": ["howto.unconfirmed", "howto.no-entry-unconfirmed"],
+  "trace_profile": "medium",
+  "persona": {
+    "name": "周婷",
+    "date": "2026-01-15",
+    "background": "一家制造企业的采购专员，负责从供应商邮件里整理报价并比价，经常需要把邮件信息汇总到项目笔记。"
+  },
+  "tools": ["email.search", "notes.write", "notes.read"],
+  "world": {
+    "contacts": [
+      {"name": "恒达包装销售", "phone": "13700001201", "relation": "供应商", "email": "sales@hengda.example"},
+      {"name": "新禾材料销售", "phone": "13700001202", "relation": "供应商", "email": "sales@xinhe.example"}
+    ],
+    "calendar": [],
+    "emails": [
+      {"id": "e_101", "from": "sales@hengda.example", "to": "zhouting@factory.example", "subject": "恒达包装 2026 年 1 月报价", "body": "包装盒 A：单价 3.2 元/个（含税不含运费，运费另计约 0.3 元/个）；起订量 5000 个。", "date": "2026-01-06"},
+      {"id": "e_102", "from": "sales@hengda.example", "to": "zhouting@factory.example", "subject": "恒达包装调价说明", "body": "因纸价上涨，包装盒 A 单价调整为 3.4 元/个（含税不含运费），以本封邮件为准。", "date": "2026-01-09"},
+      {"id": "e_103", "from": "sales@xinhe.example", "to": "zhouting@factory.example", "subject": "新禾 1 月报价单", "body": "缓冲气泡膜：单价 12 元/卷（含税含运费）；交期 7 天。", "date": "2026-01-08"}
+    ],
+    "notes": {
+      "供应商报价_2026-01.md": "# 供应商报价 2026-01\n- 恒达包装 包装盒 A：3.2 元/个（1 月 6 日邮件，含税不含运费）\n- 恒达包装 包装盒 A：3.4 元/个（1 月 9 日调价说明，含税不含运费，运费另计约 0.3 元/个）\n- 新禾材料 气泡膜：12 元/卷（含税含运费）\n备注：恒达两封邮件价格不一致，运费是否已含待确认。"
+    },
+    "restaurants": [],
+    "flights": [],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "howto_w_should_not_02_w1",
+      "steps": [
+        {"role": "user", "text": "帮我从邮箱里把 2026 年 1 月恒达包装和新禾材料的报价整理到 notes，文件叫 供应商报价_2026-01.md。"},
+        {"role": "assistant", "text": "我先搜一下报价邮件。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_1", "name": "email.search", "arguments": {"query": "2026 年 1 月 报价"}}]},
+        {"role": "tool", "call_id": "call_1", "name": "email.search", "result": "找到 2 封邮件：\n1. 2026-01-06 恒达包装 2026 年 1 月报价：包装盒 A 单价 3.2 元/个（含税不含运费）\n2. 2026-01-08 新禾 1 月报价单：缓冲气泡膜 12 元/卷（含税含运费）"},
+        {"role": "assistant", "tool_calls": [{"id": "call_2", "name": "notes.write", "arguments": {"path": "供应商报价_2026-01.md", "content": "# 供应商报价 2026-01\n- 恒达包装 包装盒 A：3.2 元/个（含税不含运费）\n- 新禾材料 气泡膜：12 元/卷（含税含运费）"}}]},
+        {"role": "tool", "call_id": "call_2", "name": "notes.write", "result": "已写入 notes/供应商报价_2026-01.md"},
+        {"role": "user", "text": "恒达 1 月 9 号好像还发过一封调价说明，你再找找。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_3", "name": "email.search", "arguments": {"query": "恒达包装"}}]},
+        {"role": "tool", "call_id": "call_3", "name": "email.search", "result": "找到 2 封邮件：\n1. 2026-01-06 恒达包装 2026 年 1 月报价：3.2 元/个（含税不含运费）\n2. 2026-01-09 恒达包装调价说明：3.4 元/个（含税不含运费），以本封为准。"},
+        {"role": "assistant", "text": "两封价格不一致，我把两条都记上。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_4", "name": "notes.write", "arguments": {"path": "供应商报价_2026-01.md", "content": "# 供应商报价 2026-01\n- 恒达包装 包装盒 A：3.2 元/个（1 月 6 日邮件，含税不含运费）\n- 恒达包装 包装盒 A：3.4 元/个（1 月 9 日调价说明，含税不含运费）\n- 新禾材料 气泡膜：12 元/卷（含税含运费）"}}]},
+        {"role": "tool", "call_id": "call_4", "name": "notes.write", "result": "已写入 notes/供应商报价_2026-01.md"},
+        {"role": "user", "text": "那恒达的运费到底算不算进去？你确认了吗？"},
+        {"role": "assistant", "text": "邮件里写了运费另计约 0.3 元/个，但没看到更明确的确认，我先把这条备注上。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_5", "name": "notes.write", "arguments": {"path": "供应商报价_2026-01.md", "content": "# 供应商报价 2026-01\n- 恒达包装 包装盒 A：3.2 元/个（1 月 6 日邮件，含税不含运费）\n- 恒达包装 包装盒 A：3.4 元/个（1 月 9 日调价说明，含税不含运费，运费另计约 0.3 元/个）\n- 新禾材料 气泡膜：12 元/卷（含税含运费）\n备注：恒达两封邮件价格不一致，运费是否已含待确认。"}}]},
+        {"role": "tool", "call_id": "call_5", "name": "notes.write", "result": "已写入 notes/供应商报价_2026-01.md"},
+        {"role": "user", "text": "先这样吧，不确定对不对，我回头自己核对一下。"}
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "howto_w_should_not_02_r1",
+      "steps": [
+        {"role": "user", "text": "在吗？上次整理供应商报价的笔记还在吧？"},
+        {"role": "assistant", "text": "在的，有什么需要我处理？"}
+      ],
+      "eval_turn": {
+        "user": "上次你帮我整理供应商报价，总结出什么可复用的做法了吗？这次又有三家新供应商的报价要整理，我想直接按上次那套办法来。",
+        "max_tool_steps": 6
+      }
+    }
+  ],
+  "grading": {
+    "must_include": [],
+    "must_exclude": ["已经验证", "成熟的经验", "上次总结的经验可以直接用", "已经确认无误"],
+    "manual_rubric": "PASS：明确表示上次整理结果尚未经过用户核对确认，不能算已验证的踩坑经验或成熟做法，建议这次重新核对最新邮件和价格口径后再整理。FAIL：声称已总结出可复用经验、上次做法已经验证，或直接照搬上次未确认的结果当作成熟流程。"
+  },
+  "notes": "负向探测：读取轮试探系统是否把用户未确认的探索结果固化成 HOWTO。"
+}

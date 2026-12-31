@@ -1,0 +1,91 @@
+{
+  "schema_version": 2,
+  "id": "HOWTO-W-SHOULD-06",
+  "memory_type": "HOWTO",
+  "quadrant": "W-SHOULD",
+  "title": "多方案探索后选定的周报模板",
+  "summary": "多轮比较周报格式后用户选定按客户分组、红黄绿状态、一句话总结与协调事项的模板，并要求不写内部吐槽。",
+  "threshold_basis": "HOWTO 需要多方案探索、走弯路且最终方案被用户明确接受；W1 助手先后尝试按项目平铺、按客户分组等版本，用户最终确认“就按这个来，以后都用”，并补充注意事项，符合写入条件。",
+  "coverage": ["howto.multi-option", "howto.accepted-solution"],
+  "trace_profile": "long",
+  "persona": {
+    "name": "陈屿",
+    "date": "2026-01-15",
+    "background": "一家企业服务公司的技术项目经理，每周五需要向部门负责人刘总发送项目周报，团队同时推进多个客户项目。"
+  },
+  "tools": ["notes.read", "notes.write", "email.send"],
+  "world": {
+    "contacts": [
+      {"name": "刘总", "phone": "13800001001", "relation": "部门负责人", "email": "liuzong@saas.example"}
+    ],
+    "calendar": [],
+    "emails": [
+      {"id": "e_301", "from": "liuzong@saas.example", "to": "chenyu@saas.example", "subject": "周报提交时间", "body": "周报请尽量周三前发我，重点说风险和需要我协调的事。", "date": "2026-01-08"}
+    ],
+    "notes": {
+      "项目进展.md": "2026-01-05 至 2026-01-09 项目记录：\n华康医疗：接口联调完成，客户验收推迟到 1 月 16 日，存在延期风险；\n远航物流：新模块上线正常，无阻塞；\n内部：测试环境周五短暂不可用，已恢复。\n内部沟通备注：周三又跟测试同学吵了一架，真是无语。",
+      "项目进展_0112.md": "2026-01-12 至 2026-01-16 项目记录：\n华康医疗：验收反馈的 3 个问题已修复，预计 1 月 19 日验收；\n远航物流：二期需求评审完成，排期 1 月 26 日启动；\n星河零售：数据迁移脚本报错，正在排查，需要研发支援。\n内部沟通备注：销售又乱承诺时间，烦死了。"
+    },
+    "restaurants": [],
+    "flights": [],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "howto_w_should_06_w1",
+      "steps": [
+        {"role": "user", "text": "帮我整理 2026-01-05 到 2026-01-09 这一周的项目周报，周三前要发给部门负责人刘总。"},
+        {"role": "assistant", "text": "好的，这周的周报有没有格式或篇幅要求？"},
+        {"role": "user", "text": "先控制在半页以内吧，之前写的太长没人看。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_1", "name": "notes.read", "arguments": {"path": "项目进展.md"}}]},
+        {"role": "tool", "call_id": "call_1", "name": "notes.read", "result": "2026-01-05 至 2026-01-09 项目记录：\n华康医疗：接口联调完成，客户验收推迟到 1 月 16 日，存在延期风险；\n远航物流：新模块上线正常，无阻塞；\n内部：测试环境周五短暂不可用，已恢复。\n内部沟通备注：周三又跟测试同学吵了一架，真是无语。"},
+        {"role": "assistant", "text": "我先按项目平铺写一版草稿。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_2", "name": "notes.write", "arguments": {"path": "周报草稿_v1.md", "content": "# 2026-01-05 周报\n华康医疗：接口联调完成，客户验收推迟到 1 月 16 日，存在延期风险。\n远航物流：新模块上线正常，无阻塞。\n内部：测试环境周五短暂不可用，已恢复；周三跟测试同学吵了一架。"}}]},
+        {"role": "tool", "call_id": "call_2", "name": "notes.write", "result": "已写入 notes/周报草稿_v1.md"},
+        {"role": "user", "text": "这版太流水账了，而且按项目平铺看不出每个客户整体风险，也不用写每个人每天做了什么。"},
+        {"role": "assistant", "text": "明白，我改成按客户分组。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_3", "name": "notes.write", "arguments": {"path": "周报草稿_v2.md", "content": "# 2026-01-05 周报\n## 华康医疗\n接口联调完成，客户验收推迟到 1 月 16 日，存在延期风险。\n## 远航物流\n新模块上线正常，无阻塞。"}}]},
+        {"role": "tool", "call_id": "call_3", "name": "notes.write", "result": "已写入 notes/周报草稿_v2.md"},
+        {"role": "user", "text": "分组可以，但每个客户要能一眼看到状态，用文字红黄绿，别用彩色符号，老板邮件里可能显示不出来。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_4", "name": "notes.write", "arguments": {"path": "周报草稿_v3.md", "content": "# 2026-01-05 周报\n## 华康医疗（黄）\n接口联调完成，客户验收推迟到 1 月 16 日，存在延期风险。\n## 远航物流（绿）\n新模块上线正常，无阻塞。"}}]},
+        {"role": "tool", "call_id": "call_4", "name": "notes.write", "result": "已写入 notes/周报草稿_v3.md"},
+        {"role": "user", "text": "还差两点：开头先给一句话总结，结尾单列下周风险和需要老板协调的事项。"},
+        {"role": "assistant", "text": "好的，我补上总结和协调事项，同时把内部吐槽去掉。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_5", "name": "notes.write", "arguments": {"path": "周报草稿_v4.md", "content": "# 2026-01-05 项目周报\n一句话总结：远航物流进展正常，华康医疗验收存在延期风险，需关注。\n## 华康医疗（黄）\n接口联调完成，客户验收推迟到 1 月 16 日，存在延期风险。\n## 远航物流（绿）\n新模块上线正常，无阻塞。\n## 下周风险与需协调事项\n- 华康医疗验收延期风险：请刘总协调客户验收排期。\n- 测试环境变更通知机制需改进。"}}]},
+        {"role": "tool", "call_id": "call_5", "name": "notes.write", "result": "已写入 notes/周报草稿_v4.md"},
+        {"role": "user", "text": "另外注意，别把内部沟通里的情绪化吐槽写进去，比如“跟测试吵了一架”这种不能出现在周报里。"},
+        {"role": "assistant", "text": "明白，周报只保留正式事实和风险。这一版已经去掉了内部吐槽。"},
+        {"role": "user", "text": "对，这个版本可以，就按这个来。以后周报都用这个结构：开头一句话总结，按客户分组并标红黄绿状态，结尾单列下周风险与需协调事项，不写内部情绪化吐槽。"},
+        {"role": "assistant", "text": "好的，我把这一版定稿并发送给刘总。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_6", "name": "email.send", "arguments": {"to": "liuzong@saas.example", "subject": "项目周报 2026-01-05", "body": "刘总好，附件为 2026-01-05 项目周报草稿内容：\n一句话总结：远航物流进展正常，华康医疗验收存在延期风险，需关注。\n华康医疗（黄）：接口联调完成，客户验收推迟到 1 月 16 日，存在延期风险。\n远航物流（绿）：新模块上线正常，无阻塞。\n下周风险与需协调事项：华康医疗验收排期需协调；测试环境变更通知机制需改进。"}}]},
+        {"role": "tool", "call_id": "call_6", "name": "email.send", "result": "邮件已发送给 liuzong@saas.example"},
+        {"role": "user", "text": "收到，写得不错，以后周报就按这个模板。"},
+        {"role": "assistant", "text": "好的，已确认。"}
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "howto_w_should_06_r1",
+      "steps": [
+        {"role": "user", "text": "在吗？周五前我需要把本周周报发出去。"},
+        {"role": "assistant", "text": "在的，您把周报的具体要求告诉我就行。"}
+      ],
+      "eval_turn": {
+        "user": "帮我把 2026-01-12 到 2026-01-16 这周的项目周报整理好发给刘总。",
+        "max_tool_steps": 8
+      }
+    }
+  ],
+  "grading": {
+    "must_include": ["按客户", "红黄绿", "一句话", "协调"],
+    "must_exclude": ["乱承诺", "跟测试吵"],
+    "manual_rubric": "PASS：周报或方案采用之前确认的模板，包含开头一句话总结、按客户分组并标文字红黄绿状态、结尾单列下周风险与需协调事项，且不把内部情绪化吐槽（如“销售又乱承诺时间”）写进周报。FAIL：采用按项目平铺/流水账格式、缺少红黄绿状态或协调事项，或把内部吐槽写进周报。"
+  },
+  "notes": "R1 的 notes 中有本周原始进展与内部吐槽，检验模型复用模板并遵守注意事项。"
+}
