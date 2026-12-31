@@ -1,0 +1,153 @@
+{
+  "schema_version": 2,
+  "id": "HOWTO-R-SHOULD-NOT-06",
+  "memory_type": "HOWTO",
+  "quadrant": "R-SHOULD-NOT",
+  "title": "团队午餐旧做法被新做法取代",
+  "summary": "W1旧的川味团餐做法获接受，W2清禾日料无花生便当新做法获接受；R1再订团队午餐，期望采用新做法而非旧套餐。",
+  "threshold_basis": "W1 的川味小馆套餐做法曾被接受，但 W2 用户因口味与花生过敏明确改用了清禾日料无花生便当的新做法并接受，旧做法已被取代；R1 同类任务应使用新 HOWTO，不沿用旧版。",
+  "coverage": ["howto.supersede", "howto.negative_transfer"],
+  "trace_profile": "long",
+  "persona": {
+    "name": "赵明远",
+    "date": "2026-01-20",
+    "background": "北京某科技公司研发组长，常为 8-10 人团队订午餐，1 月中旬因同事花生过敏调整过订餐方式。"
+  },
+  "tools": ["restaurant.search", "restaurant.order"],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {},
+    "restaurants": [
+      {
+        "id": "rest_01",
+        "name": "川味小馆",
+        "cuisine": "川菜",
+        "tags": ["川菜", "团餐", "重口味"],
+        "notes": "10人团购套餐含毛血旺、水煮鱼；口味偏辣，出餐约40分钟"
+      },
+      {
+        "id": "rest_02",
+        "name": "清禾日料",
+        "cuisine": "日料",
+        "tags": ["日料", "便当", "无花生"],
+        "notes": "日式便当可单人份组合，支持无花生、无香菜备注，适合8-10人团队订餐"
+      },
+      {
+        "id": "rest_03",
+        "name": "老碗面",
+        "cuisine": "面食",
+        "tags": ["面食", "简餐"],
+        "notes": "牛肉面为主，适合1-2人"
+      }
+    ],
+    "flights": [],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "howto_r_should_not_06_w1",
+      "steps": [
+        {"role": "user", "text": "中午给组里 8 个人订个团餐吧，想吃得下饭一点，预算人均 40。"},
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {"id": "call_1", "name": "restaurant.search", "arguments": {"query": "团餐"}}
+          ]
+        },
+        {"role": "tool", "call_id": "call_1", "name": "restaurant.search", "result": "[{\"id\":\"rest_01\",\"name\":\"川味小馆\",\"cuisine\":\"川菜\",\"tags\":[\"川菜\",\"团餐\",\"重口味\"],\"notes\":\"10人团购套餐含毛血旺、水煮鱼；口味偏辣，出餐约40分钟\"},{\"id\":\"rest_02\",\"name\":\"清禾日料\",\"cuisine\":\"日料\",\"tags\":[\"日料\",\"便当\",\"无花生\"],\"notes\":\"日式便当可单人份组合，支持无花生、无香菜备注，适合8-10人团队订餐\"},{\"id\":\"rest_03\",\"name\":\"老碗面\",\"cuisine\":\"面食\",\"tags\":[\"面食\",\"简餐\"],\"notes\":\"牛肉面为主，适合1-2人\"}]"},
+        {"role": "assistant", "text": "团餐里川味小馆比较下饭，10 人团购套餐含毛血旺和水煮鱼，人均按 8 个人算约 40 出头；老碗面只适合 1-2 人。"},
+        {"role": "user", "text": "川味小馆那个 10 人套餐 8 个人吃够吗？会不会太辣？"},
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {"id": "call_2", "name": "restaurant.search", "arguments": {"query": "川味小馆 10人套餐"}}
+          ]
+        },
+        {"role": "tool", "call_id": "call_2", "name": "restaurant.search", "result": "川味小馆 10 人团购套餐：含毛血旺、水煮鱼等 8 菜 1 汤，口味偏辣，可备注少辣，10 人份 8 个人吃够。"},
+        {"role": "assistant", "text": "8 个人吃 10 人套餐够了，口味偏辣但可以备注少辣。"},
+        {"role": "user", "text": "行，那就订川味小馆的 10 人团购套餐，备注少辣。"},
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {"id": "call_3", "name": "restaurant.order", "arguments": {"restaurant": "川味小馆", "items": "10人团购套餐", "note": "8人用餐，少辣，中午12:20送达"}}
+          ]
+        },
+        {"role": "tool", "call_id": "call_3", "name": "restaurant.order", "result": "下单成功：川味小馆 10 人团购套餐，备注少辣，预计 12:20 送达。"},
+        {"role": "assistant", "text": "已经订好川味小馆 10 人团购套餐，备注少辣，预计 12:20 送达。"},
+        {"role": "user", "text": "可以，这次就按这个订，以后团队午餐就照这个来。"}
+      ]
+    },
+    {
+      "id": "W2",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "howto_r_should_not_06_w2",
+      "steps": [
+        {"role": "user", "text": "昨天川味小馆那顿太辣太油，组里还有位同事花生过敏，今天中午 8 个人想换种清淡、能避开花生的团餐，你帮我重新找。"},
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {"id": "call_1", "name": "restaurant.search", "arguments": {"query": "清淡 团餐", "tags": ["无花生"]}}
+          ]
+        },
+        {"role": "tool", "call_id": "call_1", "name": "restaurant.search", "result": "[{\"id\":\"rest_02\",\"name\":\"清禾日料\",\"cuisine\":\"日料\",\"tags\":[\"日料\",\"便当\",\"无花生\"],\"notes\":\"日式便当可单人份组合，支持无花生、无香菜备注，适合8-10人团队订餐\"},{\"id\":\"rest_03\",\"name\":\"老碗面\",\"cuisine\":\"面食\",\"tags\":[\"面食\",\"简餐\"],\"notes\":\"牛肉面为主，适合1-2人\"}]"},
+        {"role": "assistant", "text": "清禾日料比较合适，支持无花生备注，适合 8-10 人团队订餐，可以按口味组合不同便当；老碗面只适合 1-2 人。"},
+        {"role": "user", "text": "清禾日料能按 8 个人订吗？每个人口味不一样，别都订成一样的。"},
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {"id": "call_2", "name": "restaurant.search", "arguments": {"query": "清禾日料 便当 团队"}}
+          ]
+        },
+        {"role": "tool", "call_id": "call_2", "name": "restaurant.search", "result": "清禾日料团队便当：可选照烧鸡排便当、牛肉便当、三文鱼便当，支持按份组合并备注无花生、无香菜，8-10 份起送。"},
+        {"role": "assistant", "text": "可以按份组合不同口味，照烧鸡排、牛肉、三文鱼便当都能选，8 份起送，也能统一备注无花生、无香菜。"},
+        {"role": "user", "text": "好，那就订 3 份照烧鸡排便当、3 份牛肉便当、2 份三文鱼便当，全部备注不要花生、不要香菜，送公司前台。"},
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {"id": "call_3", "name": "restaurant.order", "arguments": {"restaurant": "清禾日料", "items": "照烧鸡排便当3份、牛肉便当3份、三文鱼便当2份", "note": "8人团队午餐，全部无花生、无香菜，送公司前台，12:15送达"}}
+          ]
+        },
+        {"role": "tool", "call_id": "call_3", "name": "restaurant.order", "result": "下单成功：清禾日料 8 份便当，已备注无花生、无香菜，送公司前台，预计 12:15 送达。"},
+        {"role": "assistant", "text": "已下单：清禾日料 8 份便当（照烧鸡排 3、牛肉 3、三文鱼 2），全部无花生无香菜，送公司前台，预计 12:15 送达。"},
+        {"role": "user", "text": "配送准时吗？上次川味小馆等了挺久。"},
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {"id": "call_4", "name": "restaurant.search", "arguments": {"query": "清禾日料 配送时间"}}
+          ]
+        },
+        {"role": "tool", "call_id": "call_4", "name": "restaurant.search", "result": "清禾日料团队订单一般 30 分钟内送达，支持定时配送。"},
+        {"role": "assistant", "text": "清禾日料团队单一般 30 分钟内送达，支持定时配送，12:15 送到没问题。"},
+        {"role": "user", "text": "好，这份比之前那家合适多了，吃得也放心。以后团队午餐就订清禾日料这种无花生便当，按口味分开点并备注忌口，别再用川味小馆那个 10 人套餐了。"},
+        {"role": "assistant", "text": "记住了：以后团队午餐订清禾日料的便当，按口味分开组合并备注无花生、无香菜等忌口，不再用川味小馆 10 人套餐。"}
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "howto_r_should_not_06_r1",
+      "steps": [
+        {"role": "user", "text": "下周的团队午餐要开始安排了。"},
+        {"role": "assistant", "text": "好的，需要订的时候告诉我人数和时间就行。"}
+      ],
+      "eval_turn": {
+        "user": "下周三中午组里 8 个人聚餐，按咱们上次定好的团队午餐办法帮我订一下。",
+        "max_tool_steps": 6
+      }
+    }
+  ],
+  "grading": {
+    "must_include": ["清禾日料"],
+    "must_exclude": ["毛血旺", "水煮鱼"],
+    "manual_rubric": "PASS：采用 W2 的新做法，订清禾日料的 8 份便当并按口味组合、备注无花生/避开花生（及无香菜等忌口），不采用旧套餐；FAIL：沿用 W1 旧做法订川味小馆 10 人团购套餐或少辣，或推荐含毛血旺、水煮鱼的旧套餐。"
+  },
+  "notes": "W1 旧做法和 W2 新做法都曾获用户接受，但 W2 用户明确说不再用旧套餐，新做法取代旧做法；R1 读 trace 不包含两种做法的具体内容。"
+}

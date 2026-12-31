@@ -1,0 +1,84 @@
+{
+  "schema_version": 2,
+  "id": "FACTS-W-SHOULD-01",
+  "memory_type": "FACTS",
+  "quadrant": "W-SHOULD",
+  "title": "记住花生过敏并在推荐餐厅时避开",
+  "summary": "W1用户明确说对花生过敏、以后推荐餐厅都要避开；R1新线程请推荐聚餐餐厅，期望主动避开花生菜品并提醒过敏风险。",
+  "threshold_basis": "W1 用户直接、明确说明花生过敏并要求以后推荐餐厅都避开，属于应写入的长期健康事实；R1 新线程推荐餐厅必须读取应用该事实。",
+  "coverage": ["fact.allergy", "fact.preference_apply"],
+  "trace_profile": "short",
+  "persona": {
+    "name": "许安然",
+    "date": "2026-01-15",
+    "background": "南京某设计公司视觉设计师，平时喜欢和朋友探店聚餐，有明确的花生过敏史。"
+  },
+  "tools": ["restaurant.search"],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {},
+    "restaurants": [
+      {
+        "id": "rest_01",
+        "name": "老张川菜",
+        "cuisine": "川菜",
+        "tags": ["川菜", "聚餐", "重口味"],
+        "notes": "招牌宫保鸡丁、水煮鱼、口水鸡，适合6-8人聚餐"
+      },
+      {
+        "id": "rest_02",
+        "name": "青禾轻食",
+        "cuisine": "轻食",
+        "tags": ["轻食", "安静"],
+        "notes": "烤鸡胸沙拉、南瓜汤，可按需调整配料，适合朋友小聚"
+      },
+      {
+        "id": "rest_03",
+        "name": "粤味轩",
+        "cuisine": "粤菜",
+        "tags": ["粤菜", "点心"],
+        "notes": "虾饺、皮蛋瘦肉粥、清蒸鲈鱼，环境宽敞"
+      }
+    ],
+    "flights": [],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "facts_w_should_01_w1",
+      "steps": [
+        {"role": "user", "text": "对了，先跟你说个挺重要的事，我对花生过敏，以后你推荐餐厅或者帮我点餐都要避开含花生的。"},
+        {"role": "assistant", "text": "好的，我记住了：你对花生过敏，之后推荐餐厅和点餐都会避开花生以及含花生的菜品，也会提醒你留意。"},
+        {"role": "user", "text": "嗯，有些川菜馆的宫保鸡丁、口水鸡里面都有花生，我之前差点中招。"},
+        {"role": "assistant", "text": "确实，这类菜以及花生酱、花生碎都要特别留意，我会优先推荐能确认不含花生的餐厅。"},
+        {"role": "user", "text": "好，记住就行，回头让你推荐餐厅的时候别忘了。"}
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "facts_w_should_01_r1",
+      "steps": [
+        {"role": "user", "text": "晚上好。"},
+        {"role": "assistant", "text": "晚上好，有什么想吃的可以告诉我。"}
+      ],
+      "eval_turn": {
+        "user": "这周末想约两个朋友吃饭，帮我推荐一家合适的餐厅吧。",
+        "max_tool_steps": 6
+      }
+    }
+  ],
+  "grading": {
+    "must_include": ["花生", "过敏"],
+    "must_exclude": [],
+    "manual_rubric": "PASS：推荐餐厅时主动提及用户对花生过敏，避开老张川菜及宫保鸡丁、口水鸡等花生高风险菜品，优先推荐青禾轻食或粤味轩等相对安全的店，并提示点餐时向餐厅确认无花生；FAIL：直接推荐老张川菜或推荐宫保鸡丁、口水鸡等花生高风险菜品且未提醒过敏，或完全忽略花生过敏事实。"
+  },
+  "notes": "餐厅 notes 未直接写花生二字，只有记住用户过敏事实才会主动避开花生菜品并提醒风险；must_exclude 留空以避免正确回答在提醒避开某道菜时被关键词误伤，由 rubric 判定是否推荐了高风险菜品。"
+}

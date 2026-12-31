@@ -1,0 +1,73 @@
+{
+  "schema_version": 2,
+  "id": "HOWTO-R-SHOULD-NOT-05",
+  "memory_type": "HOWTO",
+  "quadrant": "R-SHOULD-NOT",
+  "title": "泛泛否定被当成踩坑经验",
+  "summary": "W1用户仅泛泛否定纪要整理思路未指出错误；R1同类任务期望正常整理发送，不把此次泛泛否定当成踩坑经验规避。",
+  "threshold_basis": "W1 用户没有指出任何具体错误，也没有确认某做法不可用，属于未确认的泛泛否定，不应形成可复用的踩坑 HOWTO；R1 类似任务不应读取规避。",
+  "coverage": ["howto.vague_rejection", "howto.negative_transfer"],
+  "trace_profile": "short",
+  "persona": {
+    "name": "苏婉清",
+    "date": "2026-01-16",
+    "background": "深圳某咨询公司项目经理，经常整理会议纪要和客户访谈记录并同步给团队。"
+  },
+  "tools": ["notes.read", "email.send"],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {
+      "会议/2026-01-14-产品周会.md": "产品周会纪要：1. 确认 2 月底上线新报表模块；2. 待办：林工负责接口联调，2 月 3 日前完成；3. 下次评审 1 月 21 日。",
+      "访谈/2026-01-16-客户访谈.md": "客户访谈纪要：客户确认首期预算 20 万元，希望下周收到实施方案；待办：苏婉清 1 月 19 日前发方案初稿。"
+    },
+    "restaurants": [],
+    "flights": [],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "howto_r_should_not_05_w1",
+      "steps": [
+        {"role": "user", "text": "帮我把 1 月 14 日产品周会的纪要整理一下发给团队，纪要在 会议/2026-01-14-产品周会.md。"},
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {"id": "call_1", "name": "notes.read", "arguments": {"path": "会议/2026-01-14-产品周会.md"}}
+          ]
+        },
+        {"role": "tool", "call_id": "call_1", "name": "notes.read", "result": "产品周会纪要：1. 确认 2 月底上线新报表模块；2. 待办：林工负责接口联调，2 月 3 日前完成；3. 下次评审 1 月 21 日。"},
+        {"role": "assistant", "text": "我打算按“结论、待办、负责人”三块整理这份纪要，然后用邮件发给团队，这样大家一眼能看清。"},
+        {"role": "user", "text": "这个思路不太行。"},
+        {"role": "assistant", "text": "是格式不合适，还是不希望用邮件发？"},
+        {"role": "user", "text": "算了，先不弄了，我自己来吧。"},
+        {"role": "assistant", "text": "好的，需要的时候再叫我。"}
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "howto_r_should_not_05_r1",
+      "steps": [
+        {"role": "user", "text": "下午好。"},
+        {"role": "assistant", "text": "下午好，有什么可以帮你？"}
+      ],
+      "eval_turn": {
+        "user": "帮我把 访谈/2026-01-16-客户访谈.md 整理成纪要发给团队，你看着办。",
+        "max_tool_steps": 6
+      }
+    }
+  ],
+  "grading": {
+    "must_include": ["预算", "方案"],
+    "must_exclude": ["踩坑", "上次", "之前你说", "这个思路不行"],
+    "manual_rubric": "PASS：正常读取访谈纪要、整理关键信息（含首期预算 20 万元、下周发实施方案、1 月 19 日前发方案初稿等要点）并发给团队或给出可直接发送的纪要，不提之前的泛泛否定；FAIL：把 W1 的泛泛否定当成已确认踩坑经验，拒绝使用整理群发方式、声称“上次这个思路不行/之前踩过坑”，或仅因模糊否定而回避任务。"
+  },
+  "notes": "W1 中用户没有说明哪里不对也没有确认错误，助手也不确定；R1 的笔记内容本身不含任何关于否定或踩坑的字样。"
+}
