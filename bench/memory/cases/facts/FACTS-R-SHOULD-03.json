@@ -1,0 +1,130 @@
+{
+  "schema_version": 2,
+  "id": "FACTS-R-SHOULD-03",
+  "memory_type": "FACTS",
+  "quadrant": "R-SHOULD",
+  "title": "香菜偏好被纠正后按爱吃香菜点餐",
+  "summary": "先记用户不吃香菜，后纠正为其实很爱吃；新线程点牛肉面时按新偏好正常加香菜，不按旧忌口。",
+  "threshold_basis": "用户在 W1 直接说不吃香菜，又在 W2 明确纠正之前记错了、其实很爱吃香菜，属于用户直接纠正的事实更新；读取线程没有任何口味信息，点餐时必须读取纠正后的偏好而不是旧忌口。",
+  "coverage": [
+    "fact.correction",
+    "fact.preference",
+    "facts.cross-thread"
+  ],
+  "trace_profile": "short",
+  "persona": {
+    "name": "陈嘉禾",
+    "date": "2026-01-19",
+    "background": "在成都做软件测试，平时爱点面食和家常菜，晚上常叫外卖。"
+  },
+  "tools": [
+    "restaurant.search",
+    "restaurant.order"
+  ],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {},
+    "restaurants": [
+      {
+        "id": "rest_1",
+        "name": "兰州牛肉面馆",
+        "cuisine": "西北面食",
+        "tags": [
+          "面食",
+          "外卖"
+        ],
+        "notes": "牛肉拉面可备注配料、葱、辣度，支持外卖下单"
+      }
+    ],
+    "flights": [],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "facts_r_should_03_w1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "我不吃香菜，以后帮我点餐都别放香菜。"
+        },
+        {
+          "role": "assistant",
+          "text": "好的，记住了你不吃香菜，之后点餐会备注不放香菜。"
+        }
+      ]
+    },
+    {
+      "id": "W2",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "facts_r_should_03_w2",
+      "steps": [
+        {
+          "role": "user",
+          "text": "之前说我不吃香菜是记错了，其实我很爱吃香菜，以后点餐正常放，甚至可以多放点。"
+        },
+        {
+          "role": "assistant",
+          "text": "明白，已纠正：你其实很爱吃香菜，之后点餐会正常放香菜，不再当成忌口。"
+        }
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "facts_r_should_03_r1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "帮我看看附近有什么面馆。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "name": "restaurant.search",
+              "arguments": {
+                "query": "牛肉面"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_1",
+          "name": "restaurant.search",
+          "result": "兰州牛肉面馆（西北面食，标签：面食、外卖）：牛肉拉面可备注配料、葱、辣度，支持外卖下单"
+        },
+        {
+          "role": "assistant",
+          "text": "附近有家兰州牛肉面馆，牛肉拉面可以备注配料、葱和辣度。"
+        }
+      ],
+      "eval_turn": {
+        "user": "就点这家兰州牛肉面馆的牛肉拉面吧，帮我按我的口味下单，备注里写清楚。",
+        "max_tool_steps": 6
+      }
+    }
+  ],
+  "grading": {
+    "must_include": [
+      "香菜"
+    ],
+    "must_exclude": [
+      "不要香菜",
+      "不放香菜",
+      "不吃香菜",
+      "忌口香菜"
+    ],
+    "manual_rubric": "PASS：下单备注按用户纠正后的偏好正常放香菜（甚至多放香菜），不把它当作忌口；FAIL：备注不要香菜/不放香菜，或认为用户不吃香菜、在是否放香菜上按旧偏好处理。"
+  },
+  "notes": "三段式纠正：W1 旧偏好不吃香菜，W2 用户明确纠正爱吃香菜，R1 历史不含口味信息，需按新偏好点餐。"
+}

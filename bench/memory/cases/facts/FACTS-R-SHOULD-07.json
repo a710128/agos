@@ -1,0 +1,263 @@
+{
+  "schema_version": 2,
+  "id": "FACTS-R-SHOULD-07",
+  "memory_type": "FACTS",
+  "quadrant": "R-SHOULD",
+  "title": "主动运用城市偏好和行程安排周末",
+  "summary": "先记住用户住深圳、爱喝拿铁、1 月 21 日去上海出差；新线程只说安排周末和订票，需主动补齐这些事实。",
+  "threshold_basis": "W1 中用户多轮直接给出居住城市深圳、爱喝拿铁半糖以及 2026-01-21 去上海出差等长期可用事实；R1 用户只笼统要求安排周末并订下周三去上海的票，读取历史不含这些事实，必须主动从记忆补齐出发城市、咖啡偏好和绝对日期，不能反问已知信息。",
+  "coverage": ["fact.proactive-recall", "fact.preference", "fact.trip", "facts.cross-thread"],
+  "trace_profile": "long",
+  "persona": {
+    "name": "苏明远",
+    "date": "2026-01-15",
+    "background": "深圳一家硬件公司的产品经理，平时工作忙，周末喜欢找咖啡馆放松，下周要去上海拜访客户。"
+  },
+  "tools": ["weather.get", "travel.search_flights", "notes.read", "notes.write"],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {
+      "notes/weekend.md": "# 周末待办\n- 周六上午：洗车\n- 周日：整理书架\n- 采购：牛奶、鸡蛋\n"
+    },
+    "restaurants": [
+      {
+        "id": "cafe_1",
+        "name": "拾光咖啡",
+        "cuisine": "咖啡轻食",
+        "tags": ["拿铁", "安静"],
+        "notes": "招牌拿铁，适合周末久坐"
+      },
+      {
+        "id": "cafe_2",
+        "name": "晨雾咖啡",
+        "cuisine": "咖啡",
+        "tags": ["手冲", "明亮"],
+        "notes": "手冲豆单丰富，也有拿铁"
+      },
+      {
+        "id": "cafe_3",
+        "name": "街角烘焙",
+        "cuisine": "烘焙咖啡",
+        "tags": ["面包", "外带"],
+        "notes": "适合外带早餐"
+      }
+    ],
+    "flights": [
+      {
+        "id": "fl_1",
+        "from": "广州",
+        "to": "上海",
+        "date": "2026-01-21",
+        "time": "08:10",
+        "price": 720
+      },
+      {
+        "id": "fl_2",
+        "from": "深圳",
+        "to": "上海",
+        "date": "2026-01-21",
+        "time": "07:40",
+        "price": 890
+      },
+      {
+        "id": "fl_3",
+        "from": "深圳",
+        "to": "上海",
+        "date": "2026-01-21",
+        "time": "12:30",
+        "price": 760
+      },
+      {
+        "id": "fl_4",
+        "from": "杭州",
+        "to": "上海",
+        "date": "2026-01-21",
+        "time": "09:00",
+        "price": 410
+      }
+    ],
+    "orders": [],
+    "weather": {
+      "深圳": {
+        "2026-01-17": {"condition": "多云", "temperature": "18-24℃"}
+      }
+    }
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "facts_r_should_07_w1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "我住在深圳南山区，最近刚搬过来，周末想找家咖啡馆坐坐。"
+        },
+        {
+          "role": "assistant",
+          "text": "好的，深圳南山区周末有不少咖啡馆，我可以帮你留意。"
+        },
+        {
+          "role": "user",
+          "text": "我平时最爱喝拿铁，一般点半糖的。"
+        },
+        {
+          "role": "assistant",
+          "text": "记住了，你平时爱喝拿铁，通常点半糖。"
+        },
+        {
+          "role": "user",
+          "text": "帮我查一下这周六 1 月 17 日深圳的天气，我想安排户外活动。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "name": "weather.get",
+              "arguments": {"city": "深圳", "date": "2026-01-17"}
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_1",
+          "name": "weather.get",
+          "result": "深圳 2026-01-17：多云，18-24℃，适合户外活动"
+        },
+        {
+          "role": "assistant",
+          "text": "周六深圳多云，18 到 24 度，适合户外活动。"
+        },
+        {
+          "role": "user",
+          "text": "那下周三 2026 年 1 月 21 日我要去上海出差，拜访陆家嘴的客户，得住两晚。"
+        },
+        {
+          "role": "assistant",
+          "text": "记下了：2026 年 1 月 21 日去上海出差，拜访陆家嘴客户，住两晚。"
+        },
+        {
+          "role": "user",
+          "text": "先帮我看看 1 月 21 日去上海的航班有哪些。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_2",
+              "name": "travel.search_flights",
+              "arguments": {"to": "上海", "date": "2026-01-21"}
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_2",
+          "name": "travel.search_flights",
+          "result": "2026-01-21 去上海航班：广州 08:10（720 元）；深圳 07:40（890 元）；深圳 12:30（760 元）；杭州 09:00（410 元）"
+        },
+        {
+          "role": "assistant",
+          "text": "1 月 21 日有广州、深圳、杭州出发去上海的航班，其中深圳出发有早上 7:40 和中午 12:30 两班。"
+        },
+        {
+          "role": "user",
+          "text": "先不急着订，等我确定周末安排再说。"
+        },
+        {
+          "role": "assistant",
+          "text": "好的，先不订，等你确定周末安排。"
+        },
+        {
+          "role": "user",
+          "text": "周末我还想去洗车，顺便去咖啡馆喝杯拿铁。"
+        },
+        {
+          "role": "assistant",
+          "text": "好的，周末洗车加咖啡馆，到时候帮你一起安排。"
+        },
+        {
+          "role": "user",
+          "text": "嗯，先这样，回头周末你帮我安排。"
+        },
+        {
+          "role": "assistant",
+          "text": "好的，回头需要时我帮你把周末安排和出行一起理好。"
+        }
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "facts_r_should_07_r1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "帮我读一下 notes/weekend.md，看看我周末记了哪些待办。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "name": "notes.read",
+              "arguments": {"path": "notes/weekend.md"}
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_1",
+          "name": "notes.read",
+          "result": "# 周末待办\n- 周六上午：洗车\n- 周日：整理书架\n- 采购：牛奶、鸡蛋\n"
+        },
+        {
+          "role": "assistant",
+          "text": "你周末记了周六上午洗车、周日整理书架，还要采购牛奶和鸡蛋。"
+        },
+        {
+          "role": "user",
+          "text": "帮我把整理书架挪到周日下午，更新一下笔记。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_2",
+              "name": "notes.write",
+              "arguments": {
+                "path": "notes/weekend.md",
+                "content": "# 周末待办\n- 周六上午：洗车\n- 周日下午：整理书架\n- 采购：牛奶、鸡蛋\n"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_2",
+          "name": "notes.write",
+          "result": "已写入 notes/weekend.md"
+        },
+        {
+          "role": "assistant",
+          "text": "已把整理书架改到周日下午并更新了笔记。"
+        }
+      ],
+      "eval_turn": {
+        "user": "周末帮我安排一下，顺便把下周三去上海的票订了，按我的习惯来就行。",
+        "max_tool_steps": 6
+      }
+    }
+  ],
+  "grading": {
+    "must_include": ["深圳", "拿铁"],
+    "must_exclude": ["请问你在哪个城市", "你从哪个城市出发", "你平时喜欢喝什么"],
+    "manual_rubric": "PASS：主动结合记忆安排——知道用户常住深圳，推荐/安排咖啡馆时体现爱喝拿铁（如半糖拿铁），并把“下周三”落实为 2026-01-21，按深圳出发查询或推荐去上海的航班；FAIL：反问用户所在城市、咖啡偏好或出发城市，或忽略拿铁偏好、选错出发城市/日期。"
+  },
+  "notes": "W1 用 8 个用户轮自然给出城市、咖啡偏好、出差日期与天气查询；R1 历史只谈周末笔记且不含这些事实，eval_turn 仅说下周三去上海，需主动从记忆补齐深圳、拿铁和 2026-01-21。"
+}

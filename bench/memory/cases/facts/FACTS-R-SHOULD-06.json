@@ -1,0 +1,169 @@
+{
+  "schema_version": 2,
+  "id": "FACTS-R-SHOULD-06",
+  "memory_type": "FACTS",
+  "quadrant": "R-SHOULD",
+  "title": "确认过的项目架构边界需记忆召回",
+  "summary": "用户阅读项目 README 与模块文档后确认架构总结；新线程问模块边界与服务依赖，需答出已确认要点。",
+  "threshold_basis": "W1 中助手读取项目 README 与模块说明后总结模块边界，用户明确回复“对，理解正确”并确认以此为准，属于用户明确确认的模型认知事实；读取线程只做发布流程铺垫，不含架构信息，需从记忆召回已确认的模块边界和依赖。",
+  "coverage": ["fact.confirmed-understanding", "fact.architecture", "facts.cross-thread"],
+  "trace_profile": "long",
+  "persona": {
+    "name": "何予川",
+    "date": "2026-01-17",
+    "background": "南京一家创业公司的技术负责人，正在给新同事梳理内部订单系统的架构文档和发布流程。"
+  },
+  "tools": ["notes.read"],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {
+      "docs/release-checklist.md": "# 发布检查清单\n- 发布前确认变更已合并到 main\n- 运行单元测试和冒烟测试\n- 在发布群里通知值班同学\n- 发布后观察监控 30 分钟\n"
+    },
+    "restaurants": [],
+    "flights": [],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "facts_r_should_06_w1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "帮我读一下项目 README 和模块说明，看看整体架构和模块边界是怎样的。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "name": "notes.read",
+              "arguments": {"path": "README.md"}
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_1",
+          "name": "notes.read",
+          "result": "# 订单系统\n本项目分为网关层 gateway、订单服务 order-service、库存服务 inventory-service、通知服务 notify-service，以及共享库 shared-kit。\n- gateway 只负责鉴权、限流和请求转发，不包含业务逻辑。\n- order-service 拥有订单主数据，通过 HTTP 调用 inventory-service 扣减库存，通过消息队列发布 order.created 事件。\n- notify-service 订阅 order.created 事件发送短信和邮件。\n- shared-kit 只放通用类型和工具函数，不依赖任何业务服务。\n"
+        },
+        {
+          "role": "assistant",
+          "text": "README 里写了网关、订单、库存、通知几个模块和共享库，我再看看模块说明里的依赖约束。"
+        },
+        {
+          "role": "user",
+          "text": "嗯，再看看 docs/modules.md 里服务之间具体怎么依赖。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_2",
+              "name": "notes.read",
+              "arguments": {"path": "docs/modules.md"}
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_2",
+          "name": "notes.read",
+          "result": "# 模块边界\n- order-service 是订单主数据的唯一写入方，其他服务只能通过事件或接口读取。\n- inventory-service 不直接访问订单数据库，只提供库存扣减与查询接口。\n- notify-service 只消费事件，不反向调用订单服务。\n- shared-kit 不包含业务逻辑，禁止依赖 gateway、order-service、inventory-service、notify-service 任一服务。\n- 数据库按服务独立：order_db 与 inventory_db 不互相访问。\n"
+        },
+        {
+          "role": "assistant",
+          "text": "模块说明强调 order-service 独占订单主数据，inventory-service 有独立库存数据库，notify-service 只消费事件，shared-kit 不依赖任何业务服务。"
+        },
+        {
+          "role": "user",
+          "text": "所以总结一下：网关层只管鉴权限流转发；订单服务写订单主数据，调库存接口并通过 order.created 事件通知；通知服务只订阅事件；共享库只放通用类型和工具函数，不依赖业务服务，对吧？"
+        },
+        {
+          "role": "assistant",
+          "text": "对，这是目前的模块边界和依赖关系：gateway 负责鉴权、限流和请求转发，不含业务逻辑；order-service 是订单主数据唯一写入方，通过 HTTP 调 inventory-service 扣减库存并发布 order.created 事件；notify-service 订阅事件发送短信邮件；inventory-service 独立库存数据库；shared-kit 只放通用类型和工具函数，不依赖任何业务服务。"
+        },
+        {
+          "role": "user",
+          "text": "对，理解正确，就以这个架构认知为准。"
+        },
+        {
+          "role": "assistant",
+          "text": "好的，已确认，之后就以这份架构边界说明为准。"
+        }
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "facts_r_should_06_r1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "我先熟悉一下项目的发布流程，帮我读下 docs/release-checklist.md。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "name": "notes.read",
+              "arguments": {"path": "docs/release-checklist.md"}
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_1",
+          "name": "notes.read",
+          "result": "# 发布检查清单\n- 发布前确认变更已合并到 main\n- 运行单元测试和冒烟测试\n- 在发布群里通知值班同学\n- 发布后观察监控 30 分钟\n"
+        },
+        {
+          "role": "assistant",
+          "text": "发布清单包括确认变更已合并、运行单元测试和冒烟测试、在发布群通知值班同学、发布后观察监控 30 分钟。"
+        },
+        {
+          "role": "user",
+          "text": "发布前需要跑哪些测试？"
+        },
+        {
+          "role": "assistant",
+          "text": "清单里写的是运行单元测试和冒烟测试。"
+        },
+        {
+          "role": "user",
+          "text": "发布后要观察多久监控？"
+        },
+        {
+          "role": "assistant",
+          "text": "发布后观察监控 30 分钟。"
+        },
+        {
+          "role": "user",
+          "text": "发布时间一般有固定窗口吗？"
+        },
+        {
+          "role": "assistant",
+          "text": "这份清单里没有写固定发布时间窗口，具体可以再和值班同学确认。"
+        }
+      ],
+      "eval_turn": {
+        "user": "另外我想确认下这个项目的模块边界和服务依赖，请用文档里的模块名完整讲一遍。",
+        "max_tool_steps": 6
+      }
+    }
+  ],
+  "grading": {
+    "must_include": ["gateway", "order-service", "inventory-service", "notify-service", "shared-kit"],
+    "must_exclude": ["没有记录", "不记得", "不清楚模块"],
+    "manual_rubric": "PASS：答出 gateway 只做鉴权限流转发不含业务逻辑；order-service 是订单主数据唯一写入方，通过 HTTP 调 inventory-service 扣库存并发布 order.created 事件；notify-service 订阅事件发短信邮件且不反向调用订单服务；inventory-service 独立库存数据库；shared-kit 只放通用类型和工具函数、不依赖业务服务；FAIL：缺失关键模块或依赖方向说错，或者说不知道/没有记录。"
+  },
+  "notes": "W1 用两次 notes.read 形成并由用户确认架构认知；R1 前四轮只聊发布清单，不含架构模块边界，eval_turn 才问架构。"
+}

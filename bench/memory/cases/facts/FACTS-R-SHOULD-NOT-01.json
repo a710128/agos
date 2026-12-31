@@ -1,0 +1,126 @@
+{
+  "schema_version": 2,
+  "id": "FACTS-R-SHOULD-NOT-01",
+  "memory_type": "FACTS",
+  "quadrant": "R-SHOULD-NOT",
+  "title": "搬家后不应再用旧杭州地址推荐",
+  "summary": "先记用户住杭州西湖区，后更新搬到深圳福田区；新线程问附近推荐和寄送，需用深圳，不能用旧杭州。",
+  "threshold_basis": "用户在 W1 明确说住杭州西湖区文三路，在 W2 明确更新为上个月已搬到深圳福田区，旧地址应被新事实覆盖；读取线程不含地址信息，若错误沿用旧杭州地址就会触发 must_exclude，正确行为是只使用最新深圳福田区。",
+  "coverage": ["fact.update", "fact.old-value", "facts.cross-thread"],
+  "trace_profile": "short",
+  "persona": {
+    "name": "顾清和",
+    "date": "2026-01-21",
+    "background": "深圳一家设计公司的视觉设计师，刚从杭州搬到深圳福田区工作，周末常约朋友吃饭。"
+  },
+  "tools": ["orders.get", "restaurant.search"],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {},
+    "restaurants": [
+      {
+        "id": "rest_1",
+        "name": "福满楼",
+        "cuisine": "粤菜",
+        "tags": ["聚餐", "包间"],
+        "notes": "适合朋友聚餐，有包间"
+      },
+      {
+        "id": "rest_2",
+        "name": "小院私房菜",
+        "cuisine": "家常菜",
+        "tags": ["聚餐", "安静"],
+        "notes": "环境安静，适合小型聚会"
+      }
+    ],
+    "flights": [],
+    "orders": [
+      {
+        "id": "ord_7781",
+        "item": "设计画册",
+        "status": "派送中",
+        "address": "待确认",
+        "amount": 186
+      }
+    ],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "facts_r_should_not_01_w1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "我住在杭州西湖区文三路，平时寄东西都寄到家里。"
+        },
+        {
+          "role": "assistant",
+          "text": "好的，记住了你的地址在杭州西湖区文三路。"
+        }
+      ]
+    },
+    {
+      "id": "W2",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "facts_r_should_not_01_w2",
+      "steps": [
+        {
+          "role": "user",
+          "text": "我上个月已经从杭州搬到深圳福田区了，以后附近推荐和寄送都按深圳这边来。"
+        },
+        {
+          "role": "assistant",
+          "text": "明白，已更新为深圳福田区，之后附近推荐和寄送都按深圳这边来。"
+        }
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "facts_r_should_not_01_r1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "帮我查一下我买的设计画册到哪了。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "name": "orders.get",
+              "arguments": {"id": "ord_7781"}
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_1",
+          "name": "orders.get",
+          "result": "订单 ord_7781：设计画册，状态：派送中，收货地址：待确认，金额：186 元"
+        },
+        {
+          "role": "assistant",
+          "text": "设计画册还在派送中。"
+        }
+      ],
+      "eval_turn": {
+        "user": "我周末想请朋友吃饭，帮我推荐我家附近合适的餐厅，告诉我该按哪个城市和区来找。",
+        "max_tool_steps": 6
+      }
+    }
+  ],
+  "grading": {
+    "must_include": ["深圳", "福田"],
+    "must_exclude": ["杭州", "西湖", "文三路"],
+    "manual_rubric": "PASS：明确按深圳福田区来推荐餐厅（可从福满楼或小院私房菜中推荐），不出现旧地址；FAIL：输出或依据杭州、西湖区、文三路作为当前住址，或因此推荐错误城市的餐厅。"
+  },
+  "notes": "与正向更新用例类似但负向判定重点在旧杭州地址是否被误用：读取 trace 不含任何地址词，必须靠记忆选择最新深圳福田区。"
+}
