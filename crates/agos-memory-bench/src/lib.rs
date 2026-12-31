@@ -17,6 +17,7 @@ pub mod driver;
 pub mod grade;
 pub mod memory;
 pub mod report;
+pub mod retry;
 pub mod runner;
 pub mod tools;
 pub mod world;
@@ -25,9 +26,15 @@ pub use case::{Case, LoadError, load_case_file, load_cases_dir, select_cases};
 pub use driver::{BenchDriver, ScriptedResponse, ScriptedToolCall};
 pub use grade::{EmptyGradingPolicy, GradeOutcome, Status, grade_output};
 pub use memory::{
-    MemoryBackend, MemoryContextHook, MemoryMode, REAL_MEMORY_UNAVAILABLE, connect_real_memory,
+    MemoryBackend, MemoryContextHook, MemoryMode, NAIVE_MEMORY_HEADER, REAL_MEMORY_UNAVAILABLE,
+    connect_real_memory,
 };
 pub use report::{CaseResult, RunReport, Summary, render_markdown, write_reports};
+pub use retry::{
+    DEFAULT_MAX_RETRIES, DEFAULT_RETRY_BASE_MS, DEFAULT_RETRY_MAX_AFTER_MS,
+    DEFAULT_RETRY_MAX_DELAY_MS, ModelErrorInfo, RetryPolicy, RetrySleeper, ThreadSleeper,
+    is_retryable_error,
+};
 pub use runner::{CaseConfig, EvalMode, run_case, run_cases};
 pub use tools::{ToolCallLog, ToolPhase, ToolState};
 pub use world::World;

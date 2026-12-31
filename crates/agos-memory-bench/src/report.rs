@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::retry::ModelErrorInfo;
 use crate::tools::ToolCallLog;
 
 /// One case x memory mode result.
@@ -23,7 +24,7 @@ pub struct CaseResult {
     pub mode: String,
     /// Model name used for the eval turn.
     pub model: String,
-    /// PASS / FAIL / MANUAL / SKIPPED / UNSUPPORTED.
+    /// PASS / FAIL / ERROR / MANUAL / SKIPPED / UNSUPPORTED.
     pub status: String,
     /// Missing must_include needles.
     pub missing_include: Vec<String>,
@@ -37,7 +38,7 @@ pub struct CaseResult {
     pub tool_calls: Vec<ToolCallLog>,
     /// Wall-clock duration in milliseconds.
     pub duration_ms: u64,
-    /// Error text for failed runs.
+    /// Error text for ERROR runs (provider/runner errors, never grading FAIL).
     pub error: Option<String>,
     /// Skip/unsupported reason.
     pub reason: Option<String>,
@@ -49,10 +50,14 @@ pub struct CaseResult {
     pub temp_home: Option<String>,
     /// Final deterministic world snapshot.
     pub final_world: Option<Value>,
+    /// Total retry sleeps performed during the live eval phase.
+    pub retry_attempts: u32,
+    /// Structured terminal live eval model error metadata, if any.
+    pub model_error: Option<ModelErrorInfo>,
 }
 
 impl CaseResult {
-    /// Construct an early SKIPPED/UNSUPPORTED/FAIL result without running.
+    /// Construct an early SKIPPED/UNSUPPORTED/ERROR result without running.
     pub fn early(
         case: &crate::case::Case,
         mode: &str,
@@ -80,6 +85,8 @@ impl CaseResult {
             write_thread_ids: Vec::new(),
             temp_home: None,
             final_world: None,
+            retry_attempts: 0,
+            model_error: None,
         }
     }
 }
@@ -91,8 +98,10 @@ pub struct Summary {
     pub total: usize,
     /// PASS count.
     pub passed: usize,
-    /// FAIL count.
+    /// FAIL count (grading failure on model output).
     pub failed: usize,
+    /// ERROR count (provider/runner errors, retry exhausted or non-retryable).
+    pub errors: usize,
     /// MANUAL count.
     pub manual: usize,
     /// SKIPPED count.
@@ -112,6 +121,7 @@ impl Summary {
             match result.status.as_str() {
                 "PASS" => summary.passed += 1,
                 "FAIL" => summary.failed += 1,
+                "ERROR" => summary.errors += 1,
                 "MANUAL" => summary.manual += 1,
                 "SKIPPED" => summary.skipped += 1,
                 "UNSUPPORTED" => summary.unsupported += 1,
@@ -222,6 +232,7 @@ pub fn render_markdown(report: &RunReport) -> String {
     out.push_str("| Status | Count |\n| --- | ---: |\n");
     out.push_str(&format!("| PASS | {} |\n", report.summary.passed));
     out.push_str(&format!("| FAIL | {} |\n", report.summary.failed));
+    out.push_str(&format!("| ERROR | {} |\n", report.summary.errors));
     out.push_str(&format!("| MANUAL | {} |\n", report.summary.manual));
     out.push_str(&format!("| SKIPPED | {} |\n", report.summary.skipped));
     out.push_str(&format!(
@@ -262,6 +273,23 @@ pub fn render_markdown(report: &RunReport) -> String {
         ));
         if let Some(error) = &result.error {
             out.push_str(&format!("- Error: {error}\n"));
+        }
+        if let Some(model_error) = &result.model_error {
+            out.push_str(&format!(
+                "- Model error: attempts={}, http_status={:?}, agos_code={:?}, provider_code={:?}, retryable={}, retry_after_ms={:?}, timeout={}, retry_exhausted={}, message={}\n",
+                model_error.attempts,
+                model_error.http_status,
+                model_error.agos_code,
+                model_error.provider_code,
+                model_error.retryable,
+                model_error.retry_after_ms,
+                model_error.timeout,
+                model_error.retry_exhausted,
+                model_error.message,
+            ));
+        }
+        if result.retry_attempts > 0 {
+            out.push_str(&format!("- Retry attempts: {}\n", result.retry_attempts));
         }
         if let Some(reason) = &result.reason {
             out.push_str(&format!("- Reason: {reason}\n"));
@@ -343,6 +371,8 @@ mod tests {
             write_thread_ids: Vec::new(),
             temp_home: None,
             final_world: None,
+            retry_attempts: 0,
+            model_error: None,
         };
         let report = RunReport::new(
             "no".to_owned(),

@@ -9,8 +9,11 @@ use crate::case::Grading;
 pub enum Status {
     /// Auto grading passed.
     Pass,
-    /// Auto grading failed or the run errored.
+    /// Auto grading judged the final model output as failing.
     Fail,
+    /// Provider/runner error (retry exhausted, non-retryable model failure, or
+    /// benchmark infrastructure failure) rather than a grading failure.
+    Error,
     /// No automatic criteria; manual rubric required.
     Manual,
     /// Skipped (missing oracle data, no-live eval, real memory unavailable).
@@ -25,6 +28,7 @@ impl Status {
         match self {
             Self::Pass => "PASS",
             Self::Fail => "FAIL",
+            Self::Error => "ERROR",
             Self::Manual => "MANUAL",
             Self::Skipped => "SKIPPED",
             Self::Unsupported => "UNSUPPORTED",

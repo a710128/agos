@@ -11,8 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agos_memory_bench::{
-    CaseConfig, CaseResult, EmptyGradingPolicy, EvalMode, MemoryMode, RunReport, Status,
-    connect_real_memory, load_cases_dir, report::write_reports, run_cases, select_cases,
+    CaseConfig, CaseResult, DEFAULT_MAX_RETRIES, DEFAULT_RETRY_BASE_MS, DEFAULT_RETRY_MAX_AFTER_MS,
+    DEFAULT_RETRY_MAX_DELAY_MS, EmptyGradingPolicy, EvalMode, MemoryMode, RetryPolicy, RunReport,
+    Status, connect_real_memory, load_cases_dir, report::write_reports, run_cases, select_cases,
 };
 use agos_model::ModelDriver;
 use agos_model_rig::{RigModelConfig, RigModelDriver, RigProvider};
@@ -42,6 +43,10 @@ Options:
   --timeout-secs N          Per-turn wait timeout in seconds (default: 120)
   --empty-grading POLICY    manual | pass | fail when both grading lists are empty (default: manual)
   --jobs N, -j N            Run up to N cases concurrently (default: 4; 1 is sequential)
+  --max-retries N           Retries after a failed live eval model call (default: 3; 0 disables)
+  --retry-base-ms MS        Base exponential backoff delay in ms (default: 1000)
+  --retry-max-delay-ms MS   Backoff delay cap in ms (default: 10000)
+  --retry-max-after-ms MS   Cap for provider Retry-After hints in ms (default: 30000)
   --list                    List selected cases and exit
   -h, --help                Show this help
 
@@ -50,9 +55,16 @@ case runs with its own temporary home, kernel, storage, world, and model driver.
 
 Memory modes:
   no      NoMemory baseline: no-op memory hooks, no injection.
-  naive   NaiveMemory baseline: record all write messages/tool results verbatim, inject all.
+  naive   NaiveMemory (plan B): record all write messages/tool results and inject
+          them as bare, already-confirmed long-term facts/conclusions.
   oracle  OracleMemory baseline: inject case oracle_memory[read_bot] entries before read eval.
   real    Real memory hooks placeholders (M3 not implemented; reports an explicit error).
+
+Live eval retries:
+  Retryable failures (HTTP 429/5xx, timeouts, transient transport/network errors,
+  driver retryable=true) are retried with exponential backoff and jitter, honoring
+  Retry-After up to --retry-max-after-ms. Non-retryable errors (400/401/403,
+  context overflow, cancellation) fail immediately as ERROR.
 ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,6 +82,10 @@ struct CliOptions {
     timeout_secs: u64,
     empty_grading: EmptyGradingPolicy,
     jobs: usize,
+    max_retries: u32,
+    retry_base_ms: u64,
+    retry_max_delay_ms: u64,
+    retry_max_after_ms: u64,
     list: bool,
     help: bool,
 }
@@ -95,6 +111,10 @@ impl Default for CliOptions {
             timeout_secs: 120,
             empty_grading: EmptyGradingPolicy::Manual,
             jobs: DEFAULT_JOBS,
+            max_retries: DEFAULT_MAX_RETRIES,
+            retry_base_ms: DEFAULT_RETRY_BASE_MS,
+            retry_max_delay_ms: DEFAULT_RETRY_MAX_DELAY_MS,
+            retry_max_after_ms: DEFAULT_RETRY_MAX_AFTER_MS,
             list: false,
             help: false,
         }
@@ -198,6 +218,30 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
                 }
                 options.jobs = jobs;
             }
+            "--max-retries" => {
+                let value = take_value("--max-retries")?;
+                options.max_retries = value
+                    .parse()
+                    .map_err(|_| format!("invalid --max-retries value {value:?}"))?;
+            }
+            "--retry-base-ms" => {
+                let value = take_value("--retry-base-ms")?;
+                options.retry_base_ms = value
+                    .parse()
+                    .map_err(|_| format!("invalid --retry-base-ms value {value:?}"))?;
+            }
+            "--retry-max-delay-ms" => {
+                let value = take_value("--retry-max-delay-ms")?;
+                options.retry_max_delay_ms = value
+                    .parse()
+                    .map_err(|_| format!("invalid --retry-max-delay-ms value {value:?}"))?;
+            }
+            "--retry-max-after-ms" => {
+                let value = take_value("--retry-max-after-ms")?;
+                options.retry_max_after_ms = value
+                    .parse()
+                    .map_err(|_| format!("invalid --retry-max-after-ms value {value:?}"))?;
+            }
             other => return Err(format!("unknown argument {other:?}")),
         }
         index += 1;
@@ -237,6 +281,16 @@ fn build_live_driver(options: &CliOptions, key: &str) -> Result<Arc<dyn ModelDri
     RigModelDriver::new(config)
         .map(|driver| Arc::new(driver) as Arc<dyn ModelDriver>)
         .map_err(|error| format!("failed to construct live model driver: {error}"))
+}
+
+fn build_retry_policy(options: &CliOptions) -> RetryPolicy {
+    RetryPolicy {
+        max_retries: options.max_retries,
+        base_delay_ms: options.retry_base_ms,
+        max_delay_ms: options.retry_max_delay_ms,
+        max_retry_after_ms: options.retry_max_after_ms,
+        ..RetryPolicy::default()
+    }
 }
 
 fn now_unix_ms() -> u64 {
@@ -313,6 +367,7 @@ fn main() -> ExitCode {
     let started_at = now_unix_ms();
     let started = Instant::now();
     let timeout = Duration::from_secs(options.timeout_secs);
+    let retry = build_retry_policy(&options);
     let progress_lock = Mutex::new(());
     let results = run_cases(
         &cases,
@@ -326,7 +381,7 @@ fn main() -> ExitCode {
                         case,
                         options.memory.as_str(),
                         &options.model,
-                        Status::Fail,
+                        Status::Error,
                         "missing API key for live mode".to_owned(),
                         true,
                     ))
@@ -336,7 +391,7 @@ fn main() -> ExitCode {
                         case,
                         options.memory.as_str(),
                         &options.model,
-                        Status::Fail,
+                        Status::Error,
                         error,
                         true,
                     ))
@@ -351,6 +406,7 @@ fn main() -> ExitCode {
                 timeout,
                 empty_grading: options.empty_grading,
                 eval,
+                retry: retry.clone(),
             })
         },
         |result| {
@@ -376,17 +432,25 @@ fn main() -> ExitCode {
     match write_reports(&options.out, &report, key.as_deref()) {
         Ok((json_path, md_path)) => {
             println!(
-                "summary: total={} pass={} fail={} manual={} skipped={} unsupported={}",
+                "summary: total={} pass={} fail={} error={} manual={} skipped={} unsupported={}",
                 report.summary.total,
                 report.summary.passed,
                 report.summary.failed,
+                report.summary.errors,
                 report.summary.manual,
                 report.summary.skipped,
                 report.summary.unsupported
             );
             println!("report-json: {}", json_path.display());
             println!("report-md: {}", md_path.display());
-            ExitCode::SUCCESS
+            if report.summary.failed > 0
+                || report.summary.errors > 0
+                || report.summary.unsupported > 0
+            {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
         }
         Err(error) => {
             eprintln!("agos-memory-bench: {error}");
@@ -412,6 +476,10 @@ mod tests {
         assert_eq!(defaults.key_env, DEFAULT_KEY_ENV);
         assert!(!defaults.no_live);
         assert_eq!(defaults.jobs, DEFAULT_JOBS);
+        assert_eq!(defaults.max_retries, DEFAULT_MAX_RETRIES);
+        assert_eq!(defaults.retry_base_ms, DEFAULT_RETRY_BASE_MS);
+        assert_eq!(defaults.retry_max_delay_ms, DEFAULT_RETRY_MAX_DELAY_MS);
+        assert_eq!(defaults.retry_max_after_ms, DEFAULT_RETRY_MAX_AFTER_MS);
         assert!(defaults.cases_dir.ends_with("bench/memory/cases"));
         assert!(defaults.out.ends_with("runs"));
 
@@ -430,6 +498,14 @@ mod tests {
             "/tmp/key",
             "--jobs",
             "8",
+            "--max-retries",
+            "5",
+            "--retry-base-ms",
+            "250",
+            "--retry-max-delay-ms",
+            "2000",
+            "--retry-max-after-ms",
+            "4000",
         ]))
         .expect("parse");
         assert_eq!(parsed.memory, MemoryMode::Oracle);
@@ -439,6 +515,10 @@ mod tests {
         assert_eq!(parsed.timeout_secs, 5);
         assert_eq!(parsed.key_file, Some(PathBuf::from("/tmp/key")));
         assert_eq!(parsed.jobs, 8);
+        assert_eq!(parsed.max_retries, 5);
+        assert_eq!(parsed.retry_base_ms, 250);
+        assert_eq!(parsed.retry_max_delay_ms, 2000);
+        assert_eq!(parsed.retry_max_after_ms, 4000);
 
         let short = parse_args(&args(&["-j", "2", "--jobs=3"])).expect("parse jobs");
         assert_eq!(short.jobs, 3);
@@ -453,5 +533,9 @@ mod tests {
         assert!(parse_args(&args(&["--jobs", "0"])).is_err());
         assert!(parse_args(&args(&["--jobs", "many"])).is_err());
         assert!(parse_args(&args(&["-j"])).is_err());
+        assert!(parse_args(&args(&["--max-retries", "-1"])).is_err());
+        assert!(parse_args(&args(&["--retry-base-ms", "fast"])).is_err());
+        assert!(parse_args(&args(&["--retry-max-delay-ms", "x"])).is_err());
+        assert!(parse_args(&args(&["--retry-max-after-ms", "x"])).is_err());
     }
 }

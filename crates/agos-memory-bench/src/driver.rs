@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use agos_domain::FinishReason;
 use agos_model::{
@@ -12,6 +13,7 @@ use agos_model::{
 use serde_json::Value;
 
 use crate::case::Step;
+use crate::retry::{ModelErrorInfo, RetryPolicy, is_retryable_error};
 
 /// One scripted tool call produced during trace replay.
 #[derive(Debug, Clone, PartialEq)]
@@ -64,7 +66,8 @@ struct DriverState {
     live_requests: u64,
     live_limit: u64,
     max_steps_exceeded: bool,
-    last_live_error: Option<String>,
+    last_live_error: Option<ModelErrorInfo>,
+    live_retries: u64,
 }
 
 /// Model driver that replays scripted trace responses and can switch to a
@@ -73,6 +76,7 @@ pub struct BenchDriver {
     state: Mutex<DriverState>,
     live: Option<Arc<dyn ModelDriver>>,
     model_name: String,
+    retry: RetryPolicy,
 }
 
 impl BenchDriver {
@@ -87,10 +91,18 @@ impl BenchDriver {
                 live_limit: 0,
                 max_steps_exceeded: false,
                 last_live_error: None,
+                live_retries: 0,
             }),
             live,
             model_name: model_name.into(),
+            retry: RetryPolicy::default(),
         }
+    }
+
+    /// Replace the live eval retry policy.
+    pub fn with_retry(mut self, retry: RetryPolicy) -> Self {
+        self.retry = retry;
+        self
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, DriverState> {
@@ -113,15 +125,21 @@ impl BenchDriver {
         state.live_limit = max_requests;
         state.max_steps_exceeded = false;
         state.last_live_error = None;
+        state.live_retries = 0;
     }
 
-    /// Number of live model requests issued in the current live phase.
+    /// Number of logical live model calls issued in the current live phase.
     pub fn live_requests(&self) -> u64 {
         self.lock().live_requests
     }
 
-    /// Last error returned by the live model driver, if any.
-    pub fn last_live_error(&self) -> Option<String> {
+    /// Number of retry sleeps performed in the current live phase.
+    pub fn live_retries(&self) -> u64 {
+        self.lock().live_retries
+    }
+
+    /// Last terminal live model driver error, if any.
+    pub fn last_live_error(&self) -> Option<ModelErrorInfo> {
         self.lock().last_live_error.clone()
     }
 
@@ -133,6 +151,41 @@ impl BenchDriver {
     /// Number of scripted model requests served so far.
     pub fn scripted_requests(&self) -> u64 {
         self.lock().scripted_requests
+    }
+
+    fn record_live_error(&self, error: &ModelError, attempts: u32, retry_exhausted: bool) {
+        self.lock().last_live_error =
+            Some(ModelErrorInfo::from_error(error, attempts, retry_exhausted));
+    }
+
+    fn attempt_live(
+        live: &Arc<dyn ModelDriver>,
+        input: &ModelInput,
+        aliases: &HashMap<String, String>,
+    ) -> Result<Vec<ModelEvent>, ModelError> {
+        let mut stream = live.stream(input.clone())?;
+        let mut events = Vec::new();
+        while let Some(event) = stream.next_event() {
+            match event {
+                ModelEvent::Error(error) => return Err(error),
+                ModelEvent::Completed {
+                    finish_reason,
+                    usage,
+                } => {
+                    events.push(ModelEvent::Completed {
+                        finish_reason,
+                        usage,
+                    });
+                    return Ok(events);
+                }
+                other => events.push(map_tool_call_event(other, aliases)),
+            }
+        }
+        Err(
+            ModelError::failed("model stream ended before a terminal event")
+                .with_agos_code("stream_truncated")
+                .with_retryable(true),
+        )
     }
 }
 
@@ -161,12 +214,15 @@ impl ModelDriver for BenchDriver {
                     if state.live_requests > state.live_limit {
                         state.max_steps_exceeded = true;
                         let message = match &state.last_live_error {
-                            Some(error) => {
-                                format!("eval max_tool_steps exceeded (last live error: {error})")
-                            }
+                            Some(error) => format!(
+                                "eval max_tool_steps exceeded (last live error: {})",
+                                error.summary()
+                            ),
                             None => "eval max_tool_steps exceeded".to_owned(),
                         };
-                        return Err(ModelError::driver(message));
+                        return Err(
+                            ModelError::driver(message).with_agos_code("max_tool_steps_exceeded")
+                        );
                     }
                     self.live
                         .clone()
@@ -199,24 +255,81 @@ impl ModelDriver for BenchDriver {
             .with_annotations(input.annotations().to_vec())
             .with_options(input.options().clone())
             .with_cancellation(input.cancellation().clone());
-        match live.stream(adapted) {
-            Ok(stream) => Ok(Box::new(ToolNameMappingStream {
-                inner: stream,
-                aliases,
-            })),
-            Err(error) => {
-                let mut state = self.lock();
-                state.last_live_error = Some(format!(
-                    "{error} (agos_code={:?}, http_status={:?}, retryable={}, diagnostic={:?})",
-                    error.agos_code(),
-                    error.http_status(),
-                    error.retryable(),
-                    error.diagnostic()
-                ));
-                Err(error)
+
+        let max_attempts = self.retry.max_retries.saturating_add(1);
+        let mut attempt: u32 = 1;
+        loop {
+            if adapted.cancellation().is_cancelled() {
+                return Err(ModelError::cancelled());
+            }
+            match Self::attempt_live(&live, &adapted, &aliases) {
+                Ok(events) => return Ok(Box::new(BufferedStream::new(events))),
+                Err(error) => {
+                    if !is_retryable_error(&error) {
+                        let returned = if error.retryable() {
+                            error.clone().with_retryable(false)
+                        } else {
+                            error
+                        };
+                        self.record_live_error(&returned, attempt, false);
+                        return Err(returned);
+                    }
+                    if attempt >= max_attempts {
+                        let exhausted = retry_exhausted_error(&error, attempt);
+                        self.record_live_error(&error, attempt, true);
+                        return Err(exhausted);
+                    }
+                    let delay_ms = self.retry.delay_ms(
+                        attempt,
+                        self.live_requests()
+                            .wrapping_mul(31)
+                            .wrapping_add(u64::from(attempt)),
+                        error.retry_after_ms(),
+                    );
+                    {
+                        let mut state = self.lock();
+                        state.live_retries += 1;
+                    }
+                    self.retry.sleeper.sleep(Duration::from_millis(delay_ms));
+                    if adapted.cancellation().is_cancelled() {
+                        return Err(ModelError::cancelled());
+                    }
+                    attempt += 1;
+                }
             }
         }
     }
+}
+
+fn retry_exhausted_error(error: &ModelError, attempts: u32) -> ModelError {
+    let summary = format!(
+        "eval model call failed after {attempts} attempt(s): {} (agos_code={:?}, http_status={:?}, provider_code={:?}, retryable={}, retry_after_ms={:?}, timeout={})",
+        error,
+        error.agos_code(),
+        error.http_status(),
+        error.provider_code(),
+        error.retryable(),
+        error.retry_after_ms(),
+        error.is_timeout(),
+    );
+    let diagnostic = match error.diagnostic() {
+        Some(diagnostic) => format!(
+            "{diagnostic}; original_agos_code={:?}; attempts={attempts}",
+            error.agos_code()
+        ),
+        None => format!(
+            "original_agos_code={:?}; attempts={attempts}",
+            error.agos_code()
+        ),
+    };
+    ModelError::failed(summary)
+        .with_agos_code("retry_exhausted")
+        .with_retryable(false)
+        .with_http_status(error.http_status())
+        .with_provider_code(error.provider_code().map(str::to_owned))
+        .with_retry_after_ms(error.retry_after_ms())
+        .with_timeout(error.is_timeout())
+        .with_diagnostic(diagnostic)
 }
 
 fn provider_tool_name(name: &str) -> String {
@@ -231,27 +344,37 @@ fn provider_tool_name(name: &str) -> String {
         .collect()
 }
 
-struct ToolNameMappingStream {
-    inner: Box<dyn ModelStream>,
-    aliases: HashMap<String, String>,
+fn map_tool_call_event(event: ModelEvent, aliases: &HashMap<String, String>) -> ModelEvent {
+    match event {
+        ModelEvent::ToolCallDelta(delta) => {
+            let mut mapped = ToolCallDelta::new(delta.index, delta.arguments_delta);
+            if let Some(call_id) = delta.call_id {
+                mapped = mapped.with_call_id(call_id);
+            }
+            if let Some(name) = delta.name {
+                let name = aliases.get(&name).cloned().unwrap_or(name);
+                mapped = mapped.with_name(name);
+            }
+            ModelEvent::ToolCallDelta(mapped)
+        }
+        other => other,
+    }
 }
 
-impl ModelStream for ToolNameMappingStream {
+struct BufferedStream {
+    events: Vec<ModelEvent>,
+}
+
+impl BufferedStream {
+    fn new(mut events: Vec<ModelEvent>) -> Self {
+        events.reverse();
+        Self { events }
+    }
+}
+
+impl ModelStream for BufferedStream {
     fn next_event(&mut self) -> Option<ModelEvent> {
-        match self.inner.next_event()? {
-            ModelEvent::ToolCallDelta(delta) => {
-                let mut mapped = ToolCallDelta::new(delta.index, delta.arguments_delta);
-                if let Some(call_id) = delta.call_id {
-                    mapped = mapped.with_call_id(call_id);
-                }
-                if let Some(name) = delta.name {
-                    let name = self.aliases.get(&name).cloned().unwrap_or(name);
-                    mapped = mapped.with_name(name);
-                }
-                Some(ModelEvent::ToolCallDelta(mapped))
-            }
-            other => Some(other),
-        }
+        self.events.pop()
     }
 }
 

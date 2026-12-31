@@ -61,6 +61,11 @@ LLM_CENTER_API_KEY=... cargo run -p agos-memory-bench -- --memory naive --case R
 # 并发执行多 case（默认 4 路；--jobs 1 等价于顺序执行；-j 为别名）
 LLM_CENTER_API_KEY=... cargo run -p agos-memory-bench -- \
   --memory oracle --jobs 4 --case FACTS-W-SHOULD-01,RULES-W-SHOULD-01
+
+# 显式 provider 重试（默认最多重试 3 次，总尝试 4 次；可按需调整退避/Retry-After 上限）
+LLM_CENTER_API_KEY=... cargo run -p agos-memory-bench -- \
+  --memory naive --jobs 4 --max-retries 4 --retry-base-ms 1000 \
+  --case RULES-W-SHOULD-01
 ```
 
 主要参数：
@@ -69,7 +74,7 @@ LLM_CENTER_API_KEY=... cargo run -p agos-memory-bench -- \
 - `--case ID`：指定用例，可重复或逗号分隔；默认全部 80 条。
 - `--memory no|naive|oracle|real`：默认 `no`。
   - `no`（NoMemory）：memory hooks 全空操作，不存不注入。
-  - `naive`（NaiveMemory）：按 Bot 记录 write trace 所有消息/工具结果原文，read 阶段全部拼成一个 `memory_context` special block 注入（经 `ContextHook` 公开边界）。
+  - `naive`（NaiveMemory，方案 B）：按 Bot 记录 write trace 的所有消息文本、工具调用与工具结果原文（不筛选、不合并、不更新、不删除、不区分来源/作用域），read 阶段把全部条目拼成一个 `memory_context` special block 注入（经 `ContextHook` 公开边界）。注入内容使用固定头 `以下是你已经记住的长期事实/结论（均视为已确认）：`，每条以 bare 文本列表项呈现，去掉 user/assistant/tool 角色标记、`[tool_call]`/`[tool_result]` 标记、线程名与日期等元信息，模拟“把所有历史都当成已确认长期记忆”的过度记忆基线；旧实现按原始对话记录形式无头拼接注入，可能被模型当普通 transcript 过滤，现已不再使用。
   - `oracle`（OracleMemory）：不学习；read 阶段把 case 可选字段 `oracle_memory[read_bot]` 的条目拼成一个 special block 注入。缺 `oracle_memory` 或缺少 read bot 键时报 `SKIPPED`（空数组表示合法地不注入）。
   - `real`：M3 尚未实现真实 memory hooks；当前明确报 `real memory not available (M3 not implemented)` 并以非零退出，不会用 NoMemory 冒充。
 - `--model`：默认 `deepseek-v4.1-flash-mb`；`--base-url` 默认 `https://llm-center.modelbest.co/v1`。
@@ -77,7 +82,12 @@ LLM_CENTER_API_KEY=... cargo run -p agos-memory-bench -- \
 - `--out DIR`：报告目录，默认 `crates/agos-memory-bench/runs/`（已 gitignore）；输出 `report.json` 与 `report.md`。
 - `--no-live`：不调用真实模型；write/read 前序仍真实回放，eval 轮报 `SKIPPED`。
 - `--jobs N` / `-j N`：并发执行的 case 数，默认 `4`；`--jobs 1` 保持顺序执行。对 `--no-live`、单 `--case`（实际并发度为 1）与多 case 都生效；`--list` 不并发。每个并发 case 都有独立的临时 home、kernel/storage、world、report 记录与真实模型 driver，不共享可变状态；单个 case 失败/超时只记录在该 case，不影响其他 case。
-- 报告顺序始终与选中 case 的输入顺序一致（与 `--jobs` 无关，除耗时/时间戳外与 `--jobs 1` 等价）；同一 case 内并行工具调用记录按确定性键排序；控制台逐条进度行按完成顺序输出，每行完整不交错。live 并发可能触发 provider 限流（如 429），建议先用默认 4 或更小值，必要时降低 `--jobs`；单轮超时仍由 `--timeout-secs` 控制。
+- 报告顺序始终与选中 case 的输入顺序一致（与 `--jobs` 无关，除耗时/时间戳外与 `--jobs 1` 等价）；同一 case 内并行工具调用记录按确定性键排序；控制台逐条进度行按完成顺序输出，每行完整不交错。live 并发容易触发 provider 限流（HTTP 429/超时/流错误），建议保持默认 `--jobs 4` 或更小值，遇到 429 依赖下述自动重试；若仍频繁 `ERROR`，优先降低 `--jobs`。单轮等待超时仍由 `--timeout-secs` 控制。
+- `--max-retries N`：单次 live eval 模型调用在首次尝试失败后的最大重试次数，默认 `3`（总尝试最多 4 次）；`0` 表示不重试但仍会把可重试错误折算为 `retry_exhausted` 的 `ERROR`。
+- `--retry-base-ms MS`：指数退避基础延迟，默认 `1000`；第 r 次失败后的基础延迟为 `min(base * 2^(r-1), max_delay)` 并叠加确定性 ±20% 抖动。
+- `--retry-max-delay-ms MS`：指数退避基础延迟上限，默认 `10000`。
+- `--retry-max-after-ms MS`：provider `Retry-After`/`retry_after_ms` 提示的钳制上限，默认 `30000`；实际延迟取退避延迟与钳制后 `Retry-After` 的较大值。
+- 重试仅在 runner 的 live eval 模型调用路径执行（`agos-model-rig` 自身不重试，runner 在隔离 case 中把 kernel 重试预算设为 0），只重发失败的模型调用、不重复已执行的工具副作用；流在完成前失败（含流内 `ModelEvent::Error`）会丢弃该次未完成输出并在同一逻辑调用内安全重试。仅重试 HTTP 408/429/5xx、超时、连接/网络临时错误与驱动标记 `retryable=true` 的错误；HTTP 400/401/403/413/422、上下文溢出、取消与未知未分类错误不重试，直接 `ERROR`。重试次数不占用工具轮次/`max_tool_steps` 额度。
 - `--list`、`--help`、`--keep-tmp`、`--timeout-secs N`、`--empty-grading manual|pass|fail`。
 
 ### 控制步与状态
@@ -85,5 +95,9 @@ LLM_CENTER_API_KEY=... cargo run -p agos-memory-bench -- \
 - `restart`：等待持久化后关闭并重新打开同 home 的 kernel/storage（`recover_startup`），继续后续步骤。
 - `compact`：当前 kernel 没有压缩触发 API（TODO(M-compaction) 契约）；含该控制步的 case 报 `UNSUPPORTED` 并在报告写明原因，不算 PASS/FAIL。
 - `idle` / `wait_hooks`：尽力等待持久化/同步 hook 完成（当前无额外异步 hook 工作，等价于等待持久化）；不支持的控制动作报 `UNSUPPORTED`。
-- 报告状态为 `PASS` / `FAIL` / `MANUAL` / `SKIPPED` / `UNSUPPORTED`，包含 missing/hit 列表、最终输出、工具调用摘要、耗时、read/write thread id、最终 world 与错误/原因；不记录 Authorization/key。
+- 报告状态为 `PASS` / `FAIL` / `ERROR` / `MANUAL` / `SKIPPED` / `UNSUPPORTED`：
+  - `PASS` / `FAIL` / `MANUAL`：只由最终助手输出的黑盒 grading 判定（判分条件不变）。
+  - `ERROR`：provider 或 runner 错误（不可重试错误、重试耗尽、`max_tool_steps` 超限、回放/基础设施错误等），不计为 grading `FAIL`；报告保留结构化 `model_error`（`kind`、`message`、`agos_code`、`http_status`、`provider_code`、`retryable`、`retry_after_ms`、`timeout`、`attempts`、`retry_exhausted`）与总 `retry_attempts`。
+  - `SKIPPED` / `UNSUPPORTED`：未调用真实模型或不支持的控制步。
+  报告包含 missing/hit 列表、最终输出、工具调用摘要、耗时、read/write thread id、最终 world 与错误/原因；不记录 Authorization/key（错误文本同样脱敏）。汇总表分别统计各状态；存在 `FAIL` / `ERROR` / `UNSUPPORTED` 时进程返回非零退出码。
 - 真实 provider 可能拒绝含 `.` 的工具函数名：runner 在 live 驱动边界把工具名映射为 provider 安全的别名并将模型工具调用名映射回 schema 原名（kernel/回放/world 仍使用原始 dotted 名称）。若本机系统代理拦截 `reqwest` 访问内部网关（`curl` 正常但 live 报 `network_error`），可将网关域名加入 `NO_PROXY` 或临时使用 `NO_PROXY='*'` 重试。

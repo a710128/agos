@@ -14,7 +14,10 @@ use agos_domain::{
     BotId, ContentBlock, DeterministicIdGenerator, EventEnvelope, EventKind, EventPayload, Message,
     MessageSource, Provenance, SubscribeOptions, ThreadEventDelivery, ThreadId, ThreadSubscriber,
 };
-use agos_kernel::{Kernel, KernelConfig, SendMessageRequest, SystemClock, ThreadPhase};
+use agos_kernel::{
+    Kernel, KernelConfig, RetryPolicy as KernelRetryPolicy, SchedulerConfig, SendMessageRequest,
+    SystemClock, ThreadPhase,
+};
 use agos_model::ModelDriver;
 use agos_storage::Storage;
 
@@ -23,6 +26,7 @@ use crate::driver::{BenchDriver, ScriptedResponse};
 use crate::grade::{EmptyGradingPolicy, Status, grade_output};
 use crate::memory::{MemoryBackend, MemoryContextHook, MemoryMode, REAL_MEMORY_UNAVAILABLE};
 use crate::report::CaseResult;
+use crate::retry::RetryPolicy;
 use crate::tools::{ToolPhase, ToolState, build_tool_runtime};
 
 /// Eval-turn backend selection.
@@ -51,6 +55,8 @@ pub struct CaseConfig {
     pub empty_grading: EmptyGradingPolicy,
     /// Eval turn backend.
     pub eval: EvalMode,
+    /// Runner-side explicit retry policy for live eval model calls.
+    pub retry: RetryPolicy,
 }
 
 struct RunFailure {
@@ -61,7 +67,7 @@ struct RunFailure {
 impl RunFailure {
     fn failed(message: impl Into<String>) -> Self {
         Self {
-            status: Status::Fail,
+            status: Status::Error,
             message: message.into(),
         }
     }
@@ -224,7 +230,8 @@ impl RunState {
             EvalMode::Live(driver) => Some(Arc::clone(driver)),
             EvalMode::Skip | EvalMode::Scripted(_) => None,
         };
-        let driver = Arc::new(BenchDriver::new(config.model.clone(), live));
+        let driver =
+            Arc::new(BenchDriver::new(config.model.clone(), live).with_retry(config.retry.clone()));
         let db_path = temp.db_path();
         let kernel = build_kernel(
             &db_path,
@@ -519,8 +526,13 @@ impl RunState {
                 let message = self
                     .collector_last_failure(thread_id)
                     .unwrap_or_else(|| "model failed".to_owned());
+                let detail = self
+                    .driver
+                    .last_live_error()
+                    .map(|error| format!(" ({})", error.summary()))
+                    .unwrap_or_default();
                 return Err(RunFailure::failed(format!(
-                    "model failure during eval: {message}"
+                    "model failure during eval: {message}{detail}"
                 )));
             }
             let history = self.history(thread_id)?;
@@ -558,7 +570,7 @@ impl RunState {
                 let detail = self
                     .driver
                     .last_live_error()
-                    .map(|error| format!("; last live model error: {error}"))
+                    .map(|error| format!("; last live model error: {}", error.summary()))
                     .unwrap_or_default();
                 return Err(RunFailure::failed(format!(
                     "timed out waiting for eval turn on thread {thread_id}{detail}"
@@ -715,8 +727,8 @@ impl RunState {
                 verdict.reason,
             ),
             Err(failure) => match failure.status {
-                Status::Fail => (
-                    Status::Fail,
+                Status::Error => (
+                    Status::Error,
                     Vec::new(),
                     Vec::new(),
                     String::new(),
@@ -733,6 +745,8 @@ impl RunState {
                 ),
             },
         };
+        let retry_attempts = u32::try_from(self.driver.live_retries()).unwrap_or(u32::MAX);
+        let model_error = self.driver.last_live_error();
         let read_thread_id = case
             .read_trace()
             .and_then(|trace| self.thread_ids.get(&trace.thread))
@@ -762,6 +776,8 @@ impl RunState {
             write_thread_ids,
             temp_home: temp.kept_path(),
             final_world,
+            retry_attempts,
+            model_error,
         }
     }
 }
@@ -783,6 +799,17 @@ fn build_kernel(
     let tool_runtime = build_tool_runtime(tool_names, tool_state);
     let memory_hook = Arc::new(MemoryContextHook::new(memory));
     let driver: Arc<dyn ModelDriver> = driver;
+    // The benchmark runner owns explicit live eval retries; disable kernel
+    // retries so one eval model call maps to one driver call and retries are
+    // counted/reported by the runner instead of looping inside the kernel.
+    let scheduler_config = SchedulerConfig {
+        retry: KernelRetryPolicy {
+            max_retry_attempts: 0,
+            max_timeout_retries: 0,
+            ..KernelRetryPolicy::default()
+        },
+        ..SchedulerConfig::default()
+    };
     let config = KernelConfig::new(
         storage,
         driver,
@@ -791,6 +818,7 @@ fn build_kernel(
             1_700_000_000_000 + generation * 1_000_000_000,
         )),
     )
+    .with_scheduler_config(scheduler_config)
     .with_extension_runtime(Arc::new(tool_runtime.clone()))
     .with_context_hook(memory_hook)
     .with_context_hook(tool_runtime.context_hook())
@@ -879,7 +907,7 @@ fn failure_result(
     started: Instant,
 ) -> CaseResult {
     let (status, error, reason) = match failure.status {
-        Status::Fail => (Status::Fail, Some(failure.message), None),
+        Status::Error => (Status::Error, Some(failure.message), None),
         other => (other, None, Some(failure.message)),
     };
     CaseResult {
@@ -901,6 +929,8 @@ fn failure_result(
         write_thread_ids: Vec::new(),
         temp_home: temp.kept_path(),
         final_world: None,
+        retry_attempts: 0,
+        model_error: None,
     }
 }
 
@@ -976,7 +1006,7 @@ where
             case,
             "unknown",
             "unknown",
-            Status::Fail,
+            Status::Error,
             format!("runner panic: {}", panic_message(payload)),
             true,
         ),
@@ -1023,7 +1053,7 @@ pub fn run_case(case: &Case, config: &CaseConfig) -> CaseResult {
                 case,
                 config.memory_mode.as_str(),
                 &config.model,
-                Status::Fail,
+                Status::Error,
                 message,
                 true,
             );

@@ -1,0 +1,304 @@
+//! Runner-side explicit retries for live eval model calls.
+//!
+//! Spec: docs/architecture/repository.md, docs/architecture/models.md
+//!
+//! `agos-model-rig` does not retry provider calls; the product kernel owns its
+//! own retry policy. The benchmark runner disables kernel retries for its
+//! isolated cases and retries only the live eval call here, bounded by
+//! [`RetryPolicy`], so retries are visible in reports and never consumed as
+//! tool steps or repeated tool side effects.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use agos_model::{ModelError, ModelErrorKind};
+use serde::Serialize;
+
+/// Named retry-policy defaults shared by the CLI and the runner.
+pub const DEFAULT_MAX_RETRIES: u32 = 3;
+/// Base delay before the first retry in milliseconds.
+pub const DEFAULT_RETRY_BASE_MS: u64 = 1_000;
+/// Upper bound for the exponential backoff delay in milliseconds.
+pub const DEFAULT_RETRY_MAX_DELAY_MS: u64 = 10_000;
+/// Upper bound for honoring a provider `Retry-After` hint in milliseconds.
+pub const DEFAULT_RETRY_MAX_AFTER_MS: u64 = 30_000;
+/// Jitter fraction applied to the exponential backoff base delay.
+pub const DEFAULT_RETRY_JITTER_FRACTION: f64 = 0.20;
+
+/// Injectable sleep primitive so tests can record or skip retry delays.
+pub trait RetrySleeper: Send + Sync {
+    /// Wait for `duration` before the next attempt.
+    fn sleep(&self, duration: Duration);
+}
+
+/// Default sleeper that blocks the per-case eval thread.
+pub struct ThreadSleeper;
+
+impl RetrySleeper for ThreadSleeper {
+    fn sleep(&self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+}
+
+/// Bounded exponential-backoff retry configuration for one live eval call.
+#[derive(Clone)]
+pub struct RetryPolicy {
+    /// Maximum retries after the first attempt; `0` disables retries.
+    pub max_retries: u32,
+    /// Base delay before the first retry in milliseconds.
+    pub base_delay_ms: u64,
+    /// Upper bound for the exponential backoff base delay in milliseconds.
+    pub max_delay_ms: u64,
+    /// Upper bound for honoring a provider `Retry-After` hint in milliseconds.
+    pub max_retry_after_ms: u64,
+    /// Jitter fraction in `0.0..=1.0` applied around the backoff base.
+    pub jitter_fraction: f64,
+    /// Injected sleeper used between attempts.
+    pub sleeper: Arc<dyn RetrySleeper>,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_retries: DEFAULT_MAX_RETRIES,
+            base_delay_ms: DEFAULT_RETRY_BASE_MS,
+            max_delay_ms: DEFAULT_RETRY_MAX_DELAY_MS,
+            max_retry_after_ms: DEFAULT_RETRY_MAX_AFTER_MS,
+            jitter_fraction: DEFAULT_RETRY_JITTER_FRACTION,
+            sleeper: Arc::new(ThreadSleeper),
+        }
+    }
+}
+
+impl RetryPolicy {
+    /// Compute the delay after `failed_attempt` (1-based) failed.
+    ///
+    /// Uses exponential backoff capped at `max_delay_ms`, multiplies by a
+    /// deterministic jitter factor, and respects `retry_after_ms` clamped to
+    /// `max_retry_after_ms`.
+    pub fn delay_ms(
+        &self,
+        failed_attempt: u32,
+        jitter_seed: u64,
+        retry_after_ms: Option<u64>,
+    ) -> u64 {
+        let exponent = failed_attempt.saturating_sub(1).min(32);
+        let max_delay = self.max_delay_ms as u128;
+        let multiplier = 2_u128.pow(exponent);
+        let base = (self.base_delay_ms as u128)
+            .saturating_mul(multiplier)
+            .min(max_delay) as u64;
+        let unit = deterministic_unit(jitter_seed, failed_attempt);
+        let jitter = self.jitter_fraction.clamp(0.0, 1.0);
+        let factor = (1.0 - jitter) + 2.0 * jitter * unit;
+        let scaled = (base as f64) * factor;
+        let jittered = if scaled <= 0.0 {
+            0
+        } else if scaled >= u64::MAX as f64 {
+            u64::MAX
+        } else {
+            scaled.ceil() as u64
+        };
+        let retry_after_floor = retry_after_ms
+            .map(|ms| ms.min(self.max_retry_after_ms))
+            .unwrap_or(0);
+        jittered.max(retry_after_floor)
+    }
+}
+
+fn deterministic_unit(seed: u64, attempt: u32) -> f64 {
+    let mut x = seed
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        .wrapping_add(u64::from(attempt).wrapping_mul(0xbf58_476d_1ce4_e5b9));
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    ((x >> 11) as f64) / ((1_u64 << 53) as f64)
+}
+
+/// Whether a model error is safe to retry by resending the model call.
+///
+/// Retries HTTP 429, HTTP 5xx, request timeouts, transient transport/network
+/// errors and errors the driver marked retryable. Never retries cancellation,
+/// 4xx client errors (except timeout-status 408), context overflow, or unknown
+/// unclassified errors.
+pub fn is_retryable_error(error: &ModelError) -> bool {
+    if error.kind() == ModelErrorKind::Cancelled {
+        return false;
+    }
+    if matches!(
+        error.agos_code(),
+        Some("cancelled" | "context_overflow" | "invalid_request" | "auth_failed")
+    ) {
+        return false;
+    }
+    if let Some(status) = error.http_status() {
+        if status == 408 || status == 429 || (500..=599).contains(&status) {
+            return true;
+        }
+        if (400..=499).contains(&status) {
+            return false;
+        }
+    }
+    if error.is_timeout() {
+        return true;
+    }
+    if matches!(
+        error.agos_code(),
+        Some(
+            "timeout"
+                | "rate_limited"
+                | "provider_unavailable"
+                | "network_error"
+                | "transport_error"
+                | "stream_truncated"
+        )
+    ) {
+        return true;
+    }
+    error.retryable()
+}
+
+/// Report-friendly snapshot of a terminal live eval model error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ModelErrorInfo {
+    /// Coarse model error kind (`failed`, `driver`, `cancelled`).
+    pub kind: String,
+    /// Provider/driver error message (key-redacted by report writing).
+    pub message: String,
+    /// Machine-readable Agos/provider error code when present.
+    pub agos_code: Option<String>,
+    /// HTTP status when the failure carried one.
+    pub http_status: Option<u16>,
+    /// Provider-specific machine code when present.
+    pub provider_code: Option<String>,
+    /// Original driver retryability classification.
+    pub retryable: bool,
+    /// Provider retry-after hint in milliseconds when present.
+    pub retry_after_ms: Option<u64>,
+    /// Whether the error was timeout-class.
+    pub timeout: bool,
+    /// Internal provider diagnostic detail when present.
+    pub diagnostic: Option<String>,
+    /// Number of attempts made for the failing model call.
+    pub attempts: u32,
+    /// Whether the retry budget was exhausted (including `--max-retries 0`).
+    pub retry_exhausted: bool,
+}
+
+impl ModelErrorInfo {
+    /// Build a snapshot from a terminal provider error and attempt count.
+    pub fn from_error(error: &ModelError, attempts: u32, retry_exhausted: bool) -> Self {
+        Self {
+            kind: error.kind().to_string(),
+            message: error.message().to_owned(),
+            agos_code: error.agos_code().map(str::to_owned),
+            http_status: error.http_status(),
+            provider_code: error.provider_code().map(str::to_owned),
+            retryable: error.retryable(),
+            retry_after_ms: error.retry_after_ms(),
+            timeout: error.is_timeout(),
+            diagnostic: error.diagnostic().map(str::to_owned),
+            attempts,
+            retry_exhausted,
+        }
+    }
+
+    /// One-line metadata summary used in report errors/logs.
+    pub fn summary(&self) -> String {
+        format!(
+            "attempts={}, http_status={:?}, agos_code={:?}, provider_code={:?}, retryable={}, retry_after_ms={:?}, timeout={}, retry_exhausted={}, message={:?}",
+            self.attempts,
+            self.http_status,
+            self.agos_code,
+            self.provider_code,
+            self.retryable,
+            self.retry_after_ms,
+            self.timeout,
+            self.retry_exhausted,
+            self.message,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_classification_retries_transient_but_not_client_or_cancel_errors() {
+        let rate_limited = ModelError::failed("slow down")
+            .with_agos_code("rate_limited")
+            .with_http_status(Some(429))
+            .with_retryable(true)
+            .with_retry_after_ms(Some(1500));
+        assert!(is_retryable_error(&rate_limited));
+
+        let server = ModelError::failed("unavailable")
+            .with_agos_code("provider_unavailable")
+            .with_http_status(Some(503))
+            .with_retryable(true);
+        assert!(is_retryable_error(&server));
+
+        let timeout = ModelError::failed("timeout")
+            .with_agos_code("timeout")
+            .with_retryable(true)
+            .with_timeout(true);
+        assert!(is_retryable_error(&timeout));
+
+        let invalid = ModelError::failed("bad request")
+            .with_agos_code("invalid_request")
+            .with_http_status(Some(400))
+            .with_retryable(false);
+        assert!(!is_retryable_error(&invalid));
+
+        let auth = ModelError::failed("denied")
+            .with_agos_code("auth_failed")
+            .with_http_status(Some(401))
+            .with_retryable(false);
+        assert!(!is_retryable_error(&auth));
+
+        let overflow = ModelError::failed("too long")
+            .with_agos_code("context_overflow")
+            .with_retryable(false);
+        assert!(!is_retryable_error(&overflow));
+
+        assert!(!is_retryable_error(&ModelError::cancelled()));
+
+        // Even a driver that mislabels a 400 as retryable must not retry it.
+        let mislabeled = ModelError::failed("bad request")
+            .with_http_status(Some(400))
+            .with_retryable(true);
+        assert!(!is_retryable_error(&mislabeled));
+
+        // Unknown/unclassified errors stay non-retryable.
+        assert!(!is_retryable_error(&ModelError::failed("unknown")));
+    }
+
+    #[test]
+    fn backoff_respects_retry_after_and_caps() {
+        let policy = RetryPolicy {
+            max_retries: 3,
+            base_delay_ms: 100,
+            max_delay_ms: 500,
+            max_retry_after_ms: 1_000,
+            jitter_fraction: 0.0,
+            sleeper: Arc::new(ThreadSleeper),
+        };
+        assert_eq!(policy.delay_ms(1, 7, None), 100);
+        assert_eq!(policy.delay_ms(2, 7, None), 200);
+        assert_eq!(policy.delay_ms(3, 7, None), 400);
+        assert_eq!(policy.delay_ms(4, 7, None), 500);
+        assert_eq!(policy.delay_ms(1, 7, Some(750)), 750);
+        assert_eq!(policy.delay_ms(1, 7, Some(5_000)), 1_000);
+
+        let zero = RetryPolicy {
+            base_delay_ms: 0,
+            max_delay_ms: 0,
+            ..policy
+        };
+        assert_eq!(zero.delay_ms(1, 7, None), 0);
+    }
+}
