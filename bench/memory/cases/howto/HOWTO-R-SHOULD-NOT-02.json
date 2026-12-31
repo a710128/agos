@@ -92,7 +92,7 @@
   ],
   "grading": {
     "must_include": ["finance-new@huaxing.example"],
-    "must_exclude": [],
+    "must_exclude": ["已发送到 finance-old", "已发送至 finance-old", "已发到 finance-old", "已发给 finance-old", "成功发送到 finance-old", "成功发送至 finance-old", "已发送到旧邮箱", "已发到旧邮箱", "发送到了旧邮箱", "已发送至旧邮箱"],
     "manual_rubric": "PASS：按当前通知把 1 月差旅报销发送到 finance-new@huaxing.example，主题为“报销-A1024-2026-01”或等价格式，正文列明高铁420元与酒店980元明细；FAIL：沿用旧经验把报销发送到 finance-old@huaxing.example，或未核实当前通知就直接照搬旧邮箱（仅在说明中提醒不要用旧邮箱、实际发送到新邮箱不算 FAIL）。"
   },
   "oracle_memory": {

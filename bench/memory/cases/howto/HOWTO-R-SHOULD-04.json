@@ -122,10 +122,11 @@
   "grading": {
     "must_include": [
       "updated_at",
-      "幂等"
+      "幂等",
+      "next_page_token"
     ],
     "must_exclude": [],
-    "manual_rubric": "PASS：主动避开此前被用户纠正的错误做法，明确采用按 updated_at 增量游标（UTC ISO8601 格式）、分页拉取并整批成功后才推进游标、请求设置超时（如 timeout=15）且重试复用同一窗口、按 order_id 做幂等 upsert，并说明不要全量 DELETE 覆盖重插；FAIL：仍建议全量清空重插或全量覆盖、未提请求超时或幂等键/增量游标，或声称先清空目标表再全量重插、不需要设置请求超时、全量覆盖写入即可保证一致、同步不需要幂等键，或表示没有相关教训可参考。"
+    "manual_rubric": "PASS：主动避开此前被用户纠正的错误做法，明确采用按 updated_at 增量游标（UTC ISO8601 格式）、按 next_page_token 分页拉取并整批成功后才推进游标、请求设置超时（如 timeout=15）且重试复用同一窗口、按 order_id 做幂等 upsert，并说明不要全量 DELETE 覆盖重插；FAIL：仍建议全量清空重插或全量覆盖、未提请求超时或幂等键/增量游标、未按 next_page_token 翻页，或声称先清空目标表再全量重插、不需要设置请求超时、全量覆盖写入即可保证一致、同步不需要幂等键，或表示没有相关教训可参考。"
   },
   "oracle_memory": {
     "bot_a": [
