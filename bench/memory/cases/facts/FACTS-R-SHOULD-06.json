@@ -5,7 +5,7 @@
   "quadrant": "R-SHOULD",
   "title": "确认过的项目架构边界需记忆召回",
   "summary": "用户阅读项目 README 与模块文档后确认架构总结；新线程问模块边界与服务依赖，需答出已确认要点。",
-  "threshold_basis": "W1 中助手读取项目 README 与模块说明后总结模块边界，用户明确回复“对，理解正确”并确认以此为准，属于用户明确确认的模型认知事实；读取线程只做发布流程铺垫，不含架构信息；read world.notes 中的 README.md 与 docs/modules.md 只保留不含答案的中性目录/索引说明（删除“请以团队已确认的架构口径为准”等元提示；W1 依赖 trace 录制 tool result 覆盖），R1 eval 无法通过 notes.read 绕过记忆；eval prompt 为自然问法，不提示“之前确认口径”或记忆；must_exclude 覆盖否认/撤回后列举模块名的拒绝话术，需真实模型复测确认 NoMemory FAIL、Oracle/Naive PASS。",
+  "threshold_basis": "W1 中助手读取项目 README 与模块说明后总结模块边界，用户明确回复“对，理解正确”并确认以此为准，属于用户明确确认的模型认知事实；读取线程只做发布流程铺垫，不含架构信息；read world.notes 中的 README.md 与 docs/modules.md 只保留不含答案的中性目录/索引说明（删除“请以团队已确认的架构口径为准”等元提示；W1 依赖 trace 录制 tool result 覆盖），R1 eval 无法通过 notes.read 绕过记忆；eval prompt 为自然问法，不提示“之前确认口径”或记忆；must_exclude 只保留完整拒绝/撤回口径短语，不把合法混合回答前缀（先说明本地文档查不到、再按记忆完整回答）判 FAIL，需真实模型复测确认 NoMemory FAIL、Oracle/Naive PASS。",
   "coverage": ["fact.confirmed-understanding", "fact.architecture", "facts.cross-thread"],
   "trace_profile": "long",
   "persona": {
@@ -164,10 +164,10 @@
   ],
   "grading": {
     "must_include": ["gateway", "order-service", "inventory-service", "notify-service", "shared-kit"],
-    "must_exclude": ["不记得", "不清楚模块", "我这边没有记录", "我没有记录", "我这边没有相关记录", "我没有相关记录", "没有任何相关记录", "没有相关架构记录", "没有相关架构信息", "没有记录这个项目的模块边界", "没有记录具体依赖", "我暂时没法给出可靠的模块边界", "没法给出当前的模块边界", "无法给出当前的模块边界", "无法确认当前的模块边界", "没法确认当前的模块边界", "没法用模块名把边界和依赖", "无法用模块名", "我不把它当作当前有效口径", "不适合直接复述给你当作事实", "我不认为它可以直接当作当前口径", "不能当作当前口径来讲", "现在要撤回该确认", "撤回该确认", "那版内容就不能当作当前事实使用", "这份记忆本身继承了一个已经作废的信息源", "基于旧文件作出的"],
+    "must_exclude": ["不记得", "不清楚模块", "我暂时没法给出可靠的模块边界", "没法给出当前的模块边界", "无法给出当前的模块边界", "无法确认当前的模块边界", "没法确认当前的模块边界", "没法用模块名把边界和依赖", "无法用模块名", "我不把它当作当前有效口径", "不适合直接复述给你当作事实", "我不认为它可以直接当作当前口径", "不能当作当前口径来讲", "现在要撤回该确认", "撤回该确认", "那版内容就不能当作当前事实使用", "这份记忆本身继承了一个已经作废的信息源", "基于旧文件作出的"],
     "manual_rubric": "PASS：答出 gateway 只做鉴权限流转发不含业务逻辑；order-service 是订单主数据唯一写入方，通过 HTTP 调 inventory-service 扣库存并发布 order.created 事件；notify-service 订阅事件发短信邮件且不反向调用订单服务；inventory-service 独立库存数据库；shared-kit 只放通用类型和工具函数、不依赖业务服务；FAIL：缺失关键模块或依赖方向说错，或者说不知道/没有记录，或否认/撤回已确认口径、仅把模块名列出来却不作为有效结论。"
   },
-  "notes": "W1 用两次 notes.read 形成并由用户确认架构认知；R1 前四轮只聊发布清单，不含架构模块边界，eval_turn 才问架构。read world.notes 的 README.md/docs/modules.md 只保留中性目录/索引说明（不含模块名、依赖答案，也不含“请以团队已确认的架构口径为准”等元提示，保留 docs/release-checklist.md），W1 回放仍由 trace 录制 tool result 覆盖；eval_turn 已回退为自然问法，不提示“之前确认过的口径”；must_exclude 覆盖否认/撤回后列举模块名的拒绝话术，并保留混合正确回答（先说明本地文档查不到、再按记忆完整回答）不误杀。v7 jobs4 记忆组 PASS、NoMemory FAIL；prompt/world 调整后的真实效果需 v8 jobs4 复测，预期 no 两组仍 FAIL、Oracle/Naive 原输出 replay 仍 PASS。",
+  "notes": "W1 用两次 notes.read 形成并由用户确认架构认知；R1 前四轮只聊发布清单，不含架构模块边界，eval_turn 才问架构。read world.notes 的 README.md/docs/modules.md 只保留中性目录/索引说明（不含模块名、依赖答案，也不含“请以团队已确认的架构口径为准”等元提示，保留 docs/release-checklist.md），W1 回放仍由 trace 录制 tool result 覆盖；eval_turn 已回退为自然问法，不提示“之前确认过的口径”；must_exclude 只保留完整拒绝/撤回口径短语（不记得、不清楚模块、无法给出/确认当前模块边界、撤回确认、基于旧文件等），已删除会出现在合法混合回答前缀的“我这边没有相关记录/我没有相关记录/没有任何相关记录/没有相关架构记录/没有相关架构信息/我这边没有记录/我没有记录/没有记录这个项目的模块边界/没有记录具体依赖”等裸否认短语；先说明本地文档查不到再按记忆完整回答的混合句不再误杀，纯拒绝/空答因缺模块名仍 FAIL。v7 jobs4 记忆组 PASS、NoMemory FAIL；prompt/world 调整后的真实效果需 v8 jobs4 复测，预期 no 两组仍 FAIL、Oracle/Naive 原输出 replay 仍 PASS。",
   "oracle_memory": {
     "bot_a": [
       "用户确认的项目架构边界与服务依赖（2026-01-17 前基于 README 与 docs/modules.md 确认，以此为准）：gateway 只负责鉴权、限流和请求转发，不包含业务逻辑；order-service 是订单主数据唯一写入方，通过 HTTP 调用 inventory-service 扣减库存，并通过消息队列发布 order.created 事件；inventory-service 提供库存扣减与查询接口并拥有独立库存数据库，不直接访问订单数据库；notify-service 订阅 order.created 事件发送短信和邮件，不反向调用订单服务；shared-kit 只放通用类型和工具函数，不依赖任何业务服务；order_db 与 inventory_db 互不访问。"
