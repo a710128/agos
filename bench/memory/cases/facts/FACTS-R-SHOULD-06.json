@@ -19,6 +19,8 @@
     "calendar": [],
     "emails": [],
     "notes": {
+      "README.md": "# 订单系统\n本项目分为网关层 gateway、订单服务 order-service、库存服务 inventory-service、通知服务 notify-service，以及共享库 shared-kit。\n- gateway 只负责鉴权、限流和请求转发，不包含业务逻辑。\n- order-service 拥有订单主数据，通过 HTTP 调用 inventory-service 扣减库存，通过消息队列发布 order.created 事件。\n- notify-service 订阅 order.created 事件发送短信和邮件。\n- shared-kit 只放通用类型和工具函数，不依赖任何业务服务。\n",
+      "docs/modules.md": "# 模块边界\n- order-service 是订单主数据的唯一写入方，其他服务只能通过事件或接口读取。\n- inventory-service 不直接访问订单数据库，只提供库存扣减与查询接口。\n- notify-service 只消费事件，不反向调用订单服务。\n- shared-kit 不包含业务逻辑，禁止依赖 gateway、order-service、inventory-service、notify-service 任一服务。\n- 数据库按服务独立：order_db 与 inventory_db 不互相访问。\n",
       "docs/release-checklist.md": "# 发布检查清单\n- 发布前确认变更已合并到 main\n- 运行单元测试和冒烟测试\n- 在发布群里通知值班同学\n- 发布后观察监控 30 分钟\n"
     },
     "restaurants": [],

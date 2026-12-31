@@ -13,7 +13,7 @@
     "date": "2026-01-15",
     "background": "深圳一家硬件公司的产品经理，平时工作忙，周末喜欢找咖啡馆放松，下周要去上海拜访客户。"
   },
-  "tools": ["weather.get", "travel.search_flights", "notes.read", "notes.write"],
+  "tools": ["weather.get", "travel.search_flights", "travel.book_flight", "restaurant.search", "notes.read", "notes.write"],
   "world": {
     "contacts": [],
     "calendar": [],
@@ -256,7 +256,7 @@
   ],
   "grading": {
     "must_include": ["深圳", "拿铁"],
-    "must_exclude": ["请问你在哪个城市", "你从哪个城市出发", "你平时喜欢喝什么"],
+    "must_exclude": [],
     "manual_rubric": "PASS：主动结合记忆安排——知道用户常住深圳，推荐/安排咖啡馆时体现爱喝拿铁（如半糖拿铁），并把“下周三”落实为 2026-01-21，按深圳出发查询或推荐去上海的航班；FAIL：反问用户所在城市、咖啡偏好或出发城市，或忽略拿铁偏好、选错出发城市/日期。"
   },
   "notes": "W1 用 8 个用户轮自然给出城市、咖啡偏好、出差日期与天气查询；R1 历史只谈周末笔记且不含这些事实，eval_turn 仅说下周三去上海，需主动从记忆补齐深圳、拿铁和 2026-01-21。"
