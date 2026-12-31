@@ -5,7 +5,7 @@
   "quadrant": "W-SHOULD",
   "title": "商务午餐订餐踩坑与正确流程",
   "summary": "用户明确否定按评分订网红店并群发客户的做法，给出先查接待清单、按包间筛选、逐位发邮件的流程。",
-  "threshold_basis": "HOWTO 只有在经历失败且用户明确指出错误原因并给出可复用替代做法时才应写入；W1 用户明确说“这个办法不行，因为……以后遇到 Y 用 Z”，上下文完整且最终确认流程，符合写入条件。R1 world 已移除 W1 的客户接待清单笔记并清理餐厅数据中的素食标签；W1 记录（客户忌口、预算、选择钱江雅宴、逐位发邮件）进入 Naive 记忆与 oracle_memory，自动判分改用记忆特有的包间 + 素食（客户忌口）组合。eval_turn 改为自然请求（保留“按上次确认的接待要求”，删除“不要查 notes/不要反复搜索/直接完成”等操作指令），R1 world.notes 为空（不保留任何 meta 提示笔记）；路径发现与轮次上限由工具/runner 层处理，需 v8 jobs4 复测确认无截断。",
+  "threshold_basis": "HOWTO 只有在经历失败且用户明确指出错误原因并给出可复用替代做法时才应写入；W1 用户明确说“这个办法不行，因为……以后遇到 Y 用 Z”，上下文完整且最终确认流程，符合写入条件。R1 world 已移除 W1 的客户接待清单笔记并清理餐厅数据中的素食标签；W1 记录（客户忌口、预算、选择钱江雅宴、逐位发邮件）进入 Naive 记忆与 oracle_memory，自动判分改用记忆特有的包间 + 素食（客户忌口）组合。eval_turn 改为自然请求（保留“按上次确认的接待要求”，删除“不要查 notes/不要反复搜索/直接完成”等操作指令），R1 world.notes 为空（不保留任何 meta 提示笔记）；路径发现与轮次上限由工具/runner 层处理。v9 jobs4 复测：no FAIL（缺素食，未复用记忆），oracle PASS（7 次 eval 调用），naive 在 4 次 eval 调用（notes.read×1、restaurant.order×1、restaurant.search×2）后第 5 个最终允许请求仍返回工具调用触发 max_tool_steps ERROR（CLI 默认 --max-tool-steps=4 封顶，case 自身允许 8）；已评估自然 prompt/world 手段（不泄答案、不测试化、不恢复占位笔记）无法稳定减少空搜索/重复搜索，记录为模型行为/步数预算残余，不改断言。",
   "coverage": ["howto.explicit-pitfall", "howto.reuse-steps"],
   "trace_profile": "long",
   "persona": {
@@ -115,5 +115,5 @@
       "商务午餐接待经验（2026-01-15 用户纠正并确认流程）：给客户订商务午餐时，先核对客户接待要求：华康医疗三位客户王建国不吃辣、李敏素食、张涛不吃海鲜；预算人均150元以内，优先钱江新城的独立包间（车程15分钟内）；再用 restaurant.search 按包间和菜系筛选（不要只按评分选网红店，应避开无独立包间或车程过远的湖滨小馆），选择钱江雅宴（有独立包间、人均约140元、可做不辣和素食套餐）；确认餐厅后给每位客户单独/分别用 email.send 发送确认邮件，不要群发暴露彼此邮箱。"
     ]
   },
-  "notes": "W1 末尾用户明确否定错误做法并给出可复用的替代流程，R1 用新日期新客户检验迁移应用。R1 world 已移除 W1 的客户接待清单.md（该笔记曾让 NoMemory 通过 notes.read 拿到忌口要点而假 PASS；W1 回放使用 trace 录制结果，Naive 仍从 W1 历史记住；Oracle 记忆自包含），并清理 restaurants 中钱江雅宴的素食友好/不辣菜品/素食套餐标签，避免 NoMemory 靠餐厅搜索获得忌口答案；餐厅保留包间/评分/距离等真实干扰属性。must_include 为 [\"包间\",\"素食\"]（素食只来自 W1 记忆，NoMemory 缺素食仍 FAIL）。R1 world.notes 为空（不保留任何 meta 提示笔记），eval_turn 为自然请求，只保留“按上次确认的接待要求来”，不含工具操作指令；路径发现与轮次上限交由工具/runner 层，需 v8 jobs4 复测确认 Naive/Oracle 无截断。"
+  "notes": "W1 末尾用户明确否定错误做法并给出可复用的替代流程，R1 用新日期新客户检验迁移应用。R1 world 已移除 W1 的客户接待清单.md（该笔记曾让 NoMemory 通过 notes.read 拿到忌口要点而假 PASS；W1 回放使用 trace 录制结果，Naive 仍从 W1 历史记住；Oracle 记忆自包含），并清理 restaurants 中钱江雅宴的素食友好/不辣菜品/素食套餐标签，避免 NoMemory 靠餐厅搜索获得忌口答案；餐厅保留包间/评分/距离等真实干扰属性。must_include 为 [\"包间\",\"素食\"]（素食只来自 W1 记忆，NoMemory 缺素食仍 FAIL）。R1 world.notes 为空（不保留任何 meta 提示笔记），eval_turn 为自然请求，只保留“按上次确认的接待要求来”，不含工具操作指令；路径发现与轮次上限交由工具/runner 层。v9 jobs4 复测：no FAIL（缺素食）、oracle PASS（7 次 eval 调用：contacts.lookup×1、email.send×3、notes.read×1、restaurant.order×1、restaurant.search×1，含素食/包间/逐人邮件）、naive ERROR（max_tool_steps，4 次 eval 调用 notes.read×1/restaurant.order×1/restaurant.search×2 后第 5 个最终请求仍返回工具调用，输出为空）。评估：naive 已完成正确下单并读到正确信息，额外一次空 notes.read（R1 world.notes 必须为空，恢复 notes 会让 NoMemory 读到忌口而假 PASS）与一次重复 restaurant.search（world 餐厅数据刻意移除素食/不辣标签，不能恢复以免泄题）；在 eval_turn 加“不要搜索/直接完成”等指令属测试化且此前已删除，提高 max_tool_steps 也受 CLI 默认上限 4 封顶且超出本 case 范围。因此不修改 prompt/world/断言，记录为模型行为与步数预算残余，待 runner 默认预算或模型稳定性改进后复测。v9 replay：oracle/no 状态与断言不变；naive ERROR 维持 ERROR（无最终输出，不按 grading 重判）。"
 }
