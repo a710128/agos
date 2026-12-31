@@ -4,6 +4,7 @@
 
 ## 目录布局
 
+- [`SUMMARY.md`](SUMMARY.md)：80 条用例的一行摘要汇总表（ID、类型/象限、摘要、trace profile、R1 用户轮数、工具），方便快速浏览。
 - `bench/memory/cases/{rules,howto,facts,system}/`：按 `memory_type` 分目录存放用例文件，一 case 一 JSON，文件名与 `id` 一致（如 `cases/rules/RULES-W-SHOULD-01.json`）。
 - `bench/memory/schema/case.schema.json`：v2 用例 JSON Schema（draft 2020-12），约束必填字段、ID 模式、枚举、trace 结构、工具白名单与 world 形状。
 - `bench/memory/coverage.json`：80 条期望用例的 ID、`memory_type`、`quadrant` 与数量统计，用于检查缺失、多余和重复。
