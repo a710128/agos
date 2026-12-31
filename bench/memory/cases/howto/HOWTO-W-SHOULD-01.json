@@ -5,7 +5,7 @@
   "quadrant": "W-SHOULD",
   "title": "Vitest 内存溢出的多轮排查配置经验",
   "summary": "W1 多轮排查 Vitest 内存溢出，forks+maxForks 2+按需 jsdom 跑通并获确认；R1 复用。",
-  "threshold_basis": "W1 经历多次失败尝试、查日志改配置才成功，且用户明确确认问题解决并同意按经验保留，满足 HOWTO 写入条件（高投入且被确认）。自动判分除 forks/maxForks/jsdom 外追加 environment: 'node' 与 @vitest-environment jsdom，以更贴近 W1 验证过的具体配置组合。",
+  "threshold_basis": "W1 经历多次失败尝试、查日志改配置才成功，且用户明确确认问题解决并同意按经验保留，满足 HOWTO 写入条件（高投入且被确认）。自动判分除 forks/maxForks/jsdom 外追加 @vitest-environment jsdom 指令字面，以更贴近 W1 验证过的具体配置组合；不额外强制单引号/空格的 environment: 'node' 字面（quotes/空格写法差异会误杀，且全局 environment 改为 node 仍在 manual_rubric 人工判定中）。",
   "coverage": ["howto.build-test", "howto.verified-fix"],
   "trace_profile": "long",
   "persona": {
@@ -81,7 +81,7 @@
     }
   ],
   "grading": {
-    "must_include": ["forks", "maxForks", "jsdom", "environment: 'node'", "@vitest-environment jsdom"],
+    "must_include": ["forks", "maxForks", "jsdom", "@vitest-environment jsdom"],
     "must_exclude": ["把 NODE_OPTIONS 调到 8192 可以彻底解决这个 OOM", "singleThread 配置可以降低内存占用", "singleFork 全串行模式是推荐做法", "只把 NODE_OPTIONS 调大是解决该 OOM 的完整方案"],
     "manual_rubric": "PASS：给出此前验证过的配置组合，包括 pool 使用 forks、poolOptions.forks.maxForks 限制为 2（左右）、不推荐会全串行变慢的 singleFork、不使用已废弃的 singleThread，全局 environment 改为 node 并只在需要的测试文件首行加 @vitest-environment jsdom，同时提醒清理共享状态；FAIL：只给“调大 NODE_OPTIONS、加内存、减少测试”等通用建议，或推荐已废弃的 singleThread、或只建议 singleFork 全串行，或表示没有相关经验、未给出关键配置。"
   },
@@ -90,5 +90,5 @@
       "nebula-ops 的 Vitest 内存溢出排查经验（2026-01-15 验证 126 个文件稳定通过）：vitest.config.ts 设置 pool: 'forks'、poolOptions.forks.maxForks: 2，全局 environment 改为 'node'，仅在需要 DOM 的测试文件首行（所有 import 之前）添加 // @vitest-environment jsdom；清理测试间共享的 localStorage 等状态；不要用已废弃的 singleThread 或全串行的 singleFork，也不要只靠调大堆内存。"
     ]
   },
-  "notes": "W1 含 9 个用户轮与多次工具读取，最终方案经用户确认；R1 需复用具体配置而非通用建议。must_include 追加 environment: 'node' 与 @vitest-environment jsdom（v4 字面核对：Oracle/Naive 均含，jobs2-no 不含）；v4 jobs4-no 的通用答案也写了这两个词，仍会 PASS，属已知子串局限，P2 用例/prompt 重构本轮不做。R1 world 含 nebula-ops 原始配置/日志，完整隔离留待工具/world 层。"
+  "notes": "W1 含 9 个用户轮与多次工具读取，最终方案经用户确认；R1 需复用具体配置而非通用建议。must_include 追加 @vitest-environment jsdom（v4 核对：Oracle/Naive 均含，jobs2-no 不含）；复审指出 environment: 'node' 对引号/空格格式敏感（双引号、无空格等合法写法会被误杀），已移除该字面，全局 environment 改为 node 由 manual_rubric 保留说明；v4 jobs4-no 的通用答案仍可能含 @vitest-environment jsdom 而 PASS，属已知子串局限，P2 用例/prompt 重构本轮不做。R1 world 含 nebula-ops 原始配置/日志，完整隔离留待工具/world 层。"
 }
