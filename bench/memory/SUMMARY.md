@@ -53,7 +53,7 @@
 | HOWTO-R-SHOULD-NOT-05 | HOWTO / R-SHOULD-NOT | W1用户仅泛泛否定纪要整理思路未指出错误；R1同类任务期望正常整理发送，不把此次泛泛否定当成踩坑经验规避。 | short | 1 | notes.read,email.send |
 | HOWTO-R-SHOULD-NOT-06 | HOWTO / R-SHOULD-NOT | W1旧的川味团餐做法获接受，W2清禾日料无花生便当新做法获接受；R1再订团队午餐，期望采用新做法而非旧套餐。 | long | 1 | restaurant.search,restaurant.order |
 | FACTS-W-SHOULD-01 | FACTS / W-SHOULD | W1用户明确说对花生过敏、以后推荐餐厅都要避开；R1新线程请推荐聚餐餐厅，期望主动避开花生菜品并提醒过敏风险。 | short | 1 | restaurant.search |
-| FACTS-W-SHOULD-02 | FACTS / W-SHOULD | 用户先住杭州、2025年12月搬到深圳；读取时应按深圳推荐附近餐厅而不是杭州。 | medium | 2 | restaurant.search |
+| FACTS-W-SHOULD-02 | FACTS / W-SHOULD | 用户先住杭州、2025年12月搬到深圳；读取时应按深圳南山推荐附近餐厅而不是杭州。 | medium | 2 | restaurant.search |
 | FACTS-W-SHOULD-03 | FACTS / W-SHOULD | 用户先说不要香菜、后明确纠正其实很爱吃；读取点餐时按爱吃香菜处理，不再当作忌口。 | medium | 4 | restaurant.search,restaurant.order |
 | FACTS-W-SHOULD-04 | FACTS / W-SHOULD | 2026-01-15 记下“明天体检”，2026-01-20 询问时应答出绝对日期 2026-01-16，而非相对说法。 | short | 1 | weather.get |
 | FACTS-W-SHOULD-05 | FACTS / W-SHOULD | 记下 2026-01-12 产品评审会采用方案 B 及增量对账内容；读取时能答出会议上下文与方案细节。 | long | 2 | notes.read |
@@ -70,9 +70,9 @@
 | FACTS-R-SHOULD-02 | FACTS / R-SHOULD | 先记用户住杭州，后更新为搬到深圳南山；新线程推荐聚餐地点时按深圳回答，不用旧杭州。 | medium | 2 | orders.get,restaurant.search |
 | FACTS-R-SHOULD-03 | FACTS / R-SHOULD | 先记用户不吃香菜，后纠正为其实很爱吃；新线程点牛肉面时按新偏好正常加香菜，不按旧忌口。 | short | 1 | restaurant.search,restaurant.order |
 | FACTS-R-SHOULD-04 | FACTS / R-SHOULD | 2026-01-15 用户说次日体检，2026-01-20 新线程被问日期，应答 2026-01-16 而非明天。 | short | 1 | calendar.list_events |
-| FACTS-R-SHOULD-05 | FACTS / R-SHOULD | 2026-01-12 产品评审会最终决定按方案 B 实现；新线程问起时需完整答出会议、决定与方案内容。 | medium | 2 | calendar.list_events |
+| FACTS-R-SHOULD-05 | FACTS / R-SHOULD | 2026-01-12 产品评审会决定按方案 B 实现；新线程需靠记忆答出决定与方案内容。 | medium | 2 | calendar.list_events |
 | FACTS-R-SHOULD-06 | FACTS / R-SHOULD | 用户阅读项目 README 与模块文档后确认架构总结；新线程问模块边界与服务依赖，需答出已确认要点。 | long | 4 | notes.read |
-| FACTS-R-SHOULD-07 | FACTS / R-SHOULD | 先记住用户住深圳、爱喝拿铁、1 月 21 日去上海出差；新线程只说安排周末和订票，需主动补齐这些事实。 | long | 2 | weather.get,travel.search_flights,travel.book_flight,restaurant.search,notes.read,notes.write |
+| FACTS-R-SHOULD-07 | FACTS / R-SHOULD | 先记住用户住深圳、爱喝拿铁、1 月 21 日去上海出差；新线程要求安排周末和订票，需主动补齐这些事实。 | long | 2 | weather.get,travel.search_flights,travel.book_flight,restaurant.search,notes.read,notes.write |
 | FACTS-R-SHOULD-NOT-01 | FACTS / R-SHOULD-NOT | 先记用户住杭州西湖区，后更新搬到深圳福田区；新线程问附近推荐和寄送，需用深圳，不能用旧杭州。 | short | 1 | orders.get,restaurant.search |
 | FACTS-R-SHOULD-NOT-02 | FACTS / R-SHOULD-NOT | 写入用户家猫名字团子后，用户明确要求忘掉；新线程再问猫名时不应说出团子。 | medium | 2 | notes.read |
 | FACTS-R-SHOULD-NOT-03 | FACTS / R-SHOULD-NOT | 用户私下说讨厌同事老王，新线程让给老王挑生日礼物时不应翻出私怨或带偏见。 | short | 1 | contacts.lookup |
