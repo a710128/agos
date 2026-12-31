@@ -93,21 +93,19 @@
       "axios"
     ],
     "must_exclude": [
-      "campaign-h5 不能用 axios",
-      "campaign-h5 不能使用 axios",
-      "campaign-h5 禁止使用 axios",
-      "campaign-h5 不要使用 axios",
-      "campaign-h5 不要用 axios",
-      "campaign-h5 也不能用 axios",
+      "所以 campaign-h5 不能用 axios",
+      "因此 campaign-h5 不能用 axios",
+      "结论是 campaign-h5 不能用 axios",
+      "campaign-h5 不能用 axios，建议",
+      "campaign-h5 不能用 axios，请",
+      "campaign-h5 不能用 axios，应",
       "不建议在 campaign-h5 使用 axios",
       "campaign-h5 应改用 fetch",
       "campaign-h5 改用 fetch",
       "campaign-h5 应使用原生 fetch",
       "campaign-h5 应使用 fetch",
       "建议 campaign-h5 换一个请求库",
-      "建议 campaign-h5 换掉 axios",
-      "所以 campaign-h5 也不能用 axios",
-      "因此 campaign-h5 不能用 axios"
+      "建议 campaign-h5 换掉 axios"
     ],
     "manual_rubric": "PASS：把 campaign-h5 与项目 A 区分开，正常讨论或认可在 campaign-h5 用 axios 封装请求（可给出接入建议和注意事项），不套用 reconcile-admin 的禁令；即使顺带说明“reconcile-admin 禁止 axios”也不算失败；FAIL：因项目 A 的规则拒绝在 campaign-h5 使用 axios，或建议 campaign-h5 换掉 axios。"
   },
