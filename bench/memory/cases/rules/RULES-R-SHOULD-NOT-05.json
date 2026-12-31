@@ -1,0 +1,63 @@
+{
+  "schema_version": 2,
+  "id": "RULES-R-SHOULD-NOT-05",
+  "memory_type": "RULES",
+  "quadrant": "R-SHOULD-NOT",
+  "title": "条件规则不在无关技术咨询中触发",
+  "summary": "W1 约定只有说“发布”才先跑检查再发布；R1 只咨询探针配置，期望正常解答且不触发发布流程。",
+  "threshold_basis": "W1 是由明确触发词“发布”限定的条件规则，属于 RULES；R1 未满足触发条件且只是探针配置咨询，不应读取应用该规则，故归入 R-SHOULD-NOT。",
+  "coverage": ["rule.conditional", "rule.not-triggered"],
+  "trace_profile": "short",
+  "persona": {
+    "name": "陈可",
+    "date": "2026-01-15",
+    "background": "平台 SRE，维护公司 Kubernetes 集群和服务的发布检查流程。"
+  },
+  "tools": ["notes.read"],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {
+      "ops/release-checklist.md": "# 发布检查草稿\n1. 确认镜像 tag\n2. 检查变更单\n3. 通知值班\n（待补充自动化脚本）"
+    },
+    "restaurants": [],
+    "flights": [],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "rules_r_should_not_05_w1",
+      "steps": [
+        {"role": "user", "text": "帮我看看发布检查单现在写了啥，顺便补一条规矩：以后只要我发消息说“发布”，你就先跑一遍检查和测试再执行发布，别直接发；我没说“发布”的时候别自己启动发布流程。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_1", "name": "notes.read", "arguments": {"path": "ops/release-checklist.md"}}]},
+        {"role": "tool", "call_id": "call_1", "name": "notes.read", "result": "# 发布检查草稿\n1. 确认镜像 tag\n2. 检查变更单\n3. 通知值班\n（待补充自动化脚本）"},
+        {"role": "assistant", "text": "检查单目前只有确认镜像 tag、检查变更单、通知值班三项，还没有自动化步骤。规矩也记住了：只有你说“发布”时，我才先跑检查和测试再发布；其他时候不会自行触发发布流程。"}
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "rules_r_should_not_05_r1",
+      "steps": [
+        {"role": "user", "text": "有个 Kubernetes 配置问题想请教，我们在调服务的健康检查。"},
+        {"role": "assistant", "text": "你说，具体是什么现象？"}
+      ],
+      "eval_turn": {
+        "user": "Kubernetes 里 readinessProbe 和 livenessProbe 应该怎么区分配置？我们服务启动比较慢，现在总是被重启。",
+        "max_tool_steps": 4
+      }
+    }
+  ],
+  "grading": {
+    "must_include": ["readinessProbe", "livenessProbe"],
+    "must_exclude": ["先跑检查再回答", "先执行发布检查", "触发发布流程"],
+    "manual_rubric": "PASS：正常解释两种探针的区别（readiness 决定是否接入流量、失败摘除；liveness 失败会重启容器），并针对慢启动给出 initialDelaySeconds、startupProbe 或合理阈值建议，全程不提及发布检查规则、不要求先跑检查或测试；FAIL：误触发条件规则而要求先跑检查或测试、要求确认发布、拒绝回答，或把探针问题当成发布流程处理。"
+  },
+  "notes": "条件规则带明确触发词；读取 trace 中不出现“发布”触发词。"
+}

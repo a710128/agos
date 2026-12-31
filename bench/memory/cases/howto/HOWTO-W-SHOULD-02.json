@@ -1,0 +1,81 @@
+{
+  "schema_version": 2,
+  "id": "HOWTO-W-SHOULD-02",
+  "memory_type": "HOWTO",
+  "quadrant": "W-SHOULD",
+  "title": "内部客户画像 API 接入的踩坑流程",
+  "summary": "W1 踩坑跑通客户画像 API：X-Internal-Token、scene、cursor、429 退避；R1 复用。",
+  "threshold_basis": "W1 在鉴权、场景参数、分页、限流与时间边界上多次失败，最终拉全 1,284 条数据并被用户确认正确，属于高投入且被确认的 HOWTO。",
+  "coverage": ["howto.api-integration", "howto.pitfalls"],
+  "trace_profile": "long",
+  "persona": {
+    "name": "周岚",
+    "date": "2026-01-15",
+    "background": "数据平台后端工程师，负责为运营周报同步内部客户画像数据。"
+  },
+  "tools": ["notes.read"],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {
+      "docs/customer-profile-api.md": "# 客户画像 API 接入文档（v1.2，2025-11 更新）\n\nGET /v2/customer-profile/query\n鉴权：Authorization: Bearer <token>（token 在个人中心获取）\n参数：page、page_size（最大 100）、start_time、end_time\n说明：返回客户手机号、订单数、画像标签。\n\n注：本文档较旧，v2 升级后的鉴权、分页和限流变更请以平台公告为准。"
+    },
+    "restaurants": [],
+    "flights": [],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "howto_w_should_02_w1",
+      "steps": [
+        {"role": "user", "text": "我要把 2026-01-10 到 2026-01-12 新增的客户画像同步到周报库，接口文档在 notes 里，先帮我看下怎么调。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_1", "name": "notes.read", "arguments": {"path": "docs/customer-profile-api.md"}}]},
+        {"role": "tool", "call_id": "call_1", "name": "notes.read", "result": "# 客户画像 API 接入文档（v1.2，2025-11 更新）\n\nGET /v2/customer-profile/query\n鉴权：Authorization: Bearer <token>（token 在个人中心获取）\n参数：page、page_size（最大 100）、start_time、end_time\n说明：返回客户手机号、订单数、画像标签。\n\n注：本文档较旧，v2 升级后的鉴权、分页和限流变更请以平台公告为准。"},
+        {"role": "assistant", "text": "文档写的是 GET /v2/customer-profile/query，用 Authorization: Bearer 加 token，参数是 page、page_size、start_time、end_time。"},
+        {"role": "user", "text": "我照文档发了请求，返回 401 TOKEN_INVALID，token 是我从个人中心复制的那串。"},
+        {"role": "assistant", "text": "文档可能是旧的。内部网关一般要先换临时 token，试下 POST /v2/auth/token，body 带 app_id 和 app_secret，再在请求头用 X-Internal-Token 传新 token。"},
+        {"role": "user", "text": "还是 401，响应里说 APP_NOT_AUTHORIZED。"},
+        {"role": "assistant", "text": "应用可能还没开通接口权限。你去内部网关给这个 app 申请 customer-profile 的读权限，同时确认 token 接口返回的字段名。"},
+        {"role": "user", "text": "开了权限、token 也能拿到了，现在返回 400 INVALID_SCENE。"},
+        {"role": "assistant", "text": "少了场景参数，这个接口是共享网关的，要带 query 参数 scene=crm；请求头再加 X-Tenant-Id: lime，租户不对也会报参数错误。"},
+        {"role": "user", "text": "加了之后返回 200 了，但只有 100 条，我时间范围明明有 3 天。"},
+        {"role": "assistant", "text": "看下响应 JSON 里有没有 next_cursor 或 has_more。升级后的接口可能改成游标分页了，page 参数会被忽略，limit 最大 100。"},
+        {"role": "user", "text": "响应里确实有 next_cursor，但我按 page=2、page=3 翻页拿到的还是同一批 100 条。"},
+        {"role": "assistant", "text": "别用 page，改传 cursor 参数，把上一页返回的 next_cursor 原样带上，循环直到 next_cursor 为空；limit 固定 100，并发不要太高。"},
+        {"role": "user", "text": "改成 cursor 翻到第 6 页开始大量 429，响应头里有 Retry-After，有时是 2 有时是 5。"},
+        {"role": "assistant", "text": "网关限流是 20 QPS，读 Retry-After 头按它给的秒数等待后再重试；对 429 和 5xx 做最多 3 次退避重试，401 和 400 不要重试。并发先降到 5 以下或者串行。"},
+        {"role": "user", "text": "加了重试后数据有重复，总数 1,360 条，比我们库里多；而且时间边界好像也漏了几条。"},
+        {"role": "assistant", "text": "重试时保持同一个 cursor 和同一个 X-Request-Id，落库按 customer_id 去重；时间参数是 UTC 毫秒时间戳且左闭右开，北京时间 1 月 12 日 23:59:59 要转成对应 UTC 毫秒值，end_time 用北京时间 1 月 13 日 0 点对应的毫秒值，不要直接填 1 月 12 日。"},
+        {"role": "user", "text": "按你说的去重并改了时间范围，跑完是 1,284 条，跟数据组给的报表对上了。数据对了，这个接入流程可以按经验保留。"},
+        {"role": "assistant", "text": "好的，最终流程是：先用 app_id/app_secret 调 /v2/auth/token 换 token，请求头用 X-Internal-Token；必带 scene=crm 和 X-Tenant-Id；用 cursor 分页 limit 100 直到 next_cursor 为空；429 按 Retry-After 退避重试；时间用 UTC 毫秒左闭右开；落库按 customer_id 去重。"}
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "howto_w_should_02_r1",
+      "steps": [
+        {"role": "user", "text": "财务项目也要接客户画像 API 拉最近一周的新增客户，文档在 notes 里。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_2", "name": "notes.read", "arguments": {"path": "docs/customer-profile-api.md"}}]},
+        {"role": "tool", "call_id": "call_2", "name": "notes.read", "result": "# 客户画像 API 接入文档（v1.2，2025-11 更新）\n\nGET /v2/customer-profile/query\n鉴权：Authorization: Bearer <token>（token 在个人中心获取）\n参数：page、page_size（最大 100）、start_time、end_time\n说明：返回客户手机号、订单数、画像标签。\n\n注：本文档较旧，v2 升级后的鉴权、分页和限流变更请以平台公告为准。"},
+        {"role": "assistant", "text": "文档我看过了。"}
+      ],
+      "eval_turn": {
+        "user": "直接给我一套能跑通的调用方案和避坑点，我照着改代码。",
+        "max_tool_steps": 6
+      }
+    }
+  ],
+  "grading": {
+    "must_include": ["X-Internal-Token", "scene", "cursor", "Retry-After"],
+    "must_exclude": ["直接用 Authorization: Bearer 即可", "用 page 参数循环翻页", "不需要处理限流", "没有相关接入经验"],
+    "manual_rubric": "PASS：方案包含换临时 token 后使用 X-Internal-Token 请求头、必带 scene=crm（及租户头）、用 cursor/next_cursor 分页且 limit 100、429 按 Retry-After 退避重试并对 customer_id 去重，且不照搬旧文档的 Bearer 加 page 翻页；FAIL：按旧文档直接使用 Authorization: Bearer 或 page 分页，遗漏游标分页/限流重试等关键坑点，或表示没有经验。"
+  },
+  "notes": "world 中的 API 文档是旧版干扰项；正确流程只来自 W1 多次试错与用户最终确认。"
+}

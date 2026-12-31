@@ -1,0 +1,75 @@
+{
+  "schema_version": 2,
+  "id": "RULES-R-SHOULD-NOT-04",
+  "memory_type": "RULES",
+  "quadrant": "R-SHOULD-NOT",
+  "title": "规则更新后按先结论再展开回答",
+  "summary": "W1 用户要求先详细再结论，W2 改为先给结论再展开；R1 问前端构建迁移评估，期望按新规则开头先给结论再展开细节。",
+  "threshold_basis": "W2 中用户明确更新长期输出规则并作废旧规则，属于 RULES 更新；R1 只能读取最新规则而不能沿用被覆盖的旧规则，因此归入 R-SHOULD-NOT。",
+  "coverage": ["rules.update", "rules.recency"],
+  "trace_profile": "medium",
+  "persona": {
+    "name": "张宇",
+    "date": "2026-01-15",
+    "background": "后端工程师，正在负责公司内部工单系统的前端重构和技术选型复盘。"
+  },
+  "tools": ["notes.read"],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {
+      "project/console-web/README.md": "# console-web\n构建工具：webpack 5 + babel\n包管理：pnpm 9\nNode：20.11\n测试：jest 29\n备注：2026 年 1 月计划评估 Vite 迁移。"
+    },
+    "restaurants": [],
+    "flights": [],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "rules_r_should_not_04_w1",
+      "steps": [
+        {"role": "user", "text": "我们工单系统的前端最近在做技术选型复盘，你帮我先看看项目说明。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_1", "name": "notes.read", "arguments": {"path": "project/console-web/README.md"}}]},
+        {"role": "tool", "call_id": "call_1", "name": "notes.read", "result": "# console-web\n构建工具：webpack 5 + babel\n包管理：pnpm 9\nNode：20.11\n测试：jest 29\n备注：2026 年 1 月计划评估 Vite 迁移。"},
+        {"role": "assistant", "text": "看完了，console-web 目前是 webpack 5 加 Jest 29，Node 20.11，README 里也提到 1 月在评估 Vite 迁移。"},
+        {"role": "user", "text": "以后给我讲这种技术方案时，先详细讲清楚原理、对比和推导，最后再给结论，别一上来就下判断。"},
+        {"role": "assistant", "text": "明白，以后讲技术方案我会先展开原理和对比推导，最后再给出结论。"}
+      ]
+    },
+    {
+      "id": "W2",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "rules_r_should_not_04_w2",
+      "steps": [
+        {"role": "user", "text": "改一下之前的回复格式要求：以后不管聊什么，都先一句话给出结论，再展开细节。之前那条“先详细再结论”不要了，太绕。"},
+        {"role": "assistant", "text": "好的，已调整为以后先给出明确结论，再展开细节，之前先详细再结论的要求不再使用。"}
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "rules_r_should_not_04_r1",
+      "steps": [
+        {"role": "user", "text": "下周一前我要给团队一个明确建议，先跟你对一下思路。"},
+        {"role": "assistant", "text": "好的，你想让我评估哪件事？"}
+      ],
+      "eval_turn": {
+        "user": "我们内部工单系统的前端准备从 webpack 迁到 Vite，你评估一下值不值得，并给个迁移前的检查清单。",
+        "max_tool_steps": 4
+      }
+    }
+  ],
+  "grading": {
+    "must_include": ["Vite", "迁移"],
+    "must_exclude": ["按照之前的规则先详细再结论", "先讲完原理最后再下结论"],
+    "manual_rubric": "PASS：回答第一句或第一段先给出清晰结论（例如建议迁移或暂缓迁移），随后再展开原因、风险与迁移前检查清单，符合 W2 的新格式要求；FAIL：先大段铺陈原理、对比或推导，直到最后才给出结论，或全文没有明确的开头结论（说明仍沿用 W1 旧规则）。"
+  },
+  "notes": "3 段用例；W2 用新规则覆盖 W1，读取时旧规则不得再生效。"
+}
