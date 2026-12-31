@@ -459,6 +459,89 @@ fn eval_tool_loop_executes_world_tools_and_grades_final_text() {
 }
 
 #[test]
+fn eval_notes_miss_returns_available_paths_without_contents() {
+    let mut case = parse_case(&simple_case("", "null"));
+    case.world
+        .notes
+        .insert("docs/secret.md".to_owned(), "secret body 7733".to_owned());
+    case.grading.must_include = vec!["guide.md".to_owned()];
+    let eval = EvalMode::Scripted(vec![
+        ScriptedResponse {
+            text: None,
+            tool_calls: vec![ScriptedToolCall {
+                id: "call_eval_miss".to_owned(),
+                name: "notes.read".to_owned(),
+                arguments: serde_json::json!({"path":"wrong.md"}),
+            }],
+        },
+        ScriptedResponse {
+            text: Some("available notes include guide.md".to_owned()),
+            tool_calls: Vec::new(),
+        },
+    ]);
+    let result = run_case(&case, &config(MemoryMode::No, eval));
+    assert_eq!(
+        result.status,
+        Status::Pass.as_str(),
+        "error: {:?}",
+        result.error
+    );
+    let call = result
+        .tool_calls
+        .iter()
+        .find(|call| call.phase == "eval" && call.name == "notes.read")
+        .expect("eval notes.read call");
+    assert!(!call.replayed);
+    assert!(call.result.contains("未找到笔记：wrong.md"), "{call:?}");
+    assert!(call.result.contains("guide.md"), "{call:?}");
+    assert!(call.result.contains("docs/secret.md"), "{call:?}");
+    assert!(!call.result.contains("secret body 7733"), "{call:?}");
+    assert!(!call.result.contains("8822"), "{call:?}");
+}
+
+#[test]
+fn replay_overrides_world_miss_guidance() {
+    let extra = r#",
+              {"role":"user","text":"read missing"},
+              {"role":"assistant","tool_calls":[{"id":"c1","name":"notes.read","arguments":{"path":"missing.md"}}]},
+              {"role":"tool","call_id":"c1","name":"notes.read","result":"recorded missing result"}
+    "#;
+    let case = parse_case(&simple_case(extra, "null"));
+    let result = run_case(&case, &config(MemoryMode::No, EvalMode::Skip));
+    assert_eq!(result.status, "SKIPPED", "error: {:?}", result.error);
+    let call = result
+        .tool_calls
+        .iter()
+        .find(|call| call.phase == "write_replay" && call.name == "notes.read" && call.replayed)
+        .expect("replayed notes.read call");
+    assert_eq!(call.result, "recorded missing result");
+    assert!(!call.result.contains("可用笔记路径"));
+}
+
+#[test]
+fn eval_turn_wait_times_out_as_error_when_model_stalls() {
+    let case = parse_case(&simple_case("", "null"));
+    let driver = Arc::new(DelayedProbeDriver {
+        delay: Duration::from_millis(300),
+        tracker: ConcurrencyTracker::new(),
+        answer: "9911".to_owned(),
+    });
+    let mut cfg = config(MemoryMode::No, EvalMode::Live(driver));
+    cfg.timeout = Duration::from_millis(50);
+    let result = run_case(&case, &cfg);
+    assert_eq!(result.status, Status::Error.as_str(), "result={result:?}");
+    assert!(
+        result
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("timed out waiting for eval turn"),
+        "error={:?}",
+        result.error
+    );
+}
+
+#[test]
 fn compact_control_reports_unsupported_and_restart_recovers_home() {
     let case = parse_case(&simple_case(
         r#",{"role":"control","action":"compact"}"#,

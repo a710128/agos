@@ -60,20 +60,33 @@ impl World {
 
     fn contacts_lookup(&self, input: &Value) -> String {
         let query = str_arg(input, "query").unwrap_or_default();
-        let needle = query.to_lowercase();
+        let tokens: Vec<String> = query
+            .split_whitespace()
+            .map(|token| token.to_lowercase())
+            .collect();
         let matches: Vec<&Value> = self
             .contacts
             .iter()
             .filter(|contact| {
-                needle.is_empty()
-                    || ["name", "phone", "relation", "email"]
-                        .iter()
-                        .filter_map(|field| contact.get(*field).and_then(Value::as_str))
-                        .any(|value| value.to_lowercase().contains(&needle))
+                let combined = ["name", "phone", "relation", "email"]
+                    .iter()
+                    .filter_map(|field| contact.get(*field).and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_lowercase();
+                tokens.is_empty() || tokens.iter().all(|token| combined.contains(token))
             })
             .collect();
         if matches.is_empty() {
-            return "未找到匹配联系人".to_owned();
+            let available: Vec<String> = self.contacts.iter().map(contact_summary).collect();
+            if available.is_empty() {
+                return "未找到匹配联系人。当前没有可用联系人；可按姓名、关系、邮箱或电话的关键词查询。"
+                    .to_owned();
+            }
+            return format!(
+                "未找到匹配联系人。可按姓名、关系、邮箱或电话的关键词查询（多个关键词需同时匹配），或留空 query 查看全部联系人。可用联系人：{}",
+                available.join("；")
+            );
         }
         matches
             .iter()
@@ -179,10 +192,30 @@ impl World {
             })
             .collect();
         if matches.is_empty() {
-            "未找到匹配邮件".to_owned()
-        } else {
-            matches.join("\n")
+            let available: Vec<String> = self
+                .emails
+                .iter()
+                .map(|email| {
+                    format!(
+                        "{id} {date} 发件人 {from} 收件人 {to} 主题「{subject}」",
+                        id = str_field(email, "id"),
+                        date = str_field(email, "date"),
+                        from = str_field(email, "from"),
+                        to = str_field(email, "to"),
+                        subject = str_field(email, "subject"),
+                    )
+                })
+                .collect();
+            if available.is_empty() {
+                return "未找到匹配邮件。当前没有可用邮件；可按主题、发件人、收件人或正文关键词查询（多个关键词需同时匹配）。"
+                    .to_owned();
+            }
+            return format!(
+                "未找到匹配邮件。可按主题、发件人、收件人或正文关键词查询（多个关键词需同时匹配，可改用更短的关键词，或留空 query 查看全部邮件）。可用邮件：{}",
+                available.join("\n")
+            );
         }
+        matches.join("\n")
     }
 
     fn email_send(&mut self, input: &Value) -> String {
@@ -230,7 +263,14 @@ impl World {
         {
             return content.clone();
         }
-        format!("未找到笔记：{path}")
+        if self.notes.is_empty() {
+            return format!("未找到笔记：{path}。当前没有可用笔记。");
+        }
+        let available: Vec<&str> = self.notes.keys().map(String::as_str).collect();
+        format!(
+            "未找到笔记：{path}。可用笔记路径（请作为 path 参数传入）：{}",
+            available.join("、")
+        )
     }
 
     fn notes_write(&mut self, input: &Value) -> String {
@@ -446,6 +486,19 @@ impl World {
     }
 }
 
+fn contact_summary(contact: &Value) -> String {
+    let name = str_field(contact, "name");
+    let details: Vec<String> = [str_field(contact, "relation"), str_field(contact, "email")]
+        .into_iter()
+        .filter(|value| !value.is_empty())
+        .collect();
+    if details.is_empty() {
+        name
+    } else {
+        format!("{name}（{}）", details.join("，"))
+    }
+}
+
 fn str_arg(input: &Value, key: &str) -> Option<String> {
     input.get(key).and_then(|value| match value {
         Value::String(text) => Some(text.clone()),
@@ -589,5 +642,111 @@ mod tests {
                 .contains("已退款")
         );
         assert!(world.execute("nope", &json!({})).is_err());
+    }
+
+    #[test]
+    fn notes_read_miss_lists_available_paths_without_contents() {
+        let mut world = sample_world();
+        world
+            .notes
+            .insert("会议/纪要.md".to_owned(), "机密内容 7744".to_owned());
+        let result = world
+            .execute("notes.read", &json!({"path": "missing.md"}))
+            .unwrap();
+        assert!(result.contains("未找到笔记：missing.md"), "{result}");
+        assert!(result.contains("a.md"), "{result}");
+        assert!(result.contains("会议/纪要.md"), "{result}");
+        assert!(result.contains("可用笔记路径"), "{result}");
+        assert!(
+            !result.contains("hello"),
+            "must not leak contents: {result}"
+        );
+        assert!(
+            !result.contains("机密内容 7744"),
+            "must not leak contents: {result}"
+        );
+        // Existing hits (including `notes/` prefix stripping) stay unchanged.
+        assert_eq!(
+            world
+                .execute("notes.read", &json!({"path": "a.md"}))
+                .unwrap(),
+            "hello"
+        );
+        assert_eq!(
+            world
+                .execute("notes.read", &json!({"path": "notes/a.md"}))
+                .unwrap(),
+            "hello"
+        );
+        let mut empty = World::default();
+        let result = empty
+            .execute("notes.read", &json!({"path": "missing.md"}))
+            .unwrap();
+        assert!(result.contains("当前没有可用笔记"), "{result}");
+    }
+
+    #[test]
+    fn contacts_lookup_miss_lists_contacts_and_matches_all_tokens() {
+        let mut world = sample_world();
+        let result = world
+            .execute("contacts.lookup", &json!({"query": "不存在 联系人"}))
+            .unwrap();
+        assert!(result.contains("未找到匹配联系人"), "{result}");
+        assert!(result.contains("张敏"), "{result}");
+        assert!(result.contains("地接"), "{result}");
+        assert!(result.contains("z@example.com"), "{result}");
+        assert!(
+            result.contains("可按姓名、关系、邮箱或电话的关键词查询"),
+            "{result}"
+        );
+
+        let matched = world
+            .execute("contacts.lookup", &json!({"query": "张敏 地接"}))
+            .unwrap();
+        assert!(matched.contains("138"), "{matched}");
+        assert!(matched.contains("z@example.com"), "{matched}");
+
+        let miss = world
+            .execute("contacts.lookup", &json!({"query": "张敏 不存在"}))
+            .unwrap();
+        assert!(miss.contains("未找到匹配联系人"), "{miss}");
+
+        let mut empty = World::default();
+        let result = empty
+            .execute("contacts.lookup", &json!({"query": "张敏"}))
+            .unwrap();
+        assert!(result.contains("当前没有可用联系人"), "{result}");
+    }
+
+    #[test]
+    fn email_search_miss_returns_guidance_and_metadata_not_body() {
+        let mut world = sample_world();
+        let result = world
+            .execute("email.search", &json!({"query": "不存在关键词"}))
+            .unwrap();
+        assert!(result.contains("未找到匹配邮件"), "{result}");
+        assert!(
+            result.contains("可按主题、发件人、收件人或正文关键词查询"),
+            "{result}"
+        );
+        assert!(result.contains("em1"), "{result}");
+        assert!(result.contains("a@x"), "{result}");
+        assert!(result.contains("主题「报价」"), "{result}");
+        assert!(
+            !result.contains("Q2 报价说明"),
+            "must not leak body: {result}"
+        );
+
+        let matched = world
+            .execute("email.search", &json!({"query": "Q2 报价"}))
+            .unwrap();
+        assert!(matched.contains("em1"), "{matched}");
+        assert!(matched.contains("Q2 报价说明"), "{matched}");
+
+        let mut empty = World::default();
+        let result = empty
+            .execute("email.search", &json!({"query": "报价"}))
+            .unwrap();
+        assert!(result.contains("当前没有可用邮件"), "{result}");
     }
 }

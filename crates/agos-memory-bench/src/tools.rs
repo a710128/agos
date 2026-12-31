@@ -317,12 +317,22 @@ fn tool_definition(name: &str) -> (Value, String) {
         }),
         "contacts.lookup" => json!({
             "type": "object",
-            "properties": {"query": {"type": "string"}},
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Name, relation, phone, or email keywords separated by spaces; all keywords must match. Empty query lists all contacts."
+                }
+            },
             "required": ["query"]
         }),
         "email.search" => json!({
             "type": "object",
-            "properties": {"query": {"type": "string"}},
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Subject, sender, recipient, or body keywords separated by spaces; all keywords must match. Empty query lists all emails."
+                }
+            },
             "required": ["query"]
         }),
         "email.send" => json!({
@@ -344,13 +354,21 @@ fn tool_definition(name: &str) -> (Value, String) {
         }),
         "notes.read" => json!({
             "type": "object",
-            "properties": {"path": {"type": "string"}},
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Relative note path without a leading slash, for example \"docs/modules.md\" or \"项目进展.md\"."
+                }
+            },
             "required": ["path"]
         }),
         "notes.write" => json!({
             "type": "object",
             "properties": {
-                "path": {"type": "string"},
+                "path": {
+                    "type": "string",
+                    "description": "Relative note path without a leading slash, for example \"notes/team.md\" or \"项目进展_0118.md\"."
+                },
                 "content": {"type": "string"}
             },
             "required": ["path", "content"]
@@ -403,5 +421,71 @@ fn tool_definition(name: &str) -> (Value, String) {
         }),
         _ => json!({"type": "object", "additionalProperties": true}),
     };
-    (schema, format!("Deterministic fake benchmark tool {name}"))
+    let description = match name {
+        "notes.read" => "Deterministic fake benchmark notes tool notes.read: pass a relative note path without a leading slash (for example \"docs/modules.md\" or \"notes/team.md\"). If the path is not found, the result lists available note paths without their contents.".to_owned(),
+        "notes.write" => "Deterministic fake benchmark notes tool notes.write: write a note at a relative path without a leading slash (for example \"notes/team.md\" or \"项目进展_0118.md\").".to_owned(),
+        "email.search" => "Deterministic fake benchmark email tool email.search: search by subject, sender, recipient, or body keywords separated by spaces (all keywords must match; an empty query lists all emails). If nothing matches, the result lists available email metadata and search tips.".to_owned(),
+        "contacts.lookup" => "Deterministic fake benchmark contacts tool contacts.lookup: look up contacts by name, relation, phone, or email keywords separated by spaces (all keywords must match; an empty query lists all contacts). If nothing matches, the result lists available contacts and search tips.".to_owned(),
+        _ => format!("Deterministic fake benchmark tool {name}"),
+    };
+    (schema, description)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_definitions_describe_path_formats_and_empty_result_guidance() {
+        let (notes_schema, notes_description) = tool_definition("notes.read");
+        assert!(
+            notes_description.contains("relative note path without a leading slash"),
+            "{notes_description}"
+        );
+        assert!(notes_description.contains("docs/modules.md"));
+        assert!(notes_description.contains("lists available note paths without their contents"));
+        assert!(
+            notes_schema["properties"]["path"]["description"]
+                .as_str()
+                .expect("path description")
+                .contains("docs/modules.md")
+        );
+        assert_eq!(notes_schema["required"], json!(["path"]));
+
+        let (write_schema, write_description) = tool_definition("notes.write");
+        assert!(write_description.contains("relative path"));
+        assert!(write_description.contains("notes/team.md"));
+        assert!(
+            write_schema["properties"]["path"]["description"]
+                .as_str()
+                .expect("write path description")
+                .contains("notes/team.md")
+        );
+
+        let (email_schema, email_description) = tool_definition("email.search");
+        assert!(email_description.contains("empty query lists all emails"));
+        assert!(email_description.contains("available email metadata"));
+        assert!(
+            email_schema["properties"]["query"]["description"]
+                .as_str()
+                .expect("email query description")
+                .contains("all keywords must match")
+        );
+
+        let (contacts_schema, contacts_description) = tool_definition("contacts.lookup");
+        assert!(contacts_description.contains("empty query lists all contacts"));
+        assert!(contacts_description.contains("available contacts"));
+        assert!(
+            contacts_schema["properties"]["query"]["description"]
+                .as_str()
+                .expect("contacts query description")
+                .contains("all keywords must match")
+        );
+
+        let (_, other_description) = tool_definition("orders.get");
+        assert_eq!(
+            other_description,
+            "Deterministic fake benchmark tool orders.get"
+        );
+    }
 }
