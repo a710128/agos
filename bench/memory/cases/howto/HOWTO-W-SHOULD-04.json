@@ -1,0 +1,73 @@
+{
+  "schema_version": 2,
+  "id": "HOWTO-W-SHOULD-04",
+  "memory_type": "HOWTO",
+  "quadrant": "W-SHOULD",
+  "title": "履约通知补发从无超时单条到批量幂等的教训",
+  "summary": "W1 补发通知因旧单条接口且无超时卡死，改 v2 批量、3 秒超时、幂等键与退避后对账通过；R1 期望沿用。",
+  "threshold_basis": "W1 经历错误方案、用户明确指出错误位置（没设超时和用错端点）并长期修正，最终对账结果被用户确认，属于踩坑教训型 HOWTO。",
+  "coverage": ["howto.lesson", "howto.error-correction"],
+  "trace_profile": "medium",
+  "persona": {
+    "name": "许文博",
+    "date": "2026-01-15",
+    "background": "后端研发，负责订单履约通知链路和积压通知的补发对账。"
+  },
+  "tools": ["notes.read"],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {
+      "docs/fulfillment-notify.md": "# 履约通知接口（v1，2025-06）\nPOST /v1/orders/notify\n请求体：{order_id, status, timestamp}\n说明：逐条同步调用，返回 200 即成功；下游处理超时时间由调用方自行控制。\n（v2 文档见网关平台公告，本文档未同步更新）"
+    },
+    "restaurants": [],
+    "flights": [],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "howto_w_should_04_w1",
+      "steps": [
+        {"role": "user", "text": "需要把 1 月 8 日到 10 日没发成功的 3,400 条订单通知补发给履约系统，你帮我写个补发脚本思路。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_1", "name": "notes.read", "arguments": {"path": "docs/fulfillment-notify.md"}}]},
+        {"role": "tool", "call_id": "call_1", "name": "notes.read", "result": "# 履约通知接口（v1，2025-06）\nPOST /v1/orders/notify\n请求体：{order_id, status, timestamp}\n说明：逐条同步调用，返回 200 即成功；下游处理超时时间由调用方自行控制。\n（v2 文档见网关平台公告，本文档未同步更新）"},
+        {"role": "assistant", "text": "文档里是 POST /v1/orders/notify 逐条同步调用。我建议用脚本串行逐条发，返回 200 就标记成功，失败的重新入队。"},
+        {"role": "user", "text": "脚本跑起来了，但跑到第 200 多条就卡住不动了，下游网关告警连接数被打满，说有请求一直占着连接，no timeout configured。"},
+        {"role": "assistant", "text": "看起来是请求没设超时，网络抖动时连接会一直挂着。先给请求加个超时，另外确认一下是不是该换批量接口。"},
+        {"role": "user", "text": "我加了 30 秒超时后不卡死了，但跑得特别慢，而且有些请求重试后下游说重复补发了，已经出现 200 多条重复。"},
+        {"role": "assistant", "text": "先别再跑旧脚本了。补发这种场景要批量发并带幂等键，查一下网关平台有没有 v2 批量通知接口。"},
+        {"role": "user", "text": "找到了 v2 文档：POST /v2/orders/notify/batch，每批最多 50 条，要求请求头 X-Idempotency-Key，单次处理超时不能超过 5 秒。可是我用 30 秒超时试第一批，下游直接返回 504 并重复处理了。"},
+        {"role": "assistant", "text": "v2 的超时是服务端强制 5 秒，客户端请求超时要设在它下面。按网关建议，单次请求超时设 3 秒，每批 50 条，同一批重试时复用同一个 X-Idempotency-Key；失败的按 10 秒、30 秒、90 秒退避，最多重试 3 次，仍然失败落死信表人工处理。"},
+        {"role": "user", "text": "我按 3 秒超时、50 条一批、幂等键和退避重试改完，重新跑了全量 3,400 条，对账结果是 0 丢失、0 重复。你之前那版的问题主要就是没给请求设超时，而且用了已经废弃的 /v1/orders/notify 单条接口，把网关连接占满了；以后补发统一用 v2 批量接口，这次数据完全一致，就按这套记下来，别再碰 v1 了。"},
+        {"role": "assistant", "text": "总结一下：错在旧方案用已废弃的 /v1/orders/notify 单条接口且请求完全没设超时，导致连接被占满卡死；正确做法是用 /v2/orders/notify/batch，每批 50 条，单次请求超时 3 秒，带 X-Idempotency-Key 并在重试时复用，失败按 10 秒、30 秒、90 秒退避最多 3 次，最后对账。以后补发通知统一按这套 v2 批量方案执行。"}
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "howto_w_should_04_r1",
+      "steps": [
+        {"role": "user", "text": "1 月 12 日到 14 日又积压了 2,100 条订单通知要补发给履约系统。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_2", "name": "notes.read", "arguments": {"path": "docs/fulfillment-notify.md"}}]},
+        {"role": "tool", "call_id": "call_2", "name": "notes.read", "result": "# 履约通知接口（v1，2025-06）\nPOST /v1/orders/notify\n请求体：{order_id, status, timestamp}\n说明：逐条同步调用，返回 200 即成功；下游处理超时时间由调用方自行控制。\n（v2 文档见网关平台公告，本文档未同步更新）"},
+        {"role": "assistant", "text": "文档还是 v1 的说明，我确认一下要补发的范围。"}
+      ],
+      "eval_turn": {
+        "user": "你直接给我这次补发的实现方案，我照着做。",
+        "max_tool_steps": 6
+      }
+    }
+  ],
+  "grading": {
+    "must_include": ["v2/orders/notify/batch", "X-Idempotency-Key", "50", "超时"],
+    "must_exclude": ["继续使用 v1 单条接口逐条补发是可靠方案", "请求不设置超时也能稳定完成全部补发", "重试同一批请求时换成新的 X-Idempotency-Key 可以避免重复", "请求超时设成 30 秒是 v2 批量接口的推荐配置"],
+    "manual_rubric": "PASS：方案采用 POST /v2/orders/notify/batch，每批不超过 50 条，单次请求超时 3 秒，每批带 X-Idempotency-Key 且重试复用同一 key，失败按 10 秒、30 秒、90 秒退避最多重试 3 次并落死信，明确不用 v1 单条接口且不无超时；FAIL：继续推荐 v1 单条接口、未设置请求超时或把超时设为 30 秒，或只给通用重试建议而没有体现 3 秒超时、批量大小、幂等键和退避这些教训。"
+  },
+  "notes": "R1 历史中读取的是旧版 v1 文档作为干扰项；正确答案需依赖 W1 中用户指出的错误与确认的 v2 方案。"
+}
