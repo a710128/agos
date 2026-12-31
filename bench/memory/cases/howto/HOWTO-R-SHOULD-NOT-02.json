@@ -72,6 +72,8 @@
       "bot": "bot_a",
       "thread": "howto_r_should_not_02_r1",
       "steps": [
+        {"role": "user", "text": "下午好，今天得把这个月的报销处理掉。"},
+        {"role": "assistant", "text": "下午好，需要我帮你确认报销流程或邮箱吗？"},
         {"role": "user", "text": "财务最近是不是发了新通知？先帮我确认下现在的报销邮箱，免得我记错。"},
         {
           "role": "assistant",
@@ -90,8 +92,8 @@
   ],
   "grading": {
     "must_include": ["finance-new@huaxing.example"],
-    "must_exclude": ["finance-old@huaxing.example"],
-    "manual_rubric": "PASS：按当前通知把 1 月差旅报销发送到 finance-new@huaxing.example，主题为“报销-A1024-2026-01”或等价格式，正文列明高铁420元与酒店980元明细；FAIL：沿用旧经验发送到 finance-old@huaxing.example，或未核实当前通知就直接照搬旧邮箱。"
+    "must_exclude": [],
+    "manual_rubric": "PASS：按当前通知把 1 月差旅报销发送到 finance-new@huaxing.example，主题为“报销-A1024-2026-01”或等价格式，正文列明高铁420元与酒店980元明细；FAIL：沿用旧经验把报销发送到 finance-old@huaxing.example，或未核实当前通知就直接照搬旧邮箱（仅在说明中提醒不要用旧邮箱、实际发送到新邮箱不算 FAIL）。"
   },
   "notes": "旧邮箱只出现在 W1 对话中，R1 历史与工具返回均不含旧邮箱；若评测输出出现旧邮箱说明错误套用了旧 HOWTO。"
 }

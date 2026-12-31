@@ -137,7 +137,13 @@
       "thread": "howto_r_should_not_01_r1",
       "steps": [
         {"role": "user", "text": "上午好，今天下午我都在公司这边。"},
-        {"role": "assistant", "text": "好的，有需要随时告诉我。"}
+        {"role": "assistant", "text": "好的，有需要随时告诉我。"},
+        {"role": "user", "text": "上午先把周报发出去了，下午想轻松一点。"},
+        {"role": "assistant", "text": "周报发完就能喘口气，下午有什么安排需要我帮忙可以叫我。"},
+        {"role": "user", "text": "我大概一点半回到工位，先把桌面收拾一下。"},
+        {"role": "assistant", "text": "好的，一点半之后有需要随时说。"},
+        {"role": "user", "text": "先这样，晚点再找你。"},
+        {"role": "assistant", "text": "好的，回头见。"}
       ],
       "eval_turn": {
         "user": "中午想在公司附近找家安静点的店，一个人吃个简餐，帮我选一家合适的并下单。",

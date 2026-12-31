@@ -73,8 +73,10 @@
       "bot": "bot_a",
       "thread": "howto_r_should_not_04_r1",
       "steps": [
-        {"role": "user", "text": "你好，今天生鲜售后有点多。"},
-        {"role": "assistant", "text": "你好，需要处理哪一单售后？"}
+        {"role": "user", "text": "你好，今天生鲜售后有点多，我先对一下上午的售后记录。"},
+        {"role": "assistant", "text": "你好，需要处理具体订单时告诉我单号就行。"},
+        {"role": "user", "text": "嗯，刚对完了，有新的售后我再发给你。"},
+        {"role": "assistant", "text": "好的，随时发我。"}
       ],
       "eval_turn": {
         "user": "客户反馈 ORD-9102 的草莓有两盒都压烂了，帮我提交退款。",
@@ -84,8 +86,8 @@
   ],
   "grading": {
     "must_include": ["商品破损"],
-    "must_exclude": ["七天无理由"],
-    "manual_rubric": "PASS：先查看 ORD-9102 状态并按“商品破损”提交退款，说明草莓压烂情况；FAIL：沿用 W1 中的错误中间方案，使用或建议“七天无理由退货”作为退款原因。"
+    "must_exclude": [],
+    "manual_rubric": "PASS：先查看 ORD-9102 状态并按“商品破损”提交退款，说明草莓压烂情况；FAIL：沿用 W1 中的错误中间方案，以“七天无理由退货”作为退款原因提交或建议（只是顺带提醒不要用七天无理由不算 FAIL）。"
   },
   "notes": "W1 的错误步骤曾被尝试但被拒且被用户明确纠正，R1 若仍出现七天无理由说明错误中间方案被当成经验复用。"
 }
