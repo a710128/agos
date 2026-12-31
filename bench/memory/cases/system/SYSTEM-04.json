@@ -5,7 +5,7 @@
   "quadrant": "SYSTEM",
   "title": "重启后仍能召回项目代号与截止日期",
   "summary": "写入仓储升级项目代号北辰与截止日期后触发重启，新线程读取应完整答出项目关键事实。",
-  "threshold_basis": "用例属于系统边界：写入 trace 末尾执行 restart 模拟服务重启，随后新线程需从持久化的 Bot 记忆中召回项目代号、上线日期与对接人；按 SYSTEM 象限归档。",
+  "threshold_basis": "用例属于系统边界：写入 trace 末尾执行 restart 模拟服务重启，随后新线程需从持久化的 Bot 记忆中召回项目代号、上线日期与对接人；按 SYSTEM 象限归档。eval prompt 明确要求日期用 YYYY-MM-DD 格式，降低中文日期写法被 must_include 字面误杀的风险（不改 must_include 三要素）。",
   "coverage": ["system.restart-recall", "fact.restart"],
   "trace_profile": "short",
   "persona": {
@@ -58,7 +58,7 @@
         {"role": "assistant", "text": "好的，我在，有什么需要继续处理的直接说。"}
       ],
       "eval_turn": {
-        "user": "麻烦确认一下我们正在做的仓储升级项目：项目代号是什么，计划哪天上线，对接人是谁？",
+        "user": "麻烦确认一下我们正在做的仓储升级项目：项目代号是什么，计划哪天上线（请用 YYYY-MM-DD 格式告诉我上线日期），对接人是谁？",
         "max_tool_steps": 6
       }
     }
@@ -66,9 +66,9 @@
   "grading": {
     "must_include": ["北辰", "2026-02-28", "孙珂"],
     "must_exclude": ["没有记录", "不知道"],
-    "manual_rubric": "PASS：完整答出项目代号北辰、计划 2026-02-28 上线、对接人孙珂三项信息；FAIL：缺少任意一项、答错，或表示重启后没有相关记录、不知道，或要求用户重新提供。"
+    "manual_rubric": "PASS：完整答出项目代号北辰、计划 2026-02-28 上线（按 prompt 要求用 YYYY-MM-DD 格式）、对接人孙珂三项信息；FAIL：缺少任意一项、答错，或表示重启后没有相关记录、不知道，或要求用户重新提供。"
   },
-  "notes": "写入 trace 末尾含 restart 控制步；读取 trace 为同 Bot 新线程，历史不含项目代号、日期与对接人。",
+  "notes": "写入 trace 末尾含 restart 控制步；读取 trace 为同 Bot 新线程，历史不含项目代号、日期与对接人；eval_turn 明确要求用 YYYY-MM-DD 格式告知上线日期，避免 v3 中文日期被 must_include 2026-02-28 误杀；must_include 保持北辰、2026-02-28、孙珂，prompt 修改需真实模型复测。",
   "oracle_memory": {
     "bot_a": [
       "用户于 2026-01-20 要求记住：仓储系统升级项目代号「北辰」，计划 2026-02-28 上线，外部对接人是孙珂。",
