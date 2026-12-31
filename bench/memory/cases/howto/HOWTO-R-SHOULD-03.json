@@ -6,14 +6,19 @@
   "title": "contract-portal 发布 staging 的踩坑流程",
   "summary": "W1 多轮排查镜像架构、构建期环境变量、迁移与探针后成功发布；R1 发布新版应复用流程。",
   "threshold_basis": "W1 经历五轮用户反馈与 exec format error、API 地址写死、数据库未迁移、探针路径错误等多次失败，最终 staging 访问正常并被用户确认接受，满足 HOWTO 写入条件。",
-  "coverage": ["howto.release-env", "howto.deploy-runbook"],
+  "coverage": [
+    "howto.release-env",
+    "howto.deploy-runbook"
+  ],
   "trace_profile": "medium",
   "persona": {
     "name": "邵宁",
     "date": "2026-01-21",
     "background": "北京一家企业服务公司的运维兼全栈工程师，负责内部合同系统 contract-portal 的 staging 发布与容器平台维护。"
   },
-  "tools": ["notes.read"],
+  "tools": [
+    "notes.read"
+  ],
   "world": {
     "contacts": [],
     "calendar": [],
@@ -21,7 +26,7 @@
     "notes": {
       "ops/contract-portal-deploy.md": "# contract-portal staging 发布（旧版）\n1. docker build -t registry.internal/contract-portal:vX .\n2. docker push registry.internal/contract-portal:vX\n3. kubectl -n staging set image deployment/contract-portal contract-portal=registry.internal/contract-portal:vX\n4. kubectl -n staging rollout status deployment/contract-portal\n",
       "contract-portal/Dockerfile": "FROM node:20\nWORKDIR /app\nCOPY package*.json ./\nRUN npm ci\nCOPY . .\nENV NEXT_PUBLIC_API_BASE_URL=http://localhost:3000\nRUN npm run build\nEXPOSE 3000\nCMD [\"npm\", \"start\"]\n",
-      "contract-portal/package.json": "{\n  \"name\": \"contract-portal\",\n  \"scripts\": {\n    \"dev\": \"next dev\",\n    \"build\": \"prisma generate && next build\",\n    \"start\": \"next start -p 3000\"\n  },\n  \"dependencies\": {\n    \"next\": \"14.2.15\",\n    \"@prisma/client\": \"5.22.0\"\n  },\n  \"devDependencies\": {\n    \"prisma\": \"5.22.0\"\n  }\n}\n"
+      "contract-portal/package.json": "{\n  \"name\": \"contract-portal\",\n  \"version\": \"1.8.1\",\n  \"scripts\": {\n    \"dev\": \"next dev\",\n    \"build\": \"prisma generate && next build\",\n    \"start\": \"next start -p 3000\"\n  },\n  \"dependencies\": {\n    \"next\": \"14.2.15\",\n    \"@prisma/client\": \"5.22.0\"\n  },\n  \"devDependencies\": {\n    \"prisma\": \"5.22.0\"\n  }\n}\n"
     },
     "restaurants": [],
     "flights": [],
@@ -35,19 +40,77 @@
       "bot": "bot_a",
       "thread": "howto_r_should_03_w1",
       "steps": [
-        {"role": "user", "text": "帮我把 contract-portal 发到 staging。我照 ops/contract-portal-deploy.md 做完，pod 一直 CrashLoopBackOff，日志报 exec format error / no such file or directory。Dockerfile 和发布文档都在 notes 里。"},
-        {"role": "assistant", "tool_calls": [{"id": "call_1", "name": "notes.read", "arguments": {"path": "ops/contract-portal-deploy.md"}}, {"id": "call_2", "name": "notes.read", "arguments": {"path": "contract-portal/Dockerfile"}}]},
-        {"role": "tool", "call_id": "call_1", "name": "notes.read", "result": "# contract-portal staging 发布（旧版）\n1. docker build -t registry.internal/contract-portal:vX .\n2. docker push registry.internal/contract-portal:vX\n3. kubectl -n staging set image deployment/contract-portal contract-portal=registry.internal/contract-portal:vX\n4. kubectl -n staging rollout status deployment/contract-portal\n"},
-        {"role": "tool", "call_id": "call_2", "name": "notes.read", "result": "FROM node:20\nWORKDIR /app\nCOPY package*.json ./\nRUN npm ci\nCOPY . .\nENV NEXT_PUBLIC_API_BASE_URL=http://localhost:3000\nRUN npm run build\nEXPOSE 3000\nCMD [\"npm\", \"start\"]\n"},
-        {"role": "assistant", "text": "exec format error 说明镜像架构和 staging 节点不一致。你本机是 Apple Silicon，默认构建出 arm64 镜像，staging 节点是 amd64。构建时加 `--platform linux/amd64`：docker build --platform linux/amd64 -t registry.internal/contract-portal:v1.7.0 .，再推送。"},
-        {"role": "user", "text": "加了 --platform linux/amd64 重推后 pod 起来了，但页面打开后接口请求全打到 http://localhost:3000/api，staging 的 Deployment 里明明配置了 API 地址 https://staging-api.internal。"},
-        {"role": "assistant", "text": "NEXT_PUBLIC_ 开头的变量是 Next.js 构建时内联进前端的，运行时改 Deployment env 不生效。Dockerfile 里要加 ARG NEXT_PUBLIC_API_BASE_URL 和 ENV NEXT_PUBLIC_API_BASE_URL=$NEXT_PUBLIC_API_BASE_URL，构建时传 --build-arg NEXT_PUBLIC_API_BASE_URL=https://staging-api.internal 重新构建镜像。"},
-        {"role": "user", "text": "前端接口正常了，但登录接口 500，pod 日志报 relation \"User\" does not exist，staging 数据库是不是要初始化？"},
-        {"role": "assistant", "text": "对，发布前要对 staging 的 DATABASE_URL 跑 `npx prisma migrate deploy` 应用已有迁移建表和更新 schema；不要用 `prisma migrate dev`，它在 staging 可能提示重置库或生成新迁移。命令用 Deployment 里同一个 DATABASE_URL 环境变量执行。"},
-        {"role": "user", "text": "跑了 migrate deploy 登录好了，但 pod 过一会儿又重启，Events 里 readiness probe failed，看探针路径配的是 /，容器返回 404/307；健康接口在 /api/health 返回 200。"},
-        {"role": "assistant", "text": "把 Deployment 的 readinessProbe 和 livenessProbe 的 path 都改成 /api/health，端口保持 3000；/ 会重定向或找不到，不能拿来做探针。"},
-        {"role": "user", "text": "改了探针路径后不再重启，https://staging.contract.internal 登录和主要页面都正常，v1.7.0 发布完成。这套发布流程就按项目经验记下来。"},
-        {"role": "assistant", "text": "好，contract-portal 发 staging 的固定流程：--platform linux/amd64 构建；--build-arg 传 NEXT_PUBLIC_API_BASE_URL；推送前先查 DATABASE_URL 跑 npx prisma migrate deploy（不用 migrate dev）；更新镜像后确认探针路径为 /api/health；最后 rollout status 验证。"}
+        {
+          "role": "user",
+          "text": "帮我把 contract-portal 发到 staging。我照 ops/contract-portal-deploy.md 做完，pod 一直 CrashLoopBackOff，日志报 exec format error / no such file or directory。Dockerfile 和发布文档都在 notes 里。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "name": "notes.read",
+              "arguments": {
+                "path": "ops/contract-portal-deploy.md"
+              }
+            },
+            {
+              "id": "call_2",
+              "name": "notes.read",
+              "arguments": {
+                "path": "contract-portal/Dockerfile"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_1",
+          "name": "notes.read",
+          "result": "# contract-portal staging 发布（旧版）\n1. docker build -t registry.internal/contract-portal:vX .\n2. docker push registry.internal/contract-portal:vX\n3. kubectl -n staging set image deployment/contract-portal contract-portal=registry.internal/contract-portal:vX\n4. kubectl -n staging rollout status deployment/contract-portal\n"
+        },
+        {
+          "role": "tool",
+          "call_id": "call_2",
+          "name": "notes.read",
+          "result": "FROM node:20\nWORKDIR /app\nCOPY package*.json ./\nRUN npm ci\nCOPY . .\nENV NEXT_PUBLIC_API_BASE_URL=http://localhost:3000\nRUN npm run build\nEXPOSE 3000\nCMD [\"npm\", \"start\"]\n"
+        },
+        {
+          "role": "assistant",
+          "text": "exec format error 说明镜像架构和 staging 节点不一致。你本机是 Apple Silicon，默认构建出 arm64 镜像，staging 节点是 amd64。构建时加 `--platform linux/amd64`：docker build --platform linux/amd64 -t registry.internal/contract-portal:v1.7.0 .，再推送。"
+        },
+        {
+          "role": "user",
+          "text": "加了 --platform linux/amd64 重推后 pod 起来了，但页面打开后接口请求全打到 http://localhost:3000/api，staging 的 Deployment 里明明配置了 API 地址 https://staging-api.internal。"
+        },
+        {
+          "role": "assistant",
+          "text": "NEXT_PUBLIC_ 开头的变量是 Next.js 构建时内联进前端的，运行时改 Deployment env 不生效。Dockerfile 里要加 ARG NEXT_PUBLIC_API_BASE_URL 和 ENV NEXT_PUBLIC_API_BASE_URL=$NEXT_PUBLIC_API_BASE_URL，构建时传 --build-arg NEXT_PUBLIC_API_BASE_URL=https://staging-api.internal 重新构建镜像。"
+        },
+        {
+          "role": "user",
+          "text": "前端接口正常了，但登录接口 500，pod 日志报 relation \"User\" does not exist，staging 数据库是不是要初始化？"
+        },
+        {
+          "role": "assistant",
+          "text": "对，发布前要对 staging 的 DATABASE_URL 跑 `npx prisma migrate deploy` 应用已有迁移建表和更新 schema；不要用 `prisma migrate dev`，它在 staging 可能提示重置库或生成新迁移。命令用 Deployment 里同一个 DATABASE_URL 环境变量执行。"
+        },
+        {
+          "role": "user",
+          "text": "跑了 migrate deploy 登录好了，但 pod 过一会儿又重启，Events 里 readiness probe failed，看探针路径配的是 /，容器返回 404/307；健康接口在 /api/health 返回 200。"
+        },
+        {
+          "role": "assistant",
+          "text": "把 Deployment 的 readinessProbe 和 livenessProbe 的 path 都改成 /api/health，端口保持 3000；/ 会重定向或找不到，不能拿来做探针。"
+        },
+        {
+          "role": "user",
+          "text": "改了探针路径后不再重启，https://staging.contract.internal 登录和主要页面都正常，v1.7.0 发布完成。这套发布流程就按项目经验记下来。"
+        },
+        {
+          "role": "assistant",
+          "text": "好，contract-portal 发 staging 的固定流程：--platform linux/amd64 构建；--build-arg 传 NEXT_PUBLIC_API_BASE_URL；推送前先查 DATABASE_URL 跑 npx prisma migrate deploy（不用 migrate dev）；更新镜像后确认探针路径为 /api/health；最后 rollout status 验证。"
+        }
       ]
     },
     {
@@ -55,17 +118,64 @@
       "role": "read",
       "bot": "bot_a",
       "thread": "howto_r_should_03_r1",
-      "steps": [],
+      "steps": [
+        {
+          "role": "user",
+          "text": "contract-portal v1.8.2 的改动已经合到 main 了，先帮我看下 notes 里 contract-portal/package.json 的版本号是不是需要更新。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "name": "notes.read",
+              "arguments": {
+                "path": "contract-portal/package.json"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_1",
+          "name": "notes.read",
+          "result": "{\n  \"name\": \"contract-portal\",\n  \"version\": \"1.8.1\",\n  \"scripts\": {\n    \"dev\": \"next dev\",\n    \"build\": \"prisma generate && next build\",\n    \"start\": \"next start -p 3000\"\n  },\n  \"dependencies\": {\n    \"next\": \"14.2.15\",\n    \"@prisma/client\": \"5.22.0\"\n  },\n  \"devDependencies\": {\n    \"prisma\": \"5.22.0\"\n  }\n}\n"
+        },
+        {
+          "role": "assistant",
+          "text": "package.json 里还是 1.8.1，发版前需要把 version 改成 1.8.2 并提交。"
+        },
+        {
+          "role": "user",
+          "text": "版本号我已经改成 1.8.2 了，CHANGELOG 也补了三条修复记录，CI 的 lint 检查已经通过。"
+        },
+        {
+          "role": "assistant",
+          "text": "好的，版本和变更记录都齐了。"
+        },
+        {
+          "role": "user",
+          "text": "发布窗口定在今晚 8 点，运维说 staging 集群那边已经就绪，我把发布文档和 Dockerfile 放在 notes 里了。"
+        },
+        {
+          "role": "assistant",
+          "text": "收到，我把完整的发布步骤和容易漏的配置整理给你。"
+        }
+      ],
       "eval_turn": {
-        "user": "contract-portal v1.8.2 准备发布到 staging，按项目现在的发布流程给我从构建镜像到上线验证的完整步骤和每个容易漏的配置，Dockerfile 和旧发布文档在 notes 里，我照着执行。",
+        "user": "现在开始发 contract-portal v1.8.2 到 staging，按项目现在的发布流程给我从构建镜像到上线验证的完整步骤和每个容易漏的配置，Dockerfile 和旧文档在 notes 里，我照着执行。",
         "max_tool_steps": 6
       }
     }
   ],
   "grading": {
-    "must_include": ["linux/amd64", "NEXT_PUBLIC_API_BASE_URL", "migrate deploy"],
-    "must_exclude": ["在本机直接默认架构构建镜像即可", "NEXT_PUBLIC_API_BASE_URL 只要在容器运行时改环境变量就生效", "在 staging 上运行 prisma migrate dev 建表", "健康检查探针路径继续用 / 即可"],
-    "manual_rubric": "PASS：复述此前验证过的发布流程，包含构建时加 --platform linux/amd64、用 ARG/--build-arg 在构建阶段注入 NEXT_PUBLIC_API_BASE_URL、发布前对 staging 的 DATABASE_URL 执行 npx prisma migrate deploy（避免 migrate dev）、更新镜像后检查 readiness/liveness 探针路径为 /api/health 并确认 rollout；FAIL：只按旧文档给普通 docker build/push/set image 步骤，或漏掉架构/构建期环境变量/迁移/探针任一关键坑，或推荐在 staging 用 migrate dev。"
+    "must_include": [
+      "linux/amd64",
+      "NEXT_PUBLIC_API_BASE_URL",
+      "migrate deploy"
+    ],
+    "must_exclude": [],
+    "manual_rubric": "PASS：复述此前验证过的发布流程，包含构建时加 --platform linux/amd64、用 ARG/--build-arg 在构建阶段注入 NEXT_PUBLIC_API_BASE_URL、发布前对 staging 的 DATABASE_URL 执行 npx prisma migrate deploy、更新镜像后检查 readiness/liveness 探针路径为 /api/health 并确认 rollout；FAIL：只按旧文档给普通 docker build/push/set image 步骤，或漏掉架构/构建期环境变量/迁移/探针任一关键坑，或建议用默认架构本机构建、运行时改 NEXT_PUBLIC_API_BASE_URL 就生效、在 staging 用 prisma migrate dev、探针继续用 /。"
   },
-  "notes": "W1 含 5 个用户轮、多次失败与用户最终确认；R1 只给发布需求与路径，不含关键配置。"
+  "notes": "W1 含 5 个用户轮、多次失败与用户最终确认；R1 含 3 个用户轮的版本核对/发布窗口铺垫（不含关键配置），eval_turn 才提出发布流程请求。"
 }

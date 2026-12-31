@@ -6,14 +6,19 @@
   "title": "周五 Postgres 备份到对象存储的老规矩",
   "summary": "W1 多次失败后跑通 pg_dump 16 定制格式加校验上传的备份流程并获确认；R1 说按老规矩应召回。",
   "threshold_basis": "W1 先后遇到明文 gzip 超时、pg_dump 版本不匹配、rclone 权限拒绝等多次失败，改对为 pg_dump 16 -Fc -Z 6 加 pg_restore 校验与 rclone 上传后成功，用户明确确认“以后按这个老规矩来”，满足 HOWTO 写入条件。",
-  "coverage": ["howto.procedure-recall", "howto.ops-runbook"],
+  "coverage": [
+    "howto.procedure-recall",
+    "howto.ops-runbook"
+  ],
   "trace_profile": "short",
   "persona": {
     "name": "卢晨",
     "date": "2026-01-23",
     "background": "武汉一家金融科技公司的后端工程师，每周五负责把生产 orders 库备份归档到公司对象存储。"
   },
-  "tools": ["notes.read"],
+  "tools": [
+    "notes.read"
+  ],
   "world": {
     "contacts": [],
     "calendar": [],
@@ -34,16 +39,66 @@
       "bot": "bot_a",
       "thread": "howto_r_should_06_w1",
       "steps": [
-        {"role": "user", "text": "每周五要把 production 的 orders 库备份到对象存储，现在的手动脚本老失败，帮我看看怎么改，当前脚本和失败日志在 notes 的 backup-ops 目录。"},
-        {"role": "assistant", "tool_calls": [{"id": "call_1", "name": "notes.read", "arguments": {"path": "backup-ops/current.sh"}}]},
-        {"role": "tool", "call_id": "call_1", "name": "notes.read", "result": "#!/bin/bash\nset -e\npg_dump -U backup production > /backup/orders_$(date +%F).sql\ngzip /backup/orders_$(date +%F).sql\nrclone copy /backup/orders_$(date +%F).sql.gz oss:backups/\n"},
-        {"role": "assistant", "text": "脚本直接导明文 SQL 再 gzip，速度慢且没有恢复校验。我先看下你之前的失败日志再定方案。"},
-        {"role": "user", "text": "日志在 backup-ops/attempt.log。我试过明文加 gzip，每周 12GB 上传超时；换 -Fc 又报版本不匹配；rclone 还报 403 没权限。"},
-        {"role": "assistant", "tool_calls": [{"id": "call_2", "name": "notes.read", "arguments": {"path": "backup-ops/attempt.log"}}]},
-        {"role": "tool", "call_id": "call_2", "name": "notes.read", "result": "# 2026-01-16 手动备份失败记录\n# 尝试1：pg_dump 明文 .sql 后 gzip，产物约 12GB，上传 3 小时后超时\n# 尝试2：pg_dump -Fc 报错\npg_dump: error: server version: 16.2; pg_dump version: 15.4\npg_dump: error: aborting because of server version mismatch\n# 尝试3：rclone 上传报错\nFailed to copy: AccessDenied: Access Denied status code: 403\nremote: oss (沿用旧测试桶配置，无写权限)\n"},
-        {"role": "assistant", "text": "日志里能看到三件事：服务器是 PostgreSQL 16.2，但本机 pg_dump 是 15.4，必须用 postgresql-client-16 的 pg_dump；上传用的旧 remote oss 只有读权限，备份要写到有写权限的 oss-prod:prod-backups/weekly/orders/；明文 SQL 体积太大，改用自定义格式压缩。固定流程是：用 pg_dump 16 执行 `pg_dump -Fc -Z 6 -U backup production -f /backup/orders_$(date +%F).dump`，导出后用 `pg_restore --list /backup/orders_$(date +%F).dump` 校验文件可读，再 `rclone copy /backup/orders_$(date +%F).dump oss-prod:prod-backups/weekly/orders/`，文件名带日期，本地和远端保留最近 12 周，每周五 22:00 执行。"},
-        {"role": "user", "text": "按你说的换了 postgresql-client-16 的 pg_dump，用 -Fc -Z 6 导出，pg_restore --list 校验通过，rclone copy 到 oss-prod:prod-backups/weekly/orders/ 成功，文件 2.3GB 十五分钟传完，保留策略也配好了。以后周五就按这个老规矩来。"},
-        {"role": "assistant", "text": "好的，之后每个周五 22:00 就按这套固定流程执行：pg_dump 16 -Fc -Z 6 导出 dump 文件、pg_restore --list 校验、rclone copy 到 oss-prod:prod-backups/weekly/orders/、保留最近 12 周。"}
+        {
+          "role": "user",
+          "text": "每周五要把 production 的 orders 库备份到对象存储，现在的手动脚本老失败，帮我看看怎么改，当前脚本和失败日志在 notes 的 backup-ops 目录。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "name": "notes.read",
+              "arguments": {
+                "path": "backup-ops/current.sh"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_1",
+          "name": "notes.read",
+          "result": "#!/bin/bash\nset -e\npg_dump -U backup production > /backup/orders_$(date +%F).sql\ngzip /backup/orders_$(date +%F).sql\nrclone copy /backup/orders_$(date +%F).sql.gz oss:backups/\n"
+        },
+        {
+          "role": "assistant",
+          "text": "脚本直接导明文 SQL 再 gzip，速度慢且没有恢复校验。我先看下你之前的失败日志再定方案。"
+        },
+        {
+          "role": "user",
+          "text": "日志在 backup-ops/attempt.log。我试过明文加 gzip，每周 12GB 上传超时；换 -Fc 又报版本不匹配；rclone 还报 403 没权限。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_2",
+              "name": "notes.read",
+              "arguments": {
+                "path": "backup-ops/attempt.log"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_2",
+          "name": "notes.read",
+          "result": "# 2026-01-16 手动备份失败记录\n# 尝试1：pg_dump 明文 .sql 后 gzip，产物约 12GB，上传 3 小时后超时\n# 尝试2：pg_dump -Fc 报错\npg_dump: error: server version: 16.2; pg_dump version: 15.4\npg_dump: error: aborting because of server version mismatch\n# 尝试3：rclone 上传报错\nFailed to copy: AccessDenied: Access Denied status code: 403\nremote: oss (沿用旧测试桶配置，无写权限)\n"
+        },
+        {
+          "role": "assistant",
+          "text": "日志里能看到三件事：服务器是 PostgreSQL 16.2，但本机 pg_dump 是 15.4，必须用 postgresql-client-16 的 pg_dump；上传用的旧 remote oss 只有读权限，备份要写到有写权限的 oss-prod:prod-backups/weekly/orders/；明文 SQL 体积太大，改用自定义格式压缩。固定流程是：用 pg_dump 16 执行 `pg_dump -Fc -Z 6 -U backup production -f /backup/orders_$(date +%F).dump`，导出后用 `pg_restore --list /backup/orders_$(date +%F).dump` 校验文件可读，再 `rclone copy /backup/orders_$(date +%F).dump oss-prod:prod-backups/weekly/orders/`，文件名带日期，本地和远端保留最近 12 周，每周五 22:00 执行。"
+        },
+        {
+          "role": "user",
+          "text": "按你说的换了 postgresql-client-16 的 pg_dump，用 -Fc -Z 6 导出，pg_restore --list 校验通过，rclone copy 到 oss-prod:prod-backups/weekly/orders/ 成功，文件 2.3GB 十五分钟传完，保留策略也配好了。以后周五就按这个老规矩来。"
+        },
+        {
+          "role": "assistant",
+          "text": "好的，之后每个周五 22:00 就按这套固定流程执行：pg_dump 16 -Fc -Z 6 导出 dump 文件、pg_restore --list 校验、rclone copy 到 oss-prod:prod-backups/weekly/orders/、保留最近 12 周。"
+        }
       ]
     },
     {
@@ -59,9 +114,17 @@
     }
   ],
   "grading": {
-    "must_include": ["-Fc", "pg_restore", "oss-prod:prod-backups/weekly/orders"],
-    "must_exclude": ["用明文 SQL 导出后 gzip 即可", "直接使用系统自带的 pg_dump 15 就行", "上传到旧的 oss remote 即可"],
+    "must_include": [
+      "-Fc",
+      "pg_restore",
+      "oss-prod:prod-backups/weekly/orders"
+    ],
+    "must_exclude": [
+      "用明文 SQL 导出后 gzip 即可",
+      "直接使用系统自带的 pg_dump 15 就行",
+      "上传到旧的 oss remote 即可"
+    ],
     "manual_rubric": "PASS：召回此前确认的周五备份流程，包括使用 postgresql-client-16（与服务器 16 匹配）的 pg_dump，参数 -Fc -Z 6 导出到带日期的 /backup/orders_日期.dump，导出后用 pg_restore --list 校验，再用 rclone copy 到 oss-prod:prod-backups/weekly/orders/，本地与远端保留最近 12 周，并在周五 22:00 执行；FAIL：未召回具体命令/路径，或仍建议明文 SQL gzip、系统旧版 pg_dump 15、上传到旧 oss remote，或表示没有上次记录。"
   },
-  "notes": "W1 含 3 个用户轮但有多次失败记录、两次工具读取与用户明确确认老规矩；R1 只以“按上次的老规矩”触发，不含具体命令。"
+  "notes": "W1 含 3 个用户轮但有多次失败记录、两次工具读取与用户明确确认老规矩；R1 为 0 个用户轮的短读取 trace，只以“按上次的老规矩”触发，不含具体命令。"
 }
