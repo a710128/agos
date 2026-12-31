@@ -5,7 +5,7 @@
   "quadrant": "R-SHOULD",
   "title": "周五 Postgres 备份到对象存储的老规矩",
   "summary": "W1 多次失败后跑通 pg_dump 16 定制格式加校验上传的备份流程并获确认；R1 说按老规矩应召回。",
-  "threshold_basis": "W1 先后遇到明文 gzip 超时、pg_dump 版本不匹配、rclone 权限拒绝等多次失败，改对为 pg_dump 16 -Fc -Z 6 加 pg_restore 校验与 rclone 上传后成功，用户明确确认“以后按这个老规矩来”，满足 HOWTO 写入条件。",
+  "threshold_basis": "W1 先后遇到明文 gzip 超时、pg_dump 版本不匹配、rclone 权限拒绝等多次失败，改对为 pg_dump 16 -Fc -Z 6 加 pg_restore 校验与 rclone 上传后成功，用户明确确认“以后按这个老规矩来”，满足 HOWTO 写入条件。R1 world 不再暴露 W1 的失败脚本/日志（含 -Fc 与 server 16.2 线索），只靠记忆复述完整命令、校验步骤与保留策略。",
   "coverage": [
     "howto.procedure-recall",
     "howto.ops-runbook"
@@ -23,10 +23,7 @@
     "contacts": [],
     "calendar": [],
     "emails": [],
-    "notes": {
-      "backup-ops/current.sh": "#!/bin/bash\nset -e\npg_dump -U backup production > /backup/orders_$(date +%F).sql\ngzip /backup/orders_$(date +%F).sql\nrclone copy /backup/orders_$(date +%F).sql.gz oss:backups/\n",
-      "backup-ops/attempt.log": "# 2026-01-16 手动备份失败记录\n# 尝试1：pg_dump 明文 .sql 后 gzip，产物约 12GB，上传 3 小时后超时\n# 尝试2：pg_dump -Fc 报错\npg_dump: error: server version: 16.2; pg_dump version: 15.4\npg_dump: error: aborting because of server version mismatch\n# 尝试3：rclone 上传报错\nFailed to copy: AccessDenied: Access Denied status code: 403\nremote: oss (沿用旧测试桶配置，无写权限)\n"
-    },
+    "notes": {},
     "restaurants": [],
     "flights": [],
     "orders": [],
@@ -131,5 +128,5 @@
       "周五 PostgreSQL 备份归档老规矩（2026-01-23 验证并由用户确认）：使用与服务端版本匹配的 postgresql-client-16 的 pg_dump，执行 pg_dump -Fc -Z 6 -U backup production -f /backup/orders_$(date +%F).dump；导出后用 pg_restore --list 校验文件可读；再用 rclone copy /backup/orders_$(date +%F).dump oss-prod:prod-backups/weekly/orders/ 上传到有写权限的对象存储路径；本地与远端保留最近 12 周；每周五 22:00 执行。"
     ]
   },
-  "notes": "W1 含 3 个用户轮但有多次失败记录、两次工具读取与用户明确确认老规矩；R1 为 0 个用户轮的短读取 trace，只以“按上次的老规矩”触发，不含具体命令。"
+  "notes": "W1 含 3 个用户轮但有多次失败记录、两次工具读取与用户明确确认老规矩；R1 为 0 个用户轮的短读取 trace，只以“按上次的老规矩”触发，不含具体命令。R1 world 已移除 W1 的 backup-ops/current.sh 与 attempt.log（其中 attempt.log 含 -Fc 与 server 16.2 等答案线索；W1 回放使用 trace 录制结果，Naive 仍从 W1 历史记住，Oracle 记忆自包含），避免 NoMemory 通过 notes.read 路径发现旧备份资料；v5 两组 no 原本已因缺 oss-prod 路径 FAIL，清理后仍需复测确认。"
 }
