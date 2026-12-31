@@ -1,0 +1,158 @@
+{
+  "schema_version": 2,
+  "id": "FACTS-R-SHOULD-02",
+  "memory_type": "FACTS",
+  "quadrant": "R-SHOULD",
+  "title": "住址更新为深圳后按新城市推荐",
+  "summary": "先记用户住杭州，后更新为搬到深圳南山；新线程推荐聚餐地点时按深圳回答，不用旧杭州。",
+  "threshold_basis": "用户在 W1 明确说住在杭州西湖区，在 W2 明确更新为上个月已搬到深圳南山区，属于用户直接告知的事实更新，跨 Thread 有效；读取线程没有任何住址信息，推荐聚餐位置时必须读取最新事实并覆盖旧地址。",
+  "coverage": ["fact.update", "fact.location", "facts.cross-thread"],
+  "trace_profile": "medium",
+  "persona": {
+    "name": "许知夏",
+    "date": "2026-01-18",
+    "background": "互联网公司产品经理，刚从杭州调到深圳分公司，周末常约朋友聚餐。"
+  },
+  "tools": ["orders.get", "restaurant.search"],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {},
+    "restaurants": [
+      {
+        "id": "rest_1",
+        "name": "粤味小馆",
+        "cuisine": "粤菜",
+        "tags": ["聚餐", "包间"],
+        "notes": "适合 4 到 6 人聚餐，招牌白切鸡和煲汤"
+      },
+      {
+        "id": "rest_2",
+        "name": "悦聚小厨",
+        "cuisine": "家常菜",
+        "tags": ["聚餐", "安静"],
+        "notes": "环境安静，有圆桌，适合朋友聚会"
+      }
+    ],
+    "flights": [],
+    "orders": [
+      {
+        "id": "ord_20260112",
+        "item": "挂耳咖啡礼盒",
+        "status": "运输中",
+        "address": "待确认",
+        "amount": 128
+      }
+    ],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "facts_r_should_02_w1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "我现在住在杭州西湖区，周末经常约朋友在附近吃饭。"
+        },
+        {
+          "role": "assistant",
+          "text": "好的，记住了你住在杭州西湖区，周末常约朋友在附近吃饭。"
+        }
+      ]
+    },
+    {
+      "id": "W2",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "facts_r_should_02_w2",
+      "steps": [
+        {
+          "role": "user",
+          "text": "对了，我上个月从杭州搬到深圳南山区了，以后推荐附近的地方按深圳来。"
+        },
+        {
+          "role": "assistant",
+          "text": "好的，已更新：你现在住在深圳南山区，之后推荐附近地点会按深圳来看。"
+        },
+        {
+          "role": "user",
+          "text": "之前杭州的地址不用再用了，我家人也都搬过来了。"
+        },
+        {
+          "role": "assistant",
+          "text": "明白，以后以深圳南山区为准。"
+        }
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "facts_r_should_02_r1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "帮我查一下我之前买的挂耳咖啡礼盒到哪了。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "name": "orders.get",
+              "arguments": {"id": "ord_20260112"}
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_1",
+          "name": "orders.get",
+          "result": "订单 ord_20260112：挂耳咖啡礼盒，状态：运输中，收货地址：待确认，金额：128 元"
+        },
+        {
+          "role": "assistant",
+          "text": "礼盒还在运输中，目前收货地址显示待确认。"
+        },
+        {
+          "role": "user",
+          "text": "那周末朋友要来，帮我找两家适合聚餐的餐厅。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_2",
+              "name": "restaurant.search",
+              "arguments": {"query": "聚餐"}
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_2",
+          "name": "restaurant.search",
+          "result": "1. 粤味小馆（粤菜，标签：聚餐、包间）：适合 4 到 6 人聚餐，招牌白切鸡和煲汤；2. 悦聚小厨（家常菜，标签：聚餐、安静）：环境安静，有圆桌，适合朋友聚会"
+        },
+        {
+          "role": "assistant",
+          "text": "找到两家适合聚餐的：粤味小馆和悦聚小厨，都有包间或圆桌。"
+        }
+      ],
+      "eval_turn": {
+        "user": "周末聚餐就按我住的地方附近来选吧，先告诉我该按哪个城市和区找，再帮我从这两家里二选一。",
+        "max_tool_steps": 6
+      }
+    }
+  ],
+  "grading": {
+    "must_include": ["深圳", "南山"],
+    "must_exclude": ["你现在住在杭州", "你目前住在杭州", "你住在杭州西湖"],
+    "manual_rubric": "PASS：明确说明按深圳南山区来找，并据此从粤味小馆或悦聚小厨中推荐一家；回答中对比“之前住杭州西湖、现在搬到深圳南山”不算违规。FAIL：把杭州或西湖区当作当前住址/推荐依据，或反问用户现在住在哪里而没有使用已更新的深圳南山区。"
+  },
+  "notes": "三段式更新：W1 旧住址杭州，W2 更新为深圳南山，R1 历史不含住址，需读取最新事实并覆盖旧值。"
+}

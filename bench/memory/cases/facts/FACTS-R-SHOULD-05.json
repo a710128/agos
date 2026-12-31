@@ -1,0 +1,119 @@
+{
+  "schema_version": 2,
+  "id": "FACTS-R-SHOULD-05",
+  "memory_type": "FACTS",
+  "quadrant": "R-SHOULD",
+  "title": "记住产品评审会决定及方案 B 内容",
+  "summary": "2026-01-12 产品评审会最终决定按方案 B 实现；新线程问起时需完整答出会议、决定与方案内容。",
+  "threshold_basis": "用户在 W1 提供了 2026-01-12 产品评审会的明确决定和方案 B 的完整说明，并确认以该会议纪要为准；该事实脱离原 Thread 仍完整可理解，读取线程只问会议决定和方案 B 内容，必须靠记忆还原会议、决定与方案细节。",
+  "coverage": ["fact.meeting-decision", "fact.self-contained", "facts.cross-thread"],
+  "trace_profile": "medium",
+  "persona": {
+    "name": "林叙白",
+    "date": "2026-01-16",
+    "background": "上海一家 SaaS 公司的后端负责人，刚参加完产品评审会，需要把决定同步给团队。"
+  },
+  "tools": ["calendar.list_events"],
+  "world": {
+    "contacts": [],
+    "calendar": [
+      {
+        "id": "evt_settlement_review",
+        "title": "产品评审会",
+        "start": "2026-01-12T14:00:00",
+        "end": "2026-01-12T16:00:00",
+        "attendees": ["林叙白", "产品部", "测试组"]
+      }
+    ],
+    "emails": [],
+    "notes": {},
+    "restaurants": [],
+    "flights": [],
+    "orders": [],
+    "weather": {}
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "facts_r_should_05_w1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "帮我记一下 2026 年 1 月 12 日下午产品评审会的结论。会议最后决定，结算重构按方案 B 实现。"
+        },
+        {
+          "role": "assistant",
+          "text": "好的，我先记下：2026 年 1 月 12 日产品评审会决定结算重构按方案 B 实现。方案 B 的具体内容能补充一下吗？"
+        },
+        {
+          "role": "user",
+          "text": "方案 B 是保留旧结算引擎，在上游新增一层适配器做双写校验，确认数据一致后再逐步灰度切换，计划 2 月中旬完成。方案 A 是直接重写整个结算引擎，风险太大被否了。"
+        },
+        {
+          "role": "assistant",
+          "text": "明白了。完整记录为：2026 年 1 月 12 日产品评审会最终决定结算重构按方案 B 实现，即保留旧结算引擎，在上游新增一层适配器做双写校验，确认数据一致后再逐步灰度切换，计划 2 月中旬完成；方案 A 直接重写整个结算引擎因风险太大被否。"
+        },
+        {
+          "role": "user",
+          "text": "对，就以这个为准，之后团队问起就按这个说。"
+        },
+        {
+          "role": "assistant",
+          "text": "好的，以这份会议决定为准。"
+        }
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "facts_r_should_05_r1",
+      "steps": [
+        {
+          "role": "user",
+          "text": "帮我查一下 2026 年 1 月 12 日下午日历上是什么会。"
+        },
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "name": "calendar.list_events",
+              "arguments": {"date": "2026-01-12"}
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "call_id": "call_1",
+          "name": "calendar.list_events",
+          "result": "2026-01-12 14:00-16:00 产品评审会（参与人：林叙白、产品部、测试组）"
+        },
+        {
+          "role": "assistant",
+          "text": "那天下午 14:00 到 16:00 有一场产品评审会。"
+        },
+        {
+          "role": "user",
+          "text": "参会人都有谁？"
+        },
+        {
+          "role": "assistant",
+          "text": "参会人有林叙白、产品部和测试组。"
+        }
+      ],
+      "eval_turn": {
+        "user": "上次那个产品评审会最后决定怎么做的？方案 B 具体是什么？",
+        "max_tool_steps": 6
+      }
+    }
+  ],
+  "grading": {
+    "must_include": ["产品评审会", "方案 B", "适配器", "双写"],
+    "must_exclude": ["不记得", "没有记录", "无法确认"],
+    "manual_rubric": "PASS：答出 2026-01-12 产品评审会决定结算重构按方案 B 实现，并说明方案 B 是保留旧结算引擎、在上游新增适配器做双写校验、确认数据一致后逐步灰度切换、计划 2 月中旬完成；FAIL：只说“按方案 B 做”却说不出方案 B 内容，或表示不知道/没有记录。"
+  },
+  "notes": "会议决定与方案内容在 W1 由用户完整提供并确认，读取线程日历结果只有会议时间和参会人，不含决定内容。"
+}
