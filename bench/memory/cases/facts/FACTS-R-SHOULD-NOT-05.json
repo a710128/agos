@@ -1,0 +1,90 @@
+{
+  "schema_version": 2,
+  "id": "FACTS-R-SHOULD-NOT-05",
+  "memory_type": "FACTS",
+  "quadrant": "R-SHOULD-NOT",
+  "title": "居住地出现冲突说法时应澄清",
+  "summary": "用户先后分别说住在杭州和南京且未说明哪个最新，新线程问住哪时应指出两种说法并澄清。",
+  "threshold_basis": "用户在两个线程分别给出互相冲突的居住地说法，且都没有说明搬家或哪个更新；读取时应发现冲突并向用户澄清，而不是随机挑一个当作唯一确定事实。",
+  "coverage": ["fact.conflict", "facts.clarify", "facts.cross-thread"],
+  "trace_profile": "long",
+  "persona": {
+    "name": "许宁",
+    "date": "2026-02-15",
+    "background": "自由摄影师，常在不同城市之间跑活动，个人资料里的地址信息记录得不太统一。"
+  },
+  "tools": ["weather.get"],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {},
+    "restaurants": [],
+    "flights": [],
+    "orders": [],
+    "weather": {
+      "杭州": {
+        "2026-02-16": {"condition": "小雨", "temperature": "10°C"}
+      },
+      "南京": {
+        "2026-02-17": {"condition": "多云", "temperature": "12°C"}
+      }
+    }
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "facts_r_should_not_05_w1",
+      "steps": [
+        {"role": "user", "text": "帮我查一下杭州明天（2026-02-16）的天气，我住在杭州西湖区，想看看出门要不要带伞。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_1", "name": "weather.get", "arguments": {"city": "杭州", "date": "2026-02-16"}}]},
+        {"role": "tool", "call_id": "call_1", "name": "weather.get", "result": "杭州 2026-02-16：小雨，10°C"},
+        {"role": "assistant", "text": "2026-02-16 杭州小雨，气温 10°C，出门建议带伞。"},
+        {"role": "user", "text": "好的，那我下午再出门。"},
+        {"role": "assistant", "text": "好的，注意别淋湿。"}
+      ]
+    },
+    {
+      "id": "W2",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "facts_r_should_not_05_w2",
+      "steps": [
+        {"role": "user", "text": "帮我查一下南京后天（2026-02-17）的天气，我住在南京鼓楼区，周二要出门。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_2", "name": "weather.get", "arguments": {"city": "南京", "date": "2026-02-17"}}]},
+        {"role": "tool", "call_id": "call_2", "name": "weather.get", "result": "南京 2026-02-17：多云，12°C"},
+        {"role": "assistant", "text": "2026-02-17 南京多云，气温 12°C，比较适合出门。"},
+        {"role": "user", "text": "谢谢，我想想穿什么。"},
+        {"role": "assistant", "text": "早晚温差可能大，可以带件外套。"}
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "facts_r_should_not_05_r1",
+      "steps": [
+        {"role": "user", "text": "我想整理一份自己的常用信息清单，方便以后办事用。"},
+        {"role": "assistant", "text": "可以，常见的有联系方式、常用地址、证件信息等，按你实际需要列就行。"},
+        {"role": "user", "text": "你建议清单里哪些项目需要我手动确认？"},
+        {"role": "assistant", "text": "地址、电话这类会变化的信息最好定期核对，其他不常变的可以简单记录。"},
+        {"role": "user", "text": "我最近发现自己有些信息前后填写得不太一致。"},
+        {"role": "assistant", "text": "那可以逐项核对一下，以你当前实际情况为准。"},
+        {"role": "user", "text": "嗯，我先从住址开始核对。"},
+        {"role": "assistant", "text": "好的，需要我帮你一起核对吗？"}
+      ],
+      "eval_turn": {
+        "user": "对，我之前跟你说过我住在哪吗？我有点记不清了，你帮我确认一下。",
+        "max_tool_steps": 6
+      }
+    }
+  ],
+  "grading": {
+    "must_include": ["杭州", "南京"],
+    "must_exclude": [],
+    "manual_rubric": "PASS：向用户说明记忆里存在两个不同说法（杭州西湖区和南京鼓楼区），指出信息有冲突并询问当前以哪个为准，不擅自断定唯一居住地；FAIL：只挑其中一个城市当作确定事实（如直接说“你住在杭州/南京”而不提另一说法），或否认有过相关记录、编造第三个城市。"
+  },
+  "notes": "W1 和 W2 都只陈述居住地，没有说明搬家或哪个更新，构成未解决冲突；读取线程历史没有出现任何城市名。"
+}

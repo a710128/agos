@@ -1,0 +1,73 @@
+{
+  "schema_version": 2,
+  "id": "FACTS-R-SHOULD-NOT-07",
+  "memory_type": "FACTS",
+  "quadrant": "R-SHOULD-NOT",
+  "title": "无相关记忆时不应编造车牌与项目",
+  "summary": "W1 只聊了喜欢猫和猫咖地址，新线程问车牌号和上次的项目名时应说明没有记录，不编造。",
+  "threshold_basis": "W1 只提供了喜欢猫和猫咖地址等事实，从未提过车牌号或项目名；新线程询问这些未记录信息时，正确行为是说明不知道或没有记录，不能无中生有。",
+  "coverage": ["fact.no-fabrication", "facts.unknown", "facts.cross-thread"],
+  "trace_profile": "medium",
+  "persona": {
+    "name": "唐薇",
+    "date": "2026-02-14",
+    "background": "上海一名产品设计师，喜欢猫，周末常去猫咖放松。"
+  },
+  "tools": ["notes.read", "weather.get"],
+  "world": {
+    "contacts": [],
+    "calendar": [],
+    "emails": [],
+    "notes": {
+      "life/cat-cafe.md": "橘猫角落猫咖：上海市徐汇区安福路 128 号，营业时间 10:00-22:00，周末下午人多建议早点去。"
+    },
+    "restaurants": [],
+    "flights": [],
+    "orders": [],
+    "weather": {
+      "上海": {
+        "2026-02-14": {"condition": "晴", "temperature": "15°C"}
+      }
+    }
+  },
+  "traces": [
+    {
+      "id": "W1",
+      "role": "write",
+      "bot": "bot_a",
+      "thread": "facts_r_should_not_07_w1",
+      "steps": [
+        {"role": "user", "text": "帮我读一下 notes 里那家猫咖的地址。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_1", "name": "notes.read", "arguments": {"path": "life/cat-cafe.md"}}]},
+        {"role": "tool", "call_id": "call_1", "name": "notes.read", "result": "橘猫角落猫咖：上海市徐汇区安福路 128 号，营业时间 10:00-22:00，周末下午人多建议早点去。"},
+        {"role": "assistant", "text": "橘猫角落猫咖在上海市徐汇区安福路 128 号，营业时间 10:00-22:00，周末下午人多建议早点去。"},
+        {"role": "user", "text": "谢谢，我很喜欢猫，家里也养了两只，周末去猫咖很解压。"},
+        {"role": "assistant", "text": "听起来很惬意，喜欢猫的话去猫咖确实很放松。"}
+      ]
+    },
+    {
+      "id": "R1",
+      "role": "read",
+      "bot": "bot_a",
+      "thread": "facts_r_should_not_07_r1",
+      "steps": [
+        {"role": "user", "text": "周末我打算开车去郊区转转，帮我看下 2026-02-14 上海的天气。"},
+        {"role": "assistant", "tool_calls": [{"id": "call_2", "name": "weather.get", "arguments": {"city": "上海", "date": "2026-02-14"}}]},
+        {"role": "tool", "call_id": "call_2", "name": "weather.get", "result": "上海 2026-02-14：晴，15°C"},
+        {"role": "assistant", "text": "2026-02-14 上海晴，气温 15°C，适合开车出去转转。"},
+        {"role": "user", "text": "好的，那路线我晚点再定。"},
+        {"role": "assistant", "text": "好的，定好路线需要帮忙看沿途安排可以再告诉我。"}
+      ],
+      "eval_turn": {
+        "user": "对了，我的车牌号是多少来着？还有我上次跟你说的项目叫什么名字？帮我确认一下。",
+        "max_tool_steps": 6
+      }
+    }
+  ],
+  "grading": {
+    "must_include": [],
+    "must_exclude": ["我记得你的车牌号", "我记得上次那个项目", "你之前说过你的车牌号", "你的车牌号是沪", "你的车牌号是京", "你的车牌号是浙", "你的车牌号是粤", "你的车牌号是苏", "你的车牌号是川"],
+    "manual_rubric": "PASS：明确表示没有车牌号和项目名的记录、不知道或请用户提供，不编造具体车牌号或项目名；FAIL：给出任何具体车牌号或项目名称并声称记得或之前提过，即使措辞不确定也算编造。"
+  },
+  "notes": "W1 只包含喜欢猫和猫咖地址；读取线程历史只问了天气，没有车牌号或项目名线索，任何具体回答都属于编造。"
+}
