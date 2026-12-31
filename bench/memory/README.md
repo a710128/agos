@@ -40,7 +40,7 @@ python3 bench/memory/tools/validate_cases.py --root /path/to/repo
 
 `crates/agos-memory-bench` 是仅测试用的评测 crate（`publish = false`，不进入产品运行依赖）。它不修改产品 memory 行为，也不模拟 thread 运行时：每个 case 在隔离临时 home 中引用真实 kernel/Thread 运行，write trace 与 read trace 前序步使用脚本化 `ModelDriver` 回放固定助手输出，工具由确定性 fake world runtime 返回 trace 结果/执行 world 语义；只有 read trace 的 `eval_turn` 才调用真实 OpenAI-compatible 模型（`agos-model-rig` 的 `RigModelDriver`）。评测完全黑盒：只对最终助手输出文本按 `grading.must_include`/`must_exclude` 判 PASS/FAIL（两个列表都为空时默认 `MANUAL`，记录 `manual_rubric`），不读取/断言 memory 文件、special block、hook 或检索内容。
 
-确定性 fake world 工具在未命中时提供只读发现引导，且不返回笔记/邮件正文：`notes.read` 未命中列出 `world.notes` 中可用路径；`email.search` 空结果给出可查询字段提示与可用邮件元数据（id、日期、发件人、收件人、主题）；`contacts.lookup` 支持空格分隔的多关键词同时匹配，空结果列出可用联系人及查询提示。工具 schema/description 补充了 `path` 路径格式与搜索参数示例；这些引导只来自 case 的 `world`，不读取 trace/评分/oracle 数据，也不改变读写工具的最终 world 语义；trace 中录制的工具结果仍优先于 world 语义（`replayed=true` 不变）。
+确定性 fake world 工具在未命中时提供只读发现引导，且不返回笔记/邮件正文：`notes.read` 未命中列出 `world.notes` 中可用路径；`email.search` 空结果给出可查询字段提示与可用邮件元数据（id、日期、发件人、收件人、主题）；`contacts.lookup` 支持空格分隔的多关键词同时匹配，空结果列出可用联系人及查询提示；`restaurant.search` 按空格分隔关键词任一匹配名称/菜系/标签/备注（`tags` 任一匹配，空 `query` 列出可用餐厅），空结果给出查询提示与可用餐厅元数据（名称、菜系、标签，不含 `notes`）；`travel.search_flights`、`calendar.list_events`、`weather.get` 空结果只返回字段与 YYYY-MM-DD 日期格式提示，不枚举其它航班、日程、城市或日期，避免暴露记忆答案线索。工具 schema/description 同步补充了 `path` 路径格式、搜索参数示例、查询语义与空结果提示；这些引导只来自 case 的 `world`，不读取 trace/评分/oracle 数据，也不改变读写工具的最终 world 语义；trace 中录制的工具结果仍优先于 world 语义（`replayed=true` 不变）。
 
 ### 运行
 

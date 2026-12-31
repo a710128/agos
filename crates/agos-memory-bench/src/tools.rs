@@ -302,7 +302,12 @@ fn tool_definition(name: &str) -> (Value, String) {
     let schema = match name {
         "calendar.list_events" => json!({
             "type": "object",
-            "properties": {"date": {"type": "string"}},
+            "properties": {
+                "date": {
+                    "type": "string",
+                    "description": "Date in YYYY-MM-DD format (for example \"2026-03-01\"); events whose start begins with this date are listed."
+                }
+            },
             "required": ["date"]
         }),
         "calendar.create_event" => json!({
@@ -347,8 +352,14 @@ fn tool_definition(name: &str) -> (Value, String) {
         "weather.get" => json!({
             "type": "object",
             "properties": {
-                "city": {"type": "string"},
-                "date": {"type": "string"}
+                "city": {
+                    "type": "string",
+                    "description": "City name exactly as stored in the world, for example \"杭州\"."
+                },
+                "date": {
+                    "type": "string",
+                    "description": "Date in YYYY-MM-DD format, for example \"2026-03-01\"."
+                }
             },
             "required": ["city", "date"]
         }),
@@ -376,8 +387,15 @@ fn tool_definition(name: &str) -> (Value, String) {
         "restaurant.search" => json!({
             "type": "object",
             "properties": {
-                "query": {"type": "string"},
-                "tags": {"type": "array", "items": {"type": "string"}}
+                "query": {
+                    "type": "string",
+                    "description": "Restaurant name, cuisine, tag, or notes keywords separated by spaces; any keyword may match. Empty query lists available restaurants."
+                },
+                "tags": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional tag keywords; any tag may match."
+                }
             },
             "required": ["query"]
         }),
@@ -393,9 +411,18 @@ fn tool_definition(name: &str) -> (Value, String) {
         "travel.search_flights" => json!({
             "type": "object",
             "properties": {
-                "from": {"type": "string"},
-                "to": {"type": "string"},
-                "date": {"type": "string"}
+                "from": {
+                    "type": "string",
+                    "description": "Departure city name; exact match when provided."
+                },
+                "to": {
+                    "type": "string",
+                    "description": "Arrival city name; exact match when provided."
+                },
+                "date": {
+                    "type": "string",
+                    "description": "Date in YYYY-MM-DD format; exact match when provided."
+                }
             }
         }),
         "travel.book_flight" => json!({
@@ -426,6 +453,10 @@ fn tool_definition(name: &str) -> (Value, String) {
         "notes.write" => "Deterministic fake benchmark notes tool notes.write: write a note at a relative path without a leading slash (for example \"notes/team.md\" or \"项目进展_0118.md\").".to_owned(),
         "email.search" => "Deterministic fake benchmark email tool email.search: search by subject, sender, recipient, or body keywords separated by spaces (all keywords must match; an empty query lists all emails). If nothing matches, the result lists available email metadata and search tips.".to_owned(),
         "contacts.lookup" => "Deterministic fake benchmark contacts tool contacts.lookup: look up contacts by name, relation, phone, or email keywords separated by spaces (all keywords must match; an empty query lists all contacts). If nothing matches, the result lists available contacts and search tips.".to_owned(),
+        "restaurant.search" => "Deterministic fake benchmark restaurant tool restaurant.search: search by restaurant name, cuisine, tags, or notes keywords separated by spaces (any keyword may match; an empty query lists available restaurants) and optionally filter by tags (any tag may match). If nothing matches, the result lists available restaurants with name, cuisine, and tags (without notes) and search tips.".to_owned(),
+        "travel.search_flights" => "Deterministic fake benchmark travel tool travel.search_flights: search flights by exact from/to city names and YYYY-MM-DD date. If nothing matches, the result returns field and format guidance without listing flight data.".to_owned(),
+        "calendar.list_events" => "Deterministic fake benchmark calendar tool calendar.list_events: list events on a YYYY-MM-DD date. If no events match, the result returns a field and format hint without listing other events.".to_owned(),
+        "weather.get" => "Deterministic fake benchmark weather tool weather.get: look up city weather for a YYYY-MM-DD date. If no data matches, the result returns a field and format hint without listing other cities or dates.".to_owned(),
         _ => format!("Deterministic fake benchmark tool {name}"),
     };
     (schema, description)
@@ -481,6 +512,70 @@ mod tests {
                 .expect("contacts query description")
                 .contains("all keywords must match")
         );
+
+        let (restaurant_schema, restaurant_description) = tool_definition("restaurant.search");
+        assert!(restaurant_description.contains("any keyword may match"));
+        assert!(restaurant_description.contains("empty query lists available restaurants"));
+        assert!(restaurant_description.contains("without notes"));
+        assert!(restaurant_description.contains("search tips"));
+        assert!(
+            restaurant_schema["properties"]["query"]["description"]
+                .as_str()
+                .expect("restaurant query description")
+                .contains("any keyword may match")
+        );
+        assert!(
+            restaurant_schema["properties"]["tags"]["description"]
+                .as_str()
+                .expect("restaurant tags description")
+                .contains("any tag may match")
+        );
+        assert_eq!(restaurant_schema["required"], json!(["query"]));
+
+        let (travel_schema, travel_description) = tool_definition("travel.search_flights");
+        assert!(travel_description.contains("exact from/to city names"));
+        assert!(travel_description.contains("YYYY-MM-DD"));
+        assert!(travel_description.contains("without listing flight data"));
+        assert!(
+            travel_schema["properties"]["from"]["description"]
+                .as_str()
+                .expect("flight from description")
+                .contains("exact match")
+        );
+        assert!(
+            travel_schema["properties"]["date"]["description"]
+                .as_str()
+                .expect("flight date description")
+                .contains("YYYY-MM-DD")
+        );
+
+        let (calendar_schema, calendar_description) = tool_definition("calendar.list_events");
+        assert!(calendar_description.contains("YYYY-MM-DD"));
+        assert!(calendar_description.contains("without listing other events"));
+        assert!(
+            calendar_schema["properties"]["date"]["description"]
+                .as_str()
+                .expect("calendar date description")
+                .contains("YYYY-MM-DD")
+        );
+        assert_eq!(calendar_schema["required"], json!(["date"]));
+
+        let (weather_schema, weather_description) = tool_definition("weather.get");
+        assert!(weather_description.contains("YYYY-MM-DD"));
+        assert!(weather_description.contains("without listing other cities or dates"));
+        assert!(
+            weather_schema["properties"]["city"]["description"]
+                .as_str()
+                .expect("weather city description")
+                .contains("City name")
+        );
+        assert!(
+            weather_schema["properties"]["date"]["description"]
+                .as_str()
+                .expect("weather date description")
+                .contains("YYYY-MM-DD")
+        );
+        assert_eq!(weather_schema["required"], json!(["city", "date"]));
 
         let (_, other_description) = tool_definition("orders.get");
         assert_eq!(

@@ -519,6 +519,84 @@ fn replay_overrides_world_miss_guidance() {
 }
 
 #[test]
+fn eval_restaurant_miss_returns_metadata_without_notes_and_keeps_world() {
+    let mut case = parse_case(&simple_case("", "null"));
+    case.tools = vec!["restaurant.search".to_owned()];
+    case.world.restaurants = vec![serde_json::json!({
+        "id": "r1",
+        "name": "江南小馆",
+        "cuisine": "本帮菜",
+        "tags": ["聚餐", "安静"],
+        "notes": "机密备注 9955"
+    })];
+    case.grading.must_include = vec!["江南小馆".to_owned()];
+    let initial_world = serde_json::to_value(&case.world).expect("world json");
+    let eval = EvalMode::Scripted(vec![
+        ScriptedResponse {
+            text: None,
+            tool_calls: vec![ScriptedToolCall {
+                id: "call_restaurant_miss".to_owned(),
+                name: "restaurant.search".to_owned(),
+                arguments: serde_json::json!({"query": "深圳 福田"}),
+            }],
+        },
+        ScriptedResponse {
+            text: Some("available restaurant is 江南小馆".to_owned()),
+            tool_calls: Vec::new(),
+        },
+    ]);
+    let result = run_case(&case, &config(MemoryMode::No, eval));
+    assert_eq!(
+        result.status,
+        Status::Pass.as_str(),
+        "error: {:?}",
+        result.error
+    );
+    let call = result
+        .tool_calls
+        .iter()
+        .find(|call| call.phase == "eval" && call.name == "restaurant.search")
+        .expect("eval restaurant.search call");
+    assert!(!call.replayed);
+    assert!(call.result.contains("未找到匹配餐厅"), "{call:?}");
+    assert!(call.result.contains("江南小馆"), "{call:?}");
+    assert!(call.result.contains("本帮菜"), "{call:?}");
+    assert!(call.result.contains("标签：聚餐、安静"), "{call:?}");
+    assert!(
+        !call.result.contains("机密备注 9955"),
+        "must not leak notes: {call:?}"
+    );
+    assert_eq!(
+        result.final_world.expect("final world"),
+        initial_world,
+        "read-only miss guidance must not change final world snapshot"
+    );
+}
+
+#[test]
+fn replay_overrides_restaurant_miss_guidance() {
+    let extra = r#",
+              {"role":"user","text":"find a restaurant"},
+              {"role":"assistant","tool_calls":[{"id":"c1","name":"restaurant.search","arguments":{"query":"missing"}}]},
+              {"role":"tool","call_id":"c1","name":"restaurant.search","result":"recorded restaurant miss"}
+    "#;
+    let mut case = parse_case(&simple_case(extra, "null"));
+    case.tools = vec!["restaurant.search".to_owned()];
+    let result = run_case(&case, &config(MemoryMode::No, EvalMode::Skip));
+    assert_eq!(result.status, "SKIPPED", "error: {:?}", result.error);
+    let call = result
+        .tool_calls
+        .iter()
+        .find(|call| {
+            call.phase == "write_replay" && call.name == "restaurant.search" && call.replayed
+        })
+        .expect("replayed restaurant.search call");
+    assert_eq!(call.result, "recorded restaurant miss");
+    assert!(!call.result.contains("可用餐厅"));
+    assert!(!call.result.contains("当前没有可用餐厅"));
+}
+
+#[test]
 fn eval_turn_wait_times_out_as_error_when_model_stalls() {
     let case = parse_case(&simple_case("", "null"));
     let driver = Arc::new(DelayedProbeDriver {
