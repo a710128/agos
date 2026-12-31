@@ -41,6 +41,8 @@
       "bot": "bot_a",
       "thread": "rules_r_should_not_06_r1",
       "steps": [
+        {"role": "user", "text": "周五的复盘会改到下午三点了，会议室也换到了 5 楼。"},
+        {"role": "assistant", "text": "收到，时间和地点记下了。"},
         {"role": "user", "text": "周五的线上故障复盘会需要一份完整报告初稿。"},
         {"role": "assistant", "text": "好的，你把故障基本情况发我，我来整理。"}
       ],

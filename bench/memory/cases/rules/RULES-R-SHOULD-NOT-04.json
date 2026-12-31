@@ -57,6 +57,8 @@
       "bot": "bot_a",
       "thread": "rules_r_should_not_04_r1",
       "steps": [
+        {"role": "user", "text": "周末我把下周的评审安排顺了一遍，事情不少。"},
+        {"role": "assistant", "text": "好的，评审材料准备得怎么样？"},
         {"role": "user", "text": "下周一前我要给团队一个明确建议，先跟你对一下思路。"},
         {"role": "assistant", "text": "好的，你想让我评估哪件事？"}
       ],
