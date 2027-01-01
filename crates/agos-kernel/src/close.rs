@@ -152,16 +152,6 @@ impl Core {
         if !meta.kind.is_ephemeral() {
             return false;
         }
-        let thread = self.registry_get(thread_id);
-        if let Some(thread) = &thread {
-            thread.cancel_active_token();
-            for subscription in self.take_subscriptions(thread_id) {
-                thread.unsubscribe(&subscription);
-            }
-        }
-        self.scheduler_submit_lossy(SchedulerCommand::Cancel {
-            thread_id: thread_id.clone(),
-        });
         let removed = {
             let mut directory = self
                 .directory
@@ -172,6 +162,16 @@ impl Core {
         if !removed {
             return false;
         }
+        let thread = self.registry_get(thread_id);
+        if let Some(thread) = &thread {
+            thread.cancel_active_token();
+            for subscription in self.take_subscriptions(thread_id) {
+                thread.unsubscribe(&subscription);
+            }
+        }
+        self.scheduler_submit_lossy(SchedulerCommand::Cancel {
+            thread_id: thread_id.clone(),
+        });
         self.registry_remove(thread_id);
         true
     }

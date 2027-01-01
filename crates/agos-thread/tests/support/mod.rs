@@ -169,9 +169,15 @@ impl ThreadHost for TestHost {
     }
 
     fn request_wake(&self, thread: ThreadId) {
-        let mut inner = self.inner.lock().unwrap();
-        inner.wakes.push(thread);
-        self.cv.notify_all();
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.wakes.push(thread.clone());
+            self.cv.notify_all();
+        }
+        if let Some(target) = self.get_thread(&thread) {
+            let serial = target.slot_request_serial();
+            target.submit_command(ThreadCommand::SlotGranted { serial });
+        }
     }
 
     fn slot_released(&self, _thread: ThreadId) {

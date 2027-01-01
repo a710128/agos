@@ -25,7 +25,7 @@
 - 调度决策出口 = sink 注入：`agos-scheduler` 定义 `DispatchSink`/`WakeSink`/`DispatchDecision`；runtime-host 的 `SchedulerHost` 驱动循环持有 sink 调用；kernel 构造时注入 lane 路由闭包（`ThreadId` → 对应 lane 命令信箱）。runtime-host 不依赖 `agos-thread`、不持线程句柄；职责严格限定为共享执行池、全局定时线程、`SchedulerHost` 驱动循环。
 - kernel 只做宿主驱动与端口接线；不把调度策略写进 kernel，也不把 Thread 句柄传进 scheduler。
 - `agos-scheduler` 公开面：`Scheduler::new(SchedulerConfig, SchedulerSinks)`、`handle(now_ms, SchedulerCommand) -> Result<CommandOutcome, SchedulerError>`、`tick(now_ms)`/`retry_due(now_ms)`、只读查询 `phase`/`effective_priority`/`base_priority`/`wait_call_ids`/`retry_info`/`next_retry_deadline_ms`/`metrics`。配置含 `global_slots`（0 不限）、有序 `pools: Vec<ModelPoolSpec{driver,model,limit}>` 与 `max_queued_turns`（默认 1024）。命令含 `RegisterThread{parent?,base_priority,internal,ephemeral}`、`SetBasePriority`、`RequestWake{wake}`、`RequestSlot{driver,model}`、`SlotReleased`、`BeginTools`/`EndTools`、`BeginWait`/`EndWait{parent,child,call_id}`、`ScheduleRetry{next_attempt_at_ms,error}`、`RetryDue`、`Interrupt`、`Cancel`、`UpdateJobCounts{running,backgrounded}`。
-- 出口语义：`DispatchSink::dispatch(DispatchDecision::StartModel{thread_id})` 在槽位原子授予后调用；`WakeSink::wake(thread_id)` 在重试到期提升为 `Ready` 或父线程最后一个等待边移除后调用，kernel 将其路由到对应 lane 信箱。
+- 出口语义：`DispatchSink::dispatch(DispatchDecision::StartModel{thread_id})` 在槽位原子授予后调用；它是模型执行的真实门禁：kernel 将许可路由为 lane 命令并附带线程当前等待槽位请求 serial，线程仅在 serial 匹配且仍 Active 时启动模型 worker；不匹配/重复/取消或中断后的迟到许可由线程幂等 `SlotReleased` 归还调度分配。`StartModel` 授予前线程不得调用驱动、不占 lane 或执行 worker；等待许可的线程留在 `QueuedForSlot`。`WakeSink::wake(thread_id)` 在重试到期提升为 `Ready` 或父线程最后一个等待边移除后调用，kernel 将其路由到对应 lane 信箱。
 - 状态驱动：`RequestWake` 只创建/复用 `Ready` 项（`wake=false` 返回 `NotQueued` 不建项；已在 `Ready`/`QueuedForSlot` 返回 `AlreadyQueued`；`RunningModel`/`RunningTools`/`WaitingChild` 返回 `Busy`）；`RequestSlot` 只接受 `Ready` 并转 `QueuedForSlot`，随后扫描授权；`SlotReleased` 幂等释放该 Thread 的槽位分配并把 `RunningModel` 置回空闲（后续相位由命令或新 wake 驱动）；`BeginTools`/`EndTools` 维护工具阶段；`ScheduleRetry` 保留该 Thread 现有 wake 序号（无则分配）并清工具标志；`Interrupt` 保留注册但清空队列项并递增 `interrupt_count`，`Cancel` 清空并注销注册且递增 `cancel_count`；两者都按引用计数清理等待边且不提前释放槽位分配，分配只在 `SlotReleased` 解除。
 - `agos-runtime-host` 公开面：`HostClock`（`SystemClock`/`ManualClock`）、`ExecutionPool`（固定共享 worker，`spawn` fire-and-forget、`try_spawn -> Result<(), SpawnError{Closed|QueueFull}>`、`shutdown`/`Drop` 优雅排空并 join；任务 panic 捕获计数后继续）、`TimerService`（唯一 `agos-timer` 线程按最近到期条件变量等待，`schedule_at`/`cancel`/`notify_time_changed`/`shutdown`；到点回调投递共享执行池不阻塞定时线程；`cancel` 返回 true 保证回调不执行、返回 false 表示已提交执行）、`SchedulerHost`（`start(scheduler, clock, timer)` 创建单线程 `agos-scheduler` 驱动循环；`submit`/`wake`/`metrics`/`shutdown`；错误 `HostError{Closed|Scheduler(SchedulerError)}`；循环按 `next_retry_deadline_ms` 重设/取消重试定时并用代号丢弃过期定时事件）。停机顺序：先 `SchedulerHost::shutdown`，再 `TimerService::shutdown`，最后 `ExecutionPool::shutdown`/Drop。
 
@@ -33,7 +33,7 @@
 
 - **Slot（并发槽）**是一次正在进行中模型请求的许可；请求开始前必须**原子获得**全局许可与（若匹配）模型池许可，不超卖。`0` 表示不限制；无 Bot 并发配额。
 - 模型池按 `(driver, model)` 规则有序首匹配单池：`driver`/`model` 为字面量或含 `*` 通配符模式（整串匹配，纯 `std`），每个请求最多命中一个池；未匹配的只受全局约束。
-- 槽位只在模型工作线程/驱动实际返回（或 panic 退出）后幂等释放；取消请求或 RPC 返回不提前释放。不抢占在途请求；低优先级排队项按优先级自然重排。
+- 槽位只在模型工作线程/驱动实际返回（或 panic 退出）后幂等释放；取消请求或 RPC 返回不提前释放；取消/中断/删除从队列移除等待项，迟到授予释放其对应分配。不抢占在途请求；低优先级排队项按优先级自然重排。模型 worker 在实际返回/panic 后先释放槽位再向 lane 投递终态信号。
 - 工具调用、`RunningTools`、`WaitingChild`、等待用户消息、`RetryWait` 与后台 Job 均不占用模型槽位。
 - 一个 Step 由一次模型调用及其后的工具调用阶段组成，是调度与检查点边界；模型响应结束是调度点，产生工具调用时释放槽位进入工具阶段，工具全部终态后回到就绪重新申请槽位。
 

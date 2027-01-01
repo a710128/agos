@@ -33,13 +33,7 @@ impl Thread {
                 batches: Vec<ThreadEventBatch>,
                 settled: Box<TurnSettled>,
             },
-            StartWorker {
-                attempt_serial: u64,
-                turn_id: TurnId,
-                cancel: CancellationToken,
-                snapshot: Box<ProjectionSnapshot>,
-                driver: Arc<dyn ModelDriver>,
-            },
+            RequestSlot,
         }
         let outcome = {
             let mut state = self
@@ -171,39 +165,89 @@ impl Thread {
                 let root = active.root.clone();
                 let snapshot =
                     Self::build_snapshot(&state, &self.hooks, &root, consumed_message_ids);
-                active.current = CurrentPhase::ModelInFlight {
+                active.current = CurrentPhase::AwaitingSlot {
                     turn,
                     attempt_serial,
-                    cancel: cancel.clone(),
+                    cancel,
                     retries: 0,
+                    snapshot: Box::new(snapshot),
                 };
                 state.active = Some(active);
-                BeginOutcome::StartWorker {
-                    attempt_serial,
-                    turn_id,
-                    cancel,
-                    snapshot: Box::new(snapshot),
-                    driver: Arc::clone(&self.driver),
-                }
+                BeginOutcome::RequestSlot
             }
         };
         match outcome {
             BeginOutcome::Settled { batches, settled } => {
+                self.cancel_root_deadline();
                 self.publish(batches);
                 self.notify_settled(*settled);
                 self.try_start_activation(true);
             }
-            BeginOutcome::StartWorker {
+            BeginOutcome::RequestSlot => {
+                // Slot permission is required before any model work starts.
+                self.host.request_wake(self.id.clone());
+            }
+        }
+    }
+
+    pub(super) fn handle_slot_granted(self: &Arc<Self>, serial: Option<u64>) {
+        let grant = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let lifecycle = state.lifecycle;
+            let Some(active) = state.active.as_mut() else {
+                drop(state);
+                return self.release_stale_slot();
+            };
+            let matches = matches!(
+                &active.current,
+                CurrentPhase::AwaitingSlot { attempt_serial, .. }
+                    if serial == Some(*attempt_serial)
+            );
+            if !matches {
+                drop(state);
+                return self.release_stale_slot();
+            }
+            let replaced = std::mem::replace(&mut active.current, CurrentPhase::BetweenSteps);
+            let CurrentPhase::AwaitingSlot {
+                turn,
+                attempt_serial,
+                cancel,
+                retries,
+                snapshot,
+            } = replaced
+            else {
+                unreachable!("validated awaiting-slot phase");
+            };
+            if lifecycle != LifecycleState::Active || cancel.is_cancelled() {
+                active.current = CurrentPhase::BetweenSteps;
+                drop(state);
+                return self.release_stale_slot();
+            }
+            let turn_id = turn.turn_id.clone();
+            active.current = CurrentPhase::ModelInFlight {
+                turn,
+                attempt_serial,
+                cancel: cancel.clone(),
+                retries,
+            };
+            Some((attempt_serial, turn_id, cancel, snapshot))
+        };
+        if let Some((attempt_serial, turn_id, cancel, snapshot)) = grant {
+            self.spawn_model_worker(
                 attempt_serial,
                 turn_id,
                 cancel,
-                snapshot,
-                driver,
-            } => {
-                self.host.request_wake(self.id.clone());
-                self.spawn_model_worker(attempt_serial, turn_id, cancel, *snapshot, driver);
-            }
+                *snapshot,
+                Arc::clone(&self.driver),
+            );
         }
+    }
+
+    fn release_stale_slot(self: &Arc<Self>) {
+        self.host.slot_released(self.id.clone());
     }
 
     fn spawn_model_worker(
@@ -214,59 +258,66 @@ impl Thread {
         snapshot: ProjectionSnapshot,
         driver: Arc<dyn ModelDriver>,
     ) {
+        struct SlotReleaseGuard {
+            host: Arc<dyn ThreadHost>,
+            thread_id: ThreadId,
+        }
+        impl Drop for SlotReleaseGuard {
+            fn drop(&mut self) {
+                self.host.slot_released(self.thread_id.clone());
+            }
+        }
         let host = Arc::clone(&self.host);
-        let worker_host = Arc::clone(&host);
         let thread = Arc::clone(self);
         let sources = self.hooks.tool_sources.clone();
-        let thread_id = self.id.clone();
+        let slot_guard = SlotReleaseGuard {
+            host: Arc::clone(&host),
+            thread_id: self.id.clone(),
+        };
         host.spawn_blocking(Box::new(move || {
-            struct SlotReleaseGuard {
-                host: Arc<dyn ThreadHost>,
-                thread_id: ThreadId,
-            }
-            impl Drop for SlotReleaseGuard {
-                fn drop(&mut self) {
-                    self.host.slot_released(self.thread_id.clone());
+            use std::panic::{AssertUnwindSafe, catch_unwind};
+            let mut slot_guard = Some(slot_guard);
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                let wake_ctx = snapshot.wake_ctx();
+                let mut hook_blocks = Vec::new();
+                for hook in &snapshot.context_hooks {
+                    hook_blocks.extend(hook.on_wake(&wake_ctx));
                 }
-            }
-            let _slot_guard = SlotReleaseGuard {
-                host: Arc::clone(&worker_host),
-                thread_id,
-            };
-            let wake_ctx = snapshot.wake_ctx();
-            let mut hook_blocks = Vec::new();
-            for hook in &snapshot.context_hooks {
-                hook_blocks.extend(hook.on_wake(&wake_ctx));
-            }
-            let owners = resolve_tool_sources(&sources, &snapshot.task_context);
-            let specs = tool_specs_list(&owners);
-            let tools = tool_definitions(&specs);
-            let input: ModelInput =
-                build_projection_input(&snapshot, hook_blocks, tools, ModelOptions::new())
-                    .with_cancellation(cancel.clone());
-            match driver.stream(input) {
-                Ok(mut stream) => loop {
-                    if cancel.is_cancelled() {
-                        break;
-                    }
-                    match stream.next_event() {
-                        Some(event) => {
-                            if cancel.is_cancelled() {
-                                break;
-                            }
-                            let terminal = event.is_terminal();
-                            thread.push_signal(Signal::ModelEvent {
-                                attempt_serial,
-                                turn_id: turn_id.clone(),
-                                event,
-                            });
-                            if terminal {
-                                break;
-                            }
+                let owners = resolve_tool_sources(&sources, &snapshot.task_context);
+                let specs = tool_specs_list(&owners);
+                let tools = tool_definitions(&specs);
+                let input: ModelInput =
+                    build_projection_input(&snapshot, hook_blocks, tools, ModelOptions::new())
+                        .with_cancellation(cancel.clone());
+                match driver.stream(input) {
+                    Ok(mut stream) => loop {
+                        if cancel.is_cancelled() {
+                            return None;
                         }
-                        None => {
-                            if !cancel.is_cancelled() {
-                                thread.push_signal(Signal::ModelStreamError {
+                        match stream.next_event() {
+                            Some(event) => {
+                                if cancel.is_cancelled() {
+                                    return None;
+                                }
+                                let terminal = event.is_terminal();
+                                if terminal {
+                                    return Some(Signal::ModelEvent {
+                                        attempt_serial,
+                                        turn_id: turn_id.clone(),
+                                        event,
+                                    });
+                                }
+                                thread.push_signal(Signal::ModelEvent {
+                                    attempt_serial,
+                                    turn_id: turn_id.clone(),
+                                    event,
+                                });
+                            }
+                            None => {
+                                if cancel.is_cancelled() {
+                                    return None;
+                                }
+                                return Some(Signal::ModelStreamError {
                                     attempt_serial,
                                     turn_id: turn_id.clone(),
                                     error: ModelError::driver(
@@ -274,16 +325,33 @@ impl Thread {
                                     ),
                                 });
                             }
-                            break;
+                        }
+                    },
+                    Err(error) => {
+                        if cancel.is_cancelled() {
+                            None
+                        } else {
+                            Some(Signal::ModelStreamError {
+                                attempt_serial,
+                                turn_id: turn_id.clone(),
+                                error,
+                            })
                         }
                     }
-                },
-                Err(error) => {
+                }
+            }));
+            // The driver call has returned (or panicked): release the slot before
+            // delivering the terminal signal to the lane.
+            drop(slot_guard.take());
+            match result {
+                Ok(Some(signal)) => thread.push_signal(signal),
+                Ok(None) => {}
+                Err(_) => {
                     if !cancel.is_cancelled() {
                         thread.push_signal(Signal::ModelStreamError {
                             attempt_serial,
                             turn_id: turn_id.clone(),
-                            error,
+                            error: ModelError::driver("model driver panicked"),
                         });
                     }
                 }
@@ -636,6 +704,7 @@ impl Thread {
         };
         match outcome {
             CompletedOutcome::Settled { batches, settled } => {
+                self.cancel_root_deadline();
                 self.publish(batches);
                 self.notify_settled(*settled);
                 self.try_start_activation(true);
@@ -778,6 +847,7 @@ impl Thread {
                 self.host.schedule_retry(self.id.clone(), at);
             }
             Action::Settled { batches, settled } => {
+                self.cancel_root_deadline();
                 self.publish(batches);
                 self.notify_settled(*settled);
                 self.try_start_activation(true);
@@ -797,12 +867,18 @@ impl Thread {
             let Some(mut active) = state.active.take() else {
                 return;
             };
+            if matches!(active.current, CurrentPhase::AwaitingSlot { .. }) {
+                state.active = Some(active);
+                drop(state);
+                self.host.request_wake(self.id.clone());
+                return;
+            }
             let CurrentPhase::RetryWait { turn, retries } = &active.current else {
                 state.active = Some(active);
                 return;
             };
             let retries = *retries;
-            let mut turn = TurnRuntime {
+            let turn = TurnRuntime {
                 turn_id: turn.turn_id.clone(),
                 trigger_message_id: turn.trigger_message_id.clone(),
                 reply_message_id: turn.reply_message_id.clone(),
@@ -820,7 +896,6 @@ impl Thread {
                 responded: false,
                 checkpointed: false,
             };
-            let _ = &mut turn;
             state.attempt_counter = state.attempt_counter.wrapping_add(1);
             let attempt_serial = state.attempt_counter;
             let cancel = CancellationToken::new();
@@ -828,25 +903,18 @@ impl Thread {
             let consumed = turn.consumed_message_ids.clone();
             let snapshot = Self::build_snapshot(&state, &self.hooks, &root, consumed);
             active.model_calls = active.model_calls.saturating_add(1);
-            let turn_id = turn.turn_id.clone();
-            active.current = CurrentPhase::ModelInFlight {
+            active.current = CurrentPhase::AwaitingSlot {
                 turn,
                 attempt_serial,
-                cancel: cancel.clone(),
+                cancel,
                 retries,
+                snapshot: Box::new(snapshot),
             };
             state.active = Some(active);
-            Some((attempt_serial, turn_id, snapshot, cancel))
+            true
         };
-        if let Some((attempt_serial, turn_id, snapshot, cancel)) = action {
+        if action {
             self.host.request_wake(self.id.clone());
-            self.spawn_model_worker(
-                attempt_serial,
-                turn_id,
-                cancel,
-                snapshot,
-                Arc::clone(&self.driver),
-            );
         }
     }
 

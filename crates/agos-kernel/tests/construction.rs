@@ -411,24 +411,17 @@ fn inv_ker_6_extension_idle_aggregates_without_extra_tracking() {
         hooks,
     )
     .unwrap();
-    match kernel2.wait_for_extension_idle(Duration::from_millis(10)) {
-        IdleStatus::Busy(snapshot) => {
-            assert_eq!(snapshot.pending, 4);
-            assert_eq!(snapshot.active, 2);
-            assert_eq!(snapshot.retiring, 1);
-        }
-        other => panic!("expected aggregated Busy, got {other:?}"),
-    }
-    // Release first, second still busy => Busy; release both => Idle.
+    assert_eq!(
+        kernel2.wait_for_extension_idle(Duration::from_millis(10)),
+        IdleStatus::Timeout
+    );
+    // Release first, second still busy => Timeout; release both => Idle.
     *busy1.0.lock().unwrap() = false;
     busy1.1.notify_all();
-    match kernel2.wait_for_extension_idle(Duration::from_millis(10)) {
-        IdleStatus::Busy(snapshot) => {
-            assert_eq!(snapshot.pending, 3);
-            assert_eq!(snapshot.retiring, 1);
-        }
-        other => panic!("expected second Busy, got {other:?}"),
-    }
+    assert_eq!(
+        kernel2.wait_for_extension_idle(Duration::from_millis(10)),
+        IdleStatus::Timeout
+    );
     let releaser = {
         let busy2 = Arc::clone(&busy2);
         std::thread::spawn(move || {

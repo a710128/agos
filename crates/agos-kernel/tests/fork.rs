@@ -415,6 +415,19 @@ fn fork_priority_resolution_clamps_source_subthreads_and_honors_floor_fixed() {
         )
         .unwrap();
     assert_eq!(kernel.get_thread(&floor).unwrap().priority, 200);
+    let floor_below_source = kernel
+        .fork_thread(
+            source.clone(),
+            ForkOptions {
+                priority: PriorityPolicy::LowFloor(50),
+                ..ForkOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        kernel.get_thread(&floor_below_source).unwrap().priority,
+        100
+    );
     let fresh_low = kernel
         .hook_host()
         .spawn_task_thread(TaskSpec {
@@ -422,7 +435,7 @@ fn fork_priority_resolution_clamps_source_subthreads_and_honors_floor_fixed() {
             title: "fresh-low".to_owned(),
             origin: TaskOrigin::Fresh,
             options: ForkOptions {
-                durability: Durability::Durable,
+                durability: Durability::Ephemeral,
                 ownership: Ownership::BotRootDetached,
                 priority: PriorityPolicy::Fixed(10),
                 ..ForkOptions::default()
@@ -437,7 +450,7 @@ fn fork_priority_resolution_clamps_source_subthreads_and_honors_floor_fixed() {
             title: "fresh-default".to_owned(),
             origin: TaskOrigin::Fresh,
             options: ForkOptions {
-                durability: Durability::Durable,
+                durability: Durability::Ephemeral,
                 ownership: Ownership::BotRootDetached,
                 priority: PriorityPolicy::LowFloor(200),
                 ..ForkOptions::default()
@@ -445,5 +458,20 @@ fn fork_priority_resolution_clamps_source_subthreads_and_honors_floor_fixed() {
         })
         .unwrap();
     assert_eq!(kernel.get_thread(&fresh_default).unwrap().priority, 200);
+    let fresh_floor_low = kernel
+        .hook_host()
+        .spawn_task_thread(TaskSpec {
+            bot_id: bot_id.clone(),
+            title: "fresh-floor-low".to_owned(),
+            origin: TaskOrigin::Fresh,
+            options: ForkOptions {
+                durability: Durability::Ephemeral,
+                ownership: Ownership::BotRootDetached,
+                priority: PriorityPolicy::LowFloor(50),
+                ..ForkOptions::default()
+            },
+        })
+        .unwrap();
+    assert_eq!(kernel.get_thread(&fresh_floor_low).unwrap().priority, 100);
     kernel.shutdown().unwrap();
 }

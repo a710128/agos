@@ -338,6 +338,7 @@ impl Kernel {
 
     /// Current scheduler metrics snapshot.
     pub fn scheduler_metrics(&self) -> Result<SchedulerMetrics, KernelError> {
+        self.core.ensure_accepting()?;
         self.core.scheduler_metrics()
     }
 
@@ -362,6 +363,7 @@ impl Kernel {
         thread_id: &ThreadId,
         query: HistoryQuery,
     ) -> Result<HistorySnapshot, KernelError> {
+        self.core.ensure_accepting()?;
         HookHost::thread_history(&*self.core, bot, thread_id, query).map_err(KernelError::Host)
     }
 
@@ -371,6 +373,7 @@ impl Kernel {
         thread_id: &ThreadId,
         query: HistoryQuery,
     ) -> Result<HistoryPage, KernelError> {
+        self.core.ensure_accepting()?;
         let meta = self
             .core
             .thread_meta(thread_id)

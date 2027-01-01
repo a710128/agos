@@ -22,7 +22,8 @@ impl Thread {
                 return;
             };
             let cancel = match &active.current {
-                CurrentPhase::ModelInFlight { cancel, .. } => Some(cancel.clone()),
+                CurrentPhase::AwaitingSlot { cancel, .. }
+                | CurrentPhase::ModelInFlight { cancel, .. } => Some(cancel.clone()),
                 _ => None,
             };
             let settled = Self::settled_from_active(&state, active, TurnOutcome::Cancelled);
@@ -45,6 +46,7 @@ impl Thread {
             Some((vec![batch], settled, cancel))
         };
         if let Some((batches, settled, cancel)) = action {
+            self.cancel_root_deadline();
             if let Some(cancel) = cancel {
                 cancel.cancel();
             }
@@ -66,7 +68,8 @@ impl Thread {
             state.lifecycle = LifecycleState::Terminated;
             let active = state.active.take();
             let cancel = active.as_ref().and_then(|active| match &active.current {
-                CurrentPhase::ModelInFlight { cancel, .. } => Some(cancel.clone()),
+                CurrentPhase::AwaitingSlot { cancel, .. }
+                | CurrentPhase::ModelInFlight { cancel, .. } => Some(cancel.clone()),
                 _ => None,
             });
             let cancelled_open_turns = active
@@ -100,6 +103,7 @@ impl Thread {
             Some((vec![batch], settled, cancel, notify_closed))
         };
         if let Some((batches, settled, cancel, notify_closed)) = action {
+            self.cancel_root_deadline();
             if let Some(cancel) = cancel {
                 cancel.cancel();
             }
@@ -128,7 +132,8 @@ impl Thread {
             state.lifecycle = LifecycleState::Deleted;
             let active = state.active.take();
             let cancel = active.as_ref().and_then(|active| match &active.current {
-                CurrentPhase::ModelInFlight { cancel, .. } => Some(cancel.clone()),
+                CurrentPhase::AwaitingSlot { cancel, .. }
+                | CurrentPhase::ModelInFlight { cancel, .. } => Some(cancel.clone()),
                 _ => None,
             });
             let settled = active
@@ -147,6 +152,7 @@ impl Thread {
             Some((vec![batch], settled, cancel, notify_closed))
         };
         if let Some((batches, settled, cancel, notify_closed)) = action {
+            self.cancel_root_deadline();
             if let Some(cancel) = cancel {
                 cancel.cancel();
             }
@@ -174,7 +180,8 @@ impl Thread {
             state.lifecycle = LifecycleState::Deleted;
             let active = state.active.take();
             let cancel = active.as_ref().and_then(|active| match &active.current {
-                CurrentPhase::ModelInFlight { cancel, .. } => Some(cancel.clone()),
+                CurrentPhase::AwaitingSlot { cancel, .. }
+                | CurrentPhase::ModelInFlight { cancel, .. } => Some(cancel.clone()),
                 _ => None,
             });
             let cancelled_open_turns = active
@@ -213,6 +220,7 @@ impl Thread {
             Some((vec![batch], settled, cancel, notify_closed))
         };
         if let Some((batches, settled, cancel, notify_closed)) = action {
+            self.cancel_root_deadline();
             if let Some(cancel) = cancel {
                 cancel.cancel();
             }

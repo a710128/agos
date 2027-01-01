@@ -95,9 +95,25 @@ impl DispatchSink for LaneDispatchSink {
     fn dispatch(&self, decision: DispatchDecision) {
         match decision {
             DispatchDecision::StartModel { thread_id } => {
-                // The thread starts its own model worker when activation runs; the
-                // scheduler grant is accounted for and released via slot_released.
-                let _ = (&self.core, thread_id);
+                let Some(core) = self.core.upgrade() else {
+                    return;
+                };
+                if let Some(thread) = core.registry_get(&thread_id) {
+                    let serial = thread.slot_request_serial();
+                    core.submit_lane(thread_id, ThreadCommand::SlotGranted { serial });
+                } else {
+                    // The thread disappeared between grant and dispatch: release the
+                    // allocation asynchronously so the scheduler loop never re-enters.
+                    if let Some(runtime) = core.runtime.get() {
+                        let release_core = Arc::clone(&core);
+                        let target = thread_id.clone();
+                        runtime.pool.spawn(move || {
+                            release_core.scheduler_submit_lossy(SchedulerCommand::SlotReleased {
+                                thread_id: target,
+                            });
+                        });
+                    }
+                }
             }
         }
     }
@@ -534,47 +550,55 @@ impl Core {
     }
 
     pub(crate) fn wait_for_extension_idle(&self, timeout: Duration) -> agos_thread::IdleStatus {
-        use agos_thread::{BusySnapshot, IdleStatus};
+        use agos_thread::IdleStatus;
+        if self.shutting_down.load(Ordering::SeqCst) || !self.accepting.load(Ordering::SeqCst) {
+            return IdleStatus::ShuttingDown;
+        }
         let runtimes = self.extension_runtimes();
         if runtimes.is_empty() {
             return IdleStatus::Idle;
         }
         let deadline = std::time::Instant::now() + timeout;
         loop {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            let mut all_idle = true;
+            if self.shutting_down.load(Ordering::SeqCst) || !self.accepting.load(Ordering::SeqCst) {
+                return IdleStatus::ShuttingDown;
+            }
+            let mut busy = false;
             let mut parked = 0usize;
             for runtime in &runtimes {
+                if self.shutting_down.load(Ordering::SeqCst)
+                    || !self.accepting.load(Ordering::SeqCst)
+                {
+                    return IdleStatus::ShuttingDown;
+                }
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
                 match runtime.wait_idle(remaining) {
                     IdleStatus::Idle => {}
-                    IdleStatus::Busy(_) => {
-                        all_idle = false;
-                    }
+                    IdleStatus::Busy(_) | IdleStatus::Timeout => busy = true,
                     IdleStatus::ParkedRemain { count } => {
-                        all_idle = false;
                         parked = parked.saturating_add(count);
                     }
+                    IdleStatus::ShuttingDown => return IdleStatus::ShuttingDown,
                 }
             }
-            if all_idle {
-                return IdleStatus::Idle;
-            }
-            if parked > 0 {
-                return IdleStatus::ParkedRemain { count: parked };
+            if !busy {
+                return if parked > 0 {
+                    IdleStatus::ParkedRemain { count: parked }
+                } else {
+                    IdleStatus::Idle
+                };
             }
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
-                let mut snapshot = BusySnapshot::default();
+                let mut snapshot = agos_thread::BusySnapshot::default();
                 for runtime in &runtimes {
                     let busy = runtime.busy_snapshot();
                     snapshot.pending = snapshot.pending.saturating_add(busy.pending);
                     snapshot.active = snapshot.active.saturating_add(busy.active);
                     snapshot.retiring = snapshot.retiring.saturating_add(busy.retiring);
                 }
-                if snapshot.pending == 0 && snapshot.active == 0 && snapshot.retiring == 0 {
-                    return IdleStatus::Idle;
-                }
-                return IdleStatus::Busy(snapshot);
+                let _ = snapshot;
+                return IdleStatus::Timeout;
             }
             std::thread::sleep(Duration::from_millis(1).min(remaining));
         }
@@ -587,10 +611,27 @@ impl Core {
         self.accepting.store(false, Ordering::SeqCst);
         let mut first_error: Option<KernelError> = None;
 
-        // 1. Cancel in-flight model cancellation tokens without lifecycle events.
+        // 1. Gate rejects new work; cancel in-flight tokens, deadlines, and retry/queue entries.
         let threads = self.registry_threads();
         for thread in &threads {
             thread.cancel_active_token();
+        }
+        let cancelled_deadlines = {
+            let mut deadlines = self
+                .deadlines
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *deadlines)
+        };
+        if let Some(runtime) = self.runtime.get() {
+            for (_, (_, token)) in cancelled_deadlines {
+                let _ = runtime.timer.cancel(&token);
+            }
+        }
+        for thread_id in self.registry_ids() {
+            self.scheduler_submit_lossy(SchedulerCommand::Cancel {
+                thread_id: thread_id.clone(),
+            });
         }
 
         // 2. Shut down extensions in registration order.
@@ -602,11 +643,14 @@ impl Core {
             }
         }
 
-        // 3. Close/stop threads: cancel scheduling entries and wait briefly for lanes.
+        // 3. Close/stop threads: interrupt lanes, wait briefly for lanes, detach subscribers.
         for thread_id in self.registry_ids() {
-            self.scheduler_submit_lossy(SchedulerCommand::Cancel {
-                thread_id: thread_id.clone(),
-            });
+            self.submit_lane(
+                thread_id,
+                ThreadCommand::Interrupt {
+                    reason: Some("shutdown".to_owned()),
+                },
+            );
         }
         let lane_deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {

@@ -21,13 +21,38 @@ use std::time::Instant;
 
 impl Core {
     pub(crate) fn request_interrupt(&self, thread_id: &ThreadId, reason: Option<String>) -> bool {
-        let Some(_) = self.registry_get(thread_id) else {
+        if self.registry_get(thread_id).is_none() {
             return false;
+        }
+        let mut targets = {
+            let directory = self
+                .directory
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let subtree = directory.subtree(thread_id);
+            if subtree.is_empty() {
+                vec![thread_id.clone()]
+            } else {
+                subtree
+            }
         };
-        self.scheduler_submit_lossy(SchedulerCommand::Interrupt {
-            thread_id: thread_id.clone(),
-        });
-        self.submit_lane(thread_id.clone(), ThreadCommand::Interrupt { reason });
+        if targets.is_empty() {
+            targets.push(thread_id.clone());
+        }
+        for target in targets {
+            if self.registry_get(&target).is_none() {
+                continue;
+            }
+            self.scheduler_submit_lossy(SchedulerCommand::Interrupt {
+                thread_id: target.clone(),
+            });
+            self.submit_lane(
+                target,
+                ThreadCommand::Interrupt {
+                    reason: reason.clone(),
+                },
+            );
+        }
         true
     }
 }
@@ -227,14 +252,7 @@ impl HookHost for Core {
     }
 
     fn interrupt_thread(&self, id: &ThreadId) -> Result<bool, HostError> {
-        if self.registry_get(id).is_none() {
-            return Ok(false);
-        }
-        self.scheduler_submit_lossy(SchedulerCommand::Interrupt {
-            thread_id: id.clone(),
-        });
-        self.submit_lane(id.clone(), ThreadCommand::Interrupt { reason: None });
-        Ok(true)
+        Ok(self.request_interrupt(id, None))
     }
 
     fn retire_thread(&self, id: &ThreadId) -> Result<(), HostError> {

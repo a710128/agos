@@ -290,7 +290,9 @@ impl Thread {
         let mut open_turns = Vec::new();
         if let Some(active) = &state.active {
             match &active.current {
-                CurrentPhase::ModelInFlight { turn, .. } | CurrentPhase::RetryWait { turn, .. } => {
+                CurrentPhase::AwaitingSlot { turn, .. }
+                | CurrentPhase::ModelInFlight { turn, .. }
+                | CurrentPhase::RetryWait { turn, .. } => {
                     open_turns.push(OpenTurnSnapshot {
                         turn_id: turn.turn_id.clone(),
                         trigger_message_id: turn.trigger_message_id.clone(),

@@ -840,6 +840,10 @@ pub enum IdleStatus {
         /// Number of remaining parked work items.
         count: usize,
     },
+    /// Aggregate wait timed out while busy work remained.
+    Timeout,
+    /// Kernel is shutting down or has shut down.
+    ShuttingDown,
 }
 
 /// Extension work counters for scheduler metrics.
@@ -1067,6 +1071,13 @@ pub struct TaskContext {
     pub budgets: TaskBudgets,
 }
 
+impl TaskContext {
+    /// Whether this context represents an internal task surface.
+    pub fn is_internal(&self) -> bool {
+        self.durability == Durability::Ephemeral || self.task_tag.is_some()
+    }
+}
+
 /// Commands delivered to a thread lane through the host port.
 pub enum ThreadCommand {
     /// Enqueue one durable inbox item.
@@ -1116,6 +1127,11 @@ pub enum ThreadCommand {
     CaptureForkPoint {
         /// Reply channel receiving the immutable capture.
         reply: std::sync::mpsc::SyncSender<ForkPoint>,
+    },
+    /// Scheduler granted the model slot for the thread's pending request.
+    SlotGranted {
+        /// Request serial captured at dispatch time; stale grants are released.
+        serial: Option<u64>,
     },
 }
 

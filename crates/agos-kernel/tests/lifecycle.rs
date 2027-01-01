@@ -110,7 +110,7 @@ fn inv_bot_1_inv_bot_2_inv_bot_4_bot_delete_gates_and_cascades_in_plan_order() {
             title: "detached".to_owned(),
             origin: TaskOrigin::Fresh,
             options: ForkOptions {
-                durability: Durability::Durable,
+                durability: Durability::Ephemeral,
                 ownership: Ownership::BotRootDetached,
                 ..ForkOptions::default()
             },
@@ -155,16 +155,16 @@ fn inv_bot_1_inv_bot_2_inv_bot_4_bot_delete_gates_and_cascades_in_plan_order() {
         source.as_str().to_owned(),
         child1.as_str().to_owned(),
         child2.as_str().to_owned(),
-        detached.as_str().to_owned(),
     ];
     assert_eq!(closed_ids, expected);
-    for id in [&source, &child1, &child2, &detached] {
+    for id in [&source, &child1, &child2] {
         assert_eq!(
             kernel.get_thread(id).unwrap().lifecycle,
             LifecycleState::Deleted
         );
     }
     assert!(kernel.get_thread(&ephemeral_child).is_err());
+    assert!(kernel.get_thread(&detached).is_err());
     assert!(kernel.get_bot(&bot_id).unwrap().is_deleted());
     // Gate rejects new work after bot deletion.
     assert!(kernel.create_thread(&bot_id, None, None).is_err());
@@ -196,13 +196,14 @@ fn inv_bot_1_inv_bot_2_inv_bot_4_bot_delete_gates_and_cascades_in_plan_order() {
     )
     .unwrap();
     assert_eq!(kernel2.get_bot(&bot_id).unwrap().status, BotStatus::Deleted);
-    for id in [&source, &child1, &child2, &detached] {
+    for id in [&source, &child1, &child2] {
         assert_eq!(
             kernel2.get_thread(id).unwrap().lifecycle,
             LifecycleState::Deleted
         );
     }
     assert!(kernel2.get_thread(&ephemeral_child).is_err());
+    assert!(kernel2.get_thread(&detached).is_err());
     let metrics = kernel2.scheduler_metrics().unwrap();
     assert_eq!(metrics.threads.running_model, 0);
     assert_eq!(metrics.threads.running_tools, 0);
@@ -235,7 +236,7 @@ fn inv_bot_4_source_subthread_follows_source_and_detached_survives_source_delete
             title: "detached".to_owned(),
             origin: TaskOrigin::Fresh,
             options: ForkOptions {
-                durability: Durability::Durable,
+                durability: Durability::Ephemeral,
                 ownership: Ownership::BotRootDetached,
                 ..ForkOptions::default()
             },
@@ -279,10 +280,7 @@ fn inv_bot_4_source_subthread_follows_source_and_detached_survives_source_delete
     kernel.terminate_thread(&missing, None).unwrap();
     kernel.delete_thread(&missing, None).unwrap();
     kernel.delete_bot(&bot_id, None).unwrap();
-    assert_eq!(
-        kernel.get_thread(&detached).unwrap().lifecycle,
-        LifecycleState::Deleted
-    );
+    assert!(kernel.get_thread(&detached).is_err());
     kernel.shutdown().unwrap();
 }
 

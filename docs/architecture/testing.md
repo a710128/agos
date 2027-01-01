@@ -36,7 +36,8 @@
 
 - **S1**：普通线程（无 fork）mock 一轮对话全回归；fork 垂直切片零复制（Arc 共享/零克隆计数）、前缀 fingerprint 逐字节一致、源追加隔离、fork-of-fork、O(active) 收尾；lane 串行/Thread 并行/Step 工具并行；调度纯策略注入时钟单测；锁外 hook 回归。
 - **S2**：14 场景崩溃矩阵（源前缀未落盘/fork init 先入队/存储故障/乱序落库/段损坏/fork-of-fork 依赖/tombstone 前后/ephemeral 崩溃等）；error-context 不依赖全局 seq 专项（构造反序库断言链序）；运行中写失败 → degraded 后续批次全拒 + 重启丢 tail；T=100/500/1000 行数成本；fork-of-fork 段链查询基准；旧目录拒绝。
-- **S3/S4**：构造顺序回归；M2 生命周期场景底稿（tombstone 收敛/级联序/wait 拒绝跨线程/Job 通知矩阵）按新语义重写全过；ephemeral 0 持久行；retire 幂等/无第二 tracking；死锁回归（max_concurrent=1+池=1：gate pending 槽=0/队列空；lane 内 ForkPoint 不自锁；迟到 gate 完成被 fence 丢弃）；idle 无 lost-wake；默认关闭时 S3 全绿。
+- **S3**：构造顺序回归；M2 生命周期场景底稿（tombstone 收敛/级联序/wait 拒绝跨线程/Job 通知矩阵）按新语义重写全过；ephemeral 0 持久行；retire 幂等/无第二 tracking。
+- **S4**：槽位门禁确定性并发（`max_concurrent=1` 与模型池上限下仅 1 个驱动调用并发、等待方释放后唤醒、取消等待不泄漏槽、驱动 panic 幂等释放、指标不超卖）；gate full fence（迟到/重复/批次变化/interrupt/terminate 丢弃，gate pending 槽=0/队列空/lane 空闲且内部 ForkFrom 可先取槽，interrupt 级联 SourceSubthread 且 detached 存活）；ForkOptions 全量（ephemeral/detached/durable detached 拒绝、优先级 clamp、TaskScoped 长链有界、driver override/background、ToolPolicy Allow/None、task_tag/Internal、hint、步数/调用/ManualClock deadline 预算与迟到结果丢弃）；多 ExtensionRuntime 注册序/错误回滚/shutdown 序；honest busy 单锁+条件变量 idle 无 lost-wake、Timeout/ParkedRemain/ShuttingDown；recovery/续接/重试/预算各路径 `on_turn_settled` 恰一次；默认关闭时 S3 全绿。测试确定性用 `ManualClock`、通道/Barrier、条件变量，无长 sleep、无真实网络/模型。
 - **S5**：store 崩溃注入（tx 前后/逐 rename 间/journal 半行/state 损坏/外部修改哈希冲突）；`--no-live` 结构干跑；365 天合成累积（open 不读 journal/注入上界/省略计数精确/内存峰值不随天数线性）；tidy 水位幂等；journal 启动对账；防作弊 grep 零命中；live 模型后置。
 - **S6**：e2e CLI 发送/订阅/快照对账（含前缀消息不参与对账）/中断/后台/inbox/fork/生命周期/重启恢复；慢订阅断开隔离；Internal `not_found`；`<agos_tool_unavailable>` 注记；错误码全表；`thread.fork` 参数映射与组合视图。
 - **S7**：80 例真实模型 `--jobs 4` 分模式分批（先 no/real 定功能，再补 naive/oracle）；`manual_rubric` 人工抽检；`--llm-judge` 可后置；独立 reviewer 防作弊清单；`check_docs.py --strict` 未引用 INV 清零；性能报告（fork O(1)/恢复线性/注入预算/后台 driver 每例调用与费用增量/collector 积压深度/`load_history_graph` 启动税）。

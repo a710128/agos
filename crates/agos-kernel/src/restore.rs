@@ -281,10 +281,23 @@ fn convert_snapshot(
     Ok((data, snapshot.fork, restore_input))
 }
 
+fn push_active_runtime(
+    active: &mut Vec<Arc<dyn ExtensionRuntime>>,
+    runtime: Arc<dyn ExtensionRuntime>,
+) {
+    if !active
+        .iter()
+        .any(|existing| Arc::ptr_eq(existing, &runtime))
+    {
+        active.push(runtime);
+    }
+}
+
 fn restore_threads(
     core: &Arc<Core>,
     loaded: &LoadedState,
     segments: &BTreeMap<SegmentId, Arc<HistorySegment>>,
+    active_runtimes: &mut Vec<Arc<dyn ExtensionRuntime>>,
 ) -> Result<(), KernelError> {
     let ledger: Arc<dyn LedgerSource> = Arc::new(KernelLedgerSource);
     for record in &loaded.ordered_threads {
@@ -359,6 +372,7 @@ fn restore_threads(
         }
         for runtime in core.extension_runtimes() {
             runtime.restore_thread(&ctx)?;
+            push_active_runtime(active_runtimes, runtime);
         }
     }
     Ok(())
@@ -417,10 +431,10 @@ pub(crate) fn assemble_core(core: Arc<Core>, hooks: KernelHooks) -> Result<(), K
         }
     };
 
-    let mut started_runtimes: Vec<Arc<dyn ExtensionRuntime>> = Vec::new();
+    let mut active_runtimes: Vec<Arc<dyn ExtensionRuntime>> = Vec::new();
     let result = (|| -> Result<(), KernelError> {
         // 4. Restore every durable thread from own snapshot plus shared head Arc.
-        restore_threads(&core, &loaded, &segments)?;
+        restore_threads(&core, &loaded, &segments, &mut active_runtimes)?;
 
         // 5. Tombstone/Bot deletion convergence before recover.
         converge_and_recover(&core, &loaded)?;
@@ -435,7 +449,7 @@ pub(crate) fn assemble_core(core: Arc<Core>, hooks: KernelHooks) -> Result<(), K
             .collect();
         for runtime in core.extension_runtimes() {
             runtime.startup(&active_bots)?;
-            started_runtimes.push(runtime);
+            push_active_runtime(&mut active_runtimes, runtime);
         }
 
         // 7. Rebuild runnable set: register active threads with the scheduler.
@@ -508,7 +522,7 @@ pub(crate) fn assemble_core(core: Arc<Core>, hooks: KernelHooks) -> Result<(), K
             Ok(())
         }
         Err(error) => {
-            for runtime in started_runtimes.into_iter().rev() {
+            for runtime in active_runtimes.into_iter().rev() {
                 let _ = runtime.shutdown();
             }
             core.shutdown_components_on_failure();

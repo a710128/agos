@@ -91,7 +91,7 @@ impl Thread {
     }
 
     pub(super) fn try_start_activation(self: &Arc<Self>, run_gate: bool) {
-        let (ctx, gates, pending_ids) = {
+        let (ctx, gates, batch_ids) = {
             let state = self
                 .state
                 .lock()
@@ -107,17 +107,15 @@ impl Thread {
             if pending.is_empty() || !pending.iter().any(|item| item.wake) {
                 return;
             }
-            let trigger = Self::select_root_batch(&pending)
-                .into_iter()
-                .next()
-                .map(|item| item.id.clone());
-            let Some(trigger) = trigger else {
+            let selected = Self::select_root_batch(&pending);
+            let Some(first) = selected.first() else {
                 return;
             };
             let root = RootTurnKey {
                 thread_id: self.id.clone(),
-                trigger_message_id: trigger,
+                trigger_message_id: first.id.clone(),
             };
+            let batch_ids: Vec<MessageId> = selected.iter().map(|item| item.id.clone()).collect();
             let ctx = PreResponseCtx {
                 bot_id: self.bot_id.clone(),
                 thread_id: self.id.clone(),
@@ -126,9 +124,8 @@ impl Thread {
                 now: self.host.now(),
                 pending_inbox_ids: pending.iter().map(|item| item.id.clone()).collect(),
             };
-            (ctx, self.hooks.pre_response_gates.clone(), pending)
+            (ctx, self.hooks.pre_response_gates.clone(), batch_ids)
         };
-        let _ = pending_ids;
         if run_gate {
             for gate in gates {
                 match gate.prepare_turn(&ctx, &*self.host) {
@@ -146,6 +143,7 @@ impl Thread {
                             state.pending_gate = Some(PendingGate {
                                 gate_id,
                                 root: ctx.root.clone(),
+                                batch_ids,
                             });
                             state.phase = ExecutionPhase::GatePending;
                         }
@@ -183,7 +181,7 @@ impl Thread {
     }
 
     fn activate_root_after_gate(self: &Arc<Self>, predicted_root: &RootTurnKey) {
-        let (batches, root_trigger) = {
+        let (batches, deadline) = {
             let mut state = self
                 .state
                 .lock()
@@ -262,19 +260,19 @@ impl Thread {
             };
             state.active = Some(active);
             state.phase = ExecutionPhase::Working;
-            (vec![batch], root)
+            let deadline = state.budgets.deadline_ms.map(|ms| (now, ms));
+            (vec![batch], deadline)
         };
-        let _ = root_trigger;
+        if let Some((now, ms)) = deadline {
+            self.schedule_root_deadline(now, ms);
+        }
         self.publish(batches);
-        self.host.request_wake(self.id.clone());
         self.begin_model_turn();
     }
 
     pub(super) fn handle_gate_complete(self: &Arc<Self>, gate_id: GateId, outcome: GateOutcome) {
-        // S1 fence: validate the gate identifier and that the reviewed root trigger is
-        // still the next root batch trigger. Cancelling or replacing the trigger while
-        // the gate is pending makes Ready stale so no unreviewed root can activate.
-        // TODO(S4): full fence coverage (persistent generation/turn identity) lands in S4.
+        // Full fence: validate gate id and the exact reviewed root identity and trigger
+        // batch captured when the gate was requested.
         let root = {
             let mut state = self
                 .state
@@ -287,13 +285,14 @@ impl Thread {
                 return;
             }
             let root = pending.root.clone();
+            let expected_batch = pending.batch_ids.clone();
             let pending_items = state.inbox.pending_items();
-            let actual_trigger = Self::select_root_batch(&pending_items)
-                .into_iter()
-                .next()
-                .map(|item| item.id);
+            let selected = Self::select_root_batch(&pending_items);
+            let actual_batch: Vec<MessageId> =
+                selected.iter().map(|item| item.id.clone()).collect();
             let root_still_valid = root.thread_id == self.id
-                && actual_trigger.as_ref() == Some(&root.trigger_message_id);
+                && actual_batch.first() == Some(&root.trigger_message_id)
+                && actual_batch == expected_batch;
             state.pending_gate = None;
             if state.phase == ExecutionPhase::GatePending {
                 state.phase = ExecutionPhase::Idle;

@@ -42,9 +42,16 @@ impl Core {
             )));
         }
         // Notify extension runtimes before publishing lifecycle state; a failing
-        // runtime rejects creation without partial bot state.
+        // runtime rejects creation and compensates previously notified runtimes.
+        let mut notified: Vec<Arc<dyn agos_thread::ExtensionRuntime>> = Vec::new();
         for runtime in self.extension_runtimes() {
-            runtime.bot_created(&bot_id)?;
+            if let Err(error) = runtime.bot_created(&bot_id) {
+                for previous in notified.into_iter().rev() {
+                    let _ = previous.bot_deleted(&bot_id);
+                }
+                return Err(KernelError::Extension(error));
+            }
+            notified.push(runtime);
         }
         {
             let mut directory = self
@@ -167,7 +174,8 @@ impl Core {
         }
         if durability == Durability::Durable && ownership == Ownership::BotRootDetached {
             return Err(KernelError::Fork(ForkError::InvalidOptions(
-                "durable detached forks are unsupported; use a Fresh detached task".to_owned(),
+                "durable detached tasks are unsupported: task metadata is not persisted; use Ephemeral"
+                    .to_owned(),
             )));
         }
         let env = self.thread_env(env_driver);
@@ -262,6 +270,12 @@ impl Core {
         bot_priority: u8,
     ) -> Result<ThreadId, KernelError> {
         let options = &spec.options;
+        if options.durability == Durability::Durable {
+            return Err(KernelError::Fork(ForkError::InvalidOptions(
+                "durable detached tasks are unsupported: task metadata is not persisted; use Ephemeral"
+                    .to_owned(),
+            )));
+        }
         let resolved_priority = match options.priority {
             PriorityPolicy::EqualSource => bot_priority,
             PriorityPolicy::LowFloor(floor) => floor.max(bot_priority),

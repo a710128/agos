@@ -627,6 +627,92 @@ impl Thread {
         if let Some(batch) = resume_batch {
             self.publish(vec![batch]);
         }
+        // Recovery cancellation settles every affected root turn exactly once.
+        // A successful auto-resume continuation keeps the root open; its terminal
+        // settle is emitted when the resumed execution finishes.
+        let will_resume = should_resume && resume_attempt.unwrap_or(1) <= MAX_TURN_RESUMES;
+        if open_work
+            && !will_resume
+            && let Some(last) = last_active_turn
+        {
+            let root_trigger = last.trigger_message_id.clone();
+            let root_turns: Vec<&RestoredTurn> = recovery
+                .turns
+                .iter()
+                .filter(|turn| !turn.history_only && turn.trigger_message_id == root_trigger)
+                .collect();
+            let turn_ids: Vec<TurnId> =
+                root_turns.iter().map(|turn| turn.turn_id.clone()).collect();
+            let reply_ids: BTreeSet<MessageId> = root_turns
+                .iter()
+                .map(|turn| turn.reply_message_id.clone())
+                .collect();
+            let mut call_ids: BTreeSet<ToolCallId> = recovery
+                .tools
+                .iter()
+                .map(|tool| tool.call_id.clone())
+                .collect();
+            for job in &recovery.jobs {
+                call_ids.insert(job.call_id.clone());
+            }
+            for message in own_messages.iter().chain(cleanup_messages.iter()) {
+                if reply_ids.contains(&message.id) {
+                    for block in &message.content {
+                        if let ContentBlock::ToolCall { call_id, .. } = block {
+                            call_ids.insert(call_id.clone());
+                        }
+                    }
+                }
+            }
+            let mut message_ids = Vec::new();
+            if !own_messages.iter().any(|m| m.id == root_trigger) {
+                message_ids.push(root_trigger.clone());
+            }
+            for message in own_messages.iter().chain(cleanup_messages.iter()) {
+                let is_tool_message = message.content.iter().any(|block| match block {
+                    ContentBlock::ToolCall { call_id, .. }
+                    | ContentBlock::ToolResult { call_id, .. } => call_ids.contains(call_id),
+                    ContentBlock::Text { .. } => false,
+                });
+                if (message.id == root_trigger
+                    || reply_ids.contains(&message.id)
+                    || is_tool_message)
+                    && !message_ids.contains(&message.id)
+                {
+                    message_ids.push(message.id.clone());
+                }
+            }
+            let final_reply_message_id = root_turns
+                .iter()
+                .rev()
+                .find(|turn| turn.responded && !turn.failed)
+                .map(|turn| turn.reply_message_id.clone());
+            let settled = TurnSettled {
+                bot_id: self.bot_id.clone(),
+                thread_id: self.id.clone(),
+                root: RootTurnKey {
+                    thread_id: self.id.clone(),
+                    trigger_message_id: root_trigger.clone(),
+                },
+                turn_ids,
+                trigger_message_id: root_trigger,
+                final_reply_message_id,
+                message_ids,
+                tool_call_ids: call_ids.into_iter().collect(),
+                outcome: if exhausted_error.is_some() {
+                    TurnOutcome::Failed
+                } else {
+                    TurnOutcome::Cancelled
+                },
+                task_tag: self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .task_tag
+                    .clone(),
+            };
+            self.notify_settled(settled);
+        }
         let _ = recovery.steer_changed_inbox_ids;
         Ok(())
     }
@@ -643,7 +729,8 @@ impl Thread {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(active) = &state.active
-            && let CurrentPhase::ModelInFlight { cancel, .. } = &active.current
+            && let CurrentPhase::AwaitingSlot { cancel, .. }
+            | CurrentPhase::ModelInFlight { cancel, .. } = &active.current
         {
             cancel.cancel();
             return true;

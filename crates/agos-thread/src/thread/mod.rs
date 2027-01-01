@@ -283,6 +283,7 @@ impl InboxStore {
 struct PendingGate {
     gate_id: GateId,
     root: RootTurnKey,
+    batch_ids: Vec<MessageId>,
 }
 
 #[derive(Clone)]
@@ -322,6 +323,13 @@ struct TurnRuntime {
 }
 
 enum CurrentPhase {
+    AwaitingSlot {
+        turn: TurnRuntime,
+        attempt_serial: u64,
+        cancel: CancellationToken,
+        retries: u32,
+        snapshot: Box<ProjectionSnapshot>,
+    },
     ModelInFlight {
         turn: TurnRuntime,
         attempt_serial: u64,
@@ -973,6 +981,7 @@ impl Thread {
                 let point = self.capture_fork_point();
                 let _ = reply.send(point);
             }
+            ThreadCommand::SlotGranted { serial } => self.handle_slot_granted(serial),
         }
     }
 
@@ -1074,11 +1083,52 @@ impl Thread {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match state.active.as_ref().map(|active| &active.current) {
-            Some(CurrentPhase::ModelInFlight { .. })
+            Some(CurrentPhase::AwaitingSlot { .. })
+            | Some(CurrentPhase::ModelInFlight { .. })
             | Some(CurrentPhase::RetryWait { .. })
             | Some(CurrentPhase::ToolsRunning { .. }) => 1,
             _ => 0,
         }
+    }
+
+    /// Serial of the model request currently waiting for a scheduler slot.
+    pub fn slot_request_serial(&self) -> Option<u64> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match state.active.as_ref().map(|active| &active.current) {
+            Some(CurrentPhase::AwaitingSlot { attempt_serial, .. }) => Some(*attempt_serial),
+            _ => None,
+        }
+    }
+
+    /// Whether this thread is internal (ephemeral or tagged task).
+    pub fn is_internal(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .task_context()
+            .is_internal()
+    }
+
+    pub(super) fn deadline_token(&self) -> DeadlineToken {
+        DeadlineToken::new(self.id.as_str())
+    }
+
+    pub(super) fn schedule_root_deadline(&self, now: Timestamp, deadline_ms: u64) {
+        let Some(hook_host) = &self.hook_host else {
+            return;
+        };
+        let at = Timestamp::from_unix_millis(now.as_unix_millis().saturating_add(deadline_ms));
+        let _ = hook_host.schedule_deadline(self.deadline_token(), at);
+    }
+
+    pub(super) fn cancel_root_deadline(&self) {
+        let Some(hook_host) = &self.hook_host else {
+            return;
+        };
+        let _ = hook_host.cancel_deadline(&self.deadline_token());
     }
 
     /// Return the backing model driver name.
