@@ -55,36 +55,63 @@
 ## 存储 schema（v0 一步到位）
 
 ```sql
-event_log(seq PK, kind, bot_id, thread_id, payload, created_at, segment_id, segment_parent_id)
-  INDEX (segment_id); INDEX (thread_id, seq); INDEX (bot_id, seq)
+schema_meta(key PK, value)                    -- schema_version = 1
+event_log(seq PK, kind, bot_id, thread_id NULL, payload TEXT, created_at,
+  segment_id NULL, segment_parent_id NULL)
+  INDEX (segment_id); INDEX (thread_id, seq); INDEX (bot_id, seq); append-only triggers
 history_segments(segment_id PK, owner_thread_id, parent_segment_id NULL,
   first_seq, last_seq, created_seq, CHECK(last_seq >= first_seq))
 forks(thread_id PK, source_thread_id, prefix_head_segment_id NULL, init_segment_id,
   payload_json, created_seq)
-threads(head_segment_id, ...) / bots / messages / thread_history / inbox_items
-turns(history_only 列) / tool_calls / background_jobs / job_wait_consumed
-model_requests / model_responses / checkpoints / turn_resumes /
-execution_interruptions / wake_signals
+threads(id PK, bot_id, title NULL, parent_thread_id NULL, priority, status, head_segment_id NULL,
+  created_at, created_seq, tombstone_reason NULL)
+bots(id PK, name NULL, priority, status, created_at, created_seq)
+messages(id PK, thread_id, message_json, item_type NULL, wake, dedup_key, created_at, first_seq,
+  UNIQUE(thread_id, dedup_key)); thread_history(thread_id, seq, message_id, PK(thread_id,seq))
+inbox_items(id PK, thread_id, item_type, delivery, wake, item_json, dedup_key, created_at,
+  enqueue_seq, UNIQUE(thread_id, dedup_key))
+model_requests/checkpoints/turn_resumes/execution_interruptions/wake_signals(seq PK, ...);
+model_responses(seq PK, ...); turns(thread_id, turn_id, ..., history_only, PK(thread_id,turn_id))
+tool_calls(thread_id, call_id, bot_id, ..., status, ..., history_only, PK(thread_id,call_id),
+  partial UNIQUE(bot_id, idempotency_key) WHERE history_only=0)
+background_jobs(job_id PK, ..., notification_id UNIQUE, notification_state, ...);
+job_wait_consumed(job_id PK, seq, thread_id, wait_call_ids_json, notification_id NULL)
 ```
 
-- `event_log` 是唯一真相（append-only）；`history_segments` 与全部投影都可由 `event_log` 重建。storage 内部全局 `seq` 只用于落库顺序/索引，不进入事件、协议或恢复语义。
-- 旧版本数据目录拒绝启动并提示新建；不做 schema 迁移兼容。
-- 投影允许孤儿 terminal 行：无对应 started 的 terminal 行保留为历史呈现行，不参与活跃恢复、不触发唯一性冲突。
+- `event_log` 是唯一真相（append-only）；`history_segments` 与全部投影都可由 `event_log` 重建。storage 内部全局 `seq` 只用于落库顺序/索引，不进入事件、协议或恢复语义；`messages.message_json` 与 `event_log.payload` 存稳定 JSON 文本。
+- 旧版本数据目录/未知或不可解析的 `schema_version` 以 `StorageError::UnsupportedSchema{found: Option<String>, expected}` 显式拒绝并提示新建数据目录（保留原始 found 文本）；不做 schema 迁移兼容。当前 v0 schema version 为 `1`。
+- 投影允许孤儿 terminal 行：仅 fork init 收尾的 `tool.call.failed`/`model.failed`/`step.checkpointed` 在 `tool_calls`/`turns`/`checkpoints` 中标 `history_only=1`（可无 started/requested），保留为历史呈现行、不参与活跃恢复、不触发唯一性冲突；非 fork init 流中无对应 requested/started 的 terminal（含 `model.failed`/`tool.call.failed`/`step.checkpointed`）整批拒绝且零行；普通终态重复追加仍冲突拒绝。
+
+### 存储 API、错误与诊断
+
+- `Storage::open(path)` / `open_with_options(path, StorageOptions{queue_capacity=4096, manual_writer=false})` / `open_in_memory*`；`schema_version()`、`counts()`、`list_bots/get_bot/list_threads/get_thread/list_forks`。
+- 同步入队：`StorageEnqueueHandle`（`Storage::enqueue_handle()`，Clone）与 `Storage::enqueue_thread(ThreadEventBatch)` / `enqueue_bot(BotEventBatch)` 返回 `EnqueueOutcome{Accepted|DroppedDegraded|DroppedQueueFull}`；关闭后（含已 degraded 的线程/bot）一律先返回 `StorageError::Closed`；纯 volatile 批次以 `StorageError::VolatileBatchNotPersisted` 拒绝（混合批仅落 durable 事件）。
+- writer 接口：`flush()` barrier（后台 writer 处于 paused 时立即返回 `StorageError::WriterPaused`，不永久阻塞；manual 模式由调用线程 step drain）；`shutdown()` drain 后停止并 join；`pause_writer()/resume_writer()`；`manual_writer=true` 时无后台线程，用 `writer_step()` 单步（返回 `StepOutcome{item_id,outcome}`，`WriteOutcome{Persisted|Failed(StorageError)|DroppedDegraded|Empty}`）与 `flush()` 同步 drain。`Drop` 安全不 panic：后台模式 best-effort drain 后 join；manual 模式丢弃未处理队列（测试崩溃模拟语义）。
+- 故障注入（测试支持，稳定 API）：`inject_write_failure()` / `inject_write_failure_nth(n)` 使第 n 个到达 commit 的批次在提交前失败并整批回滚；`fault_pending()`。
+- 诊断：`diagnostics() -> DiagnosticsSnapshot{degraded_threads, degraded_bots, failed_batches, dropped_batches, queued_batches, queue_capacity, processed_batches, last_error: Option<Diagnostic>, recent}`；`Diagnostic{sequence, thread_id?, bot_id?, kind: WriteFailed|QueueFull|DegradedDrop, message}`；`is_thread_degraded/is_bot_degraded`。诊断仅进程内状态，不持久化。
+- `StorageError` 主要变体：`Sqlite/Json/Batch/InvalidEvent/Conflict/ForkValidation/NotFound{entity,id}/UnsupportedSchema{found,expected}/VolatileBatchNotPersisted/CorruptHistory{thread_id?,segment_id?,reason}/Closed/WriterPaused/LockPoisoned/InjectedFault`；写失败批次整批回滚并附诊断。
+
+### 投影与恢复快照接口
+
+- 读查询：`thread_history(thread_id)`（段链顺序、共享前缀以 viewer `with_thread_id` 视图返回）、`thread_history_page(thread_id, &HistoryQuery)`（复用 domain `filter_history`）、`message_projections(thread_id)`/`error_context_for_message`/`thread_terminal_error`（按段链定位终态错误与下一条 user 消息）、`tool_calls_query(&ToolCallQuery)`、`background_jobs_query(&BackgroundJobQuery)`、`job_wait_consumed(thread_id)`。
+- `load_history_graph() -> HistoryGraph{segments: Vec<HistorySegmentDto>}`：先验证段图再按 parent-first 拓扑顺序一次加载（O(唯一事件/消息)）；DTO 保留源 `Message.thread_id` 与源 payload，不复制前缀。校验项：所有 parent 存在、无环、每个 owner 的 own 段单线且 head 一致、fork init segment parent == `prefix_head_segment_id` 且归属/链正确、source 同 bot、每段事件行覆盖 `first_seq..last_seq` 且行数等于区间跨度（无中间缺行）；任何不符合返回 `CorruptHistory`（带 thread/segment 诊断），查询悬挂 parent/段缺失/范围不符同样 fail-closed。
+- `rebuild_projections() -> RebuildReport{events_replayed, segments_rebuilt}`：仅凭 `event_log` 在单事务内重建 `history_segments` 与全部投影；按段 parent 拓扑顺序重放（不依赖全局 seq 大小），幂等；缺段/坏 payload/范围不符 fail-closed 并回滚保持原投影。
+- `thread_restore_input(thread_id) -> ThreadRestoreInput{bot_id, thread_id, head_segment_id?, fork?}`；`thread_recovery_snapshot(thread_id)` 只返回 own 状态行（`events`/`messages` 仅 own 段、不含/不复制共享前缀；`pending_inbox`、`tool_calls` 仅非 history-only、`jobs`、`job_wait_consumed`、`turns`/`checkpoints` 带 `history_only` 标记、`resume_counts`、`terminal_error` own 摘要、`logical_terminal_error` 仅摘要、`interrupted_suspended`、`steer_changed_inbox_ids`、`fork: Option<ForkRestore>`）。kernel S3 据此构造 `ThreadRestoreInput` 与恢复状态，`Thread::restore` 只消费 own 快照与共享图 head 引用。
 
 ## 写入语义
 
 1. **同步 publish 入队**：Thread publish 时同步把批次 push 进 storage writer 内存队列（O(1)，无 SQLite IO、不等落盘，best-effort 契约）。同一 lane 内源前缀批次必先于其 fork init 批次进入**全局 FIFO writer**；bot 事件以 `BotEventBatch` 直写同一队列。
-2. **有界队列**：writer 队列上限默认 4096 批；满时丢整批并记诊断计数，同时按第 3 条把该线程置 degraded。
-3. **运行期写失败 = fail-stop degraded**：任一批次写 SQLite 失败（或被队列丢弃）后，该线程持久化进入 degraded：后续批次一律诊断后丢弃、停止持久化；进程继续以内存语义服务；重启后该线程回到最后成功持久化的批。禁止跳过失败批次继续写后续（否则段链断裂、恢复图校验整库拒启）。
-4. **append 校验**：含 `thread.forked` 的批次要求 `segment.parent` 已存在、`owner == source_thread_id`、同 bot；普通批次 parent 必须是该线程当前 own head；不满足则整批拒绝并诊断，不悬挂 fork。
-5. **优雅停机**：shutdown 先 drain writer（队列内批次全部落盘）再关线程/停宿主/join 执行池，正常停机不丢尾部。
-6. **fork init 收尾事件**：不改变活跃 ledger；无 started 的 terminal 事件不产生活跃项，rebuild 按孤儿 terminal 规则保留历史呈现行。
+2. **有界队列**：writer 队列上限默认 4096 批；满时丢整批并记诊断计数，同时按第 3 条把该线程置 degraded。已在该线程缺口前入队的批次仍可落盘；缺口批次及之后批次不再持久化。
+3. **运行期写失败 = fail-stop degraded**：任一批次写 SQLite 失败后该线程持久化进入 degraded：失败批次整批回滚，该线程后续（含已入队但序号在失败批次之后）批次一律诊断后丢弃、停止持久化；进程继续以内存语义服务；重启后该线程回到最后成功持久化的批。禁止跳过失败批次继续写后续（否则段链断裂、恢复图校验整库拒启）。bot 事件写失败按 bot 级 degraded（只阻止该 bot 后续 `BotEventBatch`，不影响其线程批次）；队列满丢弃的 bot 批同样按 bot 级处理。其他线程/其他 bot 不受影响。
+4. **append 校验**：含 `thread.forked` 的 fork init 批次必须以 `thread.created` 开头、`parent_thread_id == source_thread_id`、只有一个 `thread.forked`、`segment.parent == prefix_head_segment_id`；若 `prefix_head` 为 `Some(parent)` 则该段必须已存在、`owner == source_thread_id`、同 bot、且源线程存在并位于源链；缺父/owner 不符/不同 bot/形状不符整批拒绝并诊断，绝不悬挂 fork（无 parent 的 fork init 在源已有 head 时拒绝）。普通批次：新线程首段 parent 必须为 `None` 且首事件为 `thread.created`；已有线程 parent 必须等于当前 `threads.head_segment_id`、不得重复 `thread.created`；不满足整批回滚。
+5. **优雅停机**：`flush()` barrier 等待已入队批次处理完（后台 paused 时返回 `WriterPaused`）；`shutdown()` 先 drain writer（队列内批次全部落盘）再关 writer 线程（随后 kernel 关宿主/join 执行池），正常停机不丢尾部；关闭后入队一律返回 `Closed`。
+6. **fork init 收尾事件**：不改变活跃 ledger；无 started/requested 的 terminal 事件只允许出现在 fork init 内并按 `history_only` 孤儿规则保留，rebuild 同样处理；非 fork init 流的孤儿 terminal 整批拒绝。`job.started` 必须引用同线程活动 tool call 且 turn/reply/tool_name 一致。
 7. **逻辑顺序一律按段链**：段内按落库 `seq`，跨段按 parent 链；error-context 定位、next-user 定位等一切顺序比较使用段链顺序，不使用全局 `seq`，不假设源前缀与 fork tail 的全局 `seq` 大小关系。
 
 ## 恢复与启动（固定序列）
 
 1. 打开并校验 storage（新 schema；旧目录显式拒绝启动提示新建）；必要时 rebuild 投影。
-2. `load_history_graph()` 一次加载共享段图（O(总唯一事件)，全量常驻内存是 v0 已知规模限制；后续方向为按 own head 懒解析 parent 链 + LRU）。段缺失/环/own 段不单线/owner 不符 → **fail-closed 显式报错拒绝启动**，不静默空、截断或错序。
+2. `load_history_graph()` 先校验后一次加载共享段图（O(总唯一事件)，全量常驻内存是 v0 已知规模限制；后续方向为按 own head 懒解析 parent 链 + LRU）。段缺失/事件范围不符/环/own 段不单线/head 不符/fork 前缀不符/owner 不符 → **fail-closed 显式 `CorruptHistory` 拒绝启动**，不静默空、截断或错序。
 3. 读 bots/threads 拓扑（父先子）→ `Thread::restore`（own 状态 + head 引用，不加载不复制前缀）→ 挂订阅/注册。
 4. 扩展 `restore_thread`（顺序 tools → memory，经 `LedgerSource` opaque 行）。
 5. bot 收敛计划：先对 tombstone 后代执行 terminate/delete（这些不进入 recover）。
@@ -115,8 +142,8 @@ execution_interruptions / wake_signals
 ## 实现入口
 
 - `agos-domain`（`Spec: docs/architecture/persistence.md`）：事件/ID/消息/共享段/逻辑历史与过滤纯函数、订阅契约。
-- `agos-storage`（`Spec: docs/architecture/persistence.md`）：schema、writer、投影与 rebuild、段图加载/校验、恢复 DTO。
-- 骨架阶段仅为模块占位；实现按 roadmap S1/S2 落地。
+- `agos-storage`（`Spec: docs/architecture/persistence.md`）：schema/初始化、同步入队句柄与全局 FIFO writer、write-step/fault 注入、fail-stop 诊断、投影与 rebuild、段图加载/校验、恢复快照与只读查询；S2 已实现。
+- `agos-domain` 事件/共享类型与 `agos-storage` 存储面已按 S1/S2 落地；后续切片继续补齐 kernel 恢复装配。
 
 ## 待定问题
 
