@@ -4,8 +4,8 @@
 
 use agos_domain::{
     BotId, ContentBlock, Delivery, EventEnvelope, ForkRestore, HistoryPage, HistoryQuery,
-    HistorySnapshot, InboxItem, JobSnapshot, JsonValue, LogicalHistory, MessageId, RootTurnKey,
-    SegmentId, TaskTag, ThreadId, Timestamp, ToolCallId, TurnId, TurnSettled,
+    HistorySnapshot, InboxItem, JobSnapshot, JsonValue, LogicalHistory, Message, MessageId,
+    RootTurnKey, SegmentId, TaskTag, ThreadId, Timestamp, ToolCallId, TurnId, TurnSettled,
 };
 use agos_model::{DEFAULT_TASK_RECENT, ModelDriver, TailBlock};
 use std::collections::BTreeSet;
@@ -485,6 +485,49 @@ impl fmt::Debug for ForkPoint {
     }
 }
 
+/// Read-only history source error for extension queries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HistorySourceError {
+    /// Thread or entity was not found.
+    NotFound,
+    /// Caller identity is not allowed to access the target.
+    Forbidden,
+    /// History is currently unreadable.
+    Unavailable(String),
+}
+
+impl fmt::Display for HistorySourceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound => f.write_str("history target not found"),
+            Self::Forbidden => f.write_str("history access forbidden"),
+            Self::Unavailable(message) => write!(f, "history unavailable: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for HistorySourceError {}
+
+/// Read-only history query port for extensions.
+pub trait HistorySource: Send + Sync {
+    /// Load the full logical history view for one Bot-owned Thread.
+    fn thread_history(
+        &self,
+        bot_id: &BotId,
+        thread_id: &ThreadId,
+    ) -> Result<LogicalHistory, HistorySourceError>;
+
+    /// List Thread identifiers owned by one Bot.
+    fn bot_threads(&self, _bot_id: &BotId) -> Result<Vec<ThreadId>, HistorySourceError> {
+        Ok(Vec::new())
+    }
+
+    /// List durable root turns that already reached terminal settlement.
+    fn settled_turns(&self, _bot_id: &BotId) -> Result<Vec<TurnSettled>, HistorySourceError> {
+        Ok(Vec::new())
+    }
+}
+
 /// Pre-response gate decision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GateDecision {
@@ -520,6 +563,8 @@ pub struct PreResponseCtx {
     pub now: Timestamp,
     /// Pending inbox item identifiers visible at activation time.
     pub pending_inbox_ids: Vec<MessageId>,
+    /// Trigger batch messages selected for this activation (not yet delivered).
+    pub trigger_messages: Vec<Message>,
 }
 
 /// Thread host port implemented by the kernel/runtime layer.
@@ -606,6 +651,41 @@ pub trait HookHost: Send + Sync {
     fn now(&self) -> Timestamp;
     /// Injected identifier generator.
     fn ids(&self) -> &dyn agos_domain::IdGenerator;
+    /// List persisted and live Thread identifiers owned by one Bot.
+    fn list_bot_threads(&self, bot: &BotId) -> Result<Vec<ThreadId>, HostError> {
+        let _ = bot;
+        Err(HostError::Invalid(
+            "bot thread enumeration is not supported by this host".to_owned(),
+        ))
+    }
+    /// Load the full logical history view for one Bot-owned Thread.
+    fn full_history(&self, bot: &BotId, id: &ThreadId) -> Result<LogicalHistory, HostError> {
+        let _ = (bot, id);
+        Err(HostError::Invalid(
+            "full history lookup is not supported by this host".to_owned(),
+        ))
+    }
+    /// List durable root turns that already reached a terminal settlement.
+    fn settled_turns(&self, bot: &BotId) -> Result<Vec<TurnSettled>, HostError> {
+        let _ = bot;
+        Ok(Vec::new())
+    }
+    /// Schedule one extension callback at an injected timestamp.
+    fn schedule_callback(
+        &self,
+        at: Timestamp,
+        callback: Box<dyn FnOnce() + Send + 'static>,
+    ) -> Result<TimerKey, HostError> {
+        let _ = (at, callback);
+        Err(HostError::Invalid(
+            "extension callbacks are not supported by this host".to_owned(),
+        ))
+    }
+    /// Cancel a scheduled extension callback; returns whether it was pending.
+    fn cancel_callback(&self, key: TimerKey) -> bool {
+        let _ = key;
+        false
+    }
 }
 
 /// Wake payload passed through `HookHost::wake_thread`.

@@ -116,6 +116,22 @@ impl Thread {
                 trigger_message_id: first.id.clone(),
             };
             let batch_ids: Vec<MessageId> = selected.iter().map(|item| item.id.clone()).collect();
+            let trigger_messages: Vec<Message> = selected
+                .iter()
+                .map(|item| {
+                    Message::from_parts(
+                        item.id.clone(),
+                        self.id.clone(),
+                        item.source.clone(),
+                        Some(item.item_type),
+                        item.content.clone(),
+                        item.wake,
+                        item.dedup_key.clone(),
+                        item.metadata.clone(),
+                        item.created_at,
+                    )
+                })
+                .collect();
             let ctx = PreResponseCtx {
                 bot_id: self.bot_id.clone(),
                 thread_id: self.id.clone(),
@@ -123,6 +139,7 @@ impl Thread {
                 task_tag: state.task_tag.clone(),
                 now: self.host.now(),
                 pending_inbox_ids: pending.iter().map(|item| item.id.clone()).collect(),
+                trigger_messages,
             };
             (ctx, self.hooks.pre_response_gates.clone(), batch_ids)
         };

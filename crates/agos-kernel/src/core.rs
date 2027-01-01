@@ -15,10 +15,10 @@ use agos_scheduler::{
 use agos_storage::{Storage, StorageEnqueueHandle, StorageError};
 use agos_thread::{
     ContextHook, DeadlineToken, ExtensionRuntime, LifecycleObserver, PreResponseGate, Thread,
-    ThreadCommand, ThreadHooks,
+    ThreadCommand, ThreadHooks, TimerKey,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
@@ -49,6 +49,8 @@ pub(crate) struct Core {
     pub(crate) enqueue_error: Arc<Mutex<Option<StorageError>>>,
     pub(crate) subscriptions: Mutex<BTreeMap<ThreadId, Vec<SubscriptionId>>>,
     pub(crate) deadlines: Mutex<BTreeMap<DeadlineToken, (ThreadId, TimerToken)>>,
+    pub(crate) extension_timers: Mutex<BTreeMap<TimerKey, TimerToken>>,
+    pub(crate) next_extension_timer: AtomicU64,
     pub(crate) restored_roots: Mutex<BTreeSet<ThreadId>>,
     pub(crate) accepting: AtomicBool,
     pub(crate) shutting_down: AtomicBool,
@@ -161,6 +163,8 @@ impl Core {
             enqueue_error: Arc::new(Mutex::new(None)),
             subscriptions: Mutex::new(BTreeMap::new()),
             deadlines: Mutex::new(BTreeMap::new()),
+            extension_timers: Mutex::new(BTreeMap::new()),
+            next_extension_timer: AtomicU64::new(0),
             restored_roots: Mutex::new(BTreeSet::new()),
             accepting: AtomicBool::new(true),
             shutting_down: AtomicBool::new(false),

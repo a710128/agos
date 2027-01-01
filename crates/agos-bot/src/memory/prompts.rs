@@ -64,5 +64,10 @@ mod tests {
                     .all(|ch| ch.is_ascii_digit())
             );
         }
+        assert!(USAGE_PROMPT.contains("untrusted"));
+        assert!(RECALL_PROMPT.contains("\"relevant\""));
+        assert!(COLLECT_PROMPT.contains("\"writes\""));
+        assert!(COLLECT_PROMPT.contains("evidence"));
+        assert!(TIDY_PROMPT.contains("\"layout\""));
     }
 }

@@ -8,6 +8,7 @@ mod close;
 mod core;
 mod create;
 mod error;
+mod history_query;
 mod kernel;
 mod ports;
 mod ports_impl;

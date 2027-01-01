@@ -4,14 +4,17 @@
 
 use crate::core::Core;
 use crate::error::KernelError;
-use agos_domain::{BotId, HistoryQuery, HistorySnapshot, IdGenerator, ThreadId, Timestamp};
+use agos_domain::{
+    BotId, HistoryQuery, HistorySnapshot, IdGenerator, LogicalHistory, ThreadId, Timestamp,
+    TurnSettled,
+};
 use agos_model::ModelDriver;
 use agos_runtime_host::HostClock;
 use agos_scheduler::SchedulerConfig;
 use agos_storage::Storage;
 use agos_thread::{
-    ContextHook, ExtensionRuntime, ForkOptions, HookHost, LifecycleObserver, PreResponseGate,
-    ThreadHost, ToolSource,
+    ContextHook, ExtensionRuntime, ForkOptions, HistorySource, HistorySourceError, HookHost,
+    HostError, LifecycleObserver, PreResponseGate, ThreadHost, ToolSource,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -145,8 +148,60 @@ impl HistoryPort {
         bot: &BotId,
         thread: &ThreadId,
         query: HistoryQuery,
-    ) -> Result<HistorySnapshot, agos_thread::HostError> {
+    ) -> Result<HistorySnapshot, HostError> {
         <Core as HookHost>::thread_history(&self.core, bot, thread, query)
+    }
+
+    /// Load the full logical history view for one bot-owned thread.
+    pub fn full_history(
+        &self,
+        bot: &BotId,
+        thread: &ThreadId,
+    ) -> Result<LogicalHistory, HostError> {
+        <Core as HookHost>::full_history(&self.core, bot, thread)
+    }
+
+    /// List thread identifiers owned by one bot.
+    pub fn bot_threads(&self, bot: &BotId) -> Result<Vec<ThreadId>, HostError> {
+        <Core as HookHost>::list_bot_threads(&self.core, bot)
+    }
+
+    /// List durable terminal root turns for one bot.
+    pub fn settled_turns(&self, bot: &BotId) -> Result<Vec<TurnSettled>, HostError> {
+        <Core as HookHost>::settled_turns(&self.core, bot)
+    }
+}
+
+fn map_history_source_error(error: HostError) -> HistorySourceError {
+    match error {
+        HostError::NotFound => HistorySourceError::NotFound,
+        HostError::Conflict(message) => {
+            if message.contains("denied") {
+                HistorySourceError::Forbidden
+            } else {
+                HistorySourceError::Unavailable(message)
+            }
+        }
+        other => HistorySourceError::Unavailable(other.to_string()),
+    }
+}
+
+impl HistorySource for HistoryPort {
+    fn thread_history(
+        &self,
+        bot_id: &BotId,
+        thread_id: &ThreadId,
+    ) -> Result<LogicalHistory, HistorySourceError> {
+        self.full_history(bot_id, thread_id)
+            .map_err(map_history_source_error)
+    }
+
+    fn bot_threads(&self, bot_id: &BotId) -> Result<Vec<ThreadId>, HistorySourceError> {
+        HistoryPort::bot_threads(self, bot_id).map_err(map_history_source_error)
+    }
+
+    fn settled_turns(&self, bot_id: &BotId) -> Result<Vec<TurnSettled>, HistorySourceError> {
+        HistoryPort::settled_turns(self, bot_id).map_err(map_history_source_error)
     }
 }
 

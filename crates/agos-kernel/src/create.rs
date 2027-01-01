@@ -124,7 +124,11 @@ impl Core {
                 meta.bot_id
             )));
         }
-        if source_thread.lifecycle_state() != agos_thread::LifecycleState::Active {
+        let detached_ephemeral = options.durability == Durability::Ephemeral
+            && options.ownership == Ownership::BotRootDetached;
+        if source_thread.lifecycle_state() != agos_thread::LifecycleState::Active
+            && !detached_ephemeral
+        {
             return Err(KernelError::Fork(ForkError::SourceUnavailable));
         }
         let point = source_thread.capture_fork_point_via_lane();
@@ -161,11 +165,13 @@ impl Core {
                 "cross-bot fork".to_owned(),
             )));
         }
-        if source_meta.status != agos_thread::LifecycleState::Active {
-            return Err(KernelError::Fork(ForkError::SourceUnavailable));
-        }
         let durability = options.durability;
         let ownership = options.ownership;
+        let detached_ephemeral =
+            durability == Durability::Ephemeral && ownership == Ownership::BotRootDetached;
+        if source_meta.status != agos_thread::LifecycleState::Active && !detached_ephemeral {
+            return Err(KernelError::Fork(ForkError::SourceUnavailable));
+        }
         let task_tag = options.task_tag.clone();
         if durability == Durability::Durable && source_meta.kind.is_ephemeral() {
             return Err(KernelError::Fork(ForkError::InvalidOptions(
@@ -247,7 +253,11 @@ impl Core {
                         "task bot does not own the fork source".to_owned(),
                     ));
                 }
-                if source_thread.lifecycle_state() != agos_thread::LifecycleState::Active {
+                let detached_ephemeral = spec.options.durability == Durability::Ephemeral
+                    && spec.options.ownership == Ownership::BotRootDetached;
+                if source_thread.lifecycle_state() != agos_thread::LifecycleState::Active
+                    && !detached_ephemeral
+                {
                     return Err(KernelError::Fork(ForkError::SourceUnavailable));
                 }
                 let point = source_thread.capture_fork_point_via_lane();

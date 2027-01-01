@@ -130,6 +130,7 @@ pub struct MemoryView {
     pages: BTreeMap<PagePath, Arc<Page>>,
     archive_pages: BTreeSet<PagePath>,
     diagnostics: Vec<String>,
+    memory_root: Option<PathBuf>,
 }
 
 impl MemoryView {
@@ -141,6 +142,7 @@ impl MemoryView {
             pages: BTreeMap::new(),
             archive_pages: BTreeSet::new(),
             diagnostics: vec!["store_unavailable".to_owned()],
+            memory_root: None,
         }
     }
 
@@ -149,6 +151,7 @@ impl MemoryView {
         pages: BTreeMap<PagePath, Arc<Page>>,
         archive_pages: BTreeSet<PagePath>,
         diagnostics: Vec<String>,
+        memory_root: Option<PathBuf>,
     ) -> Self {
         Self {
             bot_id,
@@ -156,6 +159,7 @@ impl MemoryView {
             pages,
             archive_pages,
             diagnostics,
+            memory_root,
         }
     }
 
@@ -187,6 +191,11 @@ impl MemoryView {
     /// Store diagnostics recorded at open/recovery.
     pub fn diagnostics(&self) -> &[String] {
         &self.diagnostics
+    }
+
+    /// Logical root path for lazy journal reference rendering.
+    pub(crate) fn memory_root(&self) -> Option<&std::path::Path> {
+        self.memory_root.as_deref()
     }
 
     /// Find one entry by ID across healthy active pages.
@@ -520,6 +529,7 @@ impl BotStore {
             pages.clone(),
             archive_paths.clone(),
             diagnostics.clone(),
+            Some(memory_root.clone()),
         ));
         let view_handle = MemoryViewHandle::new(memory_root.clone(), view);
         Ok(Self {
@@ -576,6 +586,7 @@ impl BotStore {
             pages.clone(),
             archive_paths.clone(),
             diagnostics.clone(),
+            Some(memory_root.clone()),
         ));
         let view_handle = MemoryViewHandle::new(memory_root.clone(), view);
         Ok(Self {
@@ -931,6 +942,7 @@ impl BotStore {
             self.pages.clone(),
             self.archive_paths(),
             self.diagnostics.clone(),
+            Some(self.memory_root.clone()),
         ));
         self.view_handle.replace(view);
         Ok(CommitReport {

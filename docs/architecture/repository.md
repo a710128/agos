@@ -71,7 +71,7 @@ L0: thread ─▶ domain, model            （不依赖 scheduler/storage/runtim
 | 事件信封/`ThreadEventBatch`/`BotEventBatch`/`SegmentMeta`/全部 payload、ID、`TaskTag`、`JobSnapshot`、`TurnSettled`、`RootTurnKey`、`HistoryQuery/HistoryPage/HistorySnapshot`、`ThreadRestoreInput`、`HistorySegmentDto`、`HistorySegment`、`LogicalHistory`、`filter_history` | `agos-domain` | 纯数据/纯函数；storage 产 DTO、kernel 转 `Arc` 段 |
 | `ModelDriver/ModelInput/ModelEvent/TailBlock`（及 `ModelError`/取消） | `agos-model` | rig 适配与 thread 消费 |
 | `DispatchSink/WakeSink/DispatchDecision` | `agos-scheduler` | 参数仅 domain `ThreadId`；kernel 注入 lane 路由闭包 |
-| `ThreadHost`、`HookHost`、`ContextHook`、`ToolSource`、`LifecycleObserver`、`PreResponseGate`、`ExtensionRuntime`、`ToolSpec`、`ToolPolicy`、`TaskSpec`、`ForkOptions`、`ForkPoint`、`TaskContext`、`PreResponseCtx`、`GateDecision/GateOutcome`、`IdleStatus`、`TimerKey/TimerGuard`、`DeadlineToken`、`TaskWindow/ProjectionScope` | `agos-thread` | kernel 实现/注册；bot/tools 消费；thread 源码零 memory 术语 |
+| `ThreadHost`、`HookHost`、`HistorySource`、`HistorySourceError`、`ContextHook`、`ToolSource`、`LifecycleObserver`、`PreResponseGate`、`ExtensionRuntime`、`ToolSpec`、`ToolPolicy`、`TaskSpec`、`ForkOptions`、`ForkPoint`、`TaskContext`、`PreResponseCtx`、`GateDecision/GateOutcome`、`IdleStatus`、`TimerKey/TimerGuard`、`DeadlineToken`、`TaskWindow/ProjectionScope` | `agos-thread` | kernel 实现/注册；bot/tools 消费；thread 源码零 memory 术语 |
 | `BotThreadHost`（`close_thread`） | `agos-bot`（消费方定义） | kernel 实现 |
 | `MemoryConfig/MemorySubsystem` | `agos-bot` | server/bench 构造；值与校验唯一定义在 bot |
 

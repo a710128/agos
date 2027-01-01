@@ -438,6 +438,9 @@ pub(crate) fn assemble_core(core: Arc<Core>, hooks: KernelHooks) -> Result<(), K
 
         // 5. Tombstone/Bot deletion convergence before recover.
         converge_and_recover(&core, &loaded)?;
+        // Flush recovery/reconvergence writes before extensions read durable
+        // history during startup reconciliation.
+        core.flush_storage()?;
 
         // 6. Extension startup for active bots in registration order.
         let active_bots: Vec<BotId> = loaded

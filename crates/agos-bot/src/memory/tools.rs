@@ -6,7 +6,8 @@ use crate::memory::journal;
 use crate::memory::model::{Entry, EntryId, EntryKind, EntryStatus, Page, PagePath};
 use crate::memory::store::MemoryViewHandle;
 use agos_domain::{
-    BotId, HistoryQuery, JsonValue, LogicalHistory, MessageId, ThreadId, TurnId, filter_history,
+    BotId, HistoryQuery, JsonValue, LogicalHistory, MessageId, ThreadId, TurnId, TurnSettled,
+    filter_history,
 };
 use agos_thread::{
     TaskContext, ToolCallRequest, ToolError, ToolExecution, ToolName, ToolSource, ToolSpec,
@@ -51,6 +52,16 @@ pub trait HistoryPort: Send + Sync {
         bot_id: &BotId,
         thread_id: &ThreadId,
     ) -> Result<LogicalHistory, HistoryPortError>;
+
+    /// List thread identifiers owned by one bot (durable and live).
+    fn bot_threads(&self, _bot_id: &BotId) -> Result<Vec<ThreadId>, HistoryPortError> {
+        Ok(Vec::new())
+    }
+
+    /// List durable root turns that already reached terminal settlement.
+    fn settled_root_turns(&self, _bot_id: &BotId) -> Result<Vec<TurnSettled>, HistoryPortError> {
+        Ok(Vec::new())
+    }
 }
 
 /// History port error.
@@ -212,6 +223,22 @@ impl MemoryTools {
             Self::spec_search_journal(),
             Self::spec_read_history(),
         ]
+    }
+
+    /// Return the read-only memory tool specs visible under `ctx` policy.
+    pub fn specs_for_context(ctx: &TaskContext) -> Vec<ToolSpec> {
+        Self::specs_all()
+            .into_iter()
+            .filter(|spec| ctx.tool_policy.allows(&spec.name))
+            .collect()
+    }
+
+    /// All five read-only tool names as a policy allow set.
+    pub fn read_only_tool_names() -> std::collections::BTreeSet<ToolName> {
+        MEMORY_TOOL_NAMES
+            .iter()
+            .map(|name| ToolName::new(*name))
+            .collect()
     }
 
     fn dispatch(&self, tool: &str, input: &Value, ctx: &TaskContext) -> Result<Value, ToolFailure> {

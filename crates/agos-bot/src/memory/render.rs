@@ -3,10 +3,11 @@
 //! Spec: docs/architecture/memory-retrieval.md
 
 use crate::memory::config::MemoryConfig;
+use crate::memory::journal;
 use crate::memory::model::{Entry, EntryId, EntryKind, EntryStatus, PagePath};
 use crate::memory::prompts::USAGE_PROMPT;
 use crate::memory::store::MemoryView;
-use agos_domain::{Provenance, RootTurnKey};
+use agos_domain::{Provenance, RootTurnKey, TurnId};
 use agos_model::{MEMORY_CONTEXT_MARKER, StableMarker, TailBlock};
 
 /// One recalled memory reference with a short reason.
@@ -190,23 +191,33 @@ pub fn render_context(
     if let Some(recall) = recall {
         let mut seen = std::collections::BTreeSet::new();
         for item in &recall.relevant {
-            let Some(id) = EntryId::parse(&item.ref_id) else {
+            let (ref_label, summary) = if let Some(id) = EntryId::parse(&item.ref_id) {
+                if !seen.insert(item.ref_id.clone()) {
+                    continue;
+                }
+                let Some((_page, entry)) = view.entry(id) else {
+                    continue;
+                };
+                if entry.status != EntryStatus::Active {
+                    continue;
+                }
+                (id.to_string(), entry.summary().to_owned())
+            } else if let Some((date, turn)) = parse_journal_ref(&item.ref_id) {
+                if !seen.insert(item.ref_id.clone()) {
+                    continue;
+                }
+                let Some(summary) = journal_ref_summary_for(view, date, &turn) else {
+                    continue;
+                };
+                (item.ref_id.clone(), summary)
+            } else {
                 continue;
             };
-            if !seen.insert(id) {
-                continue;
-            }
-            let Some((_page, entry)) = view.entry(id) else {
-                continue;
-            };
-            if entry.status != EntryStatus::Active {
-                continue;
-            }
             let why = single_line(&item.why);
             let line = if why.is_empty() {
-                format!("- [{id}] {}", entry.summary())
+                format!("- [{ref_label}] {summary}")
             } else {
-                format!("- [{id}] {} — {why}", entry.summary())
+                format!("- [{ref_label}] {summary} — {why}")
             };
             budget.try_push(&mut recalled_lines, line, Section::Recalled);
         }
@@ -359,6 +370,75 @@ fn render_kind_section(
 
 fn root_page_path(kind: EntryKind) -> PagePath {
     PagePath::parse(&format!("{}.md", kind.dir_name())).expect("static root path")
+}
+
+/// Whether a view carries any injectable active content or shard directory.
+pub fn has_injectable_content(view: &MemoryView) -> bool {
+    view.is_available() && (has_any_active_entry(view) || sharded_present(view))
+}
+
+/// Parse a logical journal reference `journal:<YYYY-MM-DD>:<turn_id>`.
+pub fn parse_journal_ref(ref_id: &str) -> Option<(&str, TurnId)> {
+    let rest = ref_id.strip_prefix("journal:")?;
+    let (date, turn_text) = rest.split_once(':')?;
+    if !crate::memory::model::is_valid_date(date) {
+        return None;
+    }
+    let turn = TurnId::parse(turn_text).ok()?;
+    Some((date, turn))
+}
+
+fn journal_ref_summary_for(view: &MemoryView, date: &str, turn: &TurnId) -> Option<String> {
+    let root = view.memory_root()?;
+    let mut found = None;
+    journal::visit_journal(root, Some(date), Some(date), |line| {
+        if &line.root_turn_id == turn || line.turn_ids.iter().any(|id| id == turn) {
+            found = Some(single_line(&line.summary));
+            false
+        } else {
+            true
+        }
+    })
+    .ok()?;
+    found
+}
+
+/// Authoritative summary for a journal reference using the view root.
+pub fn journal_ref_summary(view: &MemoryView, ref_id: &str) -> Option<String> {
+    let (date, turn) = parse_journal_ref(ref_id)?;
+    journal_ref_summary_for(view, date, &turn)
+}
+
+/// Validate one recall reference against the current authoritative snapshot.
+pub fn recall_ref_is_valid(view: &MemoryView, ref_id: &str) -> bool {
+    if let Some(id) = EntryId::parse(ref_id) {
+        return view
+            .entry(id)
+            .is_some_and(|(_, entry)| entry.status == EntryStatus::Active);
+    }
+    if let Some((date, turn)) = parse_journal_ref(ref_id) {
+        return journal_ref_summary_for(view, date, &turn).is_some();
+    }
+    false
+}
+
+/// Render the static memory index/usage sections without the outer context marker.
+pub fn render_static_index(
+    view: &MemoryView,
+    config: &MemoryConfig,
+    today: &str,
+) -> Option<String> {
+    let text = render_context(view, config, today, None)?;
+    let mut body = text
+        .strip_prefix(MEMORY_CONTEXT_MARKER)
+        .unwrap_or(&text)
+        .trim_start_matches('\n');
+    if let Some(stripped) = body.strip_suffix("</agos_memory_context>\n") {
+        body = stripped;
+    } else if let Some(stripped) = body.strip_suffix("</agos_memory_context>") {
+        body = stripped;
+    }
+    Some(body.trim_end().to_owned())
 }
 
 /// Assemble the single trailing Context tail block for one model request.

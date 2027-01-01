@@ -8,7 +8,7 @@
 mod bot;
 mod directory;
 mod host;
-mod memory;
+pub mod memory;
 mod plan;
 
 pub use bot::{
@@ -23,3 +23,6 @@ pub use plan::{
     BotCascadePlan, BotCascadeStep, CascadeAction, CascadeEntry, CascadePlan, cascade_action_for,
     plan_restart_convergence,
 };
+
+pub use memory::config::MemoryConfig;
+pub use memory::subsystem::{MemorySubsystem, MemorySubsystemError};

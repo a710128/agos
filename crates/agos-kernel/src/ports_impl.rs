@@ -4,6 +4,7 @@
 
 use crate::core::Core;
 use crate::error::KernelError;
+use agos_domain::LogicalHistory;
 use agos_domain::{
     BotId, GateId, HistoryPage, HistoryQuery, HistorySnapshot, IdGenerator, ThreadId, Timestamp,
     filter_history,
@@ -401,5 +402,71 @@ impl HookHost for Core {
 
     fn ids(&self) -> &dyn IdGenerator {
         Core::ids(self)
+    }
+
+    fn list_bot_threads(&self, bot: &BotId) -> Result<Vec<ThreadId>, HostError> {
+        crate::history_query::list_bot_threads(self, bot)
+    }
+
+    fn full_history(&self, bot: &BotId, id: &ThreadId) -> Result<LogicalHistory, HostError> {
+        crate::history_query::full_history(self, bot, id)
+    }
+
+    fn settled_turns(&self, bot: &BotId) -> Result<Vec<agos_domain::TurnSettled>, HostError> {
+        crate::history_query::settled_turns(self, bot)
+    }
+
+    fn schedule_callback(
+        &self,
+        at: Timestamp,
+        callback: Box<dyn FnOnce() + Send + 'static>,
+    ) -> Result<TimerKey, HostError> {
+        let Some(runtime) = self.runtime.get() else {
+            return Err(HostError::Internal(
+                "runtime host is not started".to_owned(),
+            ));
+        };
+        let key = TimerKey::new(
+            self.next_extension_timer
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+        );
+        let timer = Arc::clone(&runtime.timer);
+        let weak = Arc::downgrade(&self.arc());
+        let callback_key = key;
+        let mut guard = self
+            .extension_timers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let token = timer
+            .schedule_at(at.as_unix_millis(), move || {
+                if let Some(core) = weak.upgrade() {
+                    core.extension_timers
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&callback_key);
+                }
+                callback();
+            })
+            .map_err(|error| HostError::Internal(error.to_string()))?;
+        guard.insert(key, token);
+        Ok(key)
+    }
+
+    fn cancel_callback(&self, key: TimerKey) -> bool {
+        let removed = self
+            .extension_timers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&key);
+        match removed {
+            Some(token) => {
+                if let Some(runtime) = self.runtime.get() {
+                    runtime.timer.cancel(&token)
+                } else {
+                    false
+                }
+            }
+            None => false,
+        }
     }
 }
