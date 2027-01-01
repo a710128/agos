@@ -3,15 +3,21 @@
 Agos is an Agent OS kernel written in safe Rust: a long-running client-server
 system with Bot-scoped memory, persistent Threads, and a slot-based scheduler.
 
-This repository contains the Rust workspace and the M2 implementation described
-in [`docs/roadmap.md`](docs/roadmap.md). M2 (including the WP-S7 closure audit
-and cleanup) is the current completed baseline: Thread-centric L0/L1/L2 crates,
-scheduler/retry/recovery, inbox and lifecycle semantics, volatile protocol
-stream + snapshot reconciliation, `agos-tools` fake/Job/wait runtime, and the
-`agos-model-rig` adapter wired through the `agos-server` composition root. M3a
-(prompt-driven dynamic file memory, journal, read-only retrieval/injection,
-hooks, tidy) and M3b (compaction), plus M4 (real tools/MCP, real provider
-configuration/network integration, recording/replay) remain future milestones.
+This repository contains the Rust workspace and the M2 + M3a P1 implementation
+described in [`docs/roadmap.md`](docs/roadmap.md). M2 (including the WP-S7
+closure audit and cleanup) is the completed baseline: Thread-centric L0/L1/L2
+crates, scheduler/retry/recovery, inbox and lifecycle semantics, volatile
+protocol stream + snapshot reconciliation, `agos-tools` fake/Job/wait runtime,
+and the `agos-model-rig` adapter wired through the `agos-server` composition
+root. M3a P1 has landed the `agos-bot::memory` file-backed storage foundation
+(rules/knowledge/facts/journal, entry schema and stable IDs, `state.json` and
+derived index rebuild, single-writer atomic writes, Bot identity/delete gates,
+user/pinned protection, `MemoryConfig`, read-only queries, and constructible
+read-only tool handler/`ToolHook` adapter) without kernel/thread/server/tools
+wiring. M3a P2–P4 (timely write hooks, context injection, journal 回查, bench
+`real`, tidy, prompt iteration), M3b (compaction), and M4 (real tools/MCP, real
+provider configuration/network integration, recording/replay) remain future
+milestones.
 The authoritative design lives in
 [`docs/README.md`](docs/README.md); start with [`docs/product.md`](docs/product.md),
 [`docs/architecture/kernel.md`](docs/architecture/kernel.md),
@@ -45,7 +51,9 @@ cargo test --workspace
 `python3 scripts/check_docs.py` is the authoritative documentation check; the
 `xtask` wrapper only orchestrates it together with Rust formatting, linting, and
 tests. `python3 scripts/check_docs.py --strict` promotes uncited invariant
-warnings to errors; the only remaining uncited invariants are deliberately
-unimplemented M3a/M3b/M4 memory, retrieval, compaction, real-tool, MCP, and
-protocol-adaptation constraints. See [`docs/README.md`](docs/README.md) for the documentation rules
+warnings to errors; P1 memory invariants (`INV-MEM-1/2/3/4/5/8`,
+`INV-TOOL-2`, `INV-PERSIST-6`) are now cited by real tests, and the remaining
+uncited invariants are deliberately unimplemented M3a P2/P3 (timely
+write/retrieval/tidy), M3b (compaction), and M4 (real-tool, MCP, and
+protocol-adaptation) constraints. See [`docs/README.md`](docs/README.md) for the documentation rules
 and [`AGENTS.md`](AGENTS.md) for contribution workflow.

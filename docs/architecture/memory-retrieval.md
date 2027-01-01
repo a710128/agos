@@ -12,7 +12,7 @@
 
 - 记忆检索/注入实现位于 L1 `agos-bot` 的 memory 模块，使用通用 hooks（`ContextHook::inject_context` 与记忆只读工具作为 `ToolHook` 定义）经 kernel 固定顺序注册注入 Thread；不依赖 `agos-storage` 或事件日志；Thread 不认识 memory 术语/类型/路径，只接收通用 hook 的上下文贡献并像普通只读工具一样调用工具。
 - 内核/`agos-bot` 从 Bot 记忆目录派生可搜索索引（v0 以文本全文检索为主；不引入 embedding/向量语义检索，推迟到后续确认）。索引是派生视图，可从规则/知识/事实/日志文件删除重建，**记忆文件才是事实来源**；索引包含全文倒排、日期与 thread/turn 映射；写入后增量更新或按版本/mtime 懒重建；索引损坏自动重建并记录诊断；检索只返回调用方 Bot 命名空间内的结果（`INV-RET-4`）。
-- **M3 状态**：设计已接受（ADR-0027）；当前 M2 代码仅有边界占位，索引、注入、工具待 M3a P1–P2 实现；旧 M2 预检索占位端口代码在 P1/P2 清理（见 [`../architecture/repository.md`](repository.md) 的 M3 清理计划）。
+- **M3 状态**：设计已接受（ADR-0027）；M3a P1 已在 `agos-bot::memory` 落地派生文本索引基础（`index/` 可重建、损坏/缺失自动重建）以及可构造的只读记忆工具定义/handler/`ToolHook` 适配器（条目/索引列出、读取、active 记忆搜索、基础 journal 检索/读取，含调用方 Bot 身份隔离与逻辑引用输出）；`memory_context` 注入、通用 hooks/后台任务、kernel 固定顺序注入、完整 journal 回查工具与按引用回查原 Thread 历史留 P2；旧 M2 预检索占位端口代码仍待 P2 清理（P1 未改 kernel/product 其他 crate；见 [`../architecture/repository.md`](repository.md) 的 M3 清理计划）。
 
 ## 唤醒注入与 `memory_context`
 
@@ -35,7 +35,7 @@
 
 主 Thread 只暴露**只读**记忆工具集合（作为 `ToolHook` 工具定义注入；普通 `NonWaitable` 工具路径，`INV-TOOL-2` 隔离）：
 
-- 读取/列出条目与索引：按逻辑引用/条目 ID/分片读取完整条目；列出索引/分片摘要；搜索 active 记忆（全文检索，按确定性排序返回逻辑引用 + 摘要 + 行范围/ID）。
+- 读取/列出条目与索引：按逻辑引用/条目 ID/分片读取完整条目；列出索引/分片摘要；搜索 active 记忆（全文检索，按确定性排序返回逻辑引用 + 摘要 + 行范围/ID）。P1 已实现该组只读工具的定义/handler（`memory_list`/`memory_read`/`memory_search`）及只读隔离测试，kernel 注入与按引用回查原 Thread 历史留 P2。
 - 检索 journal：按日期范围/关键词/thread/turn 搜索 `journal/YYYY-MM-DD.jsonl` 摘要，返回摘要与原始 `thread_id`/`turn_id`/消息/事件引用，只读、按日期分片定位不整篇加载。
 - 按引用回查原 Thread 历史：通过内核通用只读 Thread 历史查询端口（见 [`kernel.md`](kernel.md)、[`threads.md`](threads.md)）按 journal 记录的 `thread_id`/`turn_id`/`message_id` 读取调用方 Bot 内原 Thread 的只读历史片段，供模型回看原对话细节（不暴露真实存储/不修改原 Thread/不跨 Bot）。
 - 工具返回逻辑引用/ID/出处与摘要，绝不返回真实磁盘路径；失败作为模型可见工具错误结果返回，不使 Thread 崩溃；工具**没有**写入/编辑/删除接口。

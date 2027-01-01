@@ -10,7 +10,7 @@
 
 ## 归属、隔离与文件写入模型
 
-- 记忆逻辑位于 **`agos-bot` 包内 `memory` 模块**（文件存储/检索/tidy/journal/hooks/prompt 等子模块），通过 Thread 提供的通用 hooks/公开方法操作 Thread；`agos-thread` 不依赖 `agos-bot`，不认识 memory 术语、类型或存储。`agos-bot` 允许依赖 `agos-model`（用于投影 helper/后台模型请求），仅 `memory` 子模块允许受限普通文件 IO（`std::fs`、原子替换；manifest 守卫在 P1/P2 更新，仍禁止 storage/SQL/线程/sleep/真实时钟/第三方 IO 依赖；时间通过注入时钟/`HookHost`）。不存在独立 `agos-memory` crate。**M3 状态**：设计已接受（ADR-0027）；当前 M2 代码仍为边界占位与 `TODO(M3)`，P0 只改文档，实际实现按 roadmap 的 M3a P1–P4 落地。
+- 记忆逻辑位于 **`agos-bot` 包内 `memory` 模块**（文件存储/检索/tidy/journal/hooks/prompt 等子模块），通过 Thread 提供的通用 hooks/公开方法操作 Thread；`agos-thread` 不依赖 `agos-bot`，不认识 memory 术语、类型或存储。`agos-bot` 允许依赖 `agos-model`（用于投影 helper/后台模型请求），仅 `memory` 子模块允许受限普通文件 IO（`std::fs`、原子替换；manifest 守卫已更新为仅放行 memory 子模块的受限文件 IO，仍禁止 storage/SQL/线程/sleep/真实时钟/第三方 IO 依赖；时间通过注入时钟/`HookHost`）。不存在独立 `agos-memory` crate。**M3 状态**：设计已接受（ADR-0027）；M3a P1 已落地文件存储基础（条目 schema/四类存储/journal/state/派生索引/单写者原子写/损坏容忍/Bot 身份与删除 gate/`MemoryConfig` 结构与校验/只读查询与可构造只读工具）；P2 及时写入与 hooks/注入/回查、P3 tidy 与动态分片、P4 prompt 迭代仍待按 roadmap 落地。
 - **持久化直接使用普通文件**：每个 Bot 拥有独享逻辑记忆命名空间（消息/工具/模块协议永不暴露真实磁盘路径），文件本身是记忆内容的事实来源；`memory` 模块直接用 `std::fs` 读写文本文件，不依赖 `agos-storage`/SQLite/事务性端口或事件日志，恢复也不从事件日志重建记忆文件。
 - **单写者与原子写**：每 Bot 的记忆写操作由 memory 模块内互斥锁/串行队列串行执行（单写者）；普通文件写入一律“写临时文件 → fsync → rename 原子替换”（目录/单文件按需要 fsync），多文件整理先在内存/staging 完成全部校验再逐文件替换，失败保留旧文件并清理临时文件；写入损坏容忍/恢复（坏行/坏文件诊断、备份/隔离、从 archive/journal 重建可重建状态，绝不静默覆盖旧内容）；只允许 UTF-8 文本文件，拒绝二进制/非法路径/超限结构。Bot 删除后所有入口（工具、hook、后台任务、tidy、检索）以 Bot 状态 gate 拒绝访问（物理清理推迟，事件日志保留 tombstone）。普通 Thread 只读，写入只由 memory 模块后台任务完成（见「及时写入」与「每日 tidy」）。
 - **INV-MEM-1**：内核记忆接口/工具必须以调用方 Bot 身份确定命名空间，跨 Bot 读取、检索或写入必须被拒绝。
@@ -70,7 +70,7 @@
 
 ## 配置与默认
 
-`[memory]` 及子表的键、默认值与校验归属本文（Server 解析见 [`kernel.md`](kernel.md)）；未列实现前均视为待 P1–P3 落地：
+`[memory]` 及子表的键、默认值与校验归属本文（Server 解析见 [`kernel.md`](kernel.md)）；P1 已落地 `MemoryConfig` 结构/默认值与校验（Server 解析转发在 P2 接入），尚未接入的运行时行为仍归属 P2–P3：
 
 | 配置键 | 类型/校验 | 默认值 | 说明 |
 |---|---|---|---|
@@ -88,9 +88,16 @@
 | `memory.shard_soft_lines` | 整数 `>0` | `200` | 单分片软目标（提示 tidy 拆分/索引化，非硬截断） |
 | `memory.max_entry_chars` | 整数 `>0` | `2000` | 单条目/digest 结构 sanity 上限（超出拒绝/要求缩短，不截断用户原文） |
 
+## 实现入口与阶段状态（M3a P1）
+
+- P1 实现位于 `crates/agos-bot/src/memory/`：`config.rs`（`MemoryConfig` 默认值/类型/校验）；`paths.rs`（逻辑路径白名单、日期/分片名校验、逻辑引用解析）；`entry.rs`（`R-`/`K-`/`F-` 条目 schema、元数据解析/序列化、稳定 ID 与关系/确认/protection 字段）；`journal.rs`（`journal/YYYY-MM-DD.jsonl` 记录 schema/校验与查询类型）；`state.rs`（`state.json` schema_version/ID 计数器/水位/待处理基础结构）；`index.rs`（可重建派生文本索引）；`atomic.rs`（受限 UTF-8 文本校验、临时文件+fsync+rename+目录 fsync、多文件 staging 校验应用、损坏隔离备份、符号链接拒绝与受限权限）；`store.rs`（每 Bot 单写者锁、Bot 身份/状态 gate、受保护条目强制校验、只读快照查询/文本搜索/journal 检索）；`tools.rs`（可构造只读工具定义、handler 与 `ToolHook` 适配器，不接线 kernel）。
+- 物理布局仅为 memory 模块内部实现细节：`<home>/bots/<bot_id>/memory/` 下包含平文件 `rules.md`/`facts.md`/`knowledge.md`（及未来 tidy 分片 `rules/<name>.md` 等）、`journal/YYYY-MM-DD.jsonl`、`state.json`、派生 `index/` 与损坏文件旁置备份 `*.corrupt*`；真实路径不通过公开 API/工具结果/注入内容暴露，对外仅使用 `rules.md`、`rules/<topic>.md`、`journal/YYYY-MM-DD.jsonl` 等逻辑路径与条目 ID。
+- P1 只读工具/查询覆盖条目列出、按 ID/逻辑引用/逻辑文件读取、active 记忆文本搜索、基础 journal 按日期/thread/turn/关键词检索与读取；不实现写入/编辑/删除工具。journal append-only 追加按 `(thread_id, turn_id)` 幂等并容忍/诊断坏行或末尾半行；损坏源文件（非 UTF-8/二进制/无法解析）隔离备份不静默覆盖；`state.json`/派生索引损坏或缺失自动重建并可降级。
+- 尚未实现（P2/P3/P4）：每 turn prompt 驱动的总结/提取即时写入与 hooks/后台任务、`memory_context` 注入、kernel/server `[memory]` 配置解析转发与 hooks 注入、按 journal 引用回查原 Thread 历史的工具接线、每日 tidy（合并/拆分/分片/归档/水位补偿）、prompt 资产与 bench `real`；P1 不伪造这些行为。
+
 ## 约束
 
-- 上述 `INV-MEM-1` 至 `INV-MEM-11` 为本文硬约束（定义分布在上文对应小节）；其中 prompt 驱动确认的结构校验不得伪造语义判断，引用格式/必填字段缺失的写入必须拒绝（由 P1/P2 测试引用）。
+- 上述 `INV-MEM-1` 至 `INV-MEM-11` 为本文硬约束（定义分布在上文对应小节）；其中 prompt 驱动确认的结构校验不得伪造语义判断，引用格式/必填字段缺失的写入必须拒绝（由 P1/P2 测试引用；P1 已由条目/journal schema 校验测试覆盖结构字段与引用格式，语义确认判断待 P2 prompt 与测试）。
 
 ## 已解决历史问题
 
