@@ -10,11 +10,13 @@ publish = false
 agos-kernel = { path = "../agos-kernel" }
 agos-model = { path = "../agos-model" }
 agos-model-rig = { path = "../agos-model-rig" }
-agos-tools = { path = "../agos-tools" }
 agos-storage = { path = "../agos-storage" }
 agos-thread = { path = "../agos-thread" }
 agos-domain = { path = "../agos-domain" }
 agos-bot = { path = "../agos-bot" }
+agos-runtime-host = { path = "../agos-runtime-host" }
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 [lints]
 workspace = true

@@ -43,7 +43,7 @@ NORMAL_ALLOWED = {
     "agos-server": {"agos-kernel", "agos-bot", "agos-protocol", "agos-tools", "agos-model-rig", "agos-storage", "agos-domain", "agos-model", "agos-thread", "agos-scheduler", "agos-runtime-host", "serde", "serde_json", "toml"},
     "agos-cli": {"agos-protocol", "agos-domain", "serde", "serde_json"},
     "agos-testkit": {"agos-protocol", "serde_json"},
-    "agos-memory-bench": {"agos-kernel", "agos-model", "agos-model-rig", "agos-tools", "agos-storage", "agos-thread", "agos-domain", "agos-bot"},
+    "agos-memory-bench": {"agos-kernel", "agos-model", "agos-model-rig", "agos-tools", "agos-storage", "agos-thread", "agos-domain", "agos-bot", "agos-runtime-host", "serde", "serde_json"},
     "xtask": set(),
 }
 ALLOWED_DEV = {name: {"agos-testkit"} for name in NORMAL_ALLOWED}

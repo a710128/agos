@@ -54,9 +54,11 @@ dependencies = [
  "agos-kernel",
  "agos-model",
  "agos-model-rig",
+ "agos-runtime-host",
  "agos-storage",
  "agos-thread",
- "agos-tools",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
