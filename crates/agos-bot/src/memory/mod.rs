@@ -21,6 +21,7 @@ pub mod state;
 pub mod store;
 pub mod subsystem;
 mod tidy;
+mod tidy_runtime;
 pub mod tools;
 
 #[cfg(test)]

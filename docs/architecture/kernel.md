@@ -107,7 +107,7 @@ let kernel = Kernel::assemble(ports, KernelHooks {
 
 - `agos-kernel`（`Spec: docs/architecture/kernel.md`）：两阶段构造、注册表、facade、端口实现、hook 装配、idle/shutdown、恢复装配。
 - `agos-bot`（`Spec: docs/architecture/kernel.md`）：Bot 聚合/生命周期事件、所有权树、级联与收敛计划、`BotThreadHost`；memory 模块见 [`memory-store.md`](memory-store.md)。
-- S3/S4 已落地两阶段构造、端口实现、hook 装配与恢复；S5b1 在 `agos-bot` 接入 `MemorySubsystem` 并新增通用 `HistorySource` 查询与扩展回调定时端口（kernel 源码无 memory 术语）；memory 语义见 [`memory-retrieval.md`](memory-retrieval.md)。
+- S3/S4 已落地两阶段构造、端口实现、hook 装配与恢复；S5b1 在 `agos-bot` 接入 `MemorySubsystem` 并新增通用 `HistorySource` 查询与扩展回调定时端口（kernel 源码无 memory 术语）；S5b2a tidy 复用既有 `schedule_callback/cancel_callback` 定时与 `spawn_task_thread(Fresh, Ephemeral)` 内部任务，无需 kernel/thread 语义改动；memory 语义见 [`memory-retrieval.md`](memory-retrieval.md)。
 
 ## 待定问题
 

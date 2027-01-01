@@ -33,6 +33,8 @@ pub const DEFAULT_COLLECTOR_BACKOFF_MAX_MS: u64 = 60_000;
 pub const DEFAULT_TIDY_WINDOW_START_HOUR: u8 = 3;
 /// Default tidy local-time window end hour (08:00).
 pub const DEFAULT_TIDY_WINDOW_END_HOUR: u8 = 8;
+/// Default offset from UTC for tidy local-time window evaluation (minutes).
+pub const DEFAULT_TIDY_TIMEZONE_OFFSET_MINUTES: i32 = 0;
 /// Default soft line target for a tidy page (prompt heuristic only).
 pub const DEFAULT_TIDY_PAGE_SOFT_LINES: usize = 120;
 /// Default soft line target for a tidy shard (prompt heuristic only).
@@ -74,6 +76,8 @@ pub struct MemoryConfig {
     pub tidy_window_start_hour: u8,
     /// Tidy window end hour in local time (exclusive).
     pub tidy_window_end_hour: u8,
+    /// Offset in minutes added to UTC to obtain tidy local time.
+    pub tidy_timezone_offset_minutes: i32,
     /// Soft page line target (prompt heuristic).
     pub tidy_page_soft_lines: usize,
     /// Soft shard line target (prompt heuristic).
@@ -100,6 +104,7 @@ impl Default for MemoryConfig {
             collector_backoff_max_ms: DEFAULT_COLLECTOR_BACKOFF_MAX_MS,
             tidy_window_start_hour: DEFAULT_TIDY_WINDOW_START_HOUR,
             tidy_window_end_hour: DEFAULT_TIDY_WINDOW_END_HOUR,
+            tidy_timezone_offset_minutes: DEFAULT_TIDY_TIMEZONE_OFFSET_MINUTES,
             tidy_page_soft_lines: DEFAULT_TIDY_PAGE_SOFT_LINES,
             tidy_shard_soft_lines: DEFAULT_TIDY_SHARD_SOFT_LINES,
             shard_hard_bytes: DEFAULT_SHARD_HARD_BYTES,
@@ -170,6 +175,9 @@ impl MemoryConfig {
         }
         if self.tidy_window_start_hour >= self.tidy_window_end_hour {
             return fail("tidy window start must be before end");
+        }
+        if !(-12 * 60..=14 * 60).contains(&self.tidy_timezone_offset_minutes) {
+            return fail("tidy timezone offset minutes must be within -720..=840");
         }
         if self.tidy_page_soft_lines == 0 || self.tidy_shard_soft_lines == 0 {
             return fail("tidy soft line targets must be positive");

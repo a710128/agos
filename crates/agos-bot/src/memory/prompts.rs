@@ -9,7 +9,7 @@ pub const RECALL_PROMPT_VERSION: &str = "recall@1";
 /// Version token for the collector prompt asset.
 pub const COLLECT_PROMPT_VERSION: &str = "collect@1";
 /// Version token for the tidy prompt asset.
-pub const TIDY_PROMPT_VERSION: &str = "tidy@1";
+pub const TIDY_PROMPT_VERSION: &str = "tidy@2";
 
 /// Compiled-in memory usage prompt included in the injected context block.
 pub const USAGE_PROMPT: &str = include_str!("prompts/usage.md");

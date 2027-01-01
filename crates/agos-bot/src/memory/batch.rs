@@ -1015,10 +1015,12 @@ pub fn mechanical_shard_ops(
         return None;
     }
     let mut ops = Vec::new();
+    let mut children = Vec::new();
     for (index, chunk) in chunks.into_iter().enumerate() {
         let child_name = format!("part-{:02}", index + 1);
         let child = format!("{base}/{child_name}.md");
         let target = PagePath::parse(&child).ok()?;
+        children.push(target.as_str().to_owned());
         for entry in chunk {
             ops.push(MemoryOp::MoveEntry {
                 id: entry.id,
@@ -1026,6 +1028,23 @@ pub fn mechanical_shard_ops(
             });
         }
     }
+    // Keep a deterministic directory index in the parent page header. The renderer
+    // also derives the shard directory from active pages, so both stay in sync.
+    let mut header = page.header.trim_end_matches('\n').to_owned();
+    if !header.is_empty() {
+        header.push_str("\n\n");
+    }
+    header.push_str("Directory:\n");
+    for child in &children {
+        header.push_str("- page:");
+        header.push_str(child);
+        header.push('\n');
+    }
+    let header = header.trim_end_matches('\n').to_owned();
+    ops.push(MemoryOp::SetPageHeader {
+        page: page_path.clone(),
+        header,
+    });
     Some(ops)
 }
 

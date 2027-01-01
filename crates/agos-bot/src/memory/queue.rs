@@ -2,7 +2,7 @@
 //!
 //! Spec: docs/architecture/memory-retrieval.md
 
-use crate::memory::state::PendingManifest;
+use crate::memory::state::{PendingManifest, TidyPhase, TidyRun, TidyUnit};
 use agos_domain::{
     BotId, GateId, Message, RootTurnKey, TaskTag, ThreadId, TurnId, TurnOutcome, TurnSettled,
 };
@@ -128,7 +128,76 @@ pub(crate) struct ParkedJob {
     pub diagnostic: String,
 }
 
-/// Task tag for deferred tidy tasks (execution lands in the next slice).
+/// Stage of one tidy run/job tracked per Bot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TidyStage {
+    /// Ready to load/create the run, fold safety shards, pick the next unit, or finalize.
+    Ready,
+    /// One unit task thread is active or applying a correction.
+    AwaitingTask {
+        /// Tidy task thread identifier.
+        task_thread: ThreadId,
+    },
+    /// Task settled; result awaits parse/validation/commit in the worker.
+    ResultReady {
+        /// Settled result of the tidy task turn.
+        settled: Box<TurnSettled>,
+        /// Tidy task thread identifier.
+        task_thread: ThreadId,
+    },
+    /// Waiting for an injected timer before the next unit dispatch attempt.
+    Backoff {
+        /// Due timestamp in milliseconds.
+        retry_at_ms: u64,
+        /// Scheduled callback key.
+        timer: Option<TimerKey>,
+    },
+}
+
+/// One in-flight tidy run with durable position and retry metadata.
+#[derive(Debug, Clone)]
+pub(crate) struct TidyJob {
+    /// Monotonic job identifier.
+    pub id: u64,
+    /// Owning Bot.
+    pub bot_id: BotId,
+    /// Current stage.
+    pub stage: TidyStage,
+    /// Busy slot accounting.
+    pub busy: BusySlot,
+    /// In-thread correction retries used for the current unit task.
+    pub corrections: u32,
+    /// Persistence/spawn/task failures used for re-dispatch.
+    pub failures: u32,
+    /// Current tidy task thread, if any.
+    pub task_thread: Option<ThreadId>,
+    /// In-memory run position (persisted with each committed unit).
+    pub run: Option<TidyRun>,
+    /// Unit currently executing in a task thread.
+    pub active_phase: Option<TidyPhase>,
+    /// Unit currently executing in a task thread.
+    pub active_unit: Option<TidyUnit>,
+    /// Unit sequence number of the active unit.
+    pub active_unit_seq: u64,
+    /// Page paths visible when this job started/resumed (excludes pages newly
+    /// created by the run's own commits).
+    pub page_snapshot: Option<Vec<crate::memory::model::PagePath>>,
+}
+
+/// One parked tidy run kept for diagnostics (never blocks Idle).
+#[derive(Debug, Clone)]
+pub(crate) struct ParkedTidy {
+    /// Owning Bot.
+    pub bot_id: BotId,
+    /// Target date that parked.
+    pub target_date: String,
+    /// Local date on which the run parked (blocks same-day retry).
+    pub parked_on: String,
+    /// Diagnostic reason the run was parked.
+    pub diagnostic: String,
+}
+
+/// Task tag for internal tidy tasks.
 pub const TIDY_TASK_TAG: &str = "internal/tidy";
 /// Stable marker for tidy task instructions.
 pub const TIDY_MARKER: &str = "<agos_memory_tidy>";

@@ -3,12 +3,16 @@
 //! Spec: docs/architecture/memory-store.md
 
 use crate::memory::batch::{
-    Batch, EvidenceResolver, MemoryModel, PlanError, PlannedBatch, plan_batch,
+    Batch, BatchActor, EntryDraft, EvidenceResolver, EvidenceSource, MemoryModel, MemoryOp,
+    PlanError, PlannedBatch, mechanical_shard_ops, plan_batch,
 };
+use crate::memory::config::MemoryConfig;
 use crate::memory::fs as memio;
 
 use crate::memory::journal::{self, JournalError, JournalLine, journal_rel_path};
-use crate::memory::model::{Entry, EntryId, EntryKind, Page, PagePath, scan_entry_ids};
+use crate::memory::model::{
+    Entry, EntryId, EntryKind, Page, PagePath, archive_page_for, scan_entry_ids,
+};
 use crate::memory::state::{MEMORY_SCHEMA_VERSION, State, StateError};
 use agos_domain::BotId;
 use serde_json::{Map, Value, json};
@@ -297,6 +301,7 @@ pub struct BotStore {
     fault: Option<FaultPoint>,
     view_handle: MemoryViewHandle,
     journal_index: Option<BTreeMap<String, String>>,
+    config: MemoryConfig,
 }
 
 impl std::fmt::Debug for BotStore {
@@ -315,8 +320,18 @@ impl BotStore {
         bot_id: &BotId,
         resolver: Arc<dyn EvidenceResolver>,
     ) -> Result<Self, StoreError> {
+        Self::open_with_config(home, bot_id, resolver, MemoryConfig::default())
+    }
+
+    /// Open a store with explicit sharding thresholds and config.
+    pub fn open_with_config(
+        home: &Path,
+        bot_id: &BotId,
+        resolver: Arc<dyn EvidenceResolver>,
+        config: MemoryConfig,
+    ) -> Result<Self, StoreError> {
         let memory_root = memory_root_for(home, bot_id);
-        Self::open_at(memory_root, bot_id.clone(), resolver)
+        Self::open_at_with_config(memory_root, bot_id.clone(), resolver, config)
     }
 
     /// Open a store at an explicit memory root (host/tests keep paths internal).
@@ -324,6 +339,15 @@ impl BotStore {
         memory_root: PathBuf,
         bot_id: BotId,
         resolver: Arc<dyn EvidenceResolver>,
+    ) -> Result<Self, StoreError> {
+        Self::open_at_with_config(memory_root, bot_id, resolver, MemoryConfig::default())
+    }
+
+    fn open_at_with_config(
+        memory_root: PathBuf,
+        bot_id: BotId,
+        resolver: Arc<dyn EvidenceResolver>,
+        config: MemoryConfig,
     ) -> Result<Self, StoreError> {
         memio::ensure_root(&memory_root)?;
         memio::ensure_dir(&memory_root, TX_DIR)?;
@@ -349,12 +373,20 @@ impl BotStore {
                             resolver,
                             lock,
                             diagnostics,
+                            config,
                         );
                     }
                 },
                 Err(error) => {
                     diagnostics.push(format!("tx_corrupt: {error}"));
-                    return Self::open_read_only(memory_root, bot_id, resolver, lock, diagnostics);
+                    return Self::open_read_only(
+                        memory_root,
+                        bot_id,
+                        resolver,
+                        lock,
+                        diagnostics,
+                        config,
+                    );
                 }
             }
         }
@@ -547,6 +579,7 @@ impl BotStore {
             fault: None,
             view_handle,
             journal_index: None,
+            config,
         })
     }
 
@@ -556,6 +589,7 @@ impl BotStore {
         resolver: Arc<dyn EvidenceResolver>,
         lock: memio::FileLock,
         diagnostics: Vec<String>,
+        config: MemoryConfig,
     ) -> Result<Self, StoreError> {
         let state = memio::read_text(&memory_root, STATE_FILE)
             .ok()
@@ -604,6 +638,7 @@ impl BotStore {
             fault: None,
             view_handle,
             journal_index: None,
+            config,
         })
     }
 
@@ -714,24 +749,117 @@ impl BotStore {
         Ok(())
     }
 
-    fn load_all_archive_pages_for_plan(
+    fn load_needed_archive_pages(
         &self,
+        batch: &Batch,
         model_pages: &mut BTreeMap<PagePath, Arc<Page>>,
     ) -> Result<(), StoreError> {
-        for path in &self.archive_pages {
-            self.load_archive_page_for_plan(path, model_pages)?;
+        if batch.ops.is_empty() {
+            return Ok(());
+        }
+        // Automatic tidy batches only touch active pages; load archive pages
+        // lazily on demand. Other actors preserve the full fail-closed archive
+        // validation baseline.
+        if batch.actor != BatchActor::Tidy {
+            for path in &self.archive_pages {
+                self.load_archive_page_for_plan(path, model_pages)?;
+            }
+            return Ok(());
+        }
+        let mut active_evidence: BTreeSet<String> = BTreeSet::new();
+        for page in self.pages.values() {
+            for entry in &page.entries {
+                active_evidence.extend(entry.evidence.iter().cloned());
+            }
+        }
+        let mut needed: BTreeSet<PagePath> = BTreeSet::new();
+        for op in &batch.ops {
+            if let MemoryOp::ArchiveEntry { id } = op
+                && let Some(entry) = self
+                    .pages
+                    .values()
+                    .find_map(|page| page.entries.iter().find(|entry| entry.id == *id))
+                && let Ok(path) = archive_page_for(entry.id.kind, &entry.date)
+                && self.archive_pages.contains(&path)
+            {
+                needed.insert(path);
+            }
+            let draft: Option<&EntryDraft> = match op {
+                MemoryOp::AddEntry { draft, .. }
+                | MemoryOp::UpdateEntry { draft, .. }
+                | MemoryOp::ReplaceEntry { draft, .. }
+                | MemoryOp::MergeEntries { draft, .. } => Some(draft),
+                _ => None,
+            };
+            if let Some(draft) = draft {
+                for evidence in &draft.evidence {
+                    if active_evidence.contains(evidence) {
+                        continue;
+                    }
+                    if self.resolver.resolve(&self.bot_id, evidence) == EvidenceSource::UserOrClient
+                    {
+                        continue;
+                    }
+                    // Unknown/new evidence may resolve through an archived
+                    // evidence chain; load all cold archive pages to verify.
+                    for path in &self.archive_pages {
+                        self.load_archive_page_for_plan(path, model_pages)?;
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        for path in needed {
+            self.load_archive_page_for_plan(&path, model_pages)?;
         }
         Ok(())
     }
 
     /// Commit one planned batch using the redo-tx protocol.
+    ///
+    /// Before the final plan/commit, touched healthy active pages that exceed the
+    /// hard shard thresholds are split mechanically into complete-entry child
+    /// shards with an updated directory header (never dropping entries).
     pub fn commit(&mut self, batch: Batch) -> Result<CommitReport, StoreError> {
         self.ensure_not_blocked()?;
         let mut model_pages = self.pages.clone();
         // Evidence chains include archived entries, and archive targets must be
         // read before planning so archived evidence and pages stay fail-closed.
-        if !batch.ops.is_empty() {
-            self.load_all_archive_pages_for_plan(&mut model_pages)?;
+        self.load_needed_archive_pages(&batch, &mut model_pages)?;
+        if batch.ops.is_empty() {
+            let model = MemoryModel {
+                bot_id: &self.bot_id,
+                pages: &model_pages,
+                state: &self.state,
+                resolver: self.resolver.as_ref(),
+            };
+            let planned = plan_batch(&model, &batch).map_err(StoreError::Plan)?;
+            return self.commit_planned(planned);
+        }
+        let mut augmented = batch;
+        for _ in 0..8 {
+            let planned = {
+                let model = MemoryModel {
+                    bot_id: &self.bot_id,
+                    pages: &model_pages,
+                    state: &self.state,
+                    resolver: self.resolver.as_ref(),
+                };
+                plan_batch(&model, &augmented).map_err(StoreError::Plan)?
+            };
+            let mut shard_ops = Vec::new();
+            for (path, page) in &planned.pages {
+                if path.is_archive() {
+                    continue;
+                }
+                if let Some(ops) = mechanical_shard_ops(path, page, &self.config) {
+                    shard_ops.extend(ops);
+                }
+            }
+            if shard_ops.is_empty() {
+                return self.commit_planned(planned);
+            }
+            augmented.ops.extend(shard_ops);
         }
         let model = MemoryModel {
             bot_id: &self.bot_id,
@@ -739,16 +867,14 @@ impl BotStore {
             state: &self.state,
             resolver: self.resolver.as_ref(),
         };
-        let planned = plan_batch(&model, &batch).map_err(StoreError::Plan)?;
+        let planned = plan_batch(&model, &augmented).map_err(StoreError::Plan)?;
         self.commit_planned(planned)
     }
 
     /// Plan a batch without writing (pure; useful for validation previews).
     pub fn preview(&self, batch: &Batch) -> Result<PlannedBatch, StoreError> {
         let mut model_pages = self.pages.clone();
-        if !batch.ops.is_empty() {
-            self.load_all_archive_pages_for_plan(&mut model_pages)?;
-        }
+        self.load_needed_archive_pages(batch, &mut model_pages)?;
         let model = MemoryModel {
             bot_id: &self.bot_id,
             pages: &model_pages,

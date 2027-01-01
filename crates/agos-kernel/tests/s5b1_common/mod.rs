@@ -155,6 +155,10 @@ impl RoutingDriver {
         self.push("collect", reply);
     }
 
+    pub fn push_tidy(&self, reply: TestReply) {
+        self.push("tidy", reply);
+    }
+
     fn push(&self, role: &str, reply: TestReply) {
         self.roles
             .lock()
@@ -197,6 +201,8 @@ impl RoutingDriver {
         }
         if all.contains("<agos_memory_collect>") || all.contains("internal/collect") {
             "collect".to_owned()
+        } else if all.contains("<agos_memory_tidy>") || all.contains("internal/tidy") {
+            "tidy".to_owned()
         } else if all.contains("<agos_memory_recall>") || all.contains("internal/retrieval") {
             "recall".to_owned()
         } else {
@@ -447,6 +453,11 @@ pub fn assemble_memory_paths(
     };
     let kernel = Kernel::assemble(ports, hooks).expect("assemble kernel");
     (kernel, memory)
+}
+
+pub fn predicted_bot(ids: &Arc<DeterministicIdGenerator>) -> BotId {
+    let clone = (**ids).clone();
+    clone.next_bot_id()
 }
 
 pub fn make_item(ids: &dyn IdGenerator, clock: &ManualClock, text: &str) -> InboxItem {

@@ -9,8 +9,8 @@ use crate::memory::config::MemoryConfig;
 use crate::memory::evidence::{HistoryEvidenceResolver, HistorySourceAdapter};
 use crate::memory::journal;
 use crate::memory::queue::{
-    BusySlot, CollectorJob, JobStage, ParkedJob, RecallAttempt, RecallStage,
-    civil_date_from_unix_ms, root_token,
+    BusySlot, CollectorJob, JobStage, ParkedJob, ParkedTidy, RecallAttempt, RecallStage,
+    TIDY_TASK_TAG, TidyJob, civil_date_from_unix_ms, root_token,
 };
 use crate::memory::recall::RECALL_TASK_TAG;
 use crate::memory::render::render_memory_tail_block;
@@ -70,11 +70,15 @@ pub(super) struct BotSlot {
     pub(super) bot_id: BotId,
     pub(super) deleted: bool,
     pub(super) view: MemoryViewHandle,
-    tools: Arc<MemoryTools>,
-    store: Arc<Mutex<Option<BotStore>>>,
-    jobs: Vec<CollectorJob>,
-    parked: Vec<ParkedJob>,
-    worker_running: bool,
+    pub(super) tools: Arc<MemoryTools>,
+    pub(super) store: Arc<Mutex<Option<BotStore>>>,
+    pub(super) jobs: Vec<CollectorJob>,
+    pub(super) parked: Vec<ParkedJob>,
+    pub(super) worker_running: bool,
+    pub(super) tidy_job: Option<TidyJob>,
+    pub(super) tidy_timer: Option<agos_thread::TimerKey>,
+    pub(super) tidy_timer_seq: u64,
+    pub(super) tidy_parked: Option<ParkedTidy>,
 }
 
 pub(super) struct CoreState {
@@ -84,6 +88,7 @@ pub(super) struct CoreState {
     pub(super) recall_results: BTreeMap<RootTurnKey, Option<crate::memory::render::RecallResult>>,
     pub(super) recall_seen: BTreeSet<RootTurnKey>,
     pub(super) collect_by_task: BTreeMap<ThreadId, (BotId, u64)>,
+    pub(super) tidy_by_task: BTreeMap<ThreadId, (BotId, u64)>,
     pub(super) corrections: BTreeMap<ThreadId, String>,
     pub(super) busy_pending: usize,
     pub(super) busy_active: usize,
@@ -105,6 +110,7 @@ impl CoreState {
             recall_results: BTreeMap::new(),
             recall_seen: BTreeSet::new(),
             collect_by_task: BTreeMap::new(),
+            tidy_by_task: BTreeMap::new(),
             corrections: BTreeMap::new(),
             busy_pending: 0,
             busy_active: 0,
@@ -128,7 +134,7 @@ impl CoreState {
         }
     }
 
-    fn next_job_ids(&mut self) -> (u64, u64) {
+    pub(super) fn next_job_ids(&mut self) -> (u64, u64) {
         let id = self.next_job_id;
         let order = self.next_order;
         self.next_job_id = self.next_job_id.saturating_add(1);
@@ -341,6 +347,7 @@ impl ExtensionRuntime for MemoryRuntime {
     fn bot_created(&self, bot_id: &BotId) -> Result<(), ExtError> {
         self.inner.open_bot(bot_id)?;
         self.inner.schedule_worker_if_needed(bot_id);
+        self.inner.schedule_tidy_check(bot_id);
         Ok(())
     }
 
@@ -423,7 +430,7 @@ impl Inner {
         self.cv.notify_all();
     }
 
-    fn spawn_async<F>(f: F)
+    pub(super) fn spawn_async<F>(f: F)
     where
         F: FnOnce() + Send + 'static,
     {
@@ -444,8 +451,9 @@ impl Inner {
         }
         let resolver: Arc<dyn EvidenceResolver> =
             Arc::new(HistoryEvidenceResolver::new(Arc::clone(&self.history)));
-        let store = BotStore::open(&self.home, bot_id, resolver)
-            .map_err(|error| ExtError::new(format!("failed to open memory store: {error}")))?;
+        let store =
+            BotStore::open_with_config(&self.home, bot_id, resolver, self.config.clone())
+                .map_err(|error| ExtError::new(format!("failed to open memory store: {error}")))?;
         let view = store.view_handle();
         let tools = Arc::new(MemoryTools::new(
             bot_id.clone(),
@@ -461,6 +469,10 @@ impl Inner {
             jobs: Vec::new(),
             parked: Vec::new(),
             worker_running: false,
+            tidy_job: None,
+            tidy_timer: None,
+            tidy_timer_seq: 0,
+            tidy_parked: None,
         };
         let mut state = self.lock_state();
         if state.shutting_down {
@@ -672,14 +684,16 @@ impl Inner {
             self.cv.notify_all();
         }
         self.schedule_worker_if_needed(bot_id);
+        self.schedule_tidy_check(bot_id);
         Ok(())
     }
 
-    fn root_for(&self, bot_id: &BotId) -> PathBuf {
+    pub(super) fn root_for(&self, bot_id: &BotId) -> PathBuf {
         crate::memory::store::memory_root_for(&self.home, bot_id)
     }
 
     fn bot_deleted(self: &Arc<Self>, bot_id: &BotId) {
+        self.cancel_tidy_for_bot(bot_id, false);
         let mut to_interrupt: Vec<ThreadId> = Vec::new();
         let mut to_cancel_timer: Vec<agos_thread::TimerKey> = Vec::new();
         let mut jobs_to_persist: Vec<PendingJobPersist> = Vec::new();
@@ -719,7 +733,9 @@ impl Inner {
                 };
                 slot.deleted = true;
                 let jobs = std::mem::take(&mut slot.jobs);
-                let parked_len = std::mem::take(&mut slot.parked).len();
+                let had_tidy_parked = slot.tidy_parked.take().is_some();
+                let parked_len =
+                    std::mem::take(&mut slot.parked).len() + usize::from(had_tidy_parked);
                 (jobs, parked_len, Arc::clone(&slot.store))
             };
             state.parked = state.parked.saturating_sub(parked_len);
@@ -742,6 +758,7 @@ impl Inner {
                 state.dec_busy(job.busy);
             }
             clear_bot_collect_tracking(&mut state, bot_id, &to_interrupt);
+            state.tidy_by_task.retain(|_, (bot, _)| bot != bot_id);
             self.cv.notify_all();
         }
         // Best-effort persist queued manifests so pending state is not lost.
@@ -789,9 +806,11 @@ impl Inner {
     fn cleanup_recall_closed(self: &Arc<Self>, root: &RootTurnKey) {
         let mut task: Option<ThreadId> = None;
         let mut timer: Option<agos_thread::TimerKey> = None;
+        let mut bot_id: Option<BotId> = None;
         {
             let mut state = self.lock_state();
             if let Some(attempt) = state.recall.remove(root) {
+                bot_id = Some(attempt.bot_id.clone());
                 if let RecallStage::Active { task_thread } = attempt.stage {
                     task = Some(task_thread);
                 }
@@ -808,6 +827,9 @@ impl Inner {
         if let Some(task) = task {
             let _ = self.host.interrupt_thread(&task);
             let _ = self.host.retire_thread(&task);
+        }
+        if let Some(bot_id) = bot_id {
+            self.maybe_start_tidy(&bot_id);
         }
         self.notify();
     }
@@ -839,7 +861,7 @@ impl Inner {
         }
     }
 
-    fn schedule_worker_if_needed(self: &Arc<Self>, bot_id: &BotId) {
+    pub(super) fn schedule_worker_if_needed(self: &Arc<Self>, bot_id: &BotId) {
         let spawn = {
             let mut state = self.lock_state();
             if state.shutting_down {
@@ -848,7 +870,10 @@ impl Inner {
             let Some(slot) = state.bots.get_mut(bot_id) else {
                 return;
             };
-            if slot.deleted || slot.worker_running || slot.jobs.is_empty() {
+            if slot.deleted
+                || slot.worker_running
+                || (slot.jobs.is_empty() && slot.tidy_job.is_none())
+            {
                 false
             } else {
                 slot.worker_running = true;
@@ -870,6 +895,8 @@ impl Inner {
                 Stop,
                 Queued(u64),
                 Result(u64),
+                TidyReady(u64),
+                TidyResult(u64),
             }
             let action = {
                 let mut state = self.lock_state();
@@ -914,7 +941,21 @@ impl Inner {
                                 JobStage::Backoff { .. } | JobStage::AwaitingTask { .. } => {}
                             }
                         }
-                        selected.unwrap_or(Action::Stop)
+                        if let Some(action) = selected {
+                            action
+                        } else if slot.jobs.is_empty() {
+                            match slot.tidy_job.as_ref().map(|job| (&job.stage, job.id)) {
+                                Some((crate::memory::queue::TidyStage::Ready, id)) => {
+                                    Action::TidyReady(id)
+                                }
+                                Some((crate::memory::queue::TidyStage::ResultReady { .. }, id)) => {
+                                    Action::TidyResult(id)
+                                }
+                                _ => Action::Stop,
+                            }
+                        } else {
+                            Action::Stop
+                        }
                     }
                 } else {
                     Action::Stop
@@ -935,6 +976,12 @@ impl Inner {
                 }
                 Action::Result(job_id) => {
                     self.process_result_job(&bot_id, job_id);
+                }
+                Action::TidyReady(job_id) => {
+                    self.process_tidy_ready(&bot_id, job_id);
+                }
+                Action::TidyResult(job_id) => {
+                    self.process_tidy_result(&bot_id, job_id);
                 }
             }
         }
@@ -1295,6 +1342,9 @@ impl Inner {
                 state.corrections.remove(task_id);
             }
         }
+        // Trigger idle tidy scheduling before dropping the busy count so an
+        // idle waiter never observes a gap between collector and tidy work.
+        self.maybe_start_tidy(bot_id);
         if let Some(task_id) = task {
             if let Some(slot) = busy_slot {
                 let mut state = self.lock_state();
@@ -1600,7 +1650,7 @@ impl Inner {
         self.notify();
     }
 
-    fn persist_pending(
+    pub(super) fn persist_pending(
         &self,
         store: &Arc<Mutex<Option<BotStore>>>,
         manifest: &crate::memory::state::PendingManifest,
@@ -1634,6 +1684,7 @@ impl Inner {
         match tag {
             Some(RECALL_TASK_TAG) => self.handle_recall_task_settled(settled),
             Some(COLLECT_TASK_TAG) => self.handle_collect_task_settled(settled),
+            Some(TIDY_TASK_TAG) => self.handle_tidy_task_settled(settled),
             Some(_) => {}
             None => self.handle_source_settled(settled),
         }
@@ -1687,6 +1738,7 @@ impl Inner {
                 self.cv.notify_all();
             }
         }
+        self.cancel_tidy_for_bot(&settled.bot_id, false);
         if ingress {
             self.schedule_worker_if_needed(&settled.bot_id);
         }
@@ -1795,9 +1847,23 @@ impl Inner {
             state.recall_results.clear();
             state.recall_seen.clear();
             state.collect_by_task.clear();
+            state.tidy_by_task.clear();
             state.corrections.clear();
             for (_, mut slot) in std::mem::take(&mut state.bots) {
                 slot.deleted = true;
+                if let Some(job) = slot.tidy_job.take() {
+                    if let Some(task) = job.task_thread {
+                        tasks.push(task);
+                    }
+                    if let crate::memory::queue::TidyStage::Backoff { timer, .. } = job.stage
+                        && let Some(timer) = timer
+                    {
+                        timers.push(timer);
+                    }
+                }
+                if let Some(timer) = slot.tidy_timer.take() {
+                    timers.push(timer);
+                }
                 for job in slot.jobs {
                     if let Some(task) = job.task_thread {
                         tasks.push(task);

@@ -267,7 +267,39 @@ impl PendingManifest {
     }
 }
 
-/// One tidy unit position persisted with a tidy run.
+/// Phase of a persisted tidy run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TidyPhase {
+    /// Active page units, ordered by kind then logical page path.
+    Pages,
+    /// Journal date-window units, ordered by kind then date window.
+    Journal,
+    /// All units committed; the next atomic batch advances the watermark and clears the run.
+    Finalize,
+}
+
+impl TidyPhase {
+    /// Canonical JSON token.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pages => "pages",
+            Self::Journal => "journal",
+            Self::Finalize => "finalize",
+        }
+    }
+
+    /// Parse a JSON token.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "pages" => Some(Self::Pages),
+            "journal" => Some(Self::Journal),
+            "finalize" => Some(Self::Finalize),
+            _ => None,
+        }
+    }
+}
+
+/// One tidy unit position persisted with a tidy run cursor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TidyUnit {
     /// Entry kind being tidied.
@@ -281,7 +313,8 @@ pub struct TidyUnit {
 }
 
 impl TidyUnit {
-    fn validate(&self) -> Result<(), StateError> {
+    /// Validate unit fields.
+    pub fn validate(&self) -> Result<(), StateError> {
         if let Some(page) = &self.page {
             if page.kind() != self.kind {
                 return Err(StateError::Corrupt(
@@ -293,30 +326,47 @@ impl TidyUnit {
                     "tidy unit must not target archive page".to_owned(),
                 ));
             }
+            if self.date_from.is_some() || self.date_to.is_some() {
+                return Err(StateError::Corrupt(
+                    "tidy page unit must not carry a journal date window".to_owned(),
+                ));
+            }
         }
-        if let Some(date) = &self.date_from
-            && !is_valid_date(date)
-        {
+        match (&self.date_from, &self.date_to) {
+            (None, None) => {}
+            (Some(from), Some(to)) => {
+                if let Some(page) = &self.page {
+                    let _ = page;
+                }
+                if !is_valid_date(from) {
+                    return Err(StateError::Corrupt(
+                        "invalid tidy unit date_from".to_owned(),
+                    ));
+                }
+                if !is_valid_date(to) {
+                    return Err(StateError::Corrupt("invalid tidy unit date_to".to_owned()));
+                }
+                if from > to {
+                    return Err(StateError::Corrupt(
+                        "tidy unit date range is reversed".to_owned(),
+                    ));
+                }
+            }
+            _ => {
+                return Err(StateError::Corrupt(
+                    "tidy unit date window requires both date_from and date_to".to_owned(),
+                ));
+            }
+        }
+        if self.page.is_none() && self.date_from.is_none() {
             return Err(StateError::Corrupt(
-                "invalid tidy unit date_from".to_owned(),
-            ));
-        }
-        if let Some(date) = &self.date_to
-            && !is_valid_date(date)
-        {
-            return Err(StateError::Corrupt("invalid tidy unit date_to".to_owned()));
-        }
-        if let (Some(from), Some(to)) = (&self.date_from, &self.date_to)
-            && from > to
-        {
-            return Err(StateError::Corrupt(
-                "tidy unit date range is reversed".to_owned(),
+                "tidy journal unit requires a journal date window".to_owned(),
             ));
         }
         Ok(())
     }
 
-    fn to_json(&self) -> Value {
+    pub(crate) fn to_json(&self) -> Value {
         json!({
             "kind": self.kind.dir_name(),
             "page": self.page.as_ref().map(PagePath::as_str),
@@ -379,49 +429,125 @@ impl TidyUnit {
 /// Persisted in-flight tidy run state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TidyRun {
-    /// Date the run started (`YYYY-MM-DD`).
-    pub started_date: String,
-    /// Next unit to process, or `None` when the final unit was committed.
-    pub next_unit: Option<TidyUnit>,
+    /// Complete local date (`YYYY-MM-DD`) this run advances the watermark to.
+    pub target_date: String,
+    /// Current phase of the run.
+    pub phase: TidyPhase,
+    /// Last committed unit (cursor); `None` means the current phase starts fresh.
+    pub cursor: Option<TidyUnit>,
+    /// Highest entry id number observed when the run started.
+    pub snapshot_max_id: u64,
+    /// Number of units already committed in this run.
+    pub unit_seq: u64,
 }
 
 impl TidyRun {
-    fn validate(&self) -> Result<(), StateError> {
-        if !is_valid_date(&self.started_date) {
+    /// Validate run fields.
+    pub fn validate(&self) -> Result<(), StateError> {
+        if !is_valid_date(&self.target_date) {
             return Err(StateError::Corrupt(
-                "tidy run has invalid started_date".to_owned(),
+                "tidy run has invalid target_date".to_owned(),
             ));
         }
-        if let Some(unit) = &self.next_unit {
+        if let Some(unit) = &self.cursor {
             unit.validate()?;
+            match self.phase {
+                TidyPhase::Pages if unit.page.is_none() => {
+                    return Err(StateError::Corrupt(
+                        "pages phase cursor must be a page unit".to_owned(),
+                    ));
+                }
+                TidyPhase::Journal if unit.page.is_some() => {
+                    return Err(StateError::Corrupt(
+                        "journal phase cursor must be a journal unit".to_owned(),
+                    ));
+                }
+                TidyPhase::Finalize => {
+                    return Err(StateError::Corrupt(
+                        "finalize phase must not carry a cursor".to_owned(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if self.phase == TidyPhase::Finalize && self.cursor.is_some() {
+            return Err(StateError::Corrupt(
+                "finalize phase must not carry a cursor".to_owned(),
+            ));
         }
         Ok(())
     }
 
-    fn to_json(&self) -> Value {
+    /// Start a run targeting one complete local date.
+    pub fn new_run(target_date: impl Into<String>, snapshot_max_id: u64) -> Self {
+        Self {
+            target_date: target_date.into(),
+            phase: TidyPhase::Pages,
+            cursor: None,
+            snapshot_max_id,
+            unit_seq: 0,
+        }
+    }
+
+    pub(crate) fn to_json(&self) -> Value {
         json!({
-            "started_date": self.started_date,
-            "next_unit": self.next_unit.as_ref().map(TidyUnit::to_json),
+            "target_date": self.target_date,
+            "phase": self.phase.as_str(),
+            "cursor": self.cursor.as_ref().map(TidyUnit::to_json),
+            "snapshot_max_id": self.snapshot_max_id,
+            "unit_seq": self.unit_seq,
         })
     }
 
     fn from_json(value: &Value) -> Result<Self, StateError> {
-        let object = strict_object(value, "tidy run", &["started_date", "next_unit"])?;
-        let started_date = require_str(object, "started_date")?.to_owned();
-        let next_unit = match object.get("next_unit") {
+        let object = strict_object(
+            value,
+            "tidy run",
+            &[
+                "target_date",
+                "phase",
+                "cursor",
+                "snapshot_max_id",
+                "unit_seq",
+            ],
+        )?;
+        let target_date = require_str(object, "target_date")?.to_owned();
+        let phase_text = require_str(object, "phase")?;
+        let phase = TidyPhase::parse(phase_text)
+            .ok_or_else(|| StateError::Corrupt(format!("invalid tidy run phase {phase_text:?}")))?;
+        let cursor = match object.get("cursor") {
             Some(Value::Null) | None => {
-                if !object.contains_key("next_unit") {
+                if !object.contains_key("cursor") {
                     return Err(StateError::Corrupt(
-                        "missing tidy run field next_unit".to_owned(),
+                        "missing tidy run field cursor".to_owned(),
                     ));
                 }
                 None
             }
             Some(value) => Some(TidyUnit::from_json(value)?),
         };
+        let snapshot_max_id = match object.get("snapshot_max_id") {
+            Some(Value::Number(number)) => number
+                .as_u64()
+                .ok_or_else(|| StateError::Corrupt("invalid tidy snapshot_max_id".to_owned()))?,
+            _ => {
+                return Err(StateError::Corrupt(
+                    "invalid tidy snapshot_max_id".to_owned(),
+                ));
+            }
+        };
+        let unit_seq = match object.get("unit_seq") {
+            Some(Value::Number(number)) => number
+                .as_u64()
+                .ok_or_else(|| StateError::Corrupt("invalid tidy unit_seq".to_owned()))?,
+            _ => return Err(StateError::Corrupt("invalid tidy unit_seq".to_owned())),
+        };
         let run = Self {
-            started_date,
-            next_unit,
+            target_date,
+            phase,
+            cursor,
+            snapshot_max_id,
+            unit_seq,
         };
         run.validate()?;
         Ok(run)
@@ -431,7 +557,7 @@ impl TidyRun {
 /// Persistent tidy state: watermark date and optional in-flight run.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TidyState {
-    /// Last fully completed journal date (`YYYY-MM-DD`).
+    /// Last fully completed local date (`YYYY-MM-DD`).
     pub watermark: Option<String>,
     /// In-flight tidy run, when one is pending.
     pub run: Option<TidyRun>,
@@ -739,13 +865,16 @@ mod tests {
             tidy: TidyState {
                 watermark: Some("2026-12-31".to_owned()),
                 run: Some(TidyRun {
-                    started_date: "2027-01-01".to_owned(),
-                    next_unit: Some(TidyUnit {
+                    target_date: "2027-01-01".to_owned(),
+                    phase: TidyPhase::Journal,
+                    cursor: Some(TidyUnit {
                         kind: EntryKind::Facts,
                         page: None,
                         date_from: Some("2026-12-01".to_owned()),
                         date_to: Some("2026-12-31".to_owned()),
                     }),
+                    snapshot_max_id: 12,
+                    unit_seq: 3,
                 }),
             },
         };

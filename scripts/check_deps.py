@@ -55,7 +55,26 @@ ALLOWED_BUILD = {name: set() for name in NORMAL_ALLOWED}
 ALLOWLIST = {
     "scripts/check_deps.py": ({"*"}, "checker defines forbidden-term patterns itself"),
     "bench/**": ({"*"}, "frozen benchmark assets are outside product scope"),
-    "crates/agos-kernel/tests/**": ({"agos-kernel"}, "kernel integration tests inject L2 test-support tools via ports"),
+    "crates/agos-kernel/tests/**": (
+        {"agos-kernel", r"\bcursor\b"},
+        "kernel integration tests inject L2 test-support tools via ports; tidy tests assert the current tidy run cursor field",
+    ),
+    "crates/agos-bot/src/memory/state.rs": (
+        {r"\bcursor\b"},
+        "current tidy run state schema names its last committed unit cursor",
+    ),
+    "crates/agos-bot/src/memory/tidy*.rs": (
+        {r"\bcursor\b"},
+        "tidy unit traversal and runtime implement the current tidy run cursor field",
+    ),
+    "crates/agos-bot/src/memory/tests/**": (
+        {r"\bcursor\b"},
+        "memory tests cover the current tidy run cursor field",
+    ),
+    "docs/architecture/memory-*.md": (
+        {r"\bcursor\b"},
+        "memory architecture docs specify the current tidy run cursor field",
+    ),
 }
 MAX_FILE_LINES = 2000
 # Path glob -> reason. Empty by default: no file may exceed the hard line limit.

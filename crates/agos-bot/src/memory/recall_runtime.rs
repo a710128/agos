@@ -259,6 +259,7 @@ impl Inner {
 
     fn degrade_recall(self: &Arc<Self>, root: &RootTurnKey, diagnostic: String) {
         struct FailInfo {
+            bot_id: BotId,
             source: ThreadId,
             gate: GateId,
             busy: BusySlot,
@@ -277,6 +278,7 @@ impl Inner {
                 state.recall_by_task.retain(|_, value| value != root);
                 state.recall_results.insert(root.clone(), None);
                 fail = Some(FailInfo {
+                    bot_id: attempt.bot_id.clone(),
                     source: root.thread_id.clone(),
                     gate: attempt.gate_id,
                     busy: attempt.busy,
@@ -290,6 +292,7 @@ impl Inner {
             self.cv.notify_all();
         }
         let Some(FailInfo {
+            bot_id,
             source,
             gate,
             busy,
@@ -314,11 +317,12 @@ impl Inner {
             state.dec_busy(busy);
             self.cv.notify_all();
         }
+        self.maybe_start_tidy(&bot_id);
         self.notify();
     }
 
     fn on_recall_timeout(self: &Arc<Self>, root: &RootTurnKey) {
-        let mut fail: Option<(ThreadId, GateId, BusySlot, Option<ThreadId>)> = None;
+        let mut fail: Option<(BotId, ThreadId, GateId, BusySlot, Option<ThreadId>)> = None;
         {
             let mut state = self.lock_state();
             if let Some(attempt) = state.recall.get_mut(root) {
@@ -331,14 +335,20 @@ impl Inner {
                 };
                 state.recall_by_task.retain(|_, value| value != root);
                 state.recall_results.insert(root.clone(), None);
-                fail = Some((root.thread_id.clone(), attempt.gate_id, attempt.busy, task));
+                fail = Some((
+                    attempt.bot_id.clone(),
+                    root.thread_id.clone(),
+                    attempt.gate_id,
+                    attempt.busy,
+                    task,
+                ));
                 if attempt.busy == BusySlot::Pending {
                     state.dec_busy(attempt.busy);
                 }
             }
             self.cv.notify_all();
         }
-        let Some((source, gate, busy, task)) = fail else {
+        let Some((bot_id, source, gate, busy, task)) = fail else {
             return;
         };
         if let Some(task_id) = task {
@@ -353,6 +363,7 @@ impl Inner {
             state.dec_busy(busy);
             self.cv.notify_all();
         }
+        self.maybe_start_tidy(&bot_id);
         self.notify();
     }
 
@@ -440,7 +451,7 @@ impl Inner {
     fn finish_recall_attempt(
         self: &Arc<Self>,
         root: &RootTurnKey,
-        _bot_id: &BotId,
+        bot_id: &BotId,
         task_thread: &ThreadId,
         gate_id: &GateId,
     ) {
@@ -475,6 +486,7 @@ impl Inner {
             state.busy_retiring = state.busy_retiring.saturating_sub(1);
             self.cv.notify_all();
         }
+        self.maybe_start_tidy(bot_id);
         self.notify();
     }
 }
