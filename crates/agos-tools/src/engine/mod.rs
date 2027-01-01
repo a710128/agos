@@ -19,16 +19,21 @@ use std::time::{Duration, Instant};
 
 pub use crate::job_types::*;
 
+mod helpers;
+use helpers::*;
+
 struct JobEntry {
     info: JobInfo,
     cancel: CancellationToken,
     waiters: BTreeSet<ToolCallId>,
+    active_waits: usize,
     notification_wake: bool,
 }
 
 struct SubagentEntry {
     info: SubagentInfo,
     waiters: BTreeSet<ToolCallId>,
+    active_waits: usize,
 }
 
 struct EngineState {
@@ -39,6 +44,7 @@ struct EngineState {
     emissions: VecDeque<ToolEmission>,
     sink: Option<Arc<dyn ToolEngineSink>>,
     ids: Arc<dyn IdGenerator>,
+    retention: RetentionPolicy,
     shutting_down: bool,
 }
 
@@ -80,6 +86,11 @@ impl ToolEngine {
 
     /// Construct an empty engine with an explicit id generator.
     pub fn with_ids(ids: Arc<dyn IdGenerator>) -> Self {
+        Self::with_retention(ids, RetentionPolicy::default())
+    }
+
+    /// Construct an empty engine with an explicit id generator and retention bounds.
+    pub fn with_retention(ids: Arc<dyn IdGenerator>, retention: RetentionPolicy) -> Self {
         Self {
             inner: Arc::new(EngineInner {
                 state: Mutex::new(EngineState {
@@ -90,6 +101,7 @@ impl ToolEngine {
                     emissions: VecDeque::new(),
                     sink: None,
                     ids,
+                    retention,
                     shutting_down: false,
                 }),
                 cv: Condvar::new(),
@@ -97,6 +109,34 @@ impl ToolEngine {
                 now_ms: AtomicU64::new(0),
             }),
         }
+    }
+
+    /// Update bounded retention bounds and immediately prune eligible records.
+    pub fn set_retention(&self, retention: RetentionPolicy) -> RetentionReport {
+        let mut state = self.lock();
+        state.retention = retention;
+        prune_locked(&mut state)
+    }
+
+    /// Current retention policy bounds.
+    pub fn retention(&self) -> RetentionPolicy {
+        self.lock().retention
+    }
+
+    /// Run one deterministic retention prune pass and report removals.
+    pub fn prune_retention(&self) -> RetentionReport {
+        let mut state = self.lock();
+        prune_locked(&mut state)
+    }
+
+    /// Number of retained Jobs, notifications, and subagent children.
+    pub fn retained_counts(&self) -> (usize, usize, usize) {
+        let state = self.lock();
+        (
+            state.jobs.len(),
+            state.notifications.len(),
+            state.subagents.len(),
+        )
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, EngineState> {
@@ -245,6 +285,7 @@ impl ToolEngine {
                     info: info.clone(),
                     cancel: CancellationToken::new(),
                     waiters: BTreeSet::new(),
+                    active_waits: 0,
                     notification_wake: true,
                 },
             );
@@ -275,6 +316,7 @@ impl ToolEngine {
                 thread_id: info.thread_id.clone(),
                 payload: EventPayload::JobStarted(payload),
             });
+            let _ = prune_locked(&mut state);
         }
         self.flush();
         Ok(info)
@@ -419,6 +461,16 @@ impl ToolEngine {
         self.lock().notifications.values().cloned().collect()
     }
 
+    /// Notifications still pending re-enqueue/delivery.
+    pub fn pending_notifications(&self) -> Vec<NotificationRecord> {
+        self.lock()
+            .notifications
+            .values()
+            .filter(|record| record.state == ToolNotificationState::Pending)
+            .cloned()
+            .collect()
+    }
+
     /// Notifications addressed to one owner thread.
     pub fn notifications_for_thread(&self, thread_id: &ThreadId) -> Vec<NotificationRecord> {
         self.lock()
@@ -434,22 +486,26 @@ impl ToolEngine {
         self.lock().notifications.get(inbox_id).cloned()
     }
 
-    /// Mark an admitted notification as delivered by its owner thread.
-    pub fn mark_notification_delivered(&self, inbox_id: &MessageId) -> bool {
+    fn transition_notification(
+        &self,
+        inbox_id: &MessageId,
+        from: &[ToolNotificationState],
+        to: ToolNotificationState,
+    ) -> bool {
         let mut state = self.lock();
         let job_id = {
             let Some(record) = state.notifications.get_mut(inbox_id) else {
                 return false;
             };
-            if record.state != ToolNotificationState::Admitted {
+            if !from.contains(&record.state) {
                 return false;
             }
-            record.state = ToolNotificationState::Delivered;
+            record.state = to;
             record.job_id.clone()
         };
         let child = state.jobs.get_mut(&job_id).and_then(|entry| {
             if entry.info.notification_id.as_ref() == Some(inbox_id) {
-                entry.info.notification_state = ToolNotificationState::Delivered;
+                entry.info.notification_state = to;
             }
             entry.info.child_thread_id.clone()
         });
@@ -457,9 +513,31 @@ impl ToolEngine {
             && let Some(sub) = state.subagents.get_mut(&child)
             && sub.info.notification_id.as_ref() == Some(inbox_id)
         {
-            sub.info.notification_state = ToolNotificationState::Delivered;
+            sub.info.notification_state = to;
         }
+        let _ = prune_locked(&mut state);
         true
+    }
+
+    /// Confirm that a pending notification was re-enqueued/admitted by the kernel.
+    pub fn mark_notification_admitted(&self, inbox_id: &MessageId) -> bool {
+        self.transition_notification(
+            inbox_id,
+            &[ToolNotificationState::Pending],
+            ToolNotificationState::Admitted,
+        )
+    }
+
+    /// Mark an admitted (or recovered pending) notification as delivered.
+    pub fn mark_notification_delivered(&self, inbox_id: &MessageId) -> bool {
+        self.transition_notification(
+            inbox_id,
+            &[
+                ToolNotificationState::Pending,
+                ToolNotificationState::Admitted,
+            ],
+            ToolNotificationState::Delivered,
+        )
     }
 
     /// Complete a running Job exactly once; late/duplicate completions are dropped.
@@ -494,6 +572,7 @@ impl ToolEngine {
                 }
             }
             finalize_job_locked(&mut state, job_id, now);
+            let _ = prune_locked(&mut state);
             true
         };
         if changed {
@@ -539,6 +618,7 @@ impl ToolEngine {
                     Some(ToolError::new(reason).with_code(error::CANCELLED.to_owned()));
             }
             finalize_job_locked(&mut state, job_id, now);
+            let _ = prune_locked(&mut state);
             true
         };
         if changed {
@@ -595,6 +675,7 @@ impl ToolEngine {
                         Some(ToolError::new(reason).with_code(error::CANCELLED.to_owned()));
                 }
             }
+            let _ = prune_locked(&mut state);
         }
         self.inner.cv.notify_all();
         cancelled
@@ -786,13 +867,15 @@ impl ToolEngine {
         }
         if let Some(entry) = state.jobs.get_mut(job_id) {
             entry.waiters.insert(wait_call.clone());
+            entry.active_waits = entry.active_waits.saturating_add(1);
         }
         self.inner.cv.notify_all();
         let result = loop {
-            let terminal = state
-                .jobs
-                .get(job_id)
-                .is_some_and(|entry| entry.info.status != JobStatus::Running);
+            let Some(entry) = state.jobs.get(job_id) else {
+                break Err(ToolError::new(format!("job {job_id} not found"))
+                    .with_code(error::JOB_NOT_FOUND));
+            };
+            let terminal = entry.info.status != JobStatus::Running;
             if terminal {
                 let info = state
                     .jobs
@@ -842,6 +925,10 @@ impl ToolEngine {
                     .unwrap_or_else(PoisonError::into_inner);
             }
         };
+        if let Some(entry) = state.jobs.get_mut(job_id) {
+            entry.active_waits = entry.active_waits.saturating_sub(1);
+        }
+        let _ = prune_locked(&mut state);
         drop(state);
         self.flush();
         result
@@ -879,6 +966,7 @@ impl ToolEngine {
             SubagentEntry {
                 info: info.clone(),
                 waiters: BTreeSet::new(),
+                active_waits: 0,
             },
         );
         Ok(info)
@@ -932,6 +1020,7 @@ impl ToolEngine {
                         Some(ToolError::new(reason).with_code(error::CANCELLED.to_owned()));
                 }
             }
+            let _ = prune_locked(&mut state);
             true
         };
         if changed {
@@ -982,6 +1071,10 @@ impl ToolEngine {
             entry.info.job_id.clone()
         };
         let _ = self.cancel_job_internal(&job_id, reason, true, None);
+        {
+            let mut state = self.lock();
+            let _ = prune_locked(&mut state);
+        }
         self.inner.cv.notify_all();
         self.flush();
         true
@@ -995,9 +1088,16 @@ impl ToolEngine {
         let engine = self.clone();
         cancel.on_cancel(move || engine.wake_waiters());
         let mut state = self.lock();
-        loop {
+        let Some(entry) = state.subagents.get_mut(child_thread_id) else {
+            return Err(
+                ToolError::new(format!("subagent child {child_thread_id} missing"))
+                    .with_code(error::SUBAGENT_FAILED),
+            );
+        };
+        entry.active_waits = entry.active_waits.saturating_add(1);
+        let result = loop {
             let Some(entry) = state.subagents.get(child_thread_id) else {
-                return Err(
+                break Err(
                     ToolError::new(format!("subagent child {child_thread_id} missing"))
                         .with_code(error::SUBAGENT_FAILED),
                 );
@@ -1005,31 +1105,36 @@ impl ToolEngine {
             match entry.info.status {
                 SubagentStatus::Running => {}
                 SubagentStatus::Completed => {
-                    return Ok(entry
+                    break Ok(entry
                         .info
                         .executed()
                         .unwrap_or_else(|| ToolExecution::ok("")));
                 }
                 SubagentStatus::Failed => {
-                    return Err(entry.info.error.clone().unwrap_or_else(|| {
+                    break Err(entry.info.error.clone().unwrap_or_else(|| {
                         ToolError::new("subagent failed").with_code(error::SUBAGENT_FAILED)
                     }));
                 }
                 SubagentStatus::Cancelled => {
-                    return Err(entry.info.error.clone().unwrap_or_else(|| {
+                    break Err(entry.info.error.clone().unwrap_or_else(|| {
                         ToolError::new("subagent cancelled").with_code(error::CANCELLED)
                     }));
                 }
             }
             if cancel.is_cancelled() {
-                return Err(ToolError::new("subagent cancelled").with_code(error::CANCELLED));
+                break Err(ToolError::new("subagent cancelled").with_code(error::CANCELLED));
             }
             state = self
                 .inner
                 .cv
                 .wait(state)
                 .unwrap_or_else(PoisonError::into_inner);
+        };
+        if let Some(entry) = state.subagents.get_mut(child_thread_id) {
+            entry.active_waits = entry.active_waits.saturating_sub(1);
         }
+        let _ = prune_locked(&mut state);
+        result
     }
 
     /// Wait for one own subagent child result with scheduler wait edge handling.
@@ -1042,9 +1147,9 @@ impl ToolEngine {
         host: Option<&dyn ThreadHost>,
         cancel: Option<&CancellationToken>,
     ) -> Result<WaitResult, ToolError> {
-        let bot_check = {
-            let state = self.lock();
-            let Some(entry) = state.subagents.get(child_thread_id) else {
+        {
+            let mut state = self.lock();
+            let Some(entry) = state.subagents.get_mut(child_thread_id) else {
                 return Err(ToolError::new(format!(
                     "wait target {child_thread_id} is not a known subagent child"
                 ))
@@ -1056,9 +1161,8 @@ impl ToolEngine {
                 ))
                 .with_code(error::WAIT_REJECTED));
             }
-            true
-        };
-        let _ = bot_check;
+            entry.active_waits = entry.active_waits.saturating_add(1);
+        }
         let mut attached = false;
         if let Some(host) = host {
             match host.begin_wait(
@@ -1068,6 +1172,11 @@ impl ToolEngine {
             ) {
                 agos_thread::WaitOutcome::Attached => attached = true,
                 agos_thread::WaitOutcome::Rejected { reason } => {
+                    let mut state = self.lock();
+                    if let Some(entry) = state.subagents.get_mut(child_thread_id) {
+                        entry.active_waits = entry.active_waits.saturating_sub(1);
+                    }
+                    let _ = prune_locked(&mut state);
                     return Err(ToolError::new(format!("wait rejected: {reason}"))
                         .with_code(error::WAIT_REJECTED));
                 }
@@ -1084,7 +1193,13 @@ impl ToolEngine {
                 entry.waiters.insert(wait_call.clone());
             }
             self.inner.cv.notify_all();
-            loop {
+            let outcome = loop {
+                if !state.subagents.contains_key(child_thread_id) {
+                    break Err(ToolError::new(format!(
+                        "wait target {child_thread_id} is no longer retained"
+                    ))
+                    .with_code(error::WAIT_REJECTED));
+                }
                 let child_terminal = state
                     .subagents
                     .get(child_thread_id)
@@ -1105,7 +1220,7 @@ impl ToolEngine {
                         .subagents
                         .get(child_thread_id)
                         .map(|entry| entry.info.clone())
-                        .expect("child exists");
+                        .expect("checked child");
                     let wait_ids: Vec<ToolCallId> = state
                         .subagents
                         .get_mut(child_thread_id)
@@ -1148,7 +1263,12 @@ impl ToolEngine {
                         .wait(state)
                         .unwrap_or_else(PoisonError::into_inner);
                 }
+            };
+            if let Some(entry) = state.subagents.get_mut(child_thread_id) {
+                entry.active_waits = entry.active_waits.saturating_sub(1);
             }
+            let _ = prune_locked(&mut state);
+            outcome
         };
         if attached && let Some(host) = host {
             host.end_wait(
@@ -1284,6 +1404,31 @@ impl ToolEngine {
         jobs: &[RestoredJob],
         open_tools: &[RestoredToolCall],
     ) -> crate::recovery::RecoveryReport {
+        self.apply_recovery_with_notification_states(
+            bot_id,
+            thread_id,
+            jobs,
+            open_tools,
+            &BTreeMap::new(),
+        )
+    }
+
+    /// Apply recovery facts while rebuilding exact notification states.
+    ///
+    /// `notification_states` maps notification inbox ids to their persisted
+    /// tool-side state (for example `Delivered` or `ConsumedByWait`); entries
+    /// absent from the map fall back to `notification_active` interpretation.
+    /// Imported `Pending` notifications keep a rebuilt wake=false item so the
+    /// kernel can re-enqueue them and confirm via `mark_notification_admitted`
+    /// or `mark_notification_delivered`.
+    pub fn apply_recovery_with_notification_states(
+        &self,
+        bot_id: &BotId,
+        thread_id: &ThreadId,
+        jobs: &[RestoredJob],
+        open_tools: &[RestoredToolCall],
+        notification_states: &BTreeMap<MessageId, ToolNotificationState>,
+    ) -> crate::recovery::RecoveryReport {
         let mut plan: crate::recovery::RecoveryReport =
             crate::recovery::plan_tool_recovery(open_tools, jobs).into();
         for notification in &mut plan.notifications {
@@ -1343,14 +1488,22 @@ impl ToolEngine {
                         None,
                     ),
                 };
-                let notification_state =
-                    if job.background && job.notification_active && job.notification_id.is_some() {
-                        ToolNotificationState::Pending
-                    } else if job.background && job.notification_id.is_some() {
-                        ToolNotificationState::ConsumedByWait
-                    } else {
-                        ToolNotificationState::None
-                    };
+                let notification_state = match &job.notification_id {
+                    Some(notification_id) if job.background => {
+                        if let Some(explicit) = notification_states.get(notification_id) {
+                            *explicit
+                        } else if job.notification_active {
+                            ToolNotificationState::Pending
+                        } else if job.status == JobStatus::Running {
+                            ToolNotificationState::Cancelled
+                        } else {
+                            ToolNotificationState::Delivered
+                        }
+                    }
+                    _ => ToolNotificationState::None,
+                };
+                let recovered_wake =
+                    !matches!(job.status, JobStatus::Running | JobStatus::Cancelled);
                 let info = JobInfo {
                     job_id: job.job_id.clone(),
                     call_id: job.call_id.clone(),
@@ -1382,11 +1535,15 @@ impl ToolEngine {
                         info: info.clone(),
                         cancel: CancellationToken::new(),
                         waiters: BTreeSet::new(),
+                        active_waits: 0,
                         notification_wake: false,
                     },
                 );
                 state.job_order.push(job.job_id.clone());
                 if let Some(notification_id) = &job.notification_id {
+                    let item = (notification_state == ToolNotificationState::Pending).then(|| {
+                        build_notification_item(&info, notification_id, recovered_wake, now)
+                    });
                     state.notifications.insert(
                         notification_id.clone(),
                         NotificationRecord {
@@ -1395,9 +1552,8 @@ impl ToolEngine {
                             thread_id: thread_id.clone(),
                             inbox_id: notification_id.clone(),
                             state: notification_state,
-                            wake: !job.background
-                                || notification_state == ToolNotificationState::Pending,
-                            item: None,
+                            wake: recovered_wake,
+                            item,
                         },
                     );
                 }
@@ -1423,391 +1579,15 @@ impl ToolEngine {
                                 notification_state,
                             },
                             waiters: BTreeSet::new(),
+                            active_waits: 0,
                         },
                     );
                 }
             }
+            let _ = prune_locked(&mut state);
             let _ = now;
         }
         self.inner.cv.notify_all();
         plan
-    }
-}
-
-fn wait_result_from_job(info: &JobInfo) -> WaitResult {
-    match info.status {
-        JobStatus::Completed => {
-            let execution = info
-                .execution
-                .clone()
-                .unwrap_or_else(|| ToolExecution::ok(info.output.clone().unwrap_or_default()));
-            WaitResult::ok(
-                Some(info.job_id.clone()),
-                info.child_thread_id.clone(),
-                execution,
-            )
-        }
-        JobStatus::Error => {
-            let error = info
-                .error
-                .clone()
-                .unwrap_or_else(|| ToolError::new("job failed"));
-            let execution = info.execution.clone();
-            WaitResult::error(
-                Some(info.job_id.clone()),
-                info.child_thread_id.clone(),
-                execution,
-                error,
-            )
-        }
-        JobStatus::Cancelled => {
-            let error = info
-                .error
-                .clone()
-                .unwrap_or_else(|| ToolError::new("job cancelled").with_code(error::CANCELLED));
-            WaitResult::error(
-                Some(info.job_id.clone()),
-                info.child_thread_id.clone(),
-                None,
-                error,
-            )
-        }
-        JobStatus::Running => {
-            WaitResult::running(Some(info.job_id.clone()), info.child_thread_id.clone())
-        }
-    }
-}
-
-fn wait_result_from_subagent(info: &SubagentInfo) -> WaitResult {
-    match info.status {
-        SubagentStatus::Completed => {
-            let execution = info.executed().unwrap_or_else(|| ToolExecution::ok(""));
-            WaitResult::ok(
-                Some(info.job_id.clone()),
-                Some(info.child_thread_id.clone()),
-                execution,
-            )
-        }
-        SubagentStatus::Failed => {
-            let error = info.error.clone().unwrap_or_else(|| {
-                ToolError::new("subagent failed").with_code(error::SUBAGENT_FAILED)
-            });
-            WaitResult::error(
-                Some(info.job_id.clone()),
-                Some(info.child_thread_id.clone()),
-                None,
-                error,
-            )
-        }
-        SubagentStatus::Cancelled => {
-            let error = info.error.clone().unwrap_or_else(|| {
-                ToolError::new("subagent cancelled").with_code(error::CANCELLED)
-            });
-            WaitResult::error(
-                Some(info.job_id.clone()),
-                Some(info.child_thread_id.clone()),
-                None,
-                error,
-            )
-        }
-        SubagentStatus::Running => WaitResult::running(
-            Some(info.job_id.clone()),
-            Some(info.child_thread_id.clone()),
-        ),
-    }
-}
-
-fn notification_notice(status: JobStatus) -> &'static str {
-    match status {
-        JobStatus::Completed => "job_completed",
-        JobStatus::Error => "job_failed",
-        JobStatus::Cancelled => "job_cancelled",
-        JobStatus::Running => "job_running",
-    }
-}
-
-fn notification_text(info: &JobInfo) -> String {
-    match info.status {
-        JobStatus::Completed => {
-            let output = info.output.clone().unwrap_or_default();
-            if output.is_empty() {
-                format!("job {} completed", info.job_id)
-            } else {
-                format!("job {} completed: {output}", info.job_id)
-            }
-        }
-        JobStatus::Error => {
-            let message = info
-                .error
-                .as_ref()
-                .map(|error| error.message.clone())
-                .unwrap_or_else(|| "tool error".to_owned());
-            format!("job {} failed: {message}", info.job_id)
-        }
-        JobStatus::Cancelled => {
-            let message = info
-                .error
-                .as_ref()
-                .map(|error| error.message.clone())
-                .unwrap_or_else(|| "cancelled".to_owned());
-            format!("job {} cancelled: {message}", info.job_id)
-        }
-        JobStatus::Running => format!("job {} running", info.job_id),
-    }
-}
-
-fn build_notification_item(
-    info: &JobInfo,
-    notification_id: &MessageId,
-    wake: bool,
-    created_at: Timestamp,
-) -> InboxItem {
-    let status = match info.status {
-        JobStatus::Completed => "completed",
-        JobStatus::Error => "error",
-        JobStatus::Cancelled => "cancelled",
-        JobStatus::Running => "running",
-    };
-    let metadata = JsonValue::Object(BTreeMap::from([
-        (
-            "job_id".to_owned(),
-            JsonValue::String(info.job_id.as_str().to_owned()),
-        ),
-        (
-            "notice".to_owned(),
-            JsonValue::String(notification_notice(info.status).to_owned()),
-        ),
-        ("status".to_owned(), JsonValue::String(status.to_owned())),
-    ]));
-    InboxItem::from_parts(
-        notification_id.clone(),
-        ItemType::Synthetic,
-        Delivery::Steer,
-        wake,
-        MessageSource::System,
-        vec![ContentBlock::text(
-            notification_text(info),
-            Provenance::System,
-        )],
-        notification_id.as_str().to_owned(),
-        Some(metadata),
-        created_at,
-    )
-}
-
-fn completed_payload(info: &JobInfo) -> JobCompletedPayload {
-    match info.status {
-        JobStatus::Completed => JobCompletedPayload {
-            job_id: info.job_id.clone(),
-            status: JobStatus::Completed,
-            result: info.execution.as_ref().and_then(|e| e.result.clone()),
-            output: Some(info.output.clone().unwrap_or_default()),
-            error: None,
-            timeout: info.timeout,
-            notification_suppressed_by_wait: info.notification_suppressed_by_wait,
-        },
-        JobStatus::Error => {
-            let error = info
-                .error
-                .clone()
-                .or_else(|| {
-                    info.execution
-                        .as_ref()
-                        .map(|exec| ToolError::new(exec.content.clone()))
-                })
-                .unwrap_or_else(|| ToolError::new("job failed"));
-            JobCompletedPayload {
-                job_id: info.job_id.clone(),
-                status: JobStatus::Error,
-                result: info.execution.as_ref().and_then(|e| e.result.clone()),
-                output: info.execution.as_ref().map(|e| e.content.clone()),
-                error: Some(TerminalErrorRef::non_retryable(
-                    error.agos_code.clone(),
-                    error.message.clone(),
-                )),
-                timeout: info.timeout,
-                notification_suppressed_by_wait: info.notification_suppressed_by_wait,
-            }
-        }
-        JobStatus::Cancelled => {
-            let error = info
-                .error
-                .clone()
-                .unwrap_or_else(|| ToolError::new("cancelled").with_code(error::CANCELLED));
-            JobCompletedPayload {
-                job_id: info.job_id.clone(),
-                status: JobStatus::Cancelled,
-                result: None,
-                output: None,
-                error: Some(TerminalErrorRef::non_retryable(
-                    error
-                        .agos_code
-                        .clone()
-                        .or_else(|| Some(error::CANCELLED.to_owned())),
-                    error.message.clone(),
-                )),
-                timeout: info.timeout,
-                notification_suppressed_by_wait: info.notification_suppressed_by_wait,
-            }
-        }
-        JobStatus::Running => JobCompletedPayload {
-            job_id: info.job_id.clone(),
-            status: JobStatus::Running,
-            result: None,
-            output: None,
-            error: None,
-            timeout: None,
-            notification_suppressed_by_wait: None,
-        },
-    }
-}
-
-fn finalize_job_locked(state: &mut EngineState, job_id: &ToolCallId, now: Timestamp) {
-    let Some(info) = state.jobs.get(job_id).map(|entry| entry.info.clone()) else {
-        return;
-    };
-    if info.status == JobStatus::Running {
-        return;
-    }
-    let wake = state
-        .jobs
-        .get(job_id)
-        .map(|entry| entry.notification_wake)
-        .unwrap_or(true);
-    let job_waiters = state
-        .jobs
-        .get(job_id)
-        .map(|entry| entry.waiters.len())
-        .unwrap_or(0);
-    let child_waiters = info
-        .child_thread_id
-        .as_ref()
-        .and_then(|child| state.subagents.get(child))
-        .map(|entry| entry.waiters.len())
-        .unwrap_or(0);
-    let has_waiters = job_waiters > 0 || child_waiters > 0;
-    let schedule = info.notification_id.is_some()
-        && info.notification_state == ToolNotificationState::Pending
-        && !has_waiters;
-    if schedule {
-        if let Some(entry) = state.jobs.get_mut(job_id) {
-            entry.info.notification_state = ToolNotificationState::Admitted;
-            entry.info.notification_suppressed_by_wait = None;
-        }
-    } else if let Some(entry) = state.jobs.get_mut(job_id) {
-        entry.info.notification_suppressed_by_wait = None;
-    }
-    state.emissions.push_back(ToolEmission::Event {
-        bot_id: info.bot_id.clone(),
-        thread_id: info.thread_id.clone(),
-        payload: EventPayload::JobCompleted(completed_payload(&info)),
-    });
-    if schedule && let Some(notification_id) = &info.notification_id {
-        let emitted_info = state
-            .jobs
-            .get(job_id)
-            .map(|entry| entry.info.clone())
-            .unwrap_or_else(|| info.clone());
-        let item = build_notification_item(&emitted_info, notification_id, wake, now);
-        state.notifications.insert(
-            notification_id.clone(),
-            NotificationRecord {
-                job_id: job_id.clone(),
-                bot_id: emitted_info.bot_id.clone(),
-                thread_id: emitted_info.thread_id.clone(),
-                inbox_id: notification_id.clone(),
-                state: ToolNotificationState::Admitted,
-                wake,
-                item: Some(item.clone()),
-            },
-        );
-        if let Some(child) = &emitted_info.child_thread_id
-            && let Some(sub) = state.subagents.get_mut(child)
-        {
-            sub.info.notification_state = ToolNotificationState::Admitted;
-        }
-        state.emissions.push_back(ToolEmission::Notification {
-            bot_id: emitted_info.bot_id.clone(),
-            thread_id: emitted_info.thread_id.clone(),
-            item,
-        });
-    }
-    let mirror = state.jobs.get(job_id).and_then(|entry| {
-        entry.info.child_thread_id.clone().map(|child| {
-            (
-                child,
-                entry.info.notification_id.clone(),
-                entry.info.notification_state,
-            )
-        })
-    });
-    if let Some((child, notification_id, notification_state)) = mirror
-        && let Some(sub) = state.subagents.get_mut(&child)
-    {
-        sub.info.notification_id = notification_id;
-        sub.info.notification_state = notification_state;
-    }
-}
-
-fn consume_job_notification_locked(
-    state: &mut EngineState,
-    job_id: &ToolCallId,
-    wait_call_ids: &[ToolCallId],
-) {
-    let Some(entry) = state.jobs.get(job_id) else {
-        return;
-    };
-    let Some(notification_id) = entry.info.notification_id.clone() else {
-        return;
-    };
-    if entry.info.notification_state != ToolNotificationState::Pending
-        && entry.info.notification_state != ToolNotificationState::Admitted
-    {
-        return;
-    }
-    if wait_call_ids.is_empty() {
-        return;
-    }
-    let was_admitted = entry.info.notification_state == ToolNotificationState::Admitted;
-    let bot_id = entry.info.bot_id.clone();
-    let thread_id = entry.info.thread_id.clone();
-    let child = entry.info.child_thread_id.clone();
-    if let Some(entry) = state.jobs.get_mut(job_id) {
-        entry.info.notification_state = ToolNotificationState::ConsumedByWait;
-        entry.info.notification_suppressed_by_wait = Some(true);
-        entry.waiters.clear();
-    }
-    if let Some(record) = state.notifications.get_mut(&notification_id) {
-        record.state = ToolNotificationState::ConsumedByWait;
-    }
-    if let Some(child) = &child
-        && let Some(sub) = state.subagents.get_mut(child)
-    {
-        sub.info.notification_state = ToolNotificationState::ConsumedByWait;
-    }
-    let mut ids: Vec<ToolCallId> = wait_call_ids.to_vec();
-    ids.sort();
-    ids.dedup();
-    if ids.is_empty() {
-        return;
-    }
-    state.emissions.push_back(ToolEmission::Event {
-        bot_id: bot_id.clone(),
-        thread_id: thread_id.clone(),
-        payload: EventPayload::JobWaitConsumed(JobWaitConsumedPayload {
-            job_id: job_id.clone(),
-            wait_call_ids: ids,
-            notification_id: Some(notification_id.clone()),
-        }),
-    });
-    if was_admitted {
-        state.emissions.push_back(ToolEmission::Event {
-            bot_id,
-            thread_id,
-            payload: EventPayload::InboxCancelled(InboxCancelledPayload {
-                inbox_id: notification_id,
-                reason: InboxCancelReason::WaitConsumed,
-            }),
-        });
     }
 }

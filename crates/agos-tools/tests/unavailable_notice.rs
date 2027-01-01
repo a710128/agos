@@ -7,14 +7,26 @@ use agos_domain::{
 };
 use agos_model::{TOOL_UNAVAILABLE_MARKER, TailBlockKind};
 use agos_thread::{
-    ContextHook, Durability, Ownership, ProjectionScope, TaskBudgets, TaskContext, ToolName,
-    ToolPolicy, ToolSpec, WakeCtx,
+    ContextHook, Durability, Ownership, ProjectionScope, TaskBudgets, TaskContext, ToolError,
+    ToolExecution, ToolName, ToolPolicy, ToolSpec, WakeCtx,
 };
 use agos_tools::{
-    ToolReference, ToolRuntime, collect_tool_references, tool_unavailable_notice_for_history,
-    tool_unavailable_notice_with_extra,
+    ToolCallContext, ToolInvoker, ToolReference, ToolRuntime, collect_tool_references,
+    tool_unavailable_notice_for_history, tool_unavailable_notice_with_extra,
 };
 use std::sync::Arc;
+
+struct SimpleInvoker;
+
+impl ToolInvoker for SimpleInvoker {
+    fn job_type(&self) -> Option<JobType> {
+        Some(JobType::Shell)
+    }
+
+    fn invoke(&self, _ctx: ToolCallContext) -> Result<ToolExecution, ToolError> {
+        Ok(ToolExecution::ok("x"))
+    }
+}
 
 fn bot() -> BotId {
     BotId::parse("bot_018f0000-0000-7000-8000-000000000020").unwrap()
@@ -232,10 +244,7 @@ fn inv_dom_4_context_hook_recomputes_notice_from_current_registry_only() {
     let mut runtime = ToolRuntime::new();
     let mut spec = ToolSpec::new("old_tool", JsonValue::Null);
     spec.waitability = agos_thread::Waitability::Waitable;
-    assert!(runtime.register(
-        spec,
-        Arc::new(|_, _| Ok(agos_thread::ToolExecution::ok("x")))
-    ));
+    assert!(runtime.register_waitable(spec, Arc::new(SimpleInvoker), JobType::Shell));
     assert!(runtime.register(
         ToolSpec::new("gone_shell", JsonValue::Null),
         Arc::new(|_, _| Ok(agos_thread::ToolExecution::ok("y")))

@@ -184,3 +184,98 @@ fn extension_restore_reads_opaque_ledger_rows_without_emitting_events() {
     assert_eq!(engine.jobs().len(), 1);
     assert!(engine.take_emissions().is_empty());
 }
+
+#[test]
+fn inv_pers_8_recovered_pending_notification_is_admitted_delivered_and_pruned() {
+    // INV-PERS-8: recovered pending notifications keep a wake=false item and
+    // can be confirmed delivered after kernel re-enqueue, then reclaimed.
+    use agos_domain::ThreadId;
+    use agos_tools::{RetentionPolicy, ToolNotificationState};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    let bot = BotId::parse("bot_018f0000-0000-7000-8000-000000000032").unwrap();
+    let thread = ThreadId::parse("thr_018f0000-0000-7000-8000-000000000032").unwrap();
+    let engine = ToolEngine::with_retention(
+        Arc::new(agos_domain::DeterministicIdGenerator::new(
+            1_700_000_000_000,
+        )),
+        RetentionPolicy::new(0, 0, 0),
+    );
+    let recovered_job = job(40, JobStatus::Running, true, true);
+    let notification_id = recovered_job.notification_id.clone().unwrap();
+    engine.apply_recovery(&bot, &thread, std::slice::from_ref(&recovered_job), &[]);
+    let restored = engine.job(&recovered_job.job_id).expect("pending retained");
+    assert_eq!(restored.status, JobStatus::Cancelled);
+    assert_eq!(restored.notification_state, ToolNotificationState::Pending);
+    let record = engine
+        .notification(&notification_id)
+        .expect("pending notification retained");
+    assert_eq!(record.state, ToolNotificationState::Pending);
+    assert!(!record.wake);
+    let item = record.item.expect("rebuilt inbox item");
+    assert_eq!(item.id, notification_id);
+    assert!(!item.wake);
+    assert!(engine.pending_notifications().len() == 1);
+    assert!(engine.mark_notification_admitted(&notification_id));
+    assert_eq!(
+        engine.notification(&notification_id).unwrap().state,
+        ToolNotificationState::Admitted
+    );
+    assert!(engine.mark_notification_delivered(&notification_id));
+    // Zero retention capacity reclaims resolved recovered records.
+    assert_eq!(engine.retained_counts(), (0, 0, 0));
+    assert!(engine.job(&recovered_job.job_id).is_none());
+    assert!(engine.notification(&notification_id).is_none());
+
+    // Exact delivered/consumed states are rebuilt when provided by the kernel.
+    let mut states = BTreeMap::new();
+    let mut delivered_job = job(41, JobStatus::Completed, true, true);
+    delivered_job.notification_active = false;
+    let mut consumed_job = job(42, JobStatus::Running, true, true);
+    consumed_job.notification_active = false;
+    states.insert(
+        delivered_job.notification_id.clone().unwrap(),
+        ToolNotificationState::Delivered,
+    );
+    states.insert(
+        consumed_job.notification_id.clone().unwrap(),
+        ToolNotificationState::ConsumedByWait,
+    );
+    let detailed = ToolEngine::new();
+    detailed.apply_recovery_with_notification_states(
+        &bot,
+        &thread,
+        &[delivered_job.clone(), consumed_job.clone()],
+        &[],
+        &states,
+    );
+    assert_eq!(
+        detailed
+            .job(&delivered_job.job_id)
+            .unwrap()
+            .notification_state,
+        ToolNotificationState::Delivered
+    );
+    assert_eq!(
+        detailed
+            .job(&consumed_job.job_id)
+            .unwrap()
+            .notification_state,
+        ToolNotificationState::ConsumedByWait
+    );
+    assert!(detailed.pending_notifications().is_empty());
+    // Without an explicit state, active=false terminal records are not pending.
+    let fallback = ToolEngine::new();
+    let mut fallback_job = job(43, JobStatus::Completed, true, true);
+    fallback_job.notification_active = false;
+    fallback.apply_recovery(&bot, &thread, std::slice::from_ref(&fallback_job), &[]);
+    assert_eq!(
+        fallback
+            .job(&fallback_job.job_id)
+            .unwrap()
+            .notification_state,
+        ToolNotificationState::Delivered
+    );
+    assert!(fallback.pending_notifications().is_empty());
+}

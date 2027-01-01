@@ -13,8 +13,8 @@ use agos_thread::{
 };
 use agos_tools::fakes::{FakeHost, register_fake_shell, register_fake_subagent};
 use agos_tools::{
-    DispatchEnv, DispatchOptions, SubagentOutcome, ToolEmission, ToolRuntime, WaitStatus,
-    complete_subagent_for_kernel, register_subagent_tool, register_wait_tool,
+    DispatchEnv, DispatchOptions, RetentionPolicy, SubagentOutcome, ToolEmission, ToolRuntime,
+    WaitStatus, complete_subagent_for_kernel, register_subagent_tool, register_wait_tool,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -909,7 +909,7 @@ fn fake_subagent_scripted_complete_fail_cancel_and_host_wait_rejection() {
 }
 
 #[test]
-fn inv_ker_4_real_subagent_spawns_child_through_hook_host() {
+fn real_subagent_spawns_child_through_hook_host() {
     let host = FakeHost::new();
     let env = host_env(&host);
     let mut runtime = ToolRuntime::new();
@@ -1352,4 +1352,142 @@ fn extension_runtime_reports_work_counts_busy_idle_and_shutdown() {
         runtime.wait_idle(Duration::from_secs(1)),
         agos_thread::IdleStatus::ShuttingDown
     ));
+}
+
+#[test]
+fn wait_after_delivered_notification_returns_result_without_wait_consumed() {
+    let host = FakeHost::new();
+    let env = host_env(&host);
+    let mut runtime = ToolRuntime::new();
+    let shell = register_fake_shell(&mut runtime);
+    let owner = thread_id(130);
+    let engine = runtime.engine();
+    shell.schedule_block();
+    runtime
+        .dispatch(
+            call(130, "fake_shell", shell_input("deliver first", true)),
+            &task(&owner),
+            &env,
+            DispatchOptions::default(),
+        )
+        .unwrap();
+    assert!(shell.wait_entered(1, Duration::from_secs(5)));
+    assert!(shell.release_next(Some("delivered-out".to_owned())));
+    assert!(matches!(
+        engine.wait_idle(Duration::from_secs(5)),
+        agos_thread::IdleStatus::Idle
+    ));
+    let emissions = engine.take_emissions();
+    assert_eq!(notification_items(&emissions).len(), 1);
+    let notification_id = engine.job(&call_id(130)).unwrap().notification_id.unwrap();
+    assert!(engine.mark_notification_delivered(&notification_id));
+    assert_eq!(
+        engine
+            .job(&call_id(130))
+            .unwrap()
+            .notification_state
+            .as_str(),
+        "delivered"
+    );
+
+    let waited = engine
+        .wait_job(&owner, &call_id(131), &call_id(130), Some(1000), None)
+        .unwrap();
+    assert_eq!(waited.status, WaitStatus::Ok);
+    assert_eq!(waited.execution.as_ref().unwrap().content, "delivered-out");
+    // Delivered notifications are not consumed or cancelled by a later wait.
+    assert!(engine.take_emissions().is_empty());
+    assert_eq!(
+        engine
+            .job(&call_id(130))
+            .unwrap()
+            .notification_state
+            .as_str(),
+        "delivered"
+    );
+    assert_eq!(
+        engine
+            .notification(&notification_id)
+            .unwrap()
+            .state
+            .as_str(),
+        "delivered"
+    );
+    let again = engine
+        .wait_job(&owner, &call_id(132), &call_id(130), Some(0), None)
+        .unwrap();
+    assert_eq!(again.status, WaitStatus::Ok);
+    assert!(engine.take_emissions().is_empty());
+}
+
+#[test]
+fn bounded_retention_long_running_fake_shell_jobs_stay_bounded() {
+    let host = FakeHost::new();
+    let env = host_env(&host);
+    let mut runtime = ToolRuntime::new();
+    let shell = register_fake_shell(&mut runtime);
+    let owner = thread_id(140);
+    runtime.set_retention(RetentionPolicy::new(4, 4, 4));
+    let engine = runtime.engine();
+    for n in 1..=40u128 {
+        shell.schedule_complete(Some(format!("out-{n}")));
+        runtime
+            .dispatch(
+                call(n, "fake_shell", shell_input("work", true)),
+                &task(&owner),
+                &env,
+                DispatchOptions::default(),
+            )
+            .unwrap();
+        assert!(matches!(
+            engine.wait_idle(Duration::from_secs(5)),
+            agos_thread::IdleStatus::Idle
+        ));
+        let notification_id = engine
+            .job(&call_id(n))
+            .expect("job retained until delivered")
+            .notification_id
+            .unwrap();
+        assert!(engine.mark_notification_delivered(&notification_id));
+        let (jobs, notifications, subagents) = engine.retained_counts();
+        assert!(jobs <= 4, "jobs {jobs} exceeded retention bound");
+        assert!(
+            notifications <= 4,
+            "notifications {notifications} exceeded retention bound"
+        );
+        assert!(subagents <= 4);
+    }
+    assert!(engine.job(&call_id(1)).is_none());
+    assert_eq!(
+        engine.job(&call_id(40)).unwrap().status,
+        JobStatus::Completed
+    );
+    let _ = engine.take_emissions();
+
+    // Unresolved notifications are must-retain even beyond the capacity bound.
+    for n in 100..106u128 {
+        shell.schedule_complete(Some(format!("pending-{n}")));
+        runtime
+            .dispatch(
+                call(n, "fake_shell", shell_input("pending", true)),
+                &task(&owner),
+                &env,
+                DispatchOptions::default(),
+            )
+            .unwrap();
+        assert!(matches!(
+            engine.wait_idle(Duration::from_secs(5)),
+            agos_thread::IdleStatus::Idle
+        ));
+    }
+    let (jobs, notifications, _) = engine.retained_counts();
+    assert_eq!(jobs, 6);
+    assert_eq!(notifications, 6);
+    for n in 100..106u128 {
+        let notification_id = engine.job(&call_id(n)).unwrap().notification_id.unwrap();
+        assert!(engine.mark_notification_delivered(&notification_id));
+    }
+    let (jobs, notifications, _) = engine.retained_counts();
+    assert!(jobs <= 4);
+    assert!(notifications <= 4);
 }

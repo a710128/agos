@@ -1,6 +1,6 @@
 #![allow(missing_docs)]
 
-use agos_domain::{BotId, JsonValue, MessageId, ThreadId, ToolCallId, TurnId};
+use agos_domain::{BotId, JobStatus, JobType, JsonValue, MessageId, ThreadId, ToolCallId, TurnId};
 use agos_thread::{
     Durability, Ownership, ProjectionScope, TaskBudgets, TaskContext, ToolCallRequest, ToolError,
     ToolExecution, ToolName, ToolPolicy, ToolSource, ToolSpec, Waitability,
@@ -262,9 +262,33 @@ struct WaitableInvoker {
     calls: Arc<AtomicUsize>,
 }
 impl ToolInvoker for WaitableInvoker {
+    fn job_type(&self) -> Option<JobType> {
+        Some(JobType::Shell)
+    }
+
     fn invoke(&self, _ctx: ToolCallContext) -> Result<ToolExecution, ToolError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(ToolExecution::ok("ran"))
+    }
+}
+
+struct UnmarkedInvoker;
+impl ToolInvoker for UnmarkedInvoker {
+    fn invoke(&self, _ctx: ToolCallContext) -> Result<ToolExecution, ToolError> {
+        Ok(ToolExecution::ok("unmarked"))
+    }
+}
+
+struct MarkedInvoker {
+    job_type: JobType,
+}
+impl ToolInvoker for MarkedInvoker {
+    fn job_type(&self) -> Option<JobType> {
+        Some(self.job_type)
+    }
+
+    fn invoke(&self, _ctx: ToolCallContext) -> Result<ToolExecution, ToolError> {
+        Ok(ToolExecution::ok("marked"))
     }
 }
 
@@ -350,4 +374,85 @@ fn inv_dom_4_waitability_is_current_registry_only_and_not_persisted() {
     // A tool's JSON schema and events have no waitability field.
     assert!(runtime.spec(&name).unwrap().parameters == JsonValue::Null);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn waitable_tools_require_explicit_job_type_and_names_are_never_inferred() {
+    let mut runtime = ToolRuntime::new();
+    let mut waitable = ToolSpec::new("subagent_like", JsonValue::Null);
+    waitable.waitability = Waitability::Waitable;
+    assert!(!runtime.register_invoker(waitable.clone(), Arc::new(UnmarkedInvoker)));
+    assert!(
+        runtime
+            .diagnostics()
+            .last()
+            .unwrap()
+            .contains("explicit Job type")
+    );
+    assert_eq!(runtime.tool_count(), 0);
+    let mut handler_spec = ToolSpec::new("handler_waitable", JsonValue::Null);
+    handler_spec.waitability = Waitability::Waitable;
+    assert!(!runtime.register(
+        handler_spec,
+        Arc::new(|_, _| Ok(ToolExecution::ok("legacy")))
+    ));
+    assert_eq!(runtime.tool_count(), 0);
+
+    // Explicit registration metadata wins regardless of the tool name.
+    assert!(runtime.register_waitable(waitable, Arc::new(UnmarkedInvoker), JobType::Shell));
+    let mut capability_spec = ToolSpec::new("plain_name", JsonValue::Null);
+    capability_spec.waitability = Waitability::Waitable;
+    assert!(runtime.register_invoker(
+        capability_spec,
+        Arc::new(MarkedInvoker {
+            job_type: JobType::Subagent
+        })
+    ));
+    let ctx = context(ToolPolicy::All);
+    let env = DispatchEnv::new();
+    let first = runtime
+        .dispatch(
+            call(
+                "call_018f0000-0000-7000-8000-000000000031",
+                "subagent_like",
+                JsonValue::Null,
+            ),
+            &ctx,
+            &env,
+            DispatchOptions::background(),
+        )
+        .unwrap();
+    assert!(!first.is_error);
+    let second = runtime
+        .dispatch(
+            call(
+                "call_018f0000-0000-7000-8000-000000000032",
+                "plain_name",
+                JsonValue::Null,
+            ),
+            &ctx,
+            &env,
+            DispatchOptions::background(),
+        )
+        .unwrap();
+    assert!(!second.is_error);
+    assert!(matches!(
+        runtime
+            .engine()
+            .wait_idle(std::time::Duration::from_secs(5)),
+        agos_thread::IdleStatus::Idle
+    ));
+    let jobs = runtime.engine().jobs();
+    let first_job = jobs
+        .iter()
+        .find(|job| job.job_id.as_str() == "call_018f0000-0000-7000-8000-000000000031")
+        .unwrap();
+    assert_eq!(first_job.job_type, JobType::Shell);
+    assert_eq!(first_job.status, JobStatus::Completed);
+    let second_job = jobs
+        .iter()
+        .find(|job| job.job_id.as_str() == "call_018f0000-0000-7000-8000-000000000032")
+        .unwrap();
+    assert_eq!(second_job.job_type, JobType::Subagent);
+    assert_eq!(second_job.status, JobStatus::Completed);
 }

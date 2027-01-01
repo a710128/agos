@@ -236,6 +236,10 @@ struct FakeSubagentInvoker {
 }
 
 impl ToolInvoker for FakeSubagentInvoker {
+    fn job_type(&self) -> Option<JobType> {
+        Some(JobType::Subagent)
+    }
+
     fn prepare(&self, ctx: &ToolCallContext) -> Result<ToolPreparation, ToolError> {
         self.controller.prepare_invocation(ctx)
     }

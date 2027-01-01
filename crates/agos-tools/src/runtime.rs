@@ -174,6 +174,14 @@ pub struct ToolPreparation {
 ///
 /// Implementations must not panic; the runtime isolates panics regardless.
 pub trait ToolInvoker: Send + Sync {
+    /// Explicit Job type capability for waitable tools.
+    ///
+    /// Waitable tools must declare a Job type either here or through explicit
+    /// `register_waitable` registration metadata; names are never interpreted.
+    fn job_type(&self) -> Option<JobType> {
+        None
+    }
+
     /// Prepare a waitable invocation before Job creation/start event emission.
     fn prepare(&self, _ctx: &ToolCallContext) -> Result<ToolPreparation, ToolError> {
         Ok(ToolPreparation::default())
@@ -332,17 +340,6 @@ impl fmt::Debug for ToolEntry {
     }
 }
 
-fn infer_job_type(spec: &ToolSpec) -> Option<JobType> {
-    if spec.waitability != Waitability::Waitable {
-        return None;
-    }
-    if spec.name.as_str().contains("subagent") {
-        Some(JobType::Subagent)
-    } else {
-        Some(JobType::Shell)
-    }
-}
-
 /// Tool registry whose single owner map drives specs, dispatch, and notices.
 pub struct ToolRuntime {
     entries: BTreeMap<ToolName, ToolEntry>,
@@ -413,6 +410,14 @@ impl ToolRuntime {
         self.engine.set_now(now);
     }
 
+    /// Update the engine's bounded retention bounds and prune eligible records.
+    pub fn set_retention(
+        &self,
+        policy: crate::job_types::RetentionPolicy,
+    ) -> crate::job_types::RetentionReport {
+        self.engine.set_retention(policy)
+    }
+
     /// Install an ordered engine emission sink.
     pub fn set_sink(&self, sink: Arc<dyn crate::engine::ToolEngineSink>) {
         self.engine.set_sink(sink);
@@ -424,8 +429,11 @@ impl ToolRuntime {
     }
 
     /// Register one rich [`ToolInvoker`]; duplicate names keep the first owner.
+    ///
+    /// Waitable invokers must declare a Job type through
+    /// [`ToolInvoker::job_type`] or use [`Self::register_waitable`].
     pub fn register_invoker(&mut self, spec: ToolSpec, invoker: Arc<dyn ToolInvoker>) -> bool {
-        let job_type = infer_job_type(&spec);
+        let job_type = invoker.job_type();
         self.insert_entry(spec, invoker, job_type)
     }
 
@@ -436,6 +444,13 @@ impl ToolRuntime {
         invoker: Arc<dyn ToolInvoker>,
         job_type: JobType,
     ) -> bool {
+        if spec.waitability != Waitability::Waitable {
+            self.diagnostics.push(format!(
+                "tool {:?} is not waitable and cannot be registered with a Job type",
+                spec.name.as_str()
+            ));
+            return false;
+        }
         self.insert_entry(spec, invoker, Some(job_type))
     }
 
@@ -452,6 +467,20 @@ impl ToolRuntime {
             ));
             return false;
         }
+        let job_type = if spec.waitability == Waitability::Waitable {
+            match job_type {
+                Some(job_type) => Some(job_type),
+                None => {
+                    self.diagnostics.push(format!(
+                        "waitable tool {:?} requires an explicit Job type declaration",
+                        spec.name.as_str()
+                    ));
+                    return false;
+                }
+            }
+        } else {
+            None
+        };
         self.order.push(spec.name.clone());
         self.entries.insert(
             spec.name.clone(),
@@ -704,10 +733,15 @@ impl ToolRuntime {
                 return Err(error_value);
             }
         };
-        let job_type = preparation
-            .job_type
-            .or(entry.job_type)
-            .unwrap_or(JobType::Shell);
+        let Some(job_type) = preparation.job_type.or(entry.job_type) else {
+            let error_value = ToolError::new(format!(
+                "waitable tool {} has no explicit Job type",
+                call.tool_name
+            ))
+            .with_code(error::JOB_TYPE_MISSING);
+            self.store_idempotency(&call, task, &Err(error_value.clone()))?;
+            return Err(error_value);
+        };
         let notification_id = background.then(|| env.fresh_message_id(&self.engine));
         let created = self.engine.create_job(JobCreate {
             job_id: job_id.clone(),

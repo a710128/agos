@@ -18,6 +18,8 @@ pub const UNKNOWN_ARGUMENT: &str = "unknown_argument";
 pub const IDEMPOTENCY_CONFLICT: &str = "idempotency_conflict";
 /// A non-waitable tool was requested in background mode.
 pub const NOT_BACKGROUNDABLE: &str = "not_backgroundable";
+/// A waitable tool lacked an explicit Job type declaration.
+pub const JOB_TYPE_MISSING: &str = "job_type_missing";
 /// The referenced job does not exist or is not visible to the caller.
 pub const JOB_NOT_FOUND: &str = "job_not_found";
 /// A cross-thread or non-owner wait was rejected.

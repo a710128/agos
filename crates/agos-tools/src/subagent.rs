@@ -58,6 +58,10 @@ fn prompt_from_input(input: &JsonValue) -> String {
 }
 
 impl ToolInvoker for SubagentToolInvoker {
+    fn job_type(&self) -> Option<JobType> {
+        Some(JobType::Subagent)
+    }
+
     fn prepare(&self, ctx: &ToolCallContext) -> Result<ToolPreparation, ToolError> {
         let hook_host = ctx.hook_host.clone().ok_or_else(|| {
             ToolError::new("subagent requires an injected HookHost")

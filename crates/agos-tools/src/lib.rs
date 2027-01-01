@@ -31,6 +31,7 @@ pub use idempotency::{
     InMemoryIdempotencyGuard, MemoryHookLedger, MemoryIdempotencyGuard, ToolIdempotencyGuard,
     canonical_arguments,
 };
+pub use job_types::{DEFAULT_RETENTION_LIMIT, RetentionPolicy, RetentionReport};
 pub use recovery::{RecoveryNotification, RecoveryReport, ToolRecoveryPlan, plan_tool_recovery};
 pub use runtime::{
     DispatchEnv, DispatchOptions, ThreadExecutor, ToolCallContext, ToolExecutor, ToolHandler,

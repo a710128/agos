@@ -434,6 +434,10 @@ struct ShellInvoker {
 }
 
 impl ToolInvoker for ShellInvoker {
+    fn job_type(&self) -> Option<JobType> {
+        Some(JobType::Shell)
+    }
+
     fn invoke(&self, ctx: ToolCallContext) -> Result<ToolExecution, ToolError> {
         self.shell.run_invocation(ctx)
     }

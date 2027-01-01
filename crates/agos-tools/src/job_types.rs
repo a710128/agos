@@ -85,6 +85,61 @@ pub trait ToolEngineSink: Send + Sync {
     fn emit(&self, emission: ToolEmission);
 }
 
+/// Bounded retention policy for terminal engine records.
+///
+/// Running records and unresolved wait/notification records are always kept;
+/// eligible terminal records are compacted oldest-first once a bound is
+/// exceeded. Default bounds are 1024 records per category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetentionPolicy {
+    /// Maximum retained terminal Job records (including records without a
+    /// notification once their result is no longer actively awaited).
+    pub max_terminal_jobs: usize,
+    /// Maximum retained resolved notification records.
+    pub max_notifications: usize,
+    /// Maximum retained terminal subagent child records.
+    pub max_terminal_subagents: usize,
+}
+
+/// Default retention bound per category.
+pub const DEFAULT_RETENTION_LIMIT: usize = 1024;
+
+impl Default for RetentionPolicy {
+    fn default() -> Self {
+        Self {
+            max_terminal_jobs: DEFAULT_RETENTION_LIMIT,
+            max_notifications: DEFAULT_RETENTION_LIMIT,
+            max_terminal_subagents: DEFAULT_RETENTION_LIMIT,
+        }
+    }
+}
+
+impl RetentionPolicy {
+    /// Construct a retention policy with explicit per-category bounds.
+    pub const fn new(
+        max_terminal_jobs: usize,
+        max_notifications: usize,
+        max_terminal_subagents: usize,
+    ) -> Self {
+        Self {
+            max_terminal_jobs,
+            max_notifications,
+            max_terminal_subagents,
+        }
+    }
+}
+
+/// Summary of records removed by one retention prune pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RetentionReport {
+    /// Removed terminal Job records.
+    pub removed_jobs: usize,
+    /// Removed resolved notification records.
+    pub removed_notifications: usize,
+    /// Removed terminal subagent child records.
+    pub removed_subagents: usize,
+}
+
 /// Public snapshot of one Job record.
 #[derive(Debug, Clone, PartialEq)]
 pub struct JobInfo {
