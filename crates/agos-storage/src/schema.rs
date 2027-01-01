@@ -6,7 +6,7 @@ use crate::error::StorageError;
 use rusqlite::Connection;
 
 /// Current v0 storage schema version.
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 const REQUIRED_TABLES: [&str; 20] = [
     "schema_meta",
@@ -94,6 +94,7 @@ CREATE TABLE threads (
     title TEXT,
     parent_thread_id TEXT,
     priority INTEGER NOT NULL CHECK (priority BETWEEN 0 AND 255),
+    origin TEXT NOT NULL CHECK (origin IN ('user', 'automated')),
     status TEXT NOT NULL CHECK (status IN ('active', 'terminated', 'deleted')),
     head_segment_id TEXT,
     created_at INTEGER NOT NULL,

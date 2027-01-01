@@ -19,8 +19,8 @@ use agos_domain::events::EventPayload;
 use agos_domain::{
     BotId, Delivery, EventEnvelope, EventKind, HistoryPage, HistoryQuery, HistorySegment,
     HistorySegmentDto, InboxItem, ItemType, JsonValue, LogicalHistory, Message, MessageId,
-    SegmentId, TerminalErrorRef, ThreadId, ThreadRestoreInput, Timestamp, ToolCallId, TurnId,
-    filter_history,
+    SegmentId, TerminalErrorRef, ThreadId, ThreadOrigin, ThreadRestoreInput, Timestamp, ToolCallId,
+    TurnId, filter_history,
 };
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
@@ -463,11 +463,12 @@ fn load_thread_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadRecord>
     let title: Option<String> = row.get(2)?;
     let parent: Option<String> = row.get(3)?;
     let priority: i64 = row.get(4)?;
-    let status: String = row.get(5)?;
-    let head: Option<String> = row.get(6)?;
-    let created_at: i64 = row.get(7)?;
-    let created_seq: i64 = row.get(8)?;
-    let tombstone_reason: Option<String> = row.get(9)?;
+    let origin: String = row.get(5)?;
+    let status: String = row.get(6)?;
+    let head: Option<String> = row.get(7)?;
+    let created_at: i64 = row.get(8)?;
+    let created_seq: i64 = row.get(9)?;
+    let tombstone_reason: Option<String> = row.get(10)?;
     let thread_id = ThreadId::parse(&id).map_err(|error| {
         sql_conv(StorageError::InvalidEvent(format!(
             "invalid thread id: {error}"
@@ -491,6 +492,11 @@ fn load_thread_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadRecord>
         sql_conv(StorageError::InvalidEvent(
             "invalid thread priority".to_owned(),
         ))
+    })?;
+    let origin = ThreadOrigin::parse(&origin).ok_or_else(|| {
+        sql_conv(StorageError::InvalidEvent(format!(
+            "invalid thread origin {origin:?}"
+        )))
     })?;
     let status = match status.as_str() {
         "active" => ThreadStatus::Active,
@@ -522,6 +528,7 @@ fn load_thread_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadRecord>
         title,
         parent_thread_id,
         priority,
+        origin,
         status,
         head_segment_id,
         created_at,
@@ -982,7 +989,7 @@ impl Storage {
     pub fn list_threads(&self) -> Result<Vec<ThreadRecord>, StorageError> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
-            "SELECT id, bot_id, title, parent_thread_id, priority, status, head_segment_id,
+            "SELECT id, bot_id, title, parent_thread_id, priority, origin, status, head_segment_id,
                     created_at, created_seq, tombstone_reason
              FROM threads ORDER BY rowid ASC",
         )?;
@@ -998,7 +1005,7 @@ impl Storage {
     pub fn get_thread(&self, thread_id: &ThreadId) -> Result<Option<ThreadRecord>, StorageError> {
         let conn = self.lock_conn()?;
         conn.query_row(
-            "SELECT id, bot_id, title, parent_thread_id, priority, status, head_segment_id,
+            "SELECT id, bot_id, title, parent_thread_id, priority, origin, status, head_segment_id,
                     created_at, created_seq, tombstone_reason
              FROM threads WHERE id = ?1",
             params![thread_id.as_str()],
@@ -1167,7 +1174,7 @@ impl Storage {
         let conn = self.lock_conn()?;
         let thread = conn
             .query_row(
-                "SELECT id, bot_id, title, parent_thread_id, priority, status, head_segment_id,
+                "SELECT id, bot_id, title, parent_thread_id, priority, origin, status, head_segment_id,
                         created_at, created_seq, tombstone_reason
                  FROM threads WHERE id = ?1",
                 params![thread_id.as_str()],
@@ -1257,7 +1264,7 @@ impl Storage {
         let conn = self.lock_conn()?;
         let thread = conn
             .query_row(
-                "SELECT id, bot_id, title, parent_thread_id, priority, status, head_segment_id,
+                "SELECT id, bot_id, title, parent_thread_id, priority, origin, status, head_segment_id,
                         created_at, created_seq, tombstone_reason
                  FROM threads WHERE id = ?1",
                 params![thread_id.as_str()],

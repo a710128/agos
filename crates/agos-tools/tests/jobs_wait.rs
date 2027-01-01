@@ -43,6 +43,7 @@ fn task(thread: &ThreadId) -> TaskContext {
         model_projection: ProjectionScope::Full,
         task_tag: None,
         budgets: TaskBudgets::default(),
+        origin: agos_domain::ThreadOrigin::User,
     }
 }
 

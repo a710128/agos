@@ -123,7 +123,14 @@ pub enum TestReply {
     Text(String),
     ToolCalls(Vec<(String, String)>),
     Error(ModelError),
-    Block { gate: Arc<BlockGate>, text: String },
+    Block {
+        gate: Arc<BlockGate>,
+        text: String,
+    },
+    BlockToolCalls {
+        gate: Arc<BlockGate>,
+        calls: Vec<(String, String)>,
+    },
 }
 
 pub struct RoutingDriver {
@@ -267,6 +274,20 @@ impl ModelDriver for RoutingDriver {
                 events.push_back(ModelEvent::TextDelta { delta: text });
                 events.push_back(ModelEvent::Completed {
                     finish_reason: FinishReason::Stop,
+                    usage: None,
+                });
+            }
+            TestReply::BlockToolCalls { gate: g, calls } => {
+                gate = Some(g);
+                for (index, (name, args)) in calls.into_iter().enumerate() {
+                    events.push_back(ModelEvent::ToolCallDelta(
+                        ToolCallDelta::new(index as u32, args)
+                            .with_call_id(format!("provider-{index}"))
+                            .with_name(name),
+                    ));
+                }
+                events.push_back(ModelEvent::Completed {
+                    finish_reason: FinishReason::ToolCalls,
                     usage: None,
                 });
             }
@@ -588,6 +609,35 @@ pub fn add_fact_json(msg_id: &MessageId, summary: &str, body: &str) -> String {
         json_escape(body),
         json_escape(msg_id.as_str())
     )
+}
+
+pub fn input_full_text(input: &ModelInput) -> String {
+    let mut out = String::new();
+    for section in input.system_sections() {
+        out.push_str(&section.content);
+        out.push('\n');
+    }
+    for message in input.messages() {
+        for block in &message.content {
+            if let Some(text) = block.text_content() {
+                out.push_str(text);
+                out.push('\n');
+            }
+            if let ContentBlock::ToolResult { content, .. } = block {
+                out.push_str(content);
+                out.push('\n');
+            }
+        }
+    }
+    for block in input.tail_blocks() {
+        out.push_str(&block.content);
+        out.push('\n');
+    }
+    out
+}
+
+pub fn marker_count(input: &ModelInput, marker: &str) -> usize {
+    input_full_text(input).matches(marker).count()
 }
 
 pub fn default_runtime() -> RuntimeHostConfig {

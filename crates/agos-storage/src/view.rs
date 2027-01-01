@@ -5,7 +5,7 @@
 use crate::error::StorageError;
 use agos_domain::{
     BotId, EventEnvelope, ForkRestore, HistorySegmentDto, InboxItem, JobStatus, JobType, Message,
-    MessageId, SegmentId, TerminalErrorRef, ThreadId, Timestamp, ToolCallId, TurnId,
+    MessageId, SegmentId, TerminalErrorRef, ThreadId, ThreadOrigin, Timestamp, ToolCallId, TurnId,
 };
 use std::collections::BTreeMap;
 
@@ -81,6 +81,8 @@ pub struct ThreadRecord {
     pub parent_thread_id: Option<ThreadId>,
     /// Thread base priority.
     pub priority: u8,
+    /// Immutable thread origin (`user` chat vs `automated` code fork/task).
+    pub origin: ThreadOrigin,
     /// Thread lifecycle status.
     pub status: ThreadStatus,
     /// Current own head segment identifier.

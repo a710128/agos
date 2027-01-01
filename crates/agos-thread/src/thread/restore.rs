@@ -206,6 +206,7 @@ impl Thread {
             parent_thread_id: config.parent_thread_id,
             base_priority: config.base_priority,
             bot_base_priority: config.bot_base_priority,
+            origin: config.origin,
             durability: config.durability,
             ownership: config.ownership,
             tool_policy: config.tool_policy,
@@ -691,6 +692,13 @@ impl Thread {
                 .rev()
                 .find(|turn| turn.responded && !turn.failed)
                 .map(|turn| turn.reply_message_id.clone());
+            let (task_tag, origin) = {
+                let state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (state.task_tag.clone(), state.origin)
+            };
             let settled = TurnSettled {
                 bot_id: self.bot_id.clone(),
                 thread_id: self.id.clone(),
@@ -708,12 +716,8 @@ impl Thread {
                 } else {
                     TurnOutcome::Cancelled
                 },
-                task_tag: self
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .task_tag
-                    .clone(),
+                task_tag,
+                origin,
             };
             self.notify_settled(settled);
         }

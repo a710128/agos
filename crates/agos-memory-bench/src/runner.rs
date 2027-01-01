@@ -35,7 +35,7 @@ use crate::judge::{JudgeClient, LlmJudgeResult, build_judge_prompt, run_llm_judg
 use crate::memory::{
     BaselineContextHook, InternalDriver, InternalStats, MemoryBackend, MemoryMode,
 };
-use crate::report::{CaseResult, MemoryContextStats};
+use crate::report::{CaseResult, MemoryContextStats, TurnMemoryContextStats};
 use crate::retry::RetryPolicy;
 use crate::tools::{CaseToolWhitelist, CountingToolSource, ToolPhase, ToolState, WorldToolSource};
 
@@ -1061,13 +1061,13 @@ impl RunState {
                 .skipped_result("eval turn did not complete; LLM judge skipped")
         };
         let is_real = self.mode == MemoryMode::Real;
-        let memory_context = if is_real {
+        let (memory_context, memory_context_turns, system_prompt) = if is_real {
             let mut snapshot = self.memory_metrics_accumulated.clone();
             if let Some(metrics) = &self.memory_metrics {
                 snapshot.merge(&metrics.snapshot());
             }
             let stats = snapshot.overall;
-            Some(MemoryContextStats::from_totals(
+            let memory_context = Some(MemoryContextStats::from_totals(
                 stats.calls,
                 stats.total_lines,
                 stats.max_lines,
@@ -1075,9 +1075,32 @@ impl RunState {
                 stats.max_chars,
                 stats.total_estimated_tokens,
                 stats.max_estimated_tokens,
-            ))
+            ));
+            let turns = snapshot.turn_context;
+            let memory_context_turns = Some(TurnMemoryContextStats::from_totals(
+                turns.turns,
+                turns.renders,
+                stats.calls,
+                turns.total_lines,
+                turns.max_lines,
+                turns.total_chars,
+                turns.max_chars,
+                turns.total_estimated_tokens,
+                turns.max_estimated_tokens,
+            ));
+            let system = snapshot.system_prompt;
+            let system_prompt = Some(MemoryContextStats::from_totals(
+                system.calls,
+                system.total_lines,
+                system.max_lines,
+                system.total_chars,
+                system.max_chars,
+                system.total_estimated_tokens,
+                system.max_estimated_tokens,
+            ));
+            (memory_context, memory_context_turns, system_prompt)
         } else {
-            None
+            (None, None, None)
         };
         CaseResult {
             case_id: case.id.clone(),
@@ -1133,6 +1156,8 @@ impl RunState {
                 None
             },
             memory_context,
+            memory_context_turns,
+            system_prompt,
             llm_judge,
         }
     }
@@ -1244,6 +1269,8 @@ fn failure_result(
         internal_tool_calls: None,
         internal_tool_steps: None,
         memory_context: None,
+        memory_context_turns: None,
+        system_prompt: None,
         llm_judge: config
             .judge
             .skipped_result("eval turn did not complete; LLM judge skipped"),

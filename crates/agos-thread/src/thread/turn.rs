@@ -280,15 +280,25 @@ impl Thread {
             let result = catch_unwind(AssertUnwindSafe(|| {
                 let wake_ctx = snapshot.wake_ctx();
                 let mut hook_blocks = Vec::new();
+                let mut system_sections = Vec::new();
+                let collect_static = snapshot.task_context.is_user_thread();
                 for hook in &snapshot.context_hooks {
                     hook_blocks.extend(hook.on_wake(&wake_ctx));
+                    if collect_static {
+                        system_sections.extend(hook.system_sections(&wake_ctx));
+                    }
                 }
                 let owners = resolve_tool_sources(&sources, &snapshot.task_context);
                 let specs = tool_specs_list(&owners);
                 let tools = tool_definitions(&specs);
-                let input: ModelInput =
-                    build_projection_input(&snapshot, hook_blocks, tools, ModelOptions::new())
-                        .with_cancellation(cancel.clone());
+                let input: ModelInput = build_projection_input(
+                    &snapshot,
+                    hook_blocks,
+                    system_sections,
+                    tools,
+                    ModelOptions::new(),
+                )
+                .with_cancellation(cancel.clone());
                 match driver.stream(input) {
                     Ok(mut stream) => loop {
                         if cancel.is_cancelled() {

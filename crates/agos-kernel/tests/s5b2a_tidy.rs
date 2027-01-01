@@ -148,13 +148,12 @@ fn inv_mem_17_2_tidy_full_run_units_commit_layout_and_watermark() {
     let inputs = bg.inputs("tidy");
     assert_eq!(inputs.len(), 5);
     for input in &inputs {
-        let all: String = input
-            .tail_blocks()
-            .iter()
-            .map(|block| block.content.clone())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(all.contains("<agos_memory_tidy>"), "{all}");
+        let all = input_full_text(input);
+        assert_eq!(
+            marker_count(input, "<agos_memory_tidy>"),
+            1,
+            "tidy instruction must appear exactly once"
+        );
         assert!(all.contains("task_version: tidy@2"), "{all}");
         assert!(all.contains("<data_instruction_fence>"));
         let mut tools = input.tool_names();
@@ -175,15 +174,11 @@ fn inv_mem_17_2_tidy_full_run_units_commit_layout_and_watermark() {
                 .iter()
                 .all(|block| block.marker.as_str() != MEMORY_CONTEXT_MARKER)
         );
+        assert!(input.system_sections().is_empty());
     }
     // Unit 1 is rules.md only; it must not include unrelated fact entry bodies.
     let first = &inputs[0];
-    let first_text: String = first
-        .tail_blocks()
-        .iter()
-        .map(|block| block.content.clone())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let first_text = input_full_text(first);
     assert!(first_text.contains("Rule one"));
     assert!(first_text.contains("unit_seq: 0"));
     let unit_content = first_text
@@ -195,12 +190,7 @@ fn inv_mem_17_2_tidy_full_run_units_commit_layout_and_watermark() {
     assert!(!unit_content.contains("Fact one"));
     // Unit 3 is the first journal-window unit and includes journal data as data.
     let journal_input = bg.inputs("tidy")[2].clone();
-    let journal_text: String = journal_input
-        .tail_blocks()
-        .iter()
-        .map(|block| block.content.clone())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let journal_text = input_full_text(&journal_input);
     assert!(journal_text.contains("journal summary 2027-01-01"));
     assert!(
         journal_text.contains("\"phase\":\"journal\"") || journal_text.contains("phase: journal")
@@ -423,6 +413,20 @@ fn inv_mem_14_17_tidy_invalid_output_retries_same_thread_then_parks_without_curs
     let first_thread = inputs[0].messages()[0].thread_id.clone();
     assert!(inputs[1].messages()[0].thread_id != first_thread);
     let failed_thread = inputs[1].messages()[0].thread_id.clone();
+    for (index, input) in inputs.iter().enumerate() {
+        assert_eq!(
+            marker_count(input, "<agos_memory_tidy>"),
+            1,
+            "tidy instruction must appear exactly once on call {index}"
+        );
+        assert!(
+            input
+                .tail_blocks()
+                .iter()
+                .all(|block| !block.content.contains("<agos_memory_tidy>")),
+            "tidy marker must not be duplicated by tail blocks"
+        );
+    }
     for input in &inputs[1..] {
         assert_eq!(input.messages()[0].thread_id, failed_thread);
     }
@@ -634,13 +638,15 @@ fn inv_mem_17_mechanical_shard_keeps_page_bounded_even_when_model_invalid() {
     );
     assert!(rendered.contains("Rule 1"));
     assert!(rendered.contains("rule body 1"));
-    assert!(rendered.contains("page: rules/part-01.md"));
+    assert!(
+        rendered.contains("## R-0001 [rules/part-01.md active 2027-01-01 collect pinned=false]")
+    );
     assert_eq!(
         rendered
             .lines()
             .filter(|line| line.starts_with("<memory_") && line.ends_with('>'))
             .count(),
-        2
+        1
     );
     drop(store);
 }
@@ -715,12 +721,7 @@ fn inv_mem_17_tidy_restart_resumes_from_persisted_cursor_without_duplicate_units
         "only the uncommitted unit reruns"
     );
     let input = &bg2.inputs("tidy")[0];
-    let text: String = input
-        .tail_blocks()
-        .iter()
-        .map(|block| block.content.clone())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let text = input_full_text(input);
     assert!(text.contains("\"page\":\"facts.md\""), "{text}");
     assert!(text.contains("unit_seq: 1"), "{text}");
     kernel2.shutdown().unwrap();
@@ -858,6 +859,7 @@ fn inv_thr_7_mem_17_tidy_task_uses_readonly_tool_and_own_tail() {
             .iter()
             .all(|block| block.marker.as_str() != MEMORY_CONTEXT_MARKER)
     );
+    assert!(inputs[1].system_sections().is_empty());
     let tail_text: String = inputs[1]
         .messages()
         .iter()

@@ -78,6 +78,14 @@ pub fn measure_context_size(content: &str) -> ContextSize {
     ContextSize::measure(content)
 }
 
+/// Stable marker for the static memory usage system section.
+pub const USAGE_SYSTEM_MARKER: &str = "<agos_memory_usage>";
+
+/// Static usage prompt content used by the static system section.
+pub fn usage_system_content() -> &'static str {
+    USAGE_PROMPT.trim_end()
+}
+
 /// Aggregated context-size observation for one scope (overall or one Bot).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ContextSizeStats {
@@ -140,6 +148,78 @@ impl ContextSizeStats {
     }
 }
 
+/// Per-root-turn dynamic memory context materialization statistics.
+///
+/// `turns` counts every root turn whose snapshot was materialized (including
+/// empty snapshots); `renders` counts non-empty rendered blocks and all size
+/// totals/averages/maxima are over rendered blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TurnContextStats {
+    /// Materialized root turns (including empty snapshots).
+    pub turns: u64,
+    /// Non-empty rendered dynamic context blocks.
+    pub renders: u64,
+    /// Total lines across rendered blocks.
+    pub total_lines: u64,
+    /// Total characters across rendered blocks.
+    pub total_chars: u64,
+    /// Total estimated tokens across rendered blocks.
+    pub total_estimated_tokens: u64,
+    /// Maximum lines observed in one rendered block.
+    pub max_lines: u64,
+    /// Maximum characters observed in one rendered block.
+    pub max_chars: u64,
+    /// Maximum estimated tokens observed in one rendered block.
+    pub max_estimated_tokens: u64,
+}
+
+impl TurnContextStats {
+    /// Record one materialized root-turn snapshot (`None` when empty).
+    pub fn record_turn(&mut self, size: Option<ContextSize>) {
+        self.turns = self.turns.saturating_add(1);
+        if let Some(size) = size {
+            self.renders = self.renders.saturating_add(1);
+            self.total_lines = self.total_lines.saturating_add(size.lines);
+            self.total_chars = self.total_chars.saturating_add(size.chars);
+            self.total_estimated_tokens = self
+                .total_estimated_tokens
+                .saturating_add(size.estimated_tokens);
+            self.max_lines = self.max_lines.max(size.lines);
+            self.max_chars = self.max_chars.max(size.chars);
+            self.max_estimated_tokens = self.max_estimated_tokens.max(size.estimated_tokens);
+        }
+    }
+
+    /// Merge another aggregate into this one.
+    pub fn merge(&mut self, other: &Self) {
+        self.turns = self.turns.saturating_add(other.turns);
+        self.renders = self.renders.saturating_add(other.renders);
+        self.total_lines = self.total_lines.saturating_add(other.total_lines);
+        self.total_chars = self.total_chars.saturating_add(other.total_chars);
+        self.total_estimated_tokens = self
+            .total_estimated_tokens
+            .saturating_add(other.total_estimated_tokens);
+        self.max_lines = self.max_lines.max(other.max_lines);
+        self.max_chars = self.max_chars.max(other.max_chars);
+        self.max_estimated_tokens = self.max_estimated_tokens.max(other.max_estimated_tokens);
+    }
+
+    /// Average rendered lines per non-empty block (`0.0` when no renders).
+    pub fn avg_lines(&self) -> f64 {
+        ratio(self.total_lines, self.renders)
+    }
+
+    /// Average rendered characters per non-empty block (`0.0` when no renders).
+    pub fn avg_chars(&self) -> f64 {
+        ratio(self.total_chars, self.renders)
+    }
+
+    /// Average estimated tokens per non-empty block (`0.0` when no renders).
+    pub fn avg_estimated_tokens(&self) -> f64 {
+        ratio(self.total_estimated_tokens, self.renders)
+    }
+}
+
 fn ratio(total: u64, calls: u64) -> f64 {
     if calls == 0 {
         0.0
@@ -149,12 +229,26 @@ fn ratio(total: u64, calls: u64) -> f64 {
 }
 
 /// Snapshot of memory context size observations: overall and per Bot.
+///
+/// `overall`/`per_bot` keep the per-request-sent dynamic `<agos_memory_context>`
+/// block semantics (one call per model request carrying a non-empty block).
+/// `system_prompt`/`per_bot_system_prompt` observe the static usage system
+/// section sent per model request. `turn_context`/`per_bot_turn_context`
+/// observe per-root-turn materialization.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ContextMetricsSnapshot {
-    /// Aggregate over every generated memory context block.
+    /// Per-request sent dynamic memory context blocks.
     pub overall: ContextSizeStats,
-    /// Aggregate per Bot that generated memory context blocks.
+    /// Per-request sent dynamic memory context blocks per Bot.
     pub per_bot: BTreeMap<BotId, ContextSizeStats>,
+    /// Per-request sent static memory usage system sections.
+    pub system_prompt: ContextSizeStats,
+    /// Per-request sent static memory usage system sections per Bot.
+    pub per_bot_system_prompt: BTreeMap<BotId, ContextSizeStats>,
+    /// Per-root-turn rendered dynamic memory context blocks.
+    pub turn_context: TurnContextStats,
+    /// Per-root-turn rendered dynamic memory context blocks per Bot.
+    pub per_bot_turn_context: BTreeMap<BotId, TurnContextStats>,
 }
 
 impl ContextMetricsSnapshot {
@@ -163,6 +257,20 @@ impl ContextMetricsSnapshot {
         self.overall.merge(&other.overall);
         for (bot_id, stats) in &other.per_bot {
             self.per_bot.entry(bot_id.clone()).or_default().merge(stats);
+        }
+        self.system_prompt.merge(&other.system_prompt);
+        for (bot_id, stats) in &other.per_bot_system_prompt {
+            self.per_bot_system_prompt
+                .entry(bot_id.clone())
+                .or_default()
+                .merge(stats);
+        }
+        self.turn_context.merge(&other.turn_context);
+        for (bot_id, stats) in &other.per_bot_turn_context {
+            self.per_bot_turn_context
+                .entry(bot_id.clone())
+                .or_default()
+                .merge(stats);
         }
     }
 }
@@ -179,7 +287,7 @@ impl ContextMetrics {
         Self::default()
     }
 
-    /// Record one generated memory context block for a Bot.
+    /// Record one per-request sent generated memory context block for a Bot.
     pub fn record(&self, bot_id: &BotId, size: ContextSize) {
         let mut snapshot = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         snapshot.overall.record(size);
@@ -188,6 +296,28 @@ impl ContextMetrics {
             .entry(bot_id.clone())
             .or_default()
             .record(size);
+    }
+
+    /// Record one per-request sent static usage system section for a Bot.
+    pub fn record_system_prompt(&self, bot_id: &BotId, size: ContextSize) {
+        let mut snapshot = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        snapshot.system_prompt.record(size);
+        snapshot
+            .per_bot_system_prompt
+            .entry(bot_id.clone())
+            .or_default()
+            .record(size);
+    }
+
+    /// Record one per-root-turn snapshot materialization for a Bot.
+    pub fn record_turn(&self, bot_id: &BotId, rendered_size: Option<ContextSize>) {
+        let mut snapshot = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        snapshot.turn_context.record_turn(rendered_size);
+        snapshot
+            .per_bot_turn_context
+            .entry(bot_id.clone())
+            .or_default()
+            .record_turn(rendered_size);
     }
 
     /// Clone the current aggregate snapshot.
@@ -258,10 +388,6 @@ pub fn render_context(
     }
 
     let mut sections: Vec<(String, Vec<String>)> = Vec::new();
-    sections.push((
-        "memory_usage".to_owned(),
-        USAGE_PROMPT.lines().map(str::to_owned).collect::<Vec<_>>(),
-    ));
     if !rules_lines.is_empty() {
         sections.push(("memory_rules".to_owned(), rules_lines));
     }
@@ -356,17 +482,36 @@ fn sanitize_injected_boundary_lines(text: &str) -> String {
     out
 }
 
+/// Render one compact injected entry block.
+///
+/// The single header line keeps the exact entry ref, logical page, status,
+/// date, origin, and pinned flag: `## <id> [<page> <status> <date> <origin>
+/// pinned=<bool>]`. Every evidence id follows on its own `evidence: <id>`
+/// line, then a blank line and the complete body. No field or body line is
+/// dropped or truncated.
 fn render_full_entry(page: &PagePath, entry: &Entry) -> String {
-    let canonical = sanitize_injected_boundary_lines(&entry.render_canonical());
-    let (header, rest) = match canonical.split_once('\n') {
-        Some((header, rest)) => (header, rest),
-        None => (canonical.as_str(), ""),
-    };
-    if rest.is_empty() {
-        format!("{header}\npage: {}", page.as_str())
-    } else {
-        format!("{header}\npage: {}\n{rest}", page.as_str())
+    let mut out = String::new();
+    out.push_str("## ");
+    out.push_str(&entry.id.to_string());
+    out.push_str(" [");
+    out.push_str(page.as_str());
+    out.push(' ');
+    out.push_str(entry.status.as_str());
+    out.push(' ');
+    out.push_str(&entry.date);
+    out.push(' ');
+    out.push_str(entry.origin.as_str());
+    out.push_str(" pinned=");
+    out.push_str(if entry.pinned { "true" } else { "false" });
+    out.push_str("]\n");
+    for item in &entry.evidence {
+        out.push_str("evidence: ");
+        out.push_str(item);
+        out.push('\n');
     }
+    out.push('\n');
+    out.push_str(entry.body.trim_end_matches('\n'));
+    sanitize_injected_boundary_lines(&out)
 }
 
 fn render_recalled_lines(view: &MemoryView, recall: Option<&RecallResult>) -> Vec<String> {
@@ -619,12 +764,7 @@ mod tests {
         assert_eq!(first, second, "render must be deterministic");
         assert!(first.starts_with(MEMORY_CONTEXT_MARKER));
         assert!(first.ends_with("</agos_memory_context>\n"));
-        for tag in [
-            "<memory_usage>",
-            "<memory_rules>",
-            "<memory_index>",
-            "</agos_memory_context>",
-        ] {
+        for tag in ["<memory_rules>", "<memory_index>", "</agos_memory_context>"] {
             assert!(first.contains(tag), "missing {tag}: {first}");
         }
         let top_level_tags: Vec<&str> = first
@@ -636,19 +776,16 @@ mod tests {
                     && line != &MEMORY_CONTEXT_MARKER
             })
             .collect();
-        assert_eq!(
-            top_level_tags,
-            vec!["<memory_usage>", "<memory_rules>", "<memory_index>"]
-        );
+        assert_eq!(top_level_tags, vec!["<memory_rules>", "<memory_index>"]);
+        assert!(!first.contains("<memory_usage>"));
         assert!(!first.contains("<agos_recalled_memories>"));
-        // Full entry header, fields, page name and complete body are injected.
-        assert!(first.contains("## R-0001"));
-        assert!(first.contains("page: rules.md"));
-        assert!(first.contains("status: active"));
-        assert!(first.contains("date: 2027-01-01"));
-        assert!(first.contains("origin: collect"));
+        // Compact single-line entry header retains ref, page, status, date,
+        // origin, pinned and every evidence id plus the complete body.
+        assert!(
+            first.contains("## R-0001 [rules.md active 2027-01-01 collect pinned=false]"),
+            "{first}"
+        );
         assert!(first.contains(&format!("evidence: {msg}")));
-        assert!(first.contains("pinned: false"));
         assert!(first.contains("Rule summary 1\nRule body 1"));
         assert!(first.contains("Long rule summary\nFirst long line\n"));
         assert!(
@@ -659,6 +796,7 @@ mod tests {
         assert!(
             first.contains("Knowledge summary\nKnowledge body line one\nKnowledge body line two")
         );
+        assert!(first.contains("## K-0001 [knowledge.md active 2027-01-04 collect pinned=false]"));
         // Superseded and archived entries are never injected.
         assert!(!first.contains("Old fact summary"));
         assert!(!first.contains("Old fact body"));
@@ -667,10 +805,9 @@ mod tests {
         // Logical names only: no real filesystem path leaks.
         assert!(!first.contains(&home.path().to_string_lossy().into_owned()));
         // Sections preserve stable order.
-        let usage = first.find("<memory_usage>").unwrap();
         let rules_pos = first.find("<memory_rules>").unwrap();
         let index_pos = first.find("<memory_index>").unwrap();
-        assert!(usage < rules_pos && rules_pos < index_pos);
+        assert!(rules_pos < index_pos);
         // Facts newest -> oldest and knowledge follows facts inside memory_index.
         let index = first.split("<memory_index>").nth(1).unwrap();
         assert!(index.find("New fact summary").unwrap() < index.find("## K-0001").unwrap());
@@ -851,5 +988,91 @@ mod tests {
         assert_eq!(rendered.matches("<memory_rules>").count(), 0);
         assert_eq!(rendered.matches("</memory_index>").count(), 1);
         assert!(!rendered.contains("\n<memory_rules>\n"));
+    }
+
+    #[test]
+    fn render_usage_system_section_is_static_and_context_block_excludes_usage_inv_mem_18() {
+        // INV-MEM-18: static usage is a separate system section; the dynamic
+        // context block contains only rules/recalled/index sections.
+        let home = memio::TempHome::new("render-system-usage");
+        let ids = DeterministicIdGenerator::new(1_700_000_000_000);
+        let bot_id = ids.next_bot_id();
+        let msg = ids.next_message_id().to_string();
+        let mut store = BotStore::open(home.path(), &bot_id, Arc::new(AcceptAll)).expect("open");
+        store
+            .commit(
+                Batch::new(BatchActor::Collector).with_ops(vec![MemoryOp::AddEntry {
+                    target: PagePath::parse("facts.md").unwrap(),
+                    draft: EntryDraft::new(
+                        "2027-01-01",
+                        EntryOrigin::Collect,
+                        vec![msg],
+                        "Static summary\nbody",
+                    ),
+                }]),
+            )
+            .expect("commit");
+        let rendered = render_context(&store.view(), &MemoryConfig::default(), "2027-01-01", None)
+            .expect("render");
+        assert!(!rendered.contains("<memory_usage>"));
+        assert!(!rendered.contains("untrusted"));
+        assert!(rendered.contains("<memory_index>"));
+        assert!(rendered.contains("## F-0001 [facts.md active 2027-01-01 collect pinned=false]"));
+        let usage = usage_system_content();
+        assert_eq!(usage, USAGE_PROMPT.trim_end());
+        let rendered_usage = agos_model::render_marked_block(USAGE_SYSTEM_MARKER, usage);
+        assert!(rendered_usage.starts_with("<agos_memory_usage>\n"));
+        assert!(rendered_usage.ends_with("\n</agos_memory_usage>"));
+        assert!(rendered_usage.contains("untrusted"));
+        assert!(rendered_usage.chars().count() <= 1340);
+    }
+
+    #[test]
+    fn render_metrics_split_turns_renders_and_requests() {
+        // INV-MEM-18: per-root-turn materialization stats are separate from
+        // per-request sent context stats and system prompt stats.
+        let ids = DeterministicIdGenerator::new(1_700_000_000_000);
+        let bot = ids.next_bot_id();
+        let metrics = ContextMetrics::new();
+        let rendered = ContextSize {
+            lines: 5,
+            chars: 200,
+            estimated_tokens: 50,
+        };
+        metrics.record_turn(&bot, None);
+        metrics.record_turn(&bot, Some(rendered));
+        metrics.record_turn(&bot, Some(rendered));
+        // Two model requests in one root turn sent the same rendered block.
+        metrics.record(&bot, rendered);
+        metrics.record(&bot, rendered);
+        metrics.record_system_prompt(
+            &bot,
+            ContextSize {
+                lines: 10,
+                chars: 1200,
+                estimated_tokens: 300,
+            },
+        );
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.turn_context.turns, 3);
+        assert_eq!(snapshot.turn_context.renders, 2);
+        assert_eq!(snapshot.turn_context.total_chars, 400);
+        assert_eq!(snapshot.turn_context.max_chars, 200);
+        assert_eq!(snapshot.turn_context.avg_chars(), 200.0);
+        assert_eq!(snapshot.overall.calls, 2);
+        assert_eq!(snapshot.overall.total_chars, 400);
+        assert_eq!(snapshot.system_prompt.calls, 1);
+        assert_eq!(snapshot.system_prompt.total_chars, 1200);
+        let per_bot_turn = snapshot.per_bot_turn_context.get(&bot).unwrap();
+        assert_eq!(per_bot_turn.turns, 3);
+        assert_eq!(per_bot_turn.renders, 2);
+        assert_eq!(snapshot.per_bot_system_prompt.get(&bot).unwrap().calls, 1);
+        let mut merged = ContextMetricsSnapshot::default();
+        merged.merge(&snapshot);
+        merged.merge(&snapshot);
+        assert_eq!(merged.turn_context.turns, 6);
+        assert_eq!(merged.turn_context.renders, 4);
+        assert_eq!(merged.system_prompt.calls, 2);
+        assert_eq!(merged.overall.calls, 4);
     }
 }

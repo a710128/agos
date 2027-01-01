@@ -8,12 +8,12 @@ use crate::memory::subsystem::Inner;
 use crate::memory::tools::MemoryTools;
 use agos_domain::{
     BotId, ContentBlock, Delivery, GateId, InboxItem, ItemType, MessageSource, Provenance,
-    RootTurnKey, TaskTag, ThreadId, Timestamp, TurnOutcome, TurnSettled,
+    RootTurnKey, TaskTag, ThreadId, ThreadOrigin, Timestamp, TurnOutcome, TurnSettled,
 };
 use agos_thread::{
-    Durability, ForkOptions, GateDecision, GateOutcome, HintSpec, Ownership, PreResponseCtx,
-    PriorityPolicy, ProjectionScope, TaskAnchor, TaskBudgets, TaskOrigin, TaskSpec, TaskWindow,
-    ThreadHost, ToolPolicy,
+    Durability, ForkOptions, GateDecision, GateOutcome, Ownership, PreResponseCtx, PriorityPolicy,
+    ProjectionScope, TaskAnchor, TaskBudgets, TaskOrigin, TaskSpec, TaskWindow, ThreadHost,
+    ToolPolicy,
 };
 use std::sync::Arc;
 
@@ -26,7 +26,7 @@ impl Inner {
         ctx: &PreResponseCtx,
         host: &dyn ThreadHost,
     ) -> GateDecision {
-        if ctx.task_tag.is_some() {
+        if ctx.origin != ThreadOrigin::User || ctx.task_tag.is_some() {
             return GateDecision::Proceed;
         }
         if is_restart_trigger(&ctx.trigger_messages) {
@@ -178,6 +178,7 @@ impl Inner {
                 source: source_thread.clone(),
             },
             options: ForkOptions {
+                origin: ThreadOrigin::Automated,
                 durability: Durability::Ephemeral,
                 ownership: Ownership::SourceSubthread,
                 priority: PriorityPolicy::EqualSource,
@@ -193,7 +194,9 @@ impl Inner {
                     max_model_calls: Some(RECALL_MAX_MODEL_CALLS),
                     deadline_ms: Some(self.config.recall_timeout_ms),
                 },
-                hint: Some(HintSpec::new(instruction.clone())),
+                // Full task instruction is delivered exactly once by the wake
+                // message below; no hint/task-instruction duplicate.
+                hint: None,
             },
         };
         let task_thread = match self.host.spawn_task_thread(spec) {

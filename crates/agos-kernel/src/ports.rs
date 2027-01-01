@@ -225,12 +225,14 @@ impl ForkFactory {
         Self { core }
     }
 
-    /// Create a fork thread from `source` by round-tripping through its lane.
+    /// Create an automated fork thread from `source` by round-tripping through
+    /// its lane. Code-created extension forks are always `Automated`.
     pub fn fork_thread(
         &self,
         source: ThreadId,
-        options: ForkOptions,
+        mut options: ForkOptions,
     ) -> Result<ThreadId, KernelError> {
+        options.origin = agos_domain::ThreadOrigin::Automated;
         self.core.fork_thread_from_lane(source, options)
     }
 }

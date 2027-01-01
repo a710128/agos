@@ -40,6 +40,8 @@ fn inv_pers_2_5_fifo_writer_orders_bot_and_thread_batches_globally() {
                     title: Some("ordered".to_owned()),
                     parent_thread_id: None,
                     priority: 10,
+
+                    origin: agos_domain::ThreadOrigin::User,
                 })],
                 &mut clock,
             ))
@@ -110,6 +112,8 @@ fn inv_dom_2_3_volatile_batch_is_rejected_without_rows_or_head_advance() {
         title: Some("mixed".to_owned()),
         parent_thread_id: None,
         priority: 128,
+
+        origin: agos_domain::ThreadOrigin::User,
     })];
     events.push(EventPayload::TurnStarted(TurnStartedPayload {
         turn_id,
@@ -470,6 +474,8 @@ fn inv_pers_10_shutdown_and_flush_drain_queued_batches() {
             title: Some("drain".to_owned()),
             parent_thread_id: None,
             priority: 128,
+
+            origin: agos_domain::ThreadOrigin::User,
         }),
     );
     let seg = ids.next_segment_id();
@@ -579,6 +585,8 @@ fn inv_pers_2_publish_is_o1_while_writer_is_paused() {
                     title: Some("paused".to_owned()),
                     parent_thread_id: None,
                     priority: 128,
+
+                    origin: agos_domain::ThreadOrigin::User,
                 }),
             );
         }
@@ -652,7 +660,7 @@ fn schema_old_data_directory_is_rejected_and_new_schema_version_matches() {
         error,
         StorageError::UnsupportedSchema {
             found: None,
-            expected: 1
+            expected: CURRENT_SCHEMA_VERSION
         }
     ));
     assert!(error.to_string().contains("create a new data directory"));
@@ -663,7 +671,7 @@ fn schema_old_data_directory_is_rejected_and_new_schema_version_matches() {
         let conn = Connection::open(&db2).unwrap();
         conn.execute_batch(
             "CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-             INSERT INTO schema_meta (key, value) VALUES ('schema_version', '0');",
+             INSERT INTO schema_meta (key, value) VALUES ('schema_version', '1');",
         )
         .unwrap();
     }
@@ -674,8 +682,8 @@ fn schema_old_data_directory_is_rejected_and_new_schema_version_matches() {
         error,
         StorageError::UnsupportedSchema {
             found: Some(ref found),
-            expected: 1
-        } if found == "0"
+            expected: CURRENT_SCHEMA_VERSION
+        } if found == "1"
     ));
 
     let dir_bad = TempDir::new();
@@ -695,7 +703,7 @@ fn schema_old_data_directory_is_rejected_and_new_schema_version_matches() {
         error,
         StorageError::UnsupportedSchema {
             found: Some(ref found),
-            expected: 1
+            expected: CURRENT_SCHEMA_VERSION
         } if found == "not-a-version"
     ));
     assert!(error.to_string().contains("not-a-version"));
@@ -703,5 +711,5 @@ fn schema_old_data_directory_is_rejected_and_new_schema_version_matches() {
     let dir3 = TempDir::new();
     let storage = open_manual(&dir3.db_path(), 4);
     assert_eq!(storage.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
-    assert_eq!(CURRENT_SCHEMA_VERSION, 1);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 2);
 }

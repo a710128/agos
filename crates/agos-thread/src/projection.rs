@@ -8,8 +8,8 @@ use agos_domain::{
     ThreadId, TurnId,
 };
 use agos_model::{
-    ERROR_CONTEXT_MARKER, ModelInput, ModelOptions, TailBlock, ToolDefinition, assemble_full_input,
-    assemble_task_scoped_input,
+    ERROR_CONTEXT_MARKER, ModelInput, ModelOptions, SystemSection, TailBlock, ToolDefinition,
+    assemble_full_input, assemble_task_scoped_input,
 };
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -68,10 +68,12 @@ pub(crate) fn tool_definitions(specs: &[ToolSpec]) -> Vec<ToolDefinition> {
         .collect()
 }
 
-/// Build one model input from a sealed snapshot and hook-produced tail blocks.
+/// Build one model input from a sealed snapshot, static system sections, and
+/// hook-produced tail blocks.
 pub(crate) fn build_projection_input(
     snapshot: &ProjectionSnapshot,
     hook_blocks: Vec<TailBlock>,
+    system_sections: Vec<SystemSection>,
     tools: Vec<ToolDefinition>,
     options: ModelOptions,
 ) -> ModelInput {
@@ -85,6 +87,7 @@ pub(crate) fn build_projection_input(
                 .collect();
             let tail_blocks = compose_tail_blocks(snapshot, &messages, hook_blocks);
             assemble_full_input(messages, tools, options, tail_blocks)
+                .with_system_sections(system_sections)
         }
         ProjectionScope::TaskScoped(window) => {
             let messages = task_scoped_messages(
@@ -99,6 +102,7 @@ pub(crate) fn build_projection_input(
             // drop the anchor prefix when the own tail grows.
             let composed_len = messages.len();
             assemble_task_scoped_input(&messages, composed_len, tail_blocks, tools, options)
+                .with_system_sections(system_sections)
         }
     }
 }

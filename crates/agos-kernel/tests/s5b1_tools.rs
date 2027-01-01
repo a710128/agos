@@ -19,6 +19,7 @@ fn context(bot_id: BotId, ids: &DeterministicIdGenerator, policy: ToolPolicy) ->
         model_projection: ProjectionScope::Full,
         task_tag: None,
         budgets: TaskBudgets::default(),
+        origin: agos_domain::ThreadOrigin::User,
     }
 }
 

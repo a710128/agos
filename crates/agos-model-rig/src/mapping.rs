@@ -5,10 +5,11 @@
 use crate::error::driver_error;
 use agos_model::{
     ContentBlock, FinishReason, Message, MessageSource, ModelError, ModelInput, ModelOptions,
-    ProjectedRole, Provenance, TailBlock, ToolDefinition, projected_role,
+    ProjectedRole, Provenance, SystemSection, TailBlock, ToolDefinition, projected_role,
+    render_marked_block,
 };
 use rig_core::completion::{
-    CompletionRequest, FinishReason as RigFinishReason, Message as RigMessage,
+    CachePoint, CompletionRequest, FinishReason as RigFinishReason, Message as RigMessage,
     ToolDefinition as RigToolDefinition, Usage,
 };
 use rig_core::message::{
@@ -19,7 +20,9 @@ use serde_json::{Map, Value};
 
 /// Convert neutral canonical [`ModelInput`] into a rig [`CompletionRequest`].
 ///
-/// Canonical messages map one-to-one via [`projected_role`]; tail blocks are
+/// Canonical messages map one-to-one via [`projected_role`]. Static system
+/// sections are rendered in order, joined with a blank line, and prepended as
+/// one leading system message before all canonical messages. Tail blocks are
 /// rendered after all canonical messages as one trailing user-role overlay in
 /// composer order. The input is never mutated. Validation failures are hard
 /// non-retryable driver errors.
@@ -30,7 +33,13 @@ pub(crate) fn input_to_rig_request(input: &ModelInput) -> Result<CompletionReque
         ));
     }
 
-    let mut rig_messages = Vec::with_capacity(input.messages().len() + 1);
+    let rendered_system = render_system_sections(input.system_sections());
+    let has_system_prefix = rendered_system.is_some();
+    let mut rig_messages =
+        Vec::with_capacity(input.messages().len() + 2 + usize::from(has_system_prefix));
+    if let Some(content) = rendered_system {
+        rig_messages.push(RigMessage::System { content });
+    }
     for message in input.messages() {
         rig_messages.push(message_to_rig(message)?);
     }
@@ -42,6 +51,12 @@ pub(crate) fn input_to_rig_request(input: &ModelInput) -> Result<CompletionReque
         ));
     };
     let mut request = CompletionRequest::new(prompt).messages(rig_messages);
+    if has_system_prefix {
+        // Provider-neutral hint: the leading static system prefix is stable
+        // across requests of the same root turn and can be cached by providers
+        // that honor cache markers; others may ignore it.
+        request.cache_points.push(CachePoint::System);
+    }
 
     if !input.tools().is_empty() {
         let mut tools = Vec::with_capacity(input.tools().len());
@@ -53,6 +68,23 @@ pub(crate) fn input_to_rig_request(input: &ModelInput) -> Result<CompletionReque
 
     request = apply_options(request, input.options())?;
     Ok(request)
+}
+
+/// Render static system sections in order. Empty sections are skipped; the
+/// remaining rendered blocks are merged into one system message separated by
+/// a blank line. Returns `None` when no section contributes content.
+fn render_system_sections(sections: &[SystemSection]) -> Option<String> {
+    let mut parts = Vec::new();
+    for section in sections {
+        if section.content.is_empty() {
+            continue;
+        }
+        let rendered = render_marked_block(section.marker.as_str(), section.content.as_str());
+        if !rendered.is_empty() {
+            parts.push(rendered);
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("\n\n"))
 }
 
 fn append_tail_blocks(messages: &mut Vec<RigMessage>, blocks: &[TailBlock]) {
@@ -72,31 +104,25 @@ fn append_tail_blocks(messages: &mut Vec<RigMessage>, blocks: &[TailBlock]) {
 ///
 /// Content that already contains its marker is used unchanged. A marker of the
 /// form `<name>` wraps content that does not yet carry it with a matching
-/// closing tag; any other non-empty marker is prefixed on its own line.
+/// closing tag; any other non-empty marker is prefixed on its own line. Empty
+/// content still emits the marker wrapper as before.
 fn render_tail_block(block: &TailBlock) -> String {
     let marker = block.marker.as_str();
     let content = block.content.as_str();
     if marker.is_empty() {
         return content.to_owned();
     }
-    if !content.is_empty() && content.contains(marker) {
-        return content.to_owned();
-    }
-    if let Some(inner) = marker
-        .strip_prefix('<')
-        .and_then(|rest| rest.strip_suffix('>'))
-        .filter(|inner| !inner.is_empty() && !inner.chars().any(char::is_whitespace))
-    {
-        if content.is_empty() {
+    if content.is_empty() {
+        if let Some(inner) = marker
+            .strip_prefix('<')
+            .and_then(|rest| rest.strip_suffix('>'))
+            .filter(|inner| !inner.is_empty() && !inner.chars().any(char::is_whitespace))
+        {
             return format!("{marker}\n</{inner}>");
         }
-        return format!("{marker}\n{content}\n</{inner}>");
+        return marker.to_owned();
     }
-    if content.is_empty() {
-        marker.to_owned()
-    } else {
-        format!("{marker}\n{content}")
-    }
+    render_marked_block(marker, content)
 }
 
 fn message_to_rig(message: &Message) -> Result<RigMessage, ModelError> {
@@ -588,6 +614,53 @@ mod tests {
 
         assert_eq!(input.normalized_json(), normalized_before);
         assert_eq!(fingerprint(&input), fingerprint_before);
+        let again = input_to_rig_request(&input).expect("conversion repeats");
+        assert_eq!(request, again);
+    }
+
+    #[test]
+    fn inv_mod_1_system_sections_render_as_ordered_merged_system_prefix_and_keep_tail_overlay() {
+        // INV-MOD-1: static system sections render deterministically before
+        // canonical messages in order, merged into one system message, while
+        // tail blocks remain the trailing user overlay.
+        use agos_model::SystemSection;
+        let input = ModelInput::new(vec![message(
+            "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a11",
+            MessageSource::User,
+            Some(ItemType::User),
+            vec![ContentBlock::text("hello", Provenance::User)],
+        )])
+        .with_system_sections(vec![
+            SystemSection::new(Provenance::Memory, "<agos_memory_usage>", "usage rules"),
+            SystemSection::new(Provenance::System, "", "plain section"),
+            SystemSection::new(Provenance::System, "<empty>", ""),
+        ])
+        .with_tail_blocks(vec![TailBlock::context(
+            Provenance::Memory,
+            MEMORY_CONTEXT_MARKER,
+            "<agos_memory_context>ctx</agos_memory_context>",
+        )]);
+        let request = input_to_rig_request(&input).expect("conversion");
+        assert_eq!(request.chat_history.len(), 3);
+        match &*request.chat_history[0] {
+            RigMessage::System { content } => assert_eq!(
+                content,
+                "<agos_memory_usage>\nusage rules\n</agos_memory_usage>\n\nplain section"
+            ),
+            other => panic!("expected leading merged system message, got {other:?}"),
+        }
+        match &*request.chat_history[1] {
+            RigMessage::User { content } => assert_eq!(content[0].as_text(), Some("hello")),
+            other => panic!("expected canonical user message, got {other:?}"),
+        }
+        match &*request.chat_history[2] {
+            RigMessage::User { content } => assert_eq!(
+                content[0].as_text(),
+                Some("<agos_memory_context>ctx</agos_memory_context>")
+            ),
+            other => panic!("expected trailing tail-block user message, got {other:?}"),
+        }
+        assert_eq!(request.cache_points, vec![CachePoint::System]);
         let again = input_to_rig_request(&input).expect("conversion repeats");
         assert_eq!(request, again);
     }

@@ -43,6 +43,7 @@ fn context(bot_id: BotId, ids: &DeterministicIdGenerator) -> TaskContext {
         model_projection: agos_thread::ProjectionScope::Full,
         task_tag: None,
         budgets: agos_thread::TaskBudgets::default(),
+        origin: agos_domain::ThreadOrigin::User,
     }
 }
 
@@ -1068,8 +1069,8 @@ fn render_order_budget_determinism_and_no_canonical_write_inv_mem_18() {
     assert_eq!(rendered, rendered_again);
     assert_eq!(snapshot_tree(&root2), before_files);
     assert!(!rendered.contains(&fixture2.home.path().to_string_lossy().into_owned()));
+    assert!(!rendered.contains("<memory_usage>"));
     let positions = [
-        rendered.find("<memory_usage>").unwrap(),
         rendered.find("<memory_rules>").unwrap(),
         rendered.find("<agos_recalled_memories>").unwrap(),
         rendered.find("<memory_index>").unwrap(),
@@ -1079,7 +1080,7 @@ fn render_order_budget_determinism_and_no_canonical_write_inv_mem_18() {
         positions.windows(2).all(|pair| pair[0] < pair[1]),
         "{positions:?}"
     );
-    assert!(rendered.contains("## R-0001"));
+    assert!(rendered.contains("## R-0001 [rules.md active 2027-01-01 collect pinned=false]"));
     assert!(rendered.contains("Rule alpha\nbody"));
     assert!(rendered.contains("- [R-0001] directly relevant line two"));
     assert!(!rendered.contains("R-9999"));
@@ -1095,8 +1096,7 @@ fn render_order_budget_determinism_and_no_canonical_write_inv_mem_18() {
     let newer_pos = index_section.find("Fact newer").unwrap();
     let older_pos = index_section.find("Fact older").unwrap();
     assert!(newer_pos < older_pos, "facts index newest first");
-    assert!(rendered.contains("## K-0001"));
-    assert!(rendered.contains("date: 2027-01-03"));
+    assert!(rendered.contains("## K-0001 [knowledge.md active 2027-01-03 collect pinned=false]"));
     assert!(rendered.contains("Knowledge item\nbody"));
 
     // Empty store renders None; unavailable view renders None.
@@ -1182,8 +1182,8 @@ fn render_order_budget_determinism_and_no_canonical_write_inv_mem_18() {
             .lines()
             .filter(|line| line.starts_with("<memory_") && line.ends_with('>'))
             .count(),
-        3,
-        "only usage/rules/index memory sections may appear"
+        2,
+        "only rules/index memory sections may appear (usage is a static system section)"
     );
 }
 
@@ -1213,18 +1213,19 @@ fn render_sharded_sections_include_full_entry_bodies_inv_mem_18() {
         .expect("seed shard");
     let rendered = render_context(&store.view(), &MemoryConfig::default(), "2027-01-01", None)
         .expect("render");
-    assert!(rendered.contains("## K-0001"));
-    assert!(rendered.contains("page: knowledge/topic.md"));
+    assert!(
+        rendered.contains("## K-0001 [knowledge/topic.md active 2027-01-01 collect pinned=false]")
+    );
     assert!(rendered.contains("Shard knowledge\nbody"));
-    assert!(rendered.contains("memory_read"));
+    assert!(!rendered.contains("memory_read"));
     assert!(!rendered.contains("- page:knowledge/topic.md"));
     assert_eq!(
         rendered
             .lines()
             .filter(|line| line.starts_with("<memory_") && line.ends_with('>'))
             .count(),
-        2,
-        "only usage and index memory sections may appear"
+        1,
+        "only the index memory section may appear (usage is a static system section)"
     );
     let block =
         render_memory_tail_block(&store.view(), &MemoryConfig::default(), "2027-01-01", None)
@@ -1237,7 +1238,7 @@ fn render_sharded_sections_include_full_entry_bodies_inv_mem_18() {
 
 #[test]
 fn prompt_versions_are_recorded_tokens() {
-    assert_eq!(USAGE_PROMPT_VERSION, "usage@3");
+    assert_eq!(USAGE_PROMPT_VERSION, "usage@4");
     assert_eq!(RECALL_PROMPT_VERSION, "recall@2");
     assert_eq!(COLLECT_PROMPT_VERSION, "collect@2");
     assert_eq!(TIDY_PROMPT_VERSION, "tidy@2");

@@ -3,7 +3,9 @@ mod support;
 
 use agos_domain::{BotId, Delivery, HistoryQuery, ThreadId};
 use agos_kernel::*;
-use agos_model::ModelDriver;
+use agos_model::{
+    ModelDriver, ModelError, ModelEvent, ModelInput, ModelStream, SystemSection, TailBlock,
+};
 use agos_thread::*;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -192,6 +194,131 @@ fn inv_ker_2_assemble_failure_is_explicit_and_does_not_partially_start() {
             "shutdown:first".to_owned(),
         ]
     );
+}
+
+fn static_section_hook(
+    marker: &'static str,
+    content: &'static str,
+    log: Arc<Mutex<Vec<String>>>,
+) -> Arc<dyn ContextHook> {
+    struct Hook {
+        marker: &'static str,
+        content: &'static str,
+        log: Arc<Mutex<Vec<String>>>,
+    }
+    impl ContextHook for Hook {
+        fn on_wake(&self, _ctx: &WakeCtx) -> Vec<TailBlock> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("wake:{}", self.marker));
+            Vec::new()
+        }
+        fn system_sections(&self, _ctx: &WakeCtx) -> Vec<SystemSection> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("sections:{}", self.marker));
+            vec![SystemSection::new(
+                agos_model::Provenance::System,
+                self.marker,
+                self.content,
+            )]
+        }
+    }
+    Arc::new(Hook {
+        marker,
+        content,
+        log,
+    }) as Arc<dyn ContextHook>
+}
+
+#[test]
+fn inv_ker_3_inv_mod_1_kernel_forwards_static_system_hooks_in_registration_order() {
+    // INV-KER-3 / INV-MOD-1: kernel forwards context hooks in registration
+    // order without reordering; thread collects their static system sections
+    // in that same order into the model input.
+    struct CaptureDriver {
+        inputs: Arc<Mutex<Vec<ModelInput>>>,
+    }
+    impl ModelDriver for CaptureDriver {
+        fn driver_name(&self) -> &str {
+            "capture"
+        }
+        fn stream(&self, input: ModelInput) -> Result<Box<dyn ModelStream>, ModelError> {
+            self.inputs.lock().unwrap().push(input);
+            let events = std::collections::VecDeque::from([
+                ModelEvent::TextDelta {
+                    delta: "ok".to_owned(),
+                },
+                ModelEvent::Completed {
+                    finish_reason: agos_model::FinishReason::Stop,
+                    usage: None,
+                },
+            ]);
+            Ok(Box::new(CaptureStream { events }))
+        }
+    }
+    struct CaptureStream {
+        events: std::collections::VecDeque<ModelEvent>,
+    }
+    impl ModelStream for CaptureStream {
+        fn next_event(&mut self) -> Option<ModelEvent> {
+            self.events.pop_front()
+        }
+    }
+    let clock = manual_clock();
+    let ids = deterministic_ids();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let driver = Arc::new(CaptureDriver {
+        inputs: Arc::clone(&captured),
+    }) as Arc<dyn ModelDriver>;
+    let hooks = KernelHooks {
+        context_hooks: vec![
+            static_section_hook("<first>", "first", Arc::clone(&log)),
+            static_section_hook("<second>", "second", Arc::clone(&log)),
+        ],
+        ..KernelHooks::default()
+    };
+    let kernel = assemble(
+        new_memory_ports(driver, &clock, &ids, RuntimeHostConfig::default()),
+        hooks,
+    )
+    .unwrap();
+    let bot_id = kernel.create_bot(None, None).unwrap();
+    let thread_id = kernel.create_thread(&bot_id, None, None).unwrap();
+    let item = make_user_item(&*ids, &clock, "hello", Delivery::Steer, true);
+    kernel.send(&thread_id, item).unwrap();
+    assert!(wait_until(Duration::from_secs(5), || {
+        kernel
+            .thread_handle(&thread_id)
+            .unwrap()
+            .logical_messages()
+            .len()
+            == 2
+    }));
+    let log = log.lock().unwrap().clone();
+    assert_eq!(
+        log,
+        vec![
+            "wake:<first>".to_owned(),
+            "sections:<first>".to_owned(),
+            "wake:<second>".to_owned(),
+            "sections:<second>".to_owned(),
+        ]
+    );
+    let inputs = captured.lock().unwrap();
+    assert_eq!(inputs.len(), 1);
+    let markers: Vec<&str> = inputs[0]
+        .system_sections()
+        .iter()
+        .map(|section| section.marker.as_str())
+        .collect();
+    assert_eq!(markers, vec!["<first>", "<second>"]);
+    assert_eq!(inputs[0].system_sections()[0].content, "first");
+    assert_eq!(inputs[0].system_sections()[1].content, "second");
+    kernel.shutdown().unwrap();
 }
 
 #[test]

@@ -192,7 +192,7 @@ impl BaselineContextHook {
 
 impl ContextHook for BaselineContextHook {
     fn on_wake(&self, ctx: &WakeCtx) -> Vec<TailBlock> {
-        if ctx.task_context.is_internal() || ctx.task_tag.is_some() {
+        if !ctx.task_context.is_user_thread() || ctx.task_tag.is_some() {
             return Vec::new();
         }
         let Some(body) = self.backend.context_body(&ctx.bot_id) else {

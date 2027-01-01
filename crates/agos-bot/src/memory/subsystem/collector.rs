@@ -11,11 +11,11 @@ use crate::memory::store::{BotStore, MemoryViewHandle, StoreError};
 use crate::memory::tools::MemoryTools;
 use agos_domain::{
     BotId, ContentBlock, Delivery, InboxItem, ItemType, MessageSource, Provenance, TaskTag,
-    ThreadId, Timestamp, TurnOutcome, TurnSettled,
+    ThreadId, ThreadOrigin, Timestamp, TurnOutcome, TurnSettled,
 };
 use agos_thread::{
-    Durability, ForkOptions, HintSpec, Ownership, PriorityPolicy, ProjectionScope, TaskAnchor,
-    TaskBudgets, TaskOrigin, TaskSpec, TaskWindow, ToolPolicy,
+    Durability, ForkOptions, Ownership, PriorityPolicy, ProjectionScope, TaskAnchor, TaskBudgets,
+    TaskOrigin, TaskSpec, TaskWindow, ToolPolicy,
 };
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
@@ -273,6 +273,7 @@ impl Inner {
                 source: job.thread_id.clone(),
             },
             options: ForkOptions {
+                origin: ThreadOrigin::Automated,
                 durability: Durability::Ephemeral,
                 ownership: Ownership::BotRootDetached,
                 priority: PriorityPolicy::LowFloor(200),
@@ -287,7 +288,9 @@ impl Inner {
                     max_model_calls: Some(COLLECT_MAX_MODEL_CALLS),
                     deadline_ms: None,
                 },
-                hint: Some(HintSpec::new(instruction.clone())),
+                // Full task instruction is delivered exactly once by the wake
+                // message below; no hint/task-instruction duplicate.
+                hint: None,
             },
         };
         let task_result = self.host.spawn_task_thread(spec);
@@ -596,7 +599,10 @@ impl Inner {
             Delivery::Steer,
             true,
             MessageSource::System,
-            vec![ContentBlock::text(correction, Provenance::System)],
+            vec![ContentBlock::text(
+                "Correction requested; apply the correction context block above.",
+                Provenance::System,
+            )],
             format!("collect:correction:{}:{}", job_id, corrections + 1),
             None,
             now,
@@ -845,8 +851,12 @@ impl Inner {
     pub(super) fn handle_source_settled(self: &Arc<Self>, settled: &TurnSettled) {
         {
             let mut state = self.lock_state();
+            state.turn_snapshots.remove(&settled.root);
             state.recall_results.remove(&settled.root);
             state.recall_seen.remove(&settled.root);
+        }
+        if settled.origin != ThreadOrigin::User {
+            return;
         }
         // Source settlement cancels any embedded retrieval or queue ordering state.
         let mut ingress = false;
@@ -884,6 +894,19 @@ impl Inner {
                 persisted: false,
             };
             if let Some(slot) = state.bots.get_mut(&settled.bot_id) {
+                if slot.deleted
+                    || slot
+                        .jobs
+                        .iter()
+                        .any(|existing| existing.root == settled.root)
+                    || slot
+                        .parked
+                        .iter()
+                        .any(|existing| existing.root == settled.root)
+                {
+                    // Idempotent ingress: one collector job per root turn.
+                    return;
+                }
                 slot.jobs.push(job);
                 state.busy_pending += 1;
                 ingress = true;

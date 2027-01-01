@@ -98,6 +98,8 @@ fn scenario_01_crash_before_source_prefix_write_leaves_no_fork() {
         title: Some("source".to_owned()),
         parent_thread_id: None,
         priority: 128,
+
+        origin: agos_domain::ThreadOrigin::User,
     })];
     all.extend(payloads);
     storage

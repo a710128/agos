@@ -338,10 +338,145 @@ fn inv_mod_3_normalization_ignores_ids_threads_and_timestamps() {
         "err",
     ));
     assert_ne!(base.fingerprint(), with_tail.fingerprint());
+    let with_system = base.clone().with_system_section(SystemSection::new(
+        Provenance::Memory,
+        "<agos_memory_usage>",
+        "static usage",
+    ));
+    assert_ne!(base.fingerprint(), with_system.fingerprint());
 
     let bytes_a = serde_json::to_string(&base.normalized_json()).expect("serialize");
     let bytes_b = serde_json::to_string(&base.normalized_json()).expect("serialize");
     assert_eq!(bytes_a, bytes_b);
+}
+
+#[test]
+fn inv_mod_1_inv_mod_3_system_sections_are_deterministic_ordered_and_id_independent() {
+    // INV-MOD-1 / INV-MOD-3: static system sections are part of normalized
+    // JSON and fingerprints; same order/content yields byte-identical output
+    // independent of IDs/timestamps, and section order or content changes it.
+    let g = generator();
+    let user_a = message(
+        &g,
+        MessageSource::User,
+        Some(ItemType::User),
+        "hello",
+        Provenance::User,
+    );
+    let user_b = Message::from_parts(
+        g.next_message_id(),
+        g.next_thread_id(),
+        MessageSource::User,
+        Some(ItemType::User),
+        vec![ContentBlock::text("hello", Provenance::User)],
+        true,
+        "other-dedup",
+        None,
+        Timestamp::from_unix_millis(999),
+    );
+    let sections = vec![
+        SystemSection::new(Provenance::Memory, "<agos_memory_usage>", "usage rules"),
+        SystemSection::new(Provenance::System, "second", "second rules"),
+    ];
+    let first = ModelInput::new(vec![user_a])
+        .with_system_sections(sections.clone())
+        .with_tail_block(TailBlock::context(
+            Provenance::Memory,
+            MEMORY_CONTEXT_MARKER,
+            "<agos_memory_context>x</agos_memory_context>",
+        ));
+    let second = ModelInput::new(vec![user_b])
+        .with_system_sections(sections.clone())
+        .with_tail_block(TailBlock::context(
+            Provenance::Memory,
+            MEMORY_CONTEXT_MARKER,
+            "<agos_memory_context>x</agos_memory_context>",
+        ));
+    assert_eq!(first.normalized_json(), second.normalized_json());
+    assert_eq!(first.fingerprint(), second.fingerprint());
+    let normalized = first.normalized_json();
+    assert_eq!(
+        normalized["system_sections"][0]["marker"],
+        json!("<agos_memory_usage>")
+    );
+    assert_eq!(
+        normalized["system_sections"][0]["provenance"]["kind"],
+        json!("memory")
+    );
+    assert_eq!(
+        normalized["system_sections"][1]["content"],
+        json!("second rules")
+    );
+    assert_no_identity_keys(&normalized);
+
+    let reversed = ModelInput::new(second.messages().to_vec())
+        .with_system_sections(vec![sections[1].clone(), sections[0].clone()])
+        .with_tail_block(TailBlock::context(
+            Provenance::Memory,
+            MEMORY_CONTEXT_MARKER,
+            "<agos_memory_context>x</agos_memory_context>",
+        ));
+    assert_ne!(first.fingerprint(), reversed.fingerprint());
+
+    let changed = ModelInput::new(first.messages().to_vec())
+        .with_system_sections(vec![
+            SystemSection::new(Provenance::Memory, "<agos_memory_usage>", "changed"),
+            sections[1].clone(),
+        ])
+        .with_tail_block(TailBlock::context(
+            Provenance::Memory,
+            MEMORY_CONTEXT_MARKER,
+            "<agos_memory_context>x</agos_memory_context>",
+        ));
+    assert_ne!(first.fingerprint(), changed.fingerprint());
+
+    // Marked block rendering is deterministic and uses exact marker wrapping.
+    assert_eq!(
+        render_marked_block("<agos_memory_usage>", "rules"),
+        "<agos_memory_usage>\nrules\n</agos_memory_usage>"
+    );
+    assert_eq!(
+        render_marked_block(
+            "<agos_memory_usage>",
+            "<agos_memory_usage>x</agos_memory_usage>"
+        ),
+        "<agos_memory_usage>x</agos_memory_usage>"
+    );
+    assert_eq!(render_marked_block("<agos_memory_usage>", ""), "");
+}
+
+#[test]
+fn mock_expectation_observes_static_system_sections() {
+    // INV-MOD-1: Mock request matching sees static system sections through
+    // normalized JSON and fingerprinting so drivers/tests can assert them.
+    let script = MockScript::from_json_str(
+        r#"{"steps":[{"expect":{"subset":{"system_sections":[{"provenance":{"kind":"memory"},"marker":"<agos_memory_usage>","content":"rules"}]}},"text_chunks":["ok"],"finish_reason":"stop"}]}"#,
+    )
+    .expect("script");
+    let driver = MockDriver::new(script);
+    let g = generator();
+    let input = ModelInput::new(vec![message(
+        &g,
+        MessageSource::User,
+        Some(ItemType::User),
+        "hello",
+        Provenance::User,
+    )])
+    .with_system_section(SystemSection::new(
+        Provenance::Memory,
+        "<agos_memory_usage>",
+        "rules",
+    ));
+    let mut stream = driver
+        .stream(input)
+        .expect("system section expectation matches");
+    let mut text = String::new();
+    while let Some(event) = stream.next_event() {
+        if let ModelEvent::TextDelta { delta } = event {
+            text.push_str(&delta);
+        }
+    }
+    assert_eq!(text, "ok");
 }
 
 #[test]

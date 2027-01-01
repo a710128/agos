@@ -139,6 +139,8 @@ fn synthetic_365_day_journal_pages_and_bounded_search_inv_mem_10_18() {
         model_projection: agos_thread::ProjectionScope::Full,
         task_tag: None,
         budgets: agos_thread::TaskBudgets::default(),
+
+        origin: agos_domain::ThreadOrigin::User,
     };
     let request = ToolCallRequest {
         call_id: ids.next_tool_call_id(),
@@ -223,8 +225,8 @@ fn render_injection_full_with_many_active_entries_inv_mem_18() {
             .lines()
             .filter(|line| line.starts_with("<memory_") && line.ends_with('>'))
             .count(),
-        2,
-        "only usage and rules memory sections may appear"
+        1,
+        "only the rules memory section may appear (usage is a static system section)"
     );
     let wrapped = render_context(&view, &config, "2027-01-01", None).expect("render again");
     assert_eq!(rendered, wrapped);
@@ -311,8 +313,9 @@ fn mechanical_shard_safety_valve_end_to_end_inv_mem_17_8() {
     // Render injects full active entries from every healthy shard page.
     let rendered = render_context(&store.view(), &MemoryConfig::default(), "2027-01-01", None)
         .expect("render sharded");
-    assert!(rendered.contains("page: rules/part-01.md"));
-    assert!(rendered.contains("## R-0001"));
+    assert!(
+        rendered.contains("## R-0001 [rules/part-01.md active 2027-01-01 collect pinned=false]")
+    );
     assert!(rendered.contains("Rule 1"));
     assert!(rendered.contains("rule body 1"));
     assert!(rendered.contains("Rule 8"));
@@ -321,7 +324,7 @@ fn mechanical_shard_safety_valve_end_to_end_inv_mem_17_8() {
             .lines()
             .filter(|line| line.starts_with("<memory_") && line.ends_with('>'))
             .count(),
-        2
+        1
     );
 
     // Frozen and degraded pages are never mechanically moved.

@@ -638,6 +638,8 @@ fn inv_pers_3_append_validation_rejects_bad_fork_and_normal_parents_with_zero_ro
                 title: Some("wrong-owner".to_owned()),
                 parent_thread_id: Some(source_id.clone()),
                 priority: 128,
+
+                origin: agos_domain::ThreadOrigin::User,
             }),
             EventPayload::ThreadForked(ThreadForkedPayload {
                 source_thread_id: source_id.clone(),
@@ -668,6 +670,8 @@ fn inv_pers_3_append_validation_rejects_bad_fork_and_normal_parents_with_zero_ro
                 title: Some("wrong-bot".to_owned()),
                 parent_thread_id: Some(source_id.clone()),
                 priority: 200,
+
+                origin: agos_domain::ThreadOrigin::User,
             }),
             EventPayload::ThreadForked(ThreadForkedPayload {
                 source_thread_id: source_id.clone(),
@@ -698,6 +702,8 @@ fn inv_pers_3_append_validation_rejects_bad_fork_and_normal_parents_with_zero_ro
                 title: Some("wrong-parent".to_owned()),
                 parent_thread_id: None,
                 priority: 128,
+
+                origin: agos_domain::ThreadOrigin::User,
             }),
             EventPayload::ThreadForked(ThreadForkedPayload {
                 source_thread_id: source_id.clone(),
@@ -766,6 +772,8 @@ fn inv_pers_3_append_validation_rejects_bad_fork_and_normal_parents_with_zero_ro
             title: None,
             parent_thread_id: None,
             priority: 128,
+
+            origin: agos_domain::ThreadOrigin::User,
         })],
         &mut clock,
     );
@@ -815,6 +823,8 @@ fn inv_pers_1_recovery_snapshot_own_controls_pending_inbox_steer_and_interrupt()
             title: Some("fork".to_owned()),
             parent_thread_id: Some(source_id.clone()),
             priority: 128,
+
+            origin: agos_domain::ThreadOrigin::User,
         }),
         EventPayload::ThreadForked(ThreadForkedPayload {
             source_thread_id: source_id.clone(),

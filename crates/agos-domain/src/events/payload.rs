@@ -10,6 +10,7 @@ use crate::inbox::{Delivery, InboxItem, ItemType};
 use crate::job::{JobSnapshot, JobStatus, JobType};
 use crate::json::JsonValue;
 use crate::message::{ContentBlock, Message};
+use crate::origin::ThreadOrigin;
 use serde::ser::Serializer;
 use serde::{Deserialize, Serialize};
 
@@ -42,6 +43,8 @@ pub struct ThreadCreatedPayload {
     pub parent_thread_id: Option<ThreadId>,
     /// Thread base priority in `0..=255` (0 highest).
     pub priority: u8,
+    /// Immutable thread origin (`user` chat vs `automated` code fork/task).
+    pub origin: ThreadOrigin,
 }
 
 /// `thread.forked` payload.

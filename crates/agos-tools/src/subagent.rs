@@ -9,8 +9,7 @@ use agos_domain::{
     ContentBlock, Delivery, InboxItem, ItemType, JobType, JsonValue, MessageSource, Provenance,
 };
 use agos_thread::{
-    ForkOptions, HintSpec, TaskOrigin, TaskSpec, ToolError, ToolExecution, ToolSpec, Waitability,
-    WakeInput,
+    ForkOptions, TaskOrigin, TaskSpec, ToolError, ToolExecution, ToolSpec, Waitability, WakeInput,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -84,7 +83,9 @@ impl ToolInvoker for SubagentToolInvoker {
             },
             options: ForkOptions {
                 tool_policy: ctx.task.tool_policy.clone(),
-                hint: (!prompt.is_empty()).then(|| HintSpec::new(prompt.clone())),
+                // Prompt is delivered exactly once by the wake synthetic
+                // message below; no init hint duplicate.
+                hint: None,
                 ..ForkOptions::default()
             },
         };

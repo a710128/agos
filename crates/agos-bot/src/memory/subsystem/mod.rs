@@ -11,11 +11,14 @@ use crate::memory::queue::{
     civil_date_from_unix_ms,
 };
 use crate::memory::recall::RECALL_TASK_TAG;
-use crate::memory::render::{ContextMetrics, measure_context_size, render_memory_tail_block};
+use crate::memory::render::{
+    ContextMetrics, ContextSize, USAGE_SYSTEM_MARKER, measure_context_size,
+    render_memory_tail_block, usage_system_content,
+};
 use crate::memory::store::{BotStore, MemoryViewHandle};
 use crate::memory::tools::{HistoryPort, MemoryTools};
-use agos_domain::{BotId, Provenance, RootTurnKey, ThreadId, TurnSettled};
-use agos_model::{StableMarker, TailBlock};
+use agos_domain::{BotId, Provenance, RootTurnKey, ThreadId, ThreadOrigin, TurnSettled};
+use agos_model::{StableMarker, SystemSection, TailBlock, render_marked_block};
 use agos_thread::{
     BusySnapshot, ContextHook, ExtError, ExtensionRuntime, GateDecision, HistorySource, HookHost,
     IdleStatus, LifecycleObserver, PreResponseCtx, PreResponseGate, RestoreCtx, TaskContext,
@@ -77,12 +80,23 @@ pub(super) struct BotSlot {
     pub(super) tidy_parked: Option<ParkedTidy>,
 }
 
+/// Frozen dynamic memory context for one root turn.
+#[derive(Debug, Clone)]
+pub(super) struct TurnMemorySnapshot {
+    pub(super) bot_id: BotId,
+    /// Rendered `<agos_memory_context>` bytes; `None` when the frozen snapshot
+    /// is empty (no injectable content at materialization time).
+    pub(super) content: Option<String>,
+    pub(super) size: Option<ContextSize>,
+}
+
 pub(super) struct CoreState {
     pub(super) bots: BTreeMap<BotId, BotSlot>,
     pub(super) recall: BTreeMap<RootTurnKey, RecallAttempt>,
     pub(super) recall_by_task: BTreeMap<ThreadId, RootTurnKey>,
     pub(super) recall_results: BTreeMap<RootTurnKey, Option<crate::memory::render::RecallResult>>,
     pub(super) recall_seen: BTreeSet<RootTurnKey>,
+    pub(super) turn_snapshots: BTreeMap<RootTurnKey, TurnMemorySnapshot>,
     pub(super) collect_by_task: BTreeMap<ThreadId, (BotId, u64)>,
     pub(super) tidy_by_task: BTreeMap<ThreadId, (BotId, u64)>,
     pub(super) corrections: BTreeMap<ThreadId, String>,
@@ -105,6 +119,7 @@ impl CoreState {
             recall_by_task: BTreeMap::new(),
             recall_results: BTreeMap::new(),
             recall_seen: BTreeSet::new(),
+            turn_snapshots: BTreeMap::new(),
             collect_by_task: BTreeMap::new(),
             tidy_by_task: BTreeMap::new(),
             corrections: BTreeMap::new(),
@@ -204,6 +219,11 @@ impl MemorySubsystem {
         })
     }
 
+    /// Number of currently cached per-root-turn frozen memory snapshots.
+    pub fn active_turn_snapshot_count(&self) -> usize {
+        self.inner.lock_state().turn_snapshots.len()
+    }
+
     /// Current diagnostics snapshot (tests and troubleshooting).
     pub fn diagnostics(&self) -> Vec<String> {
         let state = self
@@ -219,54 +239,79 @@ struct MemoryContextHook {
     inner: Arc<Inner>,
 }
 
-impl ContextHook for MemoryContextHook {
-    fn on_wake(&self, ctx: &agos_thread::WakeCtx) -> Vec<TailBlock> {
-        if ctx.task_context.is_internal() || ctx.task_tag.is_some() {
-            let correction = {
-                let state = self
-                    .inner
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                state.corrections.get(&ctx.thread_id).cloned()
-            };
-            if let Some(text) = correction {
-                return vec![TailBlock::context(
-                    Provenance::System,
-                    StableMarker::new(COLLECT_CORRECTION_MARKER),
-                    text,
-                )];
-            }
+impl MemoryContextHook {
+    fn internal_correction(&self, ctx: &agos_thread::WakeCtx) -> Vec<TailBlock> {
+        if !(ctx.task_context.is_internal() || ctx.task_tag.is_some()) {
             return Vec::new();
         }
-        let (config, view_handle, recall) = {
+        let correction = {
             let state = self
                 .inner
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.shutting_down {
-                return Vec::new();
-            }
-            let Some(slot) = state.bots.get(&ctx.bot_id) else {
-                return Vec::new();
-            };
-            if slot.deleted {
-                return Vec::new();
-            }
-            let recall = state.recall_results.get(&ctx.root).cloned().flatten();
-            (self.inner.config.clone(), slot.view.clone(), recall)
+            state.corrections.get(&ctx.thread_id).cloned()
         };
-        let view = view_handle.snapshot();
-        let today = self.inner.date_now();
-        match render_memory_tail_block(&view, &config, &today, recall.as_ref()) {
-            Some(block) => {
-                let size = measure_context_size(&block.content);
-                self.inner.context_metrics.record(&ctx.bot_id, size);
-                vec![block]
-            }
+        match correction {
+            Some(text) => vec![TailBlock::context(
+                Provenance::System,
+                StableMarker::new(COLLECT_CORRECTION_MARKER),
+                text,
+            )],
             None => Vec::new(),
         }
+    }
+
+    fn is_user_chat(ctx: &agos_thread::WakeCtx) -> bool {
+        ctx.task_context.origin == ThreadOrigin::User
+            && !ctx.task_context.is_internal()
+            && ctx.task_tag.is_none()
+    }
+}
+
+impl ContextHook for MemoryContextHook {
+    fn on_wake(&self, ctx: &agos_thread::WakeCtx) -> Vec<TailBlock> {
+        if !Self::is_user_chat(ctx) {
+            // Internal memory tasks keep only their task-local correction
+            // block; every other automated thread gets no main memory context.
+            return self.internal_correction(ctx);
+        }
+        let Some(snapshot) = self.inner.ensure_turn_snapshot(&ctx.bot_id, &ctx.root) else {
+            return Vec::new();
+        };
+        let Some(content) = snapshot.content else {
+            return Vec::new();
+        };
+        if let Some(size) = snapshot.size {
+            self.inner.context_metrics.record(&ctx.bot_id, size);
+        }
+        vec![TailBlock::context(
+            Provenance::Memory,
+            StableMarker::new(agos_model::MEMORY_CONTEXT_MARKER),
+            content,
+        )]
+    }
+
+    fn system_sections(&self, ctx: &agos_thread::WakeCtx) -> Vec<SystemSection> {
+        if !Self::is_user_chat(ctx) {
+            return Vec::new();
+        }
+        let Some(snapshot) = self.inner.ensure_turn_snapshot(&ctx.bot_id, &ctx.root) else {
+            return Vec::new();
+        };
+        if snapshot.content.is_none() {
+            return Vec::new();
+        }
+        let content = usage_system_content();
+        let rendered = render_marked_block(USAGE_SYSTEM_MARKER, content);
+        self.inner
+            .context_metrics
+            .record_system_prompt(&ctx.bot_id, measure_context_size(&rendered));
+        vec![SystemSection::new(
+            Provenance::Memory,
+            USAGE_SYSTEM_MARKER,
+            content,
+        )]
     }
 }
 
@@ -291,6 +336,12 @@ impl MemoryToolHook {
 
 impl ToolSource for MemoryToolHook {
     fn specs(&self, ctx: &TaskContext) -> Vec<ToolSpec> {
+        // Main memory tools are only visible to user chat threads and to
+        // explicit internal memory tasks (recall/collector/tidy carry a task
+        // tag). Automated forks such as subagent children do not get them.
+        if ctx.origin != ThreadOrigin::User && ctx.task_tag.is_none() {
+            return Vec::new();
+        }
         match self.tools_for(&ctx.bot_id) {
             Some(tools) => tools.specs(ctx),
             None => Vec::new(),
@@ -298,6 +349,9 @@ impl ToolSource for MemoryToolHook {
     }
 
     fn start(&self, call: ToolCallRequest, ctx: &TaskContext) -> Result<ToolExecution, ToolError> {
+        if ctx.origin != ThreadOrigin::User && ctx.task_tag.is_none() {
+            return Err(ToolError::new("memory tool unavailable").with_code("unavailable"));
+        }
         match self.tools_for(&ctx.bot_id) {
             Some(tools) => tools.start(call, ctx),
             None => Err(ToolError::new("memory tool unavailable").with_code("unavailable")),
@@ -422,6 +476,54 @@ impl CoreState {
 }
 
 impl Inner {
+    /// Return the frozen per-root-turn dynamic memory snapshot, materializing
+    /// it exactly once at the first request of the root turn.
+    pub(super) fn ensure_turn_snapshot(
+        self: &Arc<Self>,
+        bot_id: &BotId,
+        root: &RootTurnKey,
+    ) -> Option<TurnMemorySnapshot> {
+        let (config, view_handle, recall) = {
+            let state = self.lock_state();
+            if state.shutting_down {
+                return None;
+            }
+            let slot = state.bots.get(bot_id)?;
+            if slot.deleted {
+                return None;
+            }
+            if let Some(snapshot) = state.turn_snapshots.get(root) {
+                return Some(snapshot.clone());
+            }
+            let recall = state.recall_results.get(root).cloned().flatten();
+            (self.config.clone(), slot.view.clone(), recall)
+        };
+        let view = view_handle.snapshot();
+        let today = self.date_now();
+        let content =
+            render_memory_tail_block(&view, &config, &today, recall.as_ref()).map(|b| b.content);
+        let size = content.as_deref().map(measure_context_size);
+        let snapshot = TurnMemorySnapshot {
+            bot_id: bot_id.clone(),
+            content,
+            size,
+        };
+        let mut state = self.lock_state();
+        if state.shutting_down {
+            return None;
+        }
+        let slot = state.bots.get(bot_id)?;
+        if slot.deleted {
+            return None;
+        }
+        if let Some(existing) = state.turn_snapshots.get(root) {
+            return Some(existing.clone());
+        }
+        state.turn_snapshots.insert(root.clone(), snapshot.clone());
+        self.context_metrics.record_turn(bot_id, snapshot.size);
+        Some(snapshot)
+    }
+
     pub(super) fn date_now(&self) -> String {
         civil_date_from_unix_ms(self.host.now().as_unix_millis())
     }
@@ -456,7 +558,11 @@ impl Inner {
             Some(COLLECT_TASK_TAG) => self.handle_collect_task_settled(settled),
             Some(TIDY_TASK_TAG) => self.handle_tidy_task_settled(settled),
             Some(_) => {}
-            None => self.handle_source_settled(settled),
+            None => {
+                if settled.origin == ThreadOrigin::User {
+                    self.handle_source_settled(settled);
+                }
+            }
         }
     }
 }

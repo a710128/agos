@@ -85,4 +85,7 @@ pub struct TurnSettled {
     pub outcome: TurnOutcome,
     /// Optional opaque task tag.
     pub task_tag: Option<TaskTag>,
+    /// Immutable thread origin of the settled thread.
+    #[serde(default)]
+    pub origin: crate::origin::ThreadOrigin,
 }

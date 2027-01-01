@@ -268,6 +268,8 @@ fn inv_dom_4_context_hook_recomputes_notice_from_current_registry_only() {
             model_projection: ProjectionScope::Full,
             task_tag: None,
             budgets: TaskBudgets::default(),
+
+            origin: agos_domain::ThreadOrigin::User,
         },
         history: history.clone(),
         delivered_message_ids: Vec::new(),

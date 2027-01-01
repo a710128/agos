@@ -118,6 +118,62 @@ impl From<String> for StableMarker {
     }
 }
 
+/// Static system section contributed before canonical messages.
+///
+/// Sections are request-only overlays (never canonical history). Vector order
+/// is provider order; the marker is the stable identity of the section and the
+/// provenance records its origin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemSection {
+    /// Origin provenance retained in the projection.
+    pub provenance: Provenance,
+    /// Stable marker identity.
+    pub marker: StableMarker,
+    /// Stable text content of the section.
+    pub content: String,
+}
+
+impl SystemSection {
+    /// Construct a static system section.
+    pub fn new(
+        provenance: Provenance,
+        marker: impl Into<StableMarker>,
+        content: impl Into<String>,
+    ) -> Self {
+        Self {
+            provenance,
+            marker: marker.into(),
+            content: content.into(),
+        }
+    }
+}
+
+/// Render a marked block deterministically, preserving its marker and content.
+///
+/// Empty content renders as an empty string. Content that already contains its
+/// marker is used unchanged. A marker of the form `<name>` wraps content that
+/// does not yet carry it with a matching closing tag; any other non-empty
+/// marker is prefixed on its own line. A marker empty is ignored.
+pub fn render_marked_block(marker: &str, content: &str) -> String {
+    if content.is_empty() {
+        return String::new();
+    }
+    if marker.is_empty() {
+        return content.to_owned();
+    }
+    if content.contains(marker) {
+        return content.to_owned();
+    }
+    if let Some(inner) = marker
+        .strip_prefix('<')
+        .and_then(|rest| rest.strip_suffix('>'))
+        .filter(|inner| !inner.is_empty() && !inner.chars().any(char::is_whitespace))
+    {
+        return format!("{marker}\n{content}\n</{inner}>");
+    }
+    format!("{marker}\n{content}")
+}
+
 /// Tail block appended after canonical messages for one model request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TailBlock {
@@ -164,7 +220,8 @@ impl TailBlock {
 /// Assemble a Full projection input from chain-order messages, tools, options, and tail blocks.
 ///
 /// Tail blocks are kept in the provided order; the composer keeps the final
-/// `Context` block last adjacent to the newest input.
+/// `Context` block last adjacent to the newest input. Static system sections
+/// are attached separately through [`ModelInput::with_system_sections`].
 pub fn assemble_full_input(
     messages: impl IntoIterator<Item = Message>,
     tools: Vec<ToolDefinition>,
@@ -308,6 +365,14 @@ fn message_to_json(message: &Message) -> Value {
     })
 }
 
+fn system_section_to_json(section: &SystemSection) -> Value {
+    json!({
+        "provenance": provenance_to_json(&section.provenance),
+        "marker": section.marker.as_str(),
+        "content": section.content,
+    })
+}
+
 fn tail_block_to_json(block: &TailBlock) -> Value {
     json!({
         "kind": match block.kind {
@@ -332,13 +397,19 @@ fn tool_to_json(tool: &ToolDefinition) -> Value {
 
 /// Deterministic normalized JSON projection of a model input.
 ///
-/// Includes only source, item type, projected role, content, tail blocks,
-/// tools, and options; excludes all IDs, thread IDs, and timestamps.
+/// Includes only source, item type, projected role, content, system sections,
+/// tail blocks, tools, and options; excludes all IDs, thread IDs, and
+/// timestamps.
 pub fn normalized_json(input: &ModelInput) -> Value {
     let messages = input
         .messages()
         .iter()
         .map(message_to_json)
+        .collect::<Vec<_>>();
+    let system_sections = input
+        .system_sections()
+        .iter()
+        .map(system_section_to_json)
         .collect::<Vec<_>>();
     let tail_blocks = input
         .tail_blocks()
@@ -348,6 +419,7 @@ pub fn normalized_json(input: &ModelInput) -> Value {
     let tools = input.tools().iter().map(tool_to_json).collect::<Vec<_>>();
     json!({
         "messages": messages,
+        "system_sections": system_sections,
         "tail_blocks": tail_blocks,
         "tools": tools,
         "options": input.options().as_value(),

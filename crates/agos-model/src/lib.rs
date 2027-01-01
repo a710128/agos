@@ -22,7 +22,7 @@ pub use mock::{
 };
 pub use projection::{
     DEFAULT_TASK_RECENT, ERROR_CONTEXT_MARKER, MEMORY_CONTEXT_MARKER, ProjectedRole, StableMarker,
-    TOOL_UNAVAILABLE_MARKER, TailBlock, TailBlockKind, assemble_full_input,
+    SystemSection, TOOL_UNAVAILABLE_MARKER, TailBlock, TailBlockKind, assemble_full_input,
     assemble_task_scoped_input, bounded_recent, fingerprint, normalized_json, projected_role,
-    tool_schema_from_domain,
+    render_marked_block, tool_schema_from_domain,
 };

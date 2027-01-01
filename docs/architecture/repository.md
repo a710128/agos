@@ -70,12 +70,13 @@ L0: thread ─▶ domain, model            （不依赖 scheduler/storage/runtim
 | 类型 / trait | 归属 crate | 说明 |
 |---|---|---|
 | 事件信封/`ThreadEventBatch`/`BotEventBatch`/`SegmentMeta`/全部 payload、ID、`TaskTag`、`JobSnapshot`、`TurnSettled`、`RootTurnKey`、`HistoryQuery/HistoryPage/HistorySnapshot`、`ThreadRestoreInput`、`HistorySegmentDto`、`HistorySegment`、`LogicalHistory`、`filter_history` | `agos-domain` | 纯数据/纯函数；storage 产 DTO、kernel 转 `Arc` 段 |
-| `ModelDriver/ModelInput/ModelEvent/TailBlock`（及 `ModelError`/取消） | `agos-model` | rig 适配与 thread 消费 |
+| `ModelDriver/ModelInput/ModelEvent/SystemSection/TailBlock`（及 `ModelError`/取消） | `agos-model` | rig 适配与 thread 消费；静态 system 段与尾部 TailBlock 均请求级不写历史 |
 | `DispatchSink/WakeSink/DispatchDecision` | `agos-scheduler` | 参数仅 domain `ThreadId`；kernel 注入 lane 路由闭包 |
-| `ThreadHost`、`HookHost`、`HistorySource`、`HistorySourceError`、`ContextHook`、`ToolSource`、`LifecycleObserver`、`PreResponseGate`、`ExtensionRuntime`、`ToolSpec`、`ToolPolicy`、`TaskSpec`、`ForkOptions`、`ForkPoint`、`TaskContext`、`PreResponseCtx`、`GateDecision/GateOutcome`、`IdleStatus`、`TimerKey/TimerGuard`、`DeadlineToken`、`TaskWindow/ProjectionScope` | `agos-thread` | kernel 实现/注册；bot/tools 消费；thread 源码零 memory 术语 |
+| `ThreadOrigin`（user/automated） | `agos-domain` | `thread.created` payload、`TurnSettled` 与 storage `threads.origin` 的通用显式线程来源；创建后不可变 |
+| `ThreadHost`、`HookHost`、`HistorySource`、`HistorySourceError`、`ContextHook`（含 `system_sections` 静态段端口）、`ToolSource`、`LifecycleObserver`、`PreResponseGate`、`ExtensionRuntime`、`ToolSpec`、`ToolPolicy`、`TaskSpec`、`ForkOptions`、`ForkPoint`、`TaskContext`、`PreResponseCtx`、`GateDecision/GateOutcome`、`IdleStatus`、`TimerKey/TimerGuard`、`DeadlineToken`、`TaskWindow/ProjectionScope` | `agos-thread` | kernel 实现/注册；bot/tools 消费；thread 源码零 memory 术语 |
 | `BotThreadHost`（`close_thread`） | `agos-bot`（消费方定义） | kernel 实现 |
 | `MemoryConfig/MemorySubsystem` | `agos-bot` | server/bench 构造；值与校验唯一定义在 bot |
-| `ContextSize/ContextSizeStats/ContextMetrics/ContextMetricsSnapshot` | `agos-bot`（`memory::render`） | 注入尺寸观测唯一定义；测试/bench 只经公开 API 与 `MemorySubsystem::context_metrics()` 读取 |
+| `ContextSize/ContextSizeStats/TurnContextStats/ContextMetrics/ContextMetricsSnapshot` | `agos-bot`（`memory::render`） | 注入尺寸观测唯一出处；per-request sent、per-root-turn rendered 与 system_prompt 分开；测试/bench 只经公开 API 与 `MemorySubsystem::context_metrics()` 读取 |
 
 - kernel 不定义任何端口 trait；bot/tools 不依赖 kernel（依赖倒置经 trait 对象注入）。
 - 事件全部定义在 domain；扩展构造只依赖 ports；模块入口注释 `Spec: docs/architecture/<归属>.md`。

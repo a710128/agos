@@ -5,7 +5,7 @@
 use crate::core::Core;
 use agos_domain::{
     BotId, ContentBlock, EventPayload, HistorySegment, LogicalHistory, MessageId, SegmentId,
-    ThreadId, ToolCallId, TurnId, TurnOutcome, TurnSettled,
+    ThreadId, ThreadOrigin, ToolCallId, TurnId, TurnOutcome, TurnSettled,
 };
 use agos_storage::{HistoryGraph, ThreadRecoverySnapshot};
 use agos_thread::HostError;
@@ -127,7 +127,11 @@ fn push_unique_id<T: PartialEq + Clone>(items: &mut Vec<T>, value: T) {
     }
 }
 
-fn derive_settled_turns(bot_id: &BotId, snapshot: &ThreadRecoverySnapshot) -> Vec<TurnSettled> {
+fn derive_settled_turns(
+    bot_id: &BotId,
+    snapshot: &ThreadRecoverySnapshot,
+    origin: ThreadOrigin,
+) -> Vec<TurnSettled> {
     let history_only: BTreeSet<TurnId> = snapshot
         .turns
         .iter()
@@ -349,6 +353,7 @@ fn derive_settled_turns(bot_id: &BotId, snapshot: &ThreadRecoverySnapshot) -> Ve
             tool_call_ids: root.tool_call_ids,
             outcome,
             task_tag: None,
+            origin,
         });
     }
     settled
@@ -366,7 +371,7 @@ pub(crate) fn settled_turns(core: &Core, bot: &BotId) -> Result<Vec<TurnSettled>
         let snapshot = core
             .with_storage(|storage| storage.thread_recovery_snapshot(&record.thread_id))
             .map_err(host_internal)?;
-        out.extend(derive_settled_turns(bot, &snapshot));
+        out.extend(derive_settled_turns(bot, &snapshot, record.origin));
     }
     Ok(out)
 }

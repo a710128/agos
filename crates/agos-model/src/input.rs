@@ -3,7 +3,7 @@
 //! Spec: docs/architecture/models.md
 
 use crate::cancel::CancellationToken;
-use crate::projection::TailBlock;
+use crate::projection::{SystemSection, TailBlock};
 use agos_domain::Message;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -110,12 +110,15 @@ impl ModelOptions {
 /// Provider-neutral model input assembled from canonical Agos messages.
 ///
 /// Input carries canonical messages in chain order, neutral tool definitions,
-/// request options, ordered tail blocks, and a cancellation token. IDs,
-/// thread ownership, timestamps, and other transport metadata remain on the
-/// canonical messages but are excluded from normalized JSON and fingerprints.
+/// request options, ordered static system sections, ordered tail blocks, and a
+/// cancellation token. Static system sections and tail blocks are request-only
+/// overlays; they are never canonical messages or thread history. IDs, thread
+/// ownership, timestamps, and other transport metadata remain on the canonical
+/// messages but are excluded from normalized JSON and fingerprints.
 #[derive(Debug, Clone)]
 pub struct ModelInput {
     messages: Vec<Message>,
+    system_sections: Vec<SystemSection>,
     tail_blocks: Vec<TailBlock>,
     tools: Vec<ToolDefinition>,
     options: ModelOptions,
@@ -127,6 +130,7 @@ impl ModelInput {
     pub fn new(messages: Vec<Message>) -> Self {
         Self {
             messages,
+            system_sections: Vec::new(),
             tail_blocks: Vec::new(),
             tools: Vec::new(),
             options: ModelOptions::new(),
@@ -137,6 +141,18 @@ impl ModelInput {
     /// Replace the canonical messages.
     pub fn with_messages(mut self, messages: Vec<Message>) -> Self {
         self.messages = messages;
+        self
+    }
+
+    /// Replace the ordered static system sections.
+    pub fn with_system_sections(mut self, system_sections: Vec<SystemSection>) -> Self {
+        self.system_sections = system_sections;
+        self
+    }
+
+    /// Append one static system section after existing sections.
+    pub fn with_system_section(mut self, system_section: SystemSection) -> Self {
+        self.system_sections.push(system_section);
         self
     }
 
@@ -173,6 +189,11 @@ impl ModelInput {
     /// Canonical messages in context order.
     pub fn messages(&self) -> &[Message] {
         &self.messages
+    }
+
+    /// Static system sections in provider order.
+    pub fn system_sections(&self) -> &[SystemSection] {
+        &self.system_sections
     }
 
     /// Tail blocks in composer order.

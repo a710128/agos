@@ -13,6 +13,7 @@ pub mod inbox;
 pub mod job;
 pub mod json;
 pub mod message;
+pub mod origin;
 pub mod timestamp;
 pub mod turn;
 
@@ -45,5 +46,6 @@ pub use inbox::{Delivery, InboxItem, ItemType};
 pub use job::{JobSnapshot, JobStatus, JobType};
 pub use json::JsonValue;
 pub use message::{ContentBlock, Message, MessageSource, Provenance};
+pub use origin::ThreadOrigin;
 pub use timestamp::Timestamp;
 pub use turn::{RootTurnKey, TaskTag, TurnOutcome, TurnSettled};

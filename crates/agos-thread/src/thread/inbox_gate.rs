@@ -136,6 +136,7 @@ impl Thread {
                 bot_id: self.bot_id.clone(),
                 thread_id: self.id.clone(),
                 root,
+                origin: state.origin,
                 task_tag: state.task_tag.clone(),
                 now: self.host.now(),
                 pending_inbox_ids: pending.iter().map(|item| item.id.clone()).collect(),

@@ -21,7 +21,7 @@ use agos_domain::events::{
 use agos_domain::{
     ContentBlock, Delivery, EventKind, EventPayload, FinishReason, InboxItem, ItemType,
     JobSnapshot, JobStatus, JobType, JsonValue, Message, MessageId, MessageSource, Provenance,
-    SegmentId, TerminalErrorRef, ThreadId, Timestamp, ToolCallId, TurnId,
+    SegmentId, TerminalErrorRef, ThreadId, ThreadOrigin, Timestamp, ToolCallId, TurnId,
 };
 use std::collections::BTreeMap;
 
@@ -84,6 +84,16 @@ fn as_str<'a>(value: &'a JsonValue, name: &str) -> Result<&'a str, StorageError>
 
 fn str_field(value: &JsonValue, name: &str) -> Result<String, StorageError> {
     Ok(as_str(field(value, name)?, name)?.to_owned())
+}
+
+fn parse_thread_origin(value: &JsonValue) -> Result<ThreadOrigin, StorageError> {
+    let JsonValue::String(raw) = value else {
+        return Err(StorageError::InvalidEvent(
+            "thread origin must be a string".to_owned(),
+        ));
+    };
+    ThreadOrigin::parse(raw)
+        .ok_or_else(|| StorageError::InvalidEvent(format!("invalid thread origin {raw:?}")))
 }
 
 fn opt_str_field(value: &JsonValue, name: &str) -> Result<Option<String>, StorageError> {
@@ -654,6 +664,7 @@ pub(crate) fn encode_payload(payload: &EventPayload) -> JsonValue {
             ("title", opt_s(&payload.title)),
             ("parent_thread_id", opt_id(&payload.parent_thread_id)),
             ("priority", JsonValue::Unsigned(u64::from(payload.priority))),
+            ("origin", s(payload.origin.as_str())),
         ]),
         EventPayload::ThreadForked(payload) => object(vec![
             (
@@ -925,6 +936,7 @@ pub(crate) fn decode_payload(
             title: opt_str_field(value, "title")?,
             parent_thread_id: parse_opt_thread_field(value, "parent_thread_id")?,
             priority: u8_field(value, "priority")?,
+            origin: parse_thread_origin(field(value, "origin")?)?,
         }),
         EventKind::ThreadForked => EventPayload::ThreadForked(ThreadForkedPayload {
             source_thread_id: parse_thread_field(value, "source_thread_id")?,

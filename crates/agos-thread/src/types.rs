@@ -5,10 +5,10 @@
 use agos_domain::{
     BotId, ContentBlock, Delivery, EventEnvelope, EventPayload, ForkRestore, HistoryPage,
     HistoryQuery, HistorySnapshot, InboxItem, JobSnapshot, JsonValue, LogicalHistory, Message,
-    MessageId, RootTurnKey, SegmentId, TaskTag, ThreadId, Timestamp, ToolCallId, TurnId,
-    TurnSettled,
+    MessageId, RootTurnKey, SegmentId, TaskTag, ThreadId, ThreadOrigin, Timestamp, ToolCallId,
+    TurnId, TurnSettled,
 };
-use agos_model::{DEFAULT_TASK_RECENT, ModelDriver, TailBlock};
+use agos_model::{DEFAULT_TASK_RECENT, ModelDriver, SystemSection, TailBlock};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
@@ -344,6 +344,8 @@ impl HintSpec {
 
 /// Unified options for fork-created task threads.
 pub struct ForkOptions {
+    /// Immutable thread origin; defaults to `User` for user-facing forks.
+    pub origin: ThreadOrigin,
     /// Persistence durability.
     pub durability: Durability,
     /// Ownership relationship.
@@ -367,6 +369,7 @@ pub struct ForkOptions {
 impl Default for ForkOptions {
     fn default() -> Self {
         Self {
+            origin: ThreadOrigin::User,
             durability: Durability::Durable,
             ownership: Ownership::SourceSubthread,
             priority: PriorityPolicy::EqualSource,
@@ -558,6 +561,8 @@ pub struct PreResponseCtx {
     pub thread_id: ThreadId,
     /// Root turn key that would be activated.
     pub root: RootTurnKey,
+    /// Immutable thread origin.
+    pub origin: ThreadOrigin,
     /// Optional task tag.
     pub task_tag: Option<TaskTag>,
     /// Injected invocation timestamp.
@@ -1129,10 +1134,21 @@ impl fmt::Debug for WakeCtx {
     }
 }
 
-/// Context hook returning tail blocks for one model request.
+/// Context hook returning tail blocks and optional static system sections.
 pub trait ContextHook: Send + Sync {
     /// Produce tail blocks from a read-only snapshot; runs outside the state lock.
     fn on_wake(&self, ctx: &WakeCtx) -> Vec<TailBlock>;
+
+    /// Optionally contribute deterministic static system sections.
+    ///
+    /// Sections are collected in hook registration order only for main
+    /// (non-internal, non-task-tagged) threads; internal/task threads receive
+    /// none. Extensions must still short-circuit internal contexts defensively.
+    /// Runs outside the state lock.
+    fn system_sections(&self, ctx: &WakeCtx) -> Vec<SystemSection> {
+        let _ = ctx;
+        Vec::new()
+    }
 }
 
 /// Pre-response gate called before first root activation with new input.
@@ -1169,6 +1185,8 @@ pub struct TaskContext {
     pub bot_id: BotId,
     /// Thread identifier.
     pub thread_id: ThreadId,
+    /// Immutable thread origin.
+    pub origin: ThreadOrigin,
     /// Base priority (0 highest, 255 lowest).
     pub base_priority: u8,
     /// Persistence durability.
@@ -1189,6 +1207,12 @@ impl TaskContext {
     /// Whether this context represents an internal task surface.
     pub fn is_internal(&self) -> bool {
         self.durability == Durability::Ephemeral || self.task_tag.is_some()
+    }
+
+    /// Whether this context represents a user chat thread (durable, untagged,
+    /// user-origin).
+    pub fn is_user_thread(&self) -> bool {
+        self.origin == ThreadOrigin::User && !self.is_internal()
     }
 }
 

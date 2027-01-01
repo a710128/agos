@@ -99,6 +99,8 @@ fn sample_payloads(g: &DeterministicIdGenerator) -> Vec<(EventKind, EventPayload
                 title: Some("main".to_owned()),
                 parent_thread_id: None,
                 priority: 128,
+
+                origin: agos_domain::ThreadOrigin::User,
             }),
         ),
         (
@@ -445,6 +447,8 @@ fn inv_dom_2_segment_meta_only_on_durable_batches() {
             title: None,
             parent_thread_id: None,
             priority: 128,
+
+            origin: agos_domain::ThreadOrigin::User,
         }),
     );
     let volatile_event = EventEnvelope::for_thread(
@@ -686,6 +690,8 @@ fn shared_domain_types_round_trip_and_tolerate_unknown_fields() {
         tool_call_ids: vec![g.next_tool_call_id()],
         outcome: TurnOutcome::Completed,
         task_tag: Some(TaskTag::new("collector")),
+
+        origin: agos_domain::ThreadOrigin::User,
     };
     let value = serde_json::to_value(&settled).expect("settled json");
     assert_eq!(

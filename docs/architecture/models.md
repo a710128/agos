@@ -29,7 +29,7 @@
 ## 输入、输出与错误
 
 - `ModelDriver` 暴露 `driver_name()` 与 `model_name()`（默认同 `driver_name`，Mock 可覆盖）；内核用两者写模型产出块 provenance 并按 `(driver, model)` 匹配调度模型池。
-- `ModelInput` 含 canonical 消息投影、中性 `ToolDefinition`、选项与取消令牌；`ModelEvent` 归一化流式事件：文本增量、推理内容（如有）、工具调用参数增量、用量统计（可选 JSON，内核不解释）、封闭 `FinishReason`、错误。
+- `ModelInput` 含 canonical 消息投影、有序静态 `SystemSection{provenance, marker: StableMarker, content}` 列表、中性 `ToolDefinition`、选项与取消令牌；`SystemSection` 是请求级静态 system 前缀（不是 canonical 消息、不写 Thread 历史），序号即顺序、`marker` 为稳定身份、`provenance` 记录来源；`ModelEvent` 归一化流式事件：文本增量、推理内容（如有）、工具调用参数增量、用量统计（可选 JSON，内核不解释）、封闭 `FinishReason`、错误。
 - `ModelError` 中性字段：`kind`（`cancelled`/`failed`/`driver`）、`message`、最终分类 `retryable: bool`、机器可读 `agos_code`（可选）、`retry_after_ms`、`http_status`、`provider_code`、`timeout` 等；不泄漏 SDK 类型。持久化终态错误的 `retryable` 恒为 `false`。
 - `agos-model-rig` 错误映射：未知错误默认不可重试；HTTP 408/429/5xx、超时与临时网络错误可重试，其它 4xx 与未知类别不可重试；取消为协作式，取消后驱动尽快返回不可重试 `ModelError{kind:"cancelled"}`，不得继续产出有效响应。
 - **驱动不做重试、不持久化、不写 Thread**；重试是线程/调度内存态（见 [`scheduler.md`](scheduler.md)），可重试失败零事件；取消后迟到的流事件/文本增量/工具调用/结果/错误一律丢弃，不写状态/消息/事件。槽位只在驱动/工作线程实际返回后幂等释放。
@@ -41,11 +41,11 @@
 - `Full`：整条逻辑链消息（段链顺序老→新）+ `projected_role(source, item_type)` + 尾部 `TailBlock`；共享前缀与源 fork 时点 fingerprint 逐字节一致。
 - `TaskScoped(TaskWindow{recent, anchor})`：按 [`threads.md`](threads.md) 的 anchor/own-tail 语义先由 Thread 层合成消息序列（anchor 前 `recent` 窗口 + 本任务 own tail，按链序去重；源线程 anchor 之后消息绝不进入），模型层组装并追加任务指令 TailBlock；有界 O(window + own tail)，更早信息经只读工具按 ref 回查；不改 canonical。
 - `projected_role(source, item_type)` 把 synthetic/系统注记按显式规则投影到模型角色，但保留 provenance，不修改持久化用户原文或更早轮次。
-- 归一化与指纹只含 `source`/`item_type`/`role`/`content`/`tools`/`options`，不含任何 ID、`thread_id` 或时间戳；`normalized_json` 为确定性规范化 JSON，`fingerprint` 基于它计算。
+- 归一化与指纹只含 `source`/`item_type`/`role`/`content`/`system_sections`/`tools`/`tail_blocks`/`options`，不含任何 ID、`thread_id` 或时间戳；`normalized_json` 为确定性规范化 JSON，`system_sections` 按列表序输出 `{provenance, marker, content}`，`fingerprint` 基于它计算（顺序或内容变化必改变指纹，同内容同顺序与 ID/时间无关）。
 - `TailBlock{kind: Context|Notice, provenance, marker: StableMarker, content}`：
   - `Context` 给扩展使用（例如记忆上下文块 `<agos_memory_context>` 恒在 TailBlock 末尾、紧邻最新输入；见 [`memory-retrieval.md`](memory-retrieval.md)）。
   - `Notice` 给确定性系统注记：错误上下文仅在终态错误后的下一条 `user` 输入存在时由组合方生成；工具失效注记位于全部 canonical 之后，按当前注册表每请求重算（见 [`tools.md`](tools.md)）。
-- 每个请求确定性重算 `TailBlock`；不写历史、不改旧前缀、不伪装用户原文。`Full` 下 canonical 前缀保持稳定，注记只影响尾部；真实驱动把全部 TailBlock 按序渲染为 canonical 之后的尾部 user 角色覆盖文本（见下节）。
+- 每个请求确定性重算 `TailBlock`；不写历史、不改旧前缀、不伪装用户原文。`Full` 下 canonical 前缀保持稳定，注记只影响尾部；真实驱动把全部 TailBlock 按序渲染为 canonical 之后的尾部 user 角色覆盖文本（见下节）。任务指令在每次模型输入中只应有一份：调用方只选 TaskSpec hint 或 canonical wake 消息之一携带完整指令（不得两者同时携带全文，也不得再由每请求重拼的 `<agos_task_instruction>` TailBlock 重复同一指令）；工具续接/重试复用同一 canonical own tail 中的单份指令。
 
 ### 投影 helper、Mock 与指纹形状
 
@@ -53,14 +53,16 @@
 - `TailBlock{kind: context|notice, provenance, marker: StableMarker, content}`：`StableMarker` 为透明字符串 newtype（`<agos_memory_context>`/`<agos_error_context>`/`<agos_tool_unavailable>` 等常量）；JSON 字段同名且 kind 为 snake_case；组装顺序为 canonical 消息后按组合方给定序追加 TailBlock，Context 末尾约定由组合方负责。
 - `assemble_full_input(messages, tools, options, tail_blocks)` 直接生成 Full `ModelInput`；`assemble_task_scoped_input(window, recent, task_blocks, tools, options)` 只取调用方已按 anchor 裁剪窗口的最后 `recent` 条（默认 `DEFAULT_TASK_RECENT=6`），不访问全链；`bounded_recent(window, recent)` 返回末尾切片；模型层不认识 TaskWindow/anchor。
 - ToolDefinition schema 转换归属：`agos-thread` 只依赖 domain/model，经 `agos-model::tool_schema_from_domain(&ToolSpec.parameters)` 把 domain `JsonValue` 转为真实 JSON schema（`Null` 归一为空 object schema），按 policy 过滤后的 `ToolDefinition` 携带参数 schema 进入模型输入。
-- `normalized_json` 形状 `{messages:[{source, item_type, role, content}], tail_blocks:[{kind, provenance, marker, content}], tools:[{name, description?, parameters}], options:{...}}`；content block 保留 type/text/name/input/content/is_error/provenance 并去掉 `call_id`，source/provenance 去掉 Subthread 的 `thread_id`；不含 Message/Thread ID、时间戳、wake、dedup_key、metadata；对象键按字典序稳定输出。`fingerprint` 对固定前缀 `agos-model-input-v1\0` 加 `serde_json::to_string(normalized_json)` 计算 64 位 FNV-1a，输出 16 位小写十六进制。
-- Mock 脚本 JSON：`{name?, steps:[{expect?:{fingerprint}|{subset}, delay_ms?, text_chunks?, reasoning_deltas?, tool_call_deltas?, finish_reason?, usage?, error?:{message, retryable?, kind?, agos_code?, retry_after_ms?, http_status?, provider_code?, timeout?}}]}`；`expect.subset` 递归匹配 `normalized_json`；响应步骤要求 `text_chunks` 与 `finish_reason`，错误步骤不得与响应字段并存；`delay_ms` 在每个事件前等待并按小块检查取消令牌，取消后立刻产出 `ModelError{kind: cancelled}` 并清除剩余事件（迟到事件不再产出）。Mock `driver_name` 恒为 `mock`，`model_name` 为脚本 `name` 或缺省 `mock`。
+- `normalized_json` 形状 `{messages:[{source, item_type, role, content}], system_sections:[{provenance, marker, content}], tail_blocks:[{kind, provenance, marker, content}], tools:[{name, description?, parameters}], options:{...}}`；content block 保留 type/text/name/input/content/is_error/provenance 并去掉 `call_id`，source/provenance 去掉 Subthread 的 `thread_id`；不含 Message/Thread ID、时间戳、wake、dedup_key、metadata；对象键按字典序稳定输出。`fingerprint` 对固定前缀 `agos-model-input-v1\0` 加 `serde_json::to_string(normalized_json)` 计算 64 位 FNV-1a，输出 16 位小写十六进制。
+- 渲染 helper `render_marked_block(marker, content)` 统一 marker 包围规则：空 content 渲染为空；content 已含 marker 原样输出；`<name>` marker 包成 `marker\ncontent\n</name>`；其它非空 marker 前置 `marker\ncontent`。SystemSection 与 TailBlock 共用该规则（TailBlock 空 content 仍保留 marker 包装）。
+- Mock 脚本 JSON：`{name?, steps:[{expect?:{fingerprint}|{subset}, delay_ms?, text_chunks?, reasoning_deltas?, tool_call_deltas?, finish_reason?, usage?, error?:{message, retryable?, kind?, agos_code?, retry_after_ms?, http_status?, provider_code?, timeout?}}]}`；`expect.subset` 递归匹配 `normalized_json`（含 `system_sections`）；响应步骤要求 `text_chunks` 与 `finish_reason`，错误步骤不得与响应字段并存；`delay_ms` 在每个事件前等待并按小块检查取消令牌，取消后立刻产出 `ModelError{kind: cancelled}` 并清除剩余事件（迟到事件不再产出）。Mock `driver_name` 恒为 `mock`，`model_name` 为脚本 `name` 或缺省 `mock`。
 
 ### `agos-model-rig` 真实驱动
 
 - **API 与配置**：公开 `RigProvider{OpenAi, OpenAiCompatible, Anthropic, Gemini}`（`as_str`/`parse`/`Display` 稳定小写名）、`ModelRigConfig{provider, model, api_key, base_url, timeout, stream}` 及其 builder（`with_base_url`/`with_timeout`/`with_stream` 默认 `stream=true`）、`RigModelDriver::new(config) -> Result<Self, RigBuildError>`、`build_rig_driver(config) -> Result<Arc<dyn ModelDriver>, RigBuildError>`。`driver_name()` 恒为 `"rig"`，`model_name()` 为配置 model；driver 可 `Clone + Send + Sync`；配置与 driver 的 `Debug` 将 `api_key` 显示为 `[redacted]`，构造/校验错误与中性错误均不包含 key。校验：model/api_key 去空白后非空；`OpenAiCompatible` 必须有 `base_url`，显式 `base_url` 必须是非空 `http(s)` URL；`timeout` 若存在必须大于 0；构造不发起网络请求。
 - **共享 runtime 与模式**：进程级唯一 multi-thread tokio runtime（`LazyLock`）承载全部在途 rig/reqwest I/O 与共享连接任务；driver 构造与每次调用均在该 runtime 上下文内建连接/启动流，每个流只持 `Handle` 克隆并在 `Handle::block_on` 中驱动自身流；完成/失败/取消/drop 只释放自身流与来源，绝不 shutdown runtime。`stream=true` 走 rig 流式模式；`stream=false` 走 unary 调用并按内容顺序归一为增量事件再产 `Completed`。
-- **输入转换**：按 `projected_role(source, item_type)` 将 canonical 消息一对一映射为 rig System/User/Assistant；不修改 canonical。System 仅允许文本块并按块序拼接；Assistant 映射文本与 `ToolCall`（canonical `call_id`→rig `CallId`、name 非空、`JsonValue`→JSON arguments，支持并行多调用），禁止 `ToolResult`；User 映射文本、`ToolResult`（工具名取 `MessageSource::Tool` 或 `Provenance::Tool`，均缺失报错）与其余投影内容，User 角色中的 `ToolCall` 稳定渲染为 `<agos_tool_call call_id="..." name="...">arguments-json</agos_tool_call>` 文本。canonical 不含推理内容块，推理内容只在输出流归一化。空消息列表、空内容、空工具名或非法块组合返回 `kind=driver`、`agos_code="invalid_input"`、不可重试错误。
+- **输入转换**：静态 `system_sections` 按列表序以 `render_marked_block` 渲染（空 content 跳过），非空段以单个空行连接合并为**一条前置 system 消息**放在全部 canonical 消息之前；多段合并规则固定且顺序稳定。随后按 `projected_role(source, item_type)` 将 canonical 消息一对一映射为 rig System/User/Assistant；不修改 canonical。System 仅允许文本块并按块序拼接；Assistant 映射文本与 `ToolCall`（canonical `call_id`→rig `CallId`、name 非空、`JsonValue`→JSON arguments，支持并行多调用），禁止 `ToolResult`；User 映射文本、`ToolResult`（工具名取 `MessageSource::Tool` 或 `Provenance::Tool`，均缺失报错）与其余投影内容，User 角色中的 `ToolCall` 稳定渲染为 `<agos_tool_call call_id="..." name="...">arguments-json</agos_tool_call>` 文本。canonical 不含推理内容块，推理内容只在输出流归一化。空消息列表、空内容、空工具名或非法块组合返回 `kind=driver`、`agos_code="invalid_input"`、不可重试错误。
+- **缓存提示**：存在非空静态 system 前缀时设置 provider 中立 `CompletionRequest.cache_points=[CachePoint::System]`（稳定前缀结束于 system prompt；支持 marker 的 provider 可据此缓存 tools+system 前缀，无 marker 前缀缓存的 provider 忽略之；前导 system prompt 字节在同一 root turn 内稳定，见 [`memory-retrieval.md`](memory-retrieval.md)）。不引入额外依赖、不修改其他 provider 参数。
 - **TailBlock**：不改 canonical；在全部 canonical rig 消息之后追加一条 user 角色尾覆盖消息，按 composer 顺序每个非空 TailBlock 一个 text：content 已包含 marker 时原样输出，否则 `<name>` 形式 marker 包装为 `marker\ncontent\n</name>`，其它 marker 前置一行 `marker\ncontent`；Context 末尾约定由组合方保证。
 - **工具与选项**：工具名（含 provider 安全别名）由调用方/评测 runner 负责，driver 只校验非空并按原名传递；description 缺失用空串；parameters 为 `null` 时归一为 `{"type":"object","properties":{}}`，JSON 对象原样传递，其它类型报 `invalid_input`。`temperature`（JSON number）与 `max_tokens`（非负整数）映射为 rig typed 字段；其余选项键原样放入 `additional_params` 透传 provider（不静默丢弃）；类型不合法报 `invalid_input`。
 - **流归一化**：rig `StreamEvent` 归一为 `TextDelta`/`ReasoningDelta`/`ToolCallDelta`/`Completed`/`Error`；tool ordinal 按 `PartKind::ToolCall` 首次出现零基分配；name 首次一次、arguments 按增量输出、End 补全缺失的 name、完整 arguments 与 provider `call_id`（rig 本地生成 id 不输出），无新增信息时不产空事件；空文本/推理增量、未知 payload 及不支持的 Image/Opaque part 丢弃。流结束以 rig finish 的 `CompletionResponse` 元数据产 `Completed{finish_reason, usage}`；`FinishReason` 映射为封闭 Agos 枚举：Stop/Length/ToolCalls/ContentFilter 同名，rig `Other("error")`（忽略大小写）→Error，其余 `Other`/缺失→Unknown（缺失时按 tool calls→ToolCalls、response error→Error、否则 Unknown）；usage 输出已报告的 `input_tokens`/`output_tokens`/`total_tokens`/`cached_input_tokens`/`cache_creation_input_tokens`/`tool_use_prompt_tokens`/`reasoning_tokens` JSON，均缺失为 `None`。
@@ -69,9 +71,9 @@
 
 ## 约束
 
-- **INV-MOD-1**：模型投影确定性：相同 canonical 历史 + 当前注册表 + 选项产生逐字节一致的 `ModelInput` 投影与指纹。
+- **INV-MOD-1**：模型投影确定性：相同 canonical 历史 + 当前注册表 + 静态 `system_sections`（同顺序同内容/provenance/marker）+ 选项产生逐字节一致的 `ModelInput` 投影与指纹；system 段顺序或内容变化必改变指纹；驱动渲染顺序稳定且多段合并规则固定。
 - **INV-MOD-2**：TaskScoped 投影有界 O(window + own tail)：只组装 Thread 层提供的 anchor 前 `recent` 窗口与任务 own tail，不随源全链长度线性增长；不包含源线程 anchor 之后消息。
-- **INV-MOD-3**：归一化与指纹与 ID/thread_id/时间戳无关；共享前缀投影不因 fork 生成新 ID 或时间变化而改变。
+- **INV-MOD-3**：归一化与指纹与 ID/thread_id/时间戳无关（`system_sections` 同样不含 ID/路径/时间）；共享前缀投影不因 fork 生成新 ID 或时间变化而改变。
 - **INV-MOD-4**：取消后迟到的模型结果/事件必须丢弃，不写 Thread 状态、消息或事件；槽位在驱动实际返回后幂等释放。
 
 ## 实现入口

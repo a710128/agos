@@ -342,6 +342,7 @@ fn restore_threads(
         config.parent_thread_id = record.parent_thread_id.clone();
         config.base_priority = record.priority;
         config.bot_base_priority = bot.priority;
+        config.origin = record.origin;
         config.durability = meta.kind.durability();
         config.ownership = if record.parent_thread_id.is_some() {
             Ownership::SourceSubthread

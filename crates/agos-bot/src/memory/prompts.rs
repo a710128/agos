@@ -3,7 +3,7 @@
 //! Spec: docs/architecture/memory-retrieval.md
 
 /// Version token for the usage prompt asset.
-pub const USAGE_PROMPT_VERSION: &str = "usage@3";
+pub const USAGE_PROMPT_VERSION: &str = "usage@4";
 /// Version token for the recall prompt asset.
 pub const RECALL_PROMPT_VERSION: &str = "recall@2";
 /// Version token for the collector prompt asset.
@@ -69,6 +69,13 @@ mod tests {
         assert!(USAGE_PROMPT.contains("Never fabricate"));
         assert!(USAGE_PROMPT.contains("Privacy:"));
         assert!(USAGE_PROMPT.contains("confirmation"));
+        assert!(USAGE_PROMPT.contains("vague authorization"));
+        assert!(USAGE_PROMPT.contains("neutral option"));
+        let chars = USAGE_PROMPT.chars().count();
+        assert!(
+            (1000..=1300).contains(&chars),
+            "usage prompt length {chars} must stay within 1000..=1300 chars"
+        );
         assert!(RECALL_PROMPT.contains("\"relevant\""));
         assert!(RECALL_PROMPT.contains("One-off requests"));
         assert!(RECALL_PROMPT.contains("Privacy:"));

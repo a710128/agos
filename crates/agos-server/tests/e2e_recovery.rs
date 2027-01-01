@@ -56,6 +56,8 @@ fn seed_pending_notification_job(home: &TestHome) -> (BotId, ThreadId, MessageId
                 title: Some("seed".to_owned()),
                 parent_thread_id: None,
                 priority: 128,
+
+                origin: agos_domain::ThreadOrigin::User,
             }),
         )],
     )

@@ -237,6 +237,86 @@ fn inv_thr_2_inv_mod_1_context_hook_runs_outside_state_lock_and_projection_is_st
 }
 
 #[test]
+fn static_system_sections_follow_hook_order_and_skip_internal_threads() {
+    // INV-THR-2 / INV-MOD-1: static system sections are collected outside the
+    // state lock in registration order for main threads and never for
+    // internal/task-tagged threads.
+    struct StaticHook {
+        marker: &'static str,
+        content: &'static str,
+    }
+    impl ContextHook for StaticHook {
+        fn on_wake(&self, _ctx: &WakeCtx) -> Vec<TailBlock> {
+            Vec::new()
+        }
+        fn system_sections(&self, ctx: &WakeCtx) -> Vec<SystemSection> {
+            if ctx.task_context.is_internal() || ctx.task_tag.is_some() {
+                return Vec::new();
+            }
+            vec![SystemSection::new(
+                Provenance::System,
+                self.marker,
+                self.content,
+            )]
+        }
+    }
+    let driver = RecordingDriver::new(MockScript::new(vec![
+        script_response(&["main"]),
+        script_response(&["internal"]),
+    ]));
+    let host = TestHost::new(Arc::clone(&driver) as Arc<dyn ModelDriver>);
+    let hooks = ThreadHooks {
+        context_hooks: vec![
+            Arc::new(StaticHook {
+                marker: "<first_static>",
+                content: "first",
+            }) as Arc<dyn ContextHook>,
+            Arc::new(StaticHook {
+                marker: "<second_static>",
+                content: "second",
+            }) as Arc<dyn ContextHook>,
+        ],
+        ..ThreadHooks::default()
+    };
+    let thread = make_root_thread(
+        &host,
+        Arc::clone(&driver) as Arc<dyn ModelDriver>,
+        hooks.clone(),
+    );
+    let item = make_item(&host, "hello", Delivery::Steer, true);
+    thread.enqueue_inbox_sync(item).expect("enqueue");
+    assert!(host.wait_until(|_| driver.inputs().len() == 1));
+    let first = &driver.inputs()[0];
+    let markers: Vec<&str> = first
+        .system_sections()
+        .iter()
+        .map(|section| section.marker.as_str())
+        .collect();
+    assert_eq!(markers, vec!["<first_static>", "<second_static>"]);
+    assert_eq!(first.system_sections()[0].content, "first");
+    assert_eq!(first.system_sections()[1].content, "second");
+
+    let bot_id = host.ids().next_bot_id();
+    let thread_id = host.ids().next_thread_id();
+    let mut config = ThreadConfig::new(
+        bot_id,
+        thread_id,
+        host.clone(),
+        Arc::clone(&driver) as Arc<dyn ModelDriver>,
+    );
+    config.durability = agos_thread::Durability::Ephemeral;
+    config.task_tag = Some(TaskTag::new("internal/probe"));
+    config.env.hooks = hooks;
+    let internal = Thread::new(config);
+    host.register(internal.clone());
+    let item = make_item(&host, "internal task", Delivery::Steer, true);
+    internal.enqueue_inbox_sync(item).expect("enqueue internal");
+    assert!(host.wait_until(|_| driver.inputs().len() == 2));
+    let internal_input = &driver.inputs()[1];
+    assert!(internal_input.system_sections().is_empty());
+}
+
+#[test]
 fn terminal_error_settles_failed_once_and_attaches_error_context_to_next_user() {
     let driver = RecordingDriver::new(MockScript::new(vec![
         MockStep::new(MockOutcome::error("bad_model", "boom", false)),

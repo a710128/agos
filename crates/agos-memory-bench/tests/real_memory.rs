@@ -164,6 +164,24 @@ fn real_no_live_system_restart_runs_memory_and_recovers() {
     );
     assert!(observed.avg_lines <= observed.max_lines as f64);
     assert!(observed.avg_chars <= observed.max_chars as f64);
+    let turns = result
+        .memory_context_turns
+        .as_ref()
+        .expect("per-turn materialization observation");
+    assert!(turns.turns >= turns.renders);
+    assert_eq!(turns.sent_calls, observed.calls);
+    assert!(turns.sent_calls >= turns.renders);
+    let system = result
+        .system_prompt
+        .as_ref()
+        .expect("static system prompt observation");
+    assert!(system.calls > 0);
+    assert!(system.total_chars >= system.max_chars);
+    assert!(system.avg_chars <= system.max_chars as f64);
+    assert_eq!(
+        system.avg_chars,
+        system.total_chars as f64 / system.calls as f64
+    );
     assert!(result.read_thread_id.is_some());
     assert_eq!(result.write_thread_ids.len(), 1);
     assert!(result.final_world.is_some());
@@ -259,6 +277,19 @@ fn real_memory_never_reads_oracle_memory() {
         observed.avg_chars,
         observed.total_chars as f64 / observed.calls as f64
     );
+    let turns = result
+        .memory_context_turns
+        .as_ref()
+        .expect("per-turn observation");
+    assert_eq!(turns.sent_calls, observed.calls);
+    assert!(turns.turns >= turns.renders);
+    assert!(turns.renders <= turns.sent_calls);
+    let system = result
+        .system_prompt
+        .as_ref()
+        .expect("system prompt observation");
+    assert!(system.calls >= 1);
+    assert!(system.total_chars >= 1000);
     assert!(
         result.status == "FAIL",
         "observation must not change status: {result:?}"

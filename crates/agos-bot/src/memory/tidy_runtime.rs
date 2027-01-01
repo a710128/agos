@@ -17,11 +17,11 @@ use crate::memory::tidy::{
 };
 use agos_domain::{
     BotId, ContentBlock, Delivery, InboxItem, ItemType, MessageSource, Provenance, TaskTag,
-    ThreadId, Timestamp, TurnOutcome, TurnSettled,
+    ThreadId, ThreadOrigin, Timestamp, TurnOutcome, TurnSettled,
 };
 use agos_thread::{
-    Durability, ForkOptions, HintSpec, Ownership, PriorityPolicy, ProjectionScope, TaskAnchor,
-    TaskOrigin, TaskSpec, TaskWindow, ToolPolicy, WakeInput,
+    Durability, ForkOptions, Ownership, PriorityPolicy, ProjectionScope, TaskAnchor, TaskOrigin,
+    TaskSpec, TaskWindow, ToolPolicy, WakeInput,
 };
 use std::sync::{Arc, Mutex};
 
@@ -560,6 +560,7 @@ impl Inner {
             title: format!("internal/tidy {} {}", run.unit_seq, unit.kind.dir_name()),
             origin: TaskOrigin::Fresh,
             options: ForkOptions {
+                origin: ThreadOrigin::Automated,
                 durability: Durability::Ephemeral,
                 ownership: Ownership::BotRootDetached,
                 priority: PriorityPolicy::LowFloor(200),
@@ -573,7 +574,9 @@ impl Inner {
                 ),
                 task_tag: Some(TaskTag::new(TIDY_TASK_TAG)),
                 budgets: tidy_budgets(),
-                hint: Some(HintSpec::new(instruction.clone())),
+                // Full task instruction is delivered exactly once by the wake
+                // message below; no hint/task-instruction duplicate.
+                hint: None,
             },
         };
         let task_thread = match self.host.spawn_task_thread(spec) {
@@ -990,7 +993,10 @@ impl Inner {
             Delivery::Steer,
             true,
             MessageSource::System,
-            vec![ContentBlock::text(correction, Provenance::System)],
+            vec![ContentBlock::text(
+                "Correction requested; apply the correction context block above.",
+                Provenance::System,
+            )],
             format!("tidy:correction:{}:{}", job_id, next_corrections),
             None,
             now,

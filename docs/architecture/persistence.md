@@ -41,13 +41,13 @@
 - `Message{id, thread_id, source, item_type, content, wake, dedup_key, metadata, created_at}`：`item_type` 为 `user|synthetic|null`；`MessageSource`/`Provenance` 为内部 tag `kind` 的 snake_case 枚举（provenance 的 `model` 携带 `driver`/`model`）；`ContentBlock` 为内部 tag `type` 的 `text`/`tool_call`/`tool_result`（tool call `input` 为 JSON）。`Message::with_thread_id(viewer)` 返回副本，原消息与共享段不变。
 - `InboxItem{id, type: user|synthetic, delivery: steer|queue, wake, source, content, dedup_key, metadata, created_at}`；`metadata` 交付时带到 Message。
 - 事件 payload 字段（结构体名 `<Event>Payload`；`message.appended` payload 直接为 Message）：
-  - `bot.created{name?, priority}`、`bot.deleted{reason?}`；`thread.created{title?, parent_thread_id?, priority}`、`thread.forked{source_thread_id, prefix_head_segment_id?, referenced_active_jobs: [JobSnapshot]}`、`thread.terminated{reason?, cancelled_open_turns}`、`thread.deleted{reason?}`。
+  - `bot.created{name?, priority}`、`bot.deleted{reason?}`；`thread.created{title?, parent_thread_id?, priority, origin: user|automated}`（`origin` 为不可变 `ThreadOrigin`，缺失/非法拒绝）、`thread.forked{source_thread_id, prefix_head_segment_id?, referenced_active_jobs: [JobSnapshot]}`、`thread.terminated{reason?, cancelled_open_turns}`、`thread.deleted{reason?}`。
   - `inbox.enqueued{item}`、`inbox.delivered{inbox_id, item_type, message}`、`inbox.cancelled{inbox_id, reason: user|wait_consumed}`、`inbox.delivery.changed{inbox_id, delivery}`。
   - `model.requested{turn_id, trigger_message_id, reply_message_id, message_ids}`、`model.responded{turn_id, reply_message_id, content, finish_reason, usage?}`、`model.failed{turn_id, trigger_message_id, reply_message_id, error: TerminalErrorRef}`、`step.checkpointed{turn_id, reply_message_id, consumed_message_ids}`、`execution.interrupted{reason}`、`turn.resumed{trigger_message_id, attempt}`。
   - `tool.call.started{call_id, turn_id, reply_message_id, provider_call_id?, tool_name, input, idempotency_key, attempt}`、`tool.call.completed{call_id, status: ok|error, result?, error?, duration_ms}`、`tool.call.failed{call_id, error}`（均无 waitability）。
   - `job.started{job_id, call_id, turn_id, reply_message_id, tool_name, job_type, input, background, notification_id?, child_thread_id?}`、`job.backgrounded{job_id, notification_id}`、`job.completed{job_id, status, result?, output?, error?, timeout?, notification_suppressed_by_wait?}`、`job.wait_consumed{job_id, wait_call_ids, notification_id?}`。
   - volatile：`turn.started{turn_id, trigger_message_id, reply_message_id}`、`turn.block.started{turn_id, reply_message_id, block_index, block_type}`、`turn.text.delta{turn_id, reply_message_id, block_index, delta}`、`turn.completed{turn_id, reply_message_id, message, finish_reason, usage?}`、`turn.failed{turn_id, error}`、`tool.progress{call_id, message, data?}`。
-- `TerminalErrorRef{agos_code?, message, retryable}`（持久化终态错误 `retryable=false`）；`JobSnapshot{job_id, call_id, tool_name, job_type, status, child_thread_id?}`（无 output）；`RootTurnKey{thread_id, trigger_message_id}`；`TaskTag` 为透明不透明字符串；`TurnOutcome = completed|failed|cancelled`；`TurnSettled` 为 `threads.md` 字段的引用型 JSON。
+- `TerminalErrorRef{agos_code?, message, retryable}`（持久化终态错误 `retryable=false`）；`JobSnapshot{job_id, call_id, tool_name, job_type, status, child_thread_id?}`（无 output）；`RootTurnKey{thread_id, trigger_message_id}`；`TaskTag` 为透明不透明字符串；`TurnOutcome = completed|failed|cancelled`；`TurnSettled` 为 `threads.md` 字段的引用型 JSON（含 `origin: user|automated`）；`ThreadOrigin = user|automated`。
 - 批次 helper：`ThreadEventBatch::new_durable(thread_id, SegmentMeta, events)` 要求至少一个 durable 事件且携带 `SegmentMeta`；`new_volatile` 要求纯 volatile 且 `segment=None`；`validate` 与反序列化执行同一校验（segment 与 durable/volatile 匹配、envelope kind 与 payload 一致、线程事件 thread_id 与批次一致、bot 事件不得进入线程批次）。`BotEventBatch::new/validate` 要求信封 `thread_id=None`、kind 为 `bot.created/deleted` 且 `bot_id` 与批次一致。订阅契约 `ThreadSubscriber{on_batch_published(&ThreadEventBatch), on_delivery(&ThreadEventDelivery)}`；`ThreadEventDelivery{subscription_id, batch}`。
 - 共享历史与恢复 DTO：`HistorySegment::append_child(&parent, id, owner, events, messages)` 只分配新段并以 Arc 共享 parent/前缀；`LogicalHistory::from_head` 沿 parent 链收集段引用后老→新迭代，不复制前缀。`HistoryQuery{after_message_id?, message_id?, turn_id?, char_offset=0, max_chars?, limit?}`；`HistoryPage{messages, has_more, next_after_message_id?, char_offset, total_chars, next_char_offset?, text}`；`HistorySnapshot{thread_id, page}`；`HistorySegmentDto{segment_id, owner_thread_id, parent_segment_id?, events, messages}`；`ThreadRestoreInput{bot_id, thread_id, head_segment_id?, fork?: ForkRestore{source_thread_id, prefix_head_segment_id?, init_segment_id}}`。
 - `filter_history(&LogicalHistory, &HistoryQuery)` 是唯一过滤纯函数：先按 `turn_id`（turn 作用域事件关联的消息：`model.requested/responded/failed`、`step.checkpointed`、`tool.call.started`、`job.started` 及对应 tool call 块）与 `message_id` 过滤，再按 `after_message_id` 跳过至该消息（含）之后，再按 `limit` 截页；`text` 为页内消息 Text 块按顺序以换行连接的字符窗口；不做 Bot/权限校验。
@@ -55,7 +55,7 @@
 ## 存储 schema（v0 一步到位）
 
 ```sql
-schema_meta(key PK, value)                    -- schema_version = 1
+schema_meta(key PK, value)                    -- schema_version = 2
 event_log(seq PK, kind, bot_id, thread_id NULL, payload TEXT, created_at,
   segment_id NULL, segment_parent_id NULL)
   INDEX (segment_id); INDEX (thread_id, seq); INDEX (bot_id, seq); append-only triggers
@@ -63,7 +63,8 @@ history_segments(segment_id PK, owner_thread_id, parent_segment_id NULL,
   first_seq, last_seq, created_seq, CHECK(last_seq >= first_seq))
 forks(thread_id PK, source_thread_id, prefix_head_segment_id NULL, init_segment_id,
   payload_json, created_seq)
-threads(id PK, bot_id, title NULL, parent_thread_id NULL, priority, status, head_segment_id NULL,
+threads(id PK, bot_id, title NULL, parent_thread_id NULL, priority,
+  origin CHECK(origin IN ('user','automated')), status, head_segment_id NULL,
   created_at, created_seq, tombstone_reason NULL)
 bots(id PK, name NULL, priority, status, created_at, created_seq)
 messages(id PK, thread_id, message_json, item_type NULL, wake, dedup_key, created_at, first_seq,
@@ -80,7 +81,7 @@ tool_idempotency(bot_id, idem_key, tool_name, canonical_arguments, outcome_json,
 ```
 
 - `event_log` 是唯一真相（append-only）；`history_segments` 与全部投影都可由 `event_log` 重建。storage 内部全局 `seq` 只用于落库顺序/索引，不进入事件、协议或恢复语义；`messages.message_json` 与 `event_log.payload` 存稳定 JSON 文本。
-- 旧版本数据目录/未知或不可解析的 `schema_version` 以 `StorageError::UnsupportedSchema{found: Option<String>, expected}` 显式拒绝并提示新建数据目录（保留原始 found 文本）；不做 schema 迁移兼容。当前 v0 schema version 为 `1`。
+- 旧版本数据目录/未知或不可解析的 `schema_version` 以 `StorageError::UnsupportedSchema{found: Option<String>, expected}` 显式拒绝并提示新建数据目录（保留原始 found 文本）；不做 schema 迁移兼容。当前 v0 schema version 为 `2`（schema 1 旧开发数据目录显式拒绝启动，需新建数据目录；`thread.created.origin` 经投影写入 `threads.origin`，rebuild 从 `event_log` 重放保留；`ThreadRecord`/`get_thread`/`list_threads` 暴露 `origin`）。
 - 投影允许孤儿 terminal 行：仅 fork init 收尾的 `tool.call.failed`/`model.failed`/`step.checkpointed` 在 `tool_calls`/`turns`/`checkpoints` 中标 `history_only=1`（可无 started/requested），保留为历史呈现行、不参与活跃恢复、不触发唯一性冲突；非 fork init 流中无对应 requested/started 的 terminal（含 `model.failed`/`tool.call.failed`/`step.checkpointed`）整批拒绝且零行；普通终态重复追加仍冲突拒绝。
 
 ### 存储 API、错误与诊断
@@ -94,7 +95,7 @@ tool_idempotency(bot_id, idem_key, tool_name, canonical_arguments, outcome_json,
 
 ### 投影与恢复快照接口
 
-- 读查询：`thread_history(thread_id)`（段链顺序、共享前缀以 viewer `with_thread_id` 视图返回）、`thread_history_page(thread_id, &HistoryQuery)`（复用 domain `filter_history`）、`message_projections(thread_id)`/`error_context_for_message`/`thread_terminal_error`（按段链定位终态错误与下一条 user 消息）、`tool_calls_query(&ToolCallQuery)`、`background_jobs_query(&BackgroundJobQuery)`、`job_wait_consumed(thread_id)`。
+- 读查询（`ThreadRecord` 含 `origin`）：`thread_history(thread_id)`（段链顺序、共享前缀以 viewer `with_thread_id` 视图返回）、`thread_history_page(thread_id, &HistoryQuery)`（复用 domain `filter_history`）、`message_projections(thread_id)`/`error_context_for_message`/`thread_terminal_error`（按段链定位终态错误与下一条 user 消息）、`tool_calls_query(&ToolCallQuery)`、`background_jobs_query(&BackgroundJobQuery)`、`job_wait_consumed(thread_id)`。
 - `load_history_graph() -> HistoryGraph{segments: Vec<HistorySegmentDto>}`：先验证段图再按 parent-first 拓扑顺序一次加载（O(唯一事件/消息)）；DTO 保留源 `Message.thread_id` 与源 payload，不复制前缀。校验项：所有 parent 存在、无环、每个 owner 的 own 段单线且 head 一致、fork init segment parent == `prefix_head_segment_id` 且归属/链正确、source 同 bot、每段事件行覆盖 `first_seq..last_seq` 且行数等于区间跨度（无中间缺行）；任何不符合返回 `CorruptHistory`（带 thread/segment 诊断），查询悬挂 parent/段缺失/范围不符同样 fail-closed。
 - `rebuild_projections() -> RebuildReport{events_replayed, segments_rebuilt}`：仅凭 `event_log` 在单事务内重建 `history_segments` 与全部投影；按段 parent 拓扑顺序重放（不依赖全局 seq 大小），幂等；缺段/坏 payload/范围不符 fail-closed 并回滚保持原投影。
 - `thread_restore_input(thread_id) -> ThreadRestoreInput{bot_id, thread_id, head_segment_id?, fork?}`；`thread_recovery_snapshot(thread_id)` 只返回 own 状态行（`events`/`messages` 仅 own 段、不含/不复制共享前缀；`pending_inbox`、`tool_calls` 仅非 history-only、`jobs`、`job_wait_consumed`、`turns`/`checkpoints` 带 `history_only` 标记、`resume_counts`、`terminal_error` own 摘要、`logical_terminal_error` 仅摘要、`interrupted_suspended`、`steer_changed_inbox_ids`、`fork: Option<ForkRestore>`）。kernel S3 据此构造 `ThreadRestoreInput` 与恢复状态，`Thread::restore` 只消费 own 快照与共享图 head 引用。

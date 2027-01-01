@@ -804,6 +804,7 @@ impl RpcHandler {
             .hint
             .map(|hint| HintSpec::new(format!("{}\n{}", hint.marker, hint.title)));
         let options = ForkOptions {
+            origin: agos_domain::ThreadOrigin::User,
             priority,
             hint,
             ..ForkOptions::default()

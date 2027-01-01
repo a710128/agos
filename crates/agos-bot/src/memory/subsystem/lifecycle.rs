@@ -13,7 +13,7 @@ use crate::memory::queue::{
 };
 use crate::memory::store::BotStore;
 use crate::memory::tools::MemoryTools;
-use agos_domain::{BotId, RootTurnKey, ThreadId, TurnId};
+use agos_domain::{BotId, RootTurnKey, ThreadId, ThreadOrigin, TurnId};
 use agos_thread::{ExtError, IdleStatus};
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
@@ -188,7 +188,7 @@ impl Inner {
             .map_err(|error| ExtError::new(format!("settled turn query failed: {error}")))?;
         let mut reconciled_keys: BTreeSet<String> = BTreeSet::new();
         for turn in settled {
-            if turn.task_tag.is_some() {
+            if turn.task_tag.is_some() || turn.origin != ThreadOrigin::User {
                 continue;
             }
             let Some(root_turn_id) = turn.turn_ids.first().cloned() else {
@@ -304,6 +304,9 @@ impl Inner {
                     state.dec_busy(attempt.busy);
                 }
             }
+            state
+                .turn_snapshots
+                .retain(|_, snapshot| &snapshot.bot_id != bot_id);
             let (jobs, parked_len, store) = {
                 let Some(slot) = state.bots.get_mut(bot_id) else {
                     self.cv.notify_all();
@@ -366,6 +369,9 @@ impl Inner {
                     collect_ref = Some(item);
                 }
                 state.corrections.remove(thread_id);
+                state
+                    .turn_snapshots
+                    .retain(|root, _| &root.thread_id != thread_id);
             }
             if let Some(root) = recall_root {
                 self.cleanup_recall_closed(&root);
@@ -420,6 +426,9 @@ impl Inner {
             if let Some(root) = state.recall_by_task.remove(thread_id) {
                 recall_root = Some(root);
             }
+            state
+                .turn_snapshots
+                .retain(|root, _| &root.thread_id != thread_id);
         }
         if let Some(root) = recall_root {
             self.cleanup_recall_closed(&root);
@@ -510,6 +519,7 @@ impl Inner {
             state.recall_by_task.clear();
             state.recall_results.clear();
             state.recall_seen.clear();
+            state.turn_snapshots.clear();
             state.collect_by_task.clear();
             state.tidy_by_task.clear();
             state.corrections.clear();

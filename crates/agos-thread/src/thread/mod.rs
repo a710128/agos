@@ -24,11 +24,11 @@ use agos_domain::{
     InboxEnqueuedPayload, InboxItem, JobSnapshot, JsonValue, LogicalHistory, Message, MessageId,
     MessageSource, ModelFailedPayload, ModelRequestedPayload, ModelRespondedPayload, Provenance,
     RootTurnKey, SegmentMeta, StepCheckpointedPayload, TaskTag, ThreadCreatedPayload,
-    ThreadDeletedPayload, ThreadEventBatch, ThreadForkedPayload, ThreadId, ThreadSubscriber,
-    ThreadTerminatedPayload, Timestamp, ToolCallCompletedPayload, ToolCallFailedPayload,
-    ToolCallId, ToolCallStartedPayload, ToolCompletedStatus, TurnBlockStartedPayload,
-    TurnCompletedPayload, TurnFailedPayload, TurnId, TurnOutcome, TurnSettled, TurnStartedPayload,
-    TurnTextDeltaPayload,
+    ThreadDeletedPayload, ThreadEventBatch, ThreadForkedPayload, ThreadId, ThreadOrigin,
+    ThreadSubscriber, ThreadTerminatedPayload, Timestamp, ToolCallCompletedPayload,
+    ToolCallFailedPayload, ToolCallId, ToolCallStartedPayload, ToolCompletedStatus,
+    TurnBlockStartedPayload, TurnCompletedPayload, TurnFailedPayload, TurnId, TurnOutcome,
+    TurnSettled, TurnStartedPayload, TurnTextDeltaPayload,
 };
 use agos_model::{
     CancellationToken, FinishReason as ModelFinishReason, ModelDriver, ModelError, ModelEvent,
@@ -118,6 +118,9 @@ pub struct ThreadConfig {
     pub base_priority: u8,
     /// Bot base priority used for priority resolution snapshots.
     pub bot_base_priority: u8,
+    /// Immutable thread origin (`User` for chat roots/user forks, `Automated`
+    /// for code forks and internal tasks).
+    pub origin: ThreadOrigin,
     /// Persistence durability.
     pub durability: Durability,
     /// Ownership relationship.
@@ -153,6 +156,7 @@ impl ThreadConfig {
             parent_thread_id: None,
             base_priority: 128,
             bot_base_priority: 128,
+            origin: ThreadOrigin::User,
             durability: Durability::Durable,
             ownership: Ownership::BotRootDetached,
             tool_policy: ToolPolicy::All,
@@ -371,6 +375,7 @@ struct ThreadState {
     parent_thread_id: Option<ThreadId>,
     base_priority: u8,
     bot_base_priority: u8,
+    origin: ThreadOrigin,
     durability: Durability,
     ownership: Ownership,
     tool_policy: ToolPolicy,
@@ -403,6 +408,7 @@ impl ThreadState {
         TaskContext {
             bot_id: self.bot_id.clone(),
             thread_id: self.id.clone(),
+            origin: self.origin,
             base_priority: self.base_priority,
             durability: self.durability,
             ownership: self.ownership,
@@ -520,6 +526,7 @@ impl Thread {
             parent_thread_id: config.parent_thread_id,
             base_priority: config.base_priority,
             bot_base_priority: config.bot_base_priority,
+            origin: config.origin,
             durability: config.durability,
             ownership: config.ownership,
             tool_policy: config.tool_policy,
@@ -568,7 +575,7 @@ impl Thread {
     pub fn new_root(config: ThreadConfig) -> Arc<Self> {
         let thread = Self::new(config);
         let now = thread.host.now();
-        let (title, parent, priority) = {
+        let (title, parent, priority, origin) = {
             let state = thread
                 .state
                 .lock()
@@ -577,6 +584,7 @@ impl Thread {
                 state.title.clone(),
                 state.parent_thread_id.clone(),
                 state.base_priority,
+                state.origin,
             )
         };
         let event = thread.event(
@@ -585,6 +593,7 @@ impl Thread {
                 title,
                 parent_thread_id: parent,
                 priority,
+                origin,
             }),
         );
         {
@@ -676,6 +685,14 @@ impl Thread {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .task_context()
+    }
+
+    /// Immutable thread origin.
+    pub fn origin(&self) -> ThreadOrigin {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .origin
     }
 
     /// Pending inbox items in delivery order.
@@ -1179,6 +1196,7 @@ impl Thread {
             tool_call_ids: active.tool_call_ids,
             outcome,
             task_tag: state.task_tag.clone(),
+            origin: state.origin,
         }
     }
 }

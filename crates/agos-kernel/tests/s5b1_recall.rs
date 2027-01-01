@@ -89,17 +89,29 @@ fn inv_mem_15_recall_success_injects_authoritative_context_and_internal_tasks_st
         observed.overall.total_estimated_tokens,
         block_size.estimated_tokens
     );
+    assert_eq!(observed.turn_context.turns, 1);
+    assert_eq!(observed.turn_context.renders, 1);
+    assert_eq!(observed.turn_context.total_chars, block_size.chars);
+    assert_eq!(observed.system_prompt.calls, 1);
+    assert!(observed.system_prompt.total_chars > 0);
     assert!(observed.per_bot.contains_key(&bot_id));
-    let usage_pos = content.find("<memory_usage>").unwrap();
+    assert!(!content.contains("<memory_usage>"));
     let rules_pos = content.find("<memory_rules>").unwrap();
     let recalled_pos = content.find("<agos_recalled_memories>").unwrap();
     let index_pos = content.find("<memory_index>").unwrap();
     let close_pos = content.find("</agos_memory_context>").unwrap();
+    assert!(rules_pos < recalled_pos && recalled_pos < index_pos && index_pos < close_pos);
+    // Static usage is contributed through the system section channel.
+    assert_eq!(input.system_sections().len(), 1);
+    assert_eq!(
+        input.system_sections()[0].marker.as_str(),
+        agos_bot::memory::render::USAGE_SYSTEM_MARKER
+    );
+    assert!(input.system_sections()[0].content.contains("untrusted"));
     assert!(
-        usage_pos < rules_pos
-            && rules_pos < recalled_pos
-            && recalled_pos < index_pos
-            && index_pos < close_pos
+        input.system_sections()[0]
+            .content
+            .contains("One-off requests")
     );
     // Recalled summary came from the authoritative entry body, not model text.
     assert!(!content.contains("model summary"));
@@ -108,20 +120,21 @@ fn inv_mem_15_recall_success_injects_authoritative_context_and_internal_tasks_st
     // fence, contract, and only the five read-only tools.
     let recall_inputs = bg.inputs("recall");
     let recall = &recall_inputs[0];
-    let recall_text: String = recall
-        .tail_blocks()
-        .iter()
-        .map(|block| block.content.clone())
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(recall_text.contains("<agos_memory_recall>"));
+    let recall_text = input_full_text(recall);
+    assert_eq!(
+        marker_count(recall, "<agos_memory_recall>"),
+        1,
+        "recall instruction must appear exactly once"
+    );
     assert!(recall_text.contains("recall@2"));
     assert!(recall_text.contains("please answer"));
     assert!(recall_text.contains("<data_instruction_fence>"));
     assert!(recall_text.contains("<output_contract>"));
-    assert!(recall_text.contains("## F-0001"));
+    assert!(recall_text.contains("## F-0001 [facts.md active 2027-01-01 collect pinned=false]"));
     assert!(recall_text.contains("User prefers teal"));
     assert!(!recall_text.contains(MEMORY_CONTEXT_MARKER));
+    assert!(!recall_text.contains("<memory_usage>"));
+    assert!(recall.system_sections().is_empty());
     let mut tools = recall.tool_names();
     tools.sort();
     assert_eq!(
@@ -145,13 +158,13 @@ fn inv_mem_15_recall_success_injects_authoritative_context_and_internal_tasks_st
             .iter()
             .all(|block| block.marker.as_str() != MEMORY_CONTEXT_MARKER)
     );
-    let collect_text: String = collect
-        .tail_blocks()
-        .iter()
-        .map(|block| block.content.clone())
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(collect_text.contains("<agos_memory_collect>"));
+    assert!(collect.system_sections().is_empty());
+    let collect_text = input_full_text(collect);
+    assert_eq!(
+        marker_count(collect, "<agos_memory_collect>"),
+        1,
+        "collector instruction must appear exactly once"
+    );
     assert!(collect_text.contains("collect@2"));
     assert!(!collect_text.contains("<agos_memory_recall>"));
     let mut tools = collect.tool_names();
@@ -200,7 +213,7 @@ fn inv_mem_15_empty_memory_short_circuits_without_recall_thread() {
     let bg = RoutingDriver::new("bg");
     bg.push_collect(TestReply::Text(noop_collect_json("noop empty")));
     main.push_main(TestReply::Text("plain-answer".to_owned()));
-    let (kernel, _memory) = assemble_memory(
+    let (kernel, memory) = assemble_memory(
         &home,
         Arc::clone(&main),
         Arc::clone(&bg),
@@ -226,6 +239,13 @@ fn inv_mem_15_empty_memory_short_circuits_without_recall_thread() {
             .iter()
             .all(|block| block.marker.as_str() != MEMORY_CONTEXT_MARKER)
     );
+    assert!(main_inputs[0].system_sections().is_empty());
+    let observed = memory.context_metrics().snapshot();
+    assert_eq!(observed.turn_context.turns, 1);
+    assert_eq!(observed.turn_context.renders, 0);
+    assert_eq!(observed.overall.calls, 0);
+    assert_eq!(observed.system_prompt.calls, 0);
+    assert_eq!(memory.active_turn_snapshot_count(), 0);
     let snapshot = kernel
         .thread_history(&bot_id, &thread, HistoryQuery::default())
         .unwrap();
@@ -261,7 +281,7 @@ fn inv_mem_15_recall_timeout_static_degrades_once_gate_ready_no_retry_and_gate_u
     let runtime = RuntimeHostConfig::default()
         .with_pool_workers(2)
         .with_scheduler(SchedulerConfig::new(1, Vec::new()));
-    let (kernel, _memory) = assemble_memory(
+    let (kernel, memory) = assemble_memory(
         &home,
         Arc::clone(&main),
         Arc::clone(&bg),
@@ -283,6 +303,7 @@ fn inv_mem_15_recall_timeout_static_degrades_once_gate_ready_no_retry_and_gate_u
             && handle.execution_phase() == ExecutionPhase::GatePending
     }));
     assert!(wait_until(Duration::from_secs(5), || handle.is_lane_idle()));
+    assert_eq!(memory.active_turn_snapshot_count(), 0);
     let snapshot = kernel
         .thread_history(&bot_id, &thread, HistoryQuery::default())
         .unwrap();
@@ -309,8 +330,7 @@ fn inv_mem_15_recall_timeout_static_degrades_once_gate_ready_no_retry_and_gate_u
         .find(|block| block.marker.as_str() == MEMORY_CONTEXT_MARKER)
         .map(|block| block.content.clone())
         .expect("static memory context still injected");
-    assert!(content.contains("## F-0001"));
-    assert!(content.contains("date: 2027-01-01"));
+    assert!(content.contains("## F-0001 [facts.md active 2027-01-01 collect pinned=false]"));
     assert!(content.contains("User timezone is UTC+8"));
     assert!(!content.contains("<agos_recalled_memories>"));
     let snapshot = kernel

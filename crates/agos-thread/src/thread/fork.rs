@@ -41,6 +41,7 @@ impl Thread {
         let created_at = env.host.now();
         let max_model_retries = env.max_model_retries;
         let priority = resolve_priority(&point, &opts);
+        let origin = opts.origin;
         let driver = opts
             .driver
             .as_ref()
@@ -60,6 +61,7 @@ impl Thread {
                 title: title.clone(),
                 parent_thread_id: parent_thread_id.clone(),
                 priority,
+                origin,
             }),
         ));
         events.push(EventEnvelope::for_thread(
@@ -218,6 +220,7 @@ impl Thread {
             parent_thread_id,
             base_priority: priority,
             bot_base_priority: point.bot_base_priority,
+            origin,
             durability: opts.durability,
             ownership: opts.ownership,
             tool_policy: opts.tool_policy,

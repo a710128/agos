@@ -63,13 +63,12 @@ fn inv_mem_12_13_16_collector_full_lifecycle_pending_first_atomic_commit_and_ret
     );
     assert!(state_text.contains("\"attempts\":1"));
     let collect_input = bg.inputs("collect")[0].clone();
-    let collect_text: String = collect_input
-        .tail_blocks()
-        .iter()
-        .map(|block| block.content.clone())
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(collect_text.contains("<agos_memory_collect>"));
+    let collect_text = input_full_text(&collect_input);
+    assert_eq!(
+        marker_count(&collect_input, "<agos_memory_collect>"),
+        1,
+        "collector instruction must appear exactly once"
+    );
     assert!(collect_text.contains("collect@2"));
     assert!(collect_text.contains(thread.as_str()));
     assert!(collect_text.contains(trigger_id.as_str()));
@@ -229,24 +228,46 @@ fn inv_mem_14_invalid_output_corrects_twice_same_thread_then_parks_without_block
     // Same task thread receives corrections as injected context blocks.
     let calls = bg.inputs("collect");
     assert_eq!(calls.len(), 3);
+    for (index, call) in calls.iter().enumerate() {
+        assert_eq!(
+            marker_count(call, "<agos_memory_collect>"),
+            1,
+            "collector instruction must appear exactly once on correction call {index}"
+        );
+    }
     let task_thread = calls[0].messages()[0].thread_id.clone();
     assert!(
         calls
             .iter()
             .all(|input| input.messages()[0].thread_id == task_thread)
     );
+    for (index, call) in calls.iter().enumerate() {
+        assert_eq!(
+            marker_count(call, "<agos_memory_collect>"),
+            1,
+            "collector instruction must appear exactly once on call {index}"
+        );
+        assert!(
+            call.tail_blocks()
+                .iter()
+                .all(|block| !block.content.contains("<agos_memory_collect>")),
+            "collector marker must not be duplicated by tail blocks"
+        );
+    }
     let correction2 = calls[1]
         .tail_blocks()
         .iter()
         .find(|block| block.marker.as_str() == "<agos_collect_correction>")
         .expect("correction tail block on second call");
     assert!(correction2.content.contains("invalid JSON"));
+    assert!(correction2.content.len() < 500);
     let correction3 = calls[2]
         .tail_blocks()
         .iter()
         .find(|block| block.marker.as_str() == "<agos_collect_correction>")
         .expect("correction tail block on third call");
     assert!(correction3.content.contains("invalid JSON"));
+    assert!(correction3.content.len() < 500);
     assert!(journal_lines(&home, &bot_id).is_empty());
     assert!(
         memory
@@ -483,6 +504,14 @@ fn inv_mem_12_collector_per_bot_concurrency_one_and_same_thread_root_order() {
         kernel.wait_for_extension_idle(Duration::from_millis(20)) == IdleStatus::Idle
     }));
     assert_eq!(bg.call_count("collect"), 2);
+    let calls = bg.inputs("collect");
+    for (index, call) in calls.iter().enumerate() {
+        assert_eq!(
+            marker_count(call, "<agos_memory_collect>"),
+            1,
+            "each collector task instruction must appear exactly once (task {index})"
+        );
+    }
     let lines = journal_lines(&home, &bot_id);
     assert_eq!(lines.len(), 2);
     assert_eq!(lines[0].trigger_message_id, first_id);
@@ -544,6 +573,14 @@ fn inv_mem_14_collector_task_failure_backs_off_with_injected_timer_then_succeeds
         kernel.wait_for_extension_idle(Duration::from_millis(20)) == IdleStatus::Idle
     }));
     assert_eq!(bg.call_count("collect"), 2);
+    let calls = bg.inputs("collect");
+    for (index, call) in calls.iter().enumerate() {
+        assert_eq!(
+            marker_count(call, "<agos_memory_collect>"),
+            1,
+            "collector instruction must appear exactly once after retry (attempt {index})"
+        );
+    }
     let lines = journal_lines(&home, &bot_id);
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0].summary, "retried collector stored turn");
@@ -615,6 +652,13 @@ fn inv_thr_7_mem_16_collector_sees_readonly_tool_result_and_inputs_evolve() {
     assert_eq!(bg.call_count("collect"), 2);
     let calls = bg.inputs("collect");
     assert!(calls[1].messages().len() > calls[0].messages().len());
+    for (index, call) in calls.iter().enumerate() {
+        assert_eq!(
+            marker_count(call, "<agos_memory_collect>"),
+            1,
+            "collector instruction must appear exactly once on tool call {index}"
+        );
+    }
     let tool_result_text: String = calls[1]
         .messages()
         .iter()

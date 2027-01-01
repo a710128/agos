@@ -65,6 +65,105 @@ impl MemoryContextStats {
             max_tokens_est,
         }
     }
+
+    fn merge_totals(&mut self, other: &Self) {
+        self.calls = self.calls.saturating_add(other.calls);
+        self.total_lines = self.total_lines.saturating_add(other.total_lines);
+        self.max_lines = self.max_lines.max(other.max_lines);
+        self.total_chars = self.total_chars.saturating_add(other.total_chars);
+        self.max_chars = self.max_chars.max(other.max_chars);
+        self.total_tokens_est = self.total_tokens_est.saturating_add(other.total_tokens_est);
+        self.max_tokens_est = self.max_tokens_est.max(other.max_tokens_est);
+    }
+
+    fn finalize(&mut self) {
+        self.avg_lines = average(self.total_lines, self.calls);
+        self.avg_chars = average(self.total_chars, self.calls);
+        self.avg_tokens_est = average(self.total_tokens_est, self.calls);
+    }
+}
+
+/// Non-scoring per-root-turn dynamic memory context materialization stats plus
+/// per-request carried requests.
+///
+/// `turns` counts materialized root turns, `renders` counts non-empty dynamic
+/// blocks rendered, and `sent_calls` counts model requests that actually
+/// carried the dynamic block. All size averages/maxima are over `renders`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct TurnMemoryContextStats {
+    /// Materialized root turns (including empty snapshots).
+    pub turns: u64,
+    /// Non-empty dynamic memory context blocks rendered.
+    pub renders: u64,
+    /// Model requests that carried the dynamic memory context block.
+    pub sent_calls: u64,
+    /// Total lines across rendered blocks.
+    pub total_lines: u64,
+    /// Average lines per rendered block.
+    pub avg_lines: f64,
+    /// Maximum lines in one rendered block.
+    pub max_lines: u64,
+    /// Total characters across rendered blocks.
+    pub total_chars: u64,
+    /// Average characters per rendered block.
+    pub avg_chars: f64,
+    /// Maximum characters in one rendered block.
+    pub max_chars: u64,
+    /// Total estimated tokens across rendered blocks.
+    pub total_tokens_est: u64,
+    /// Average estimated tokens per rendered block.
+    pub avg_tokens_est: f64,
+    /// Maximum estimated tokens in one rendered block.
+    pub max_tokens_est: u64,
+}
+
+impl TurnMemoryContextStats {
+    /// Build one per-turn observation aggregate from totals and maxima.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_totals(
+        turns: u64,
+        renders: u64,
+        sent_calls: u64,
+        total_lines: u64,
+        max_lines: u64,
+        total_chars: u64,
+        max_chars: u64,
+        total_tokens_est: u64,
+        max_tokens_est: u64,
+    ) -> Self {
+        Self {
+            turns,
+            renders,
+            sent_calls,
+            total_lines,
+            avg_lines: average(total_lines, renders),
+            max_lines,
+            total_chars,
+            avg_chars: average(total_chars, renders),
+            max_chars,
+            total_tokens_est,
+            avg_tokens_est: average(total_tokens_est, renders),
+            max_tokens_est,
+        }
+    }
+
+    fn merge_totals(&mut self, other: &Self) {
+        self.turns = self.turns.saturating_add(other.turns);
+        self.renders = self.renders.saturating_add(other.renders);
+        self.sent_calls = self.sent_calls.saturating_add(other.sent_calls);
+        self.total_lines = self.total_lines.saturating_add(other.total_lines);
+        self.max_lines = self.max_lines.max(other.max_lines);
+        self.total_chars = self.total_chars.saturating_add(other.total_chars);
+        self.max_chars = self.max_chars.max(other.max_chars);
+        self.total_tokens_est = self.total_tokens_est.saturating_add(other.total_tokens_est);
+        self.max_tokens_est = self.max_tokens_est.max(other.max_tokens_est);
+    }
+
+    fn finalize(&mut self) {
+        self.avg_lines = average(self.total_lines, self.renders);
+        self.avg_chars = average(self.total_chars, self.renders);
+        self.avg_tokens_est = average(self.total_tokens_est, self.renders);
+    }
 }
 
 fn average(total: u64, calls: u64) -> f64 {
@@ -144,9 +243,15 @@ pub struct CaseResult {
     /// Internal background tool steps in real memory mode.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub internal_tool_steps: Option<u32>,
-    /// Non-scoring observation of injected memory context sizes (real mode).
+    /// Non-scoring observation of per-request sent memory context sizes (real mode).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_context: Option<MemoryContextStats>,
+    /// Non-scoring observation of per-root-turn rendered memory context stats.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_context_turns: Option<TurnMemoryContextStats>,
+    /// Non-scoring observation of per-request sent static memory usage system prompt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<MemoryContextStats>,
     /// Optional LLM rubric judge verdict (present only with `--llm-judge`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub llm_judge: Option<LlmJudgeResult>,
@@ -193,6 +298,8 @@ impl CaseResult {
             internal_tool_calls: None,
             internal_tool_steps: None,
             memory_context: None,
+            memory_context_turns: None,
+            system_prompt: None,
             llm_judge: None,
         }
     }
@@ -239,6 +346,12 @@ pub struct Summary {
     /// Non-scoring aggregate memory context size observation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_context: Option<MemoryContextStats>,
+    /// Non-scoring aggregate per-root-turn memory context observation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_context_turns: Option<TurnMemoryContextStats>,
+    /// Non-scoring aggregate static memory usage system prompt observation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<MemoryContextStats>,
     /// LLM judge counts (present only when the judge was enabled).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub llm_judge: Option<LlmJudgeSummary>,
@@ -255,6 +368,10 @@ impl Summary {
         let mut judge_enabled = false;
         let mut memory_context = MemoryContextStats::default();
         let mut memory_context_seen = false;
+        let mut turn_context = TurnMemoryContextStats::default();
+        let mut turn_context_seen = false;
+        let mut system_prompt = MemoryContextStats::default();
+        let mut system_prompt_seen = false;
         for result in results {
             match result.status.as_str() {
                 "PASS" => summary.passed += 1,
@@ -267,20 +384,15 @@ impl Summary {
             }
             if let Some(observed) = &result.memory_context {
                 memory_context_seen = true;
-                memory_context.calls = memory_context.calls.saturating_add(observed.calls);
-                memory_context.total_lines = memory_context
-                    .total_lines
-                    .saturating_add(observed.total_lines);
-                memory_context.max_lines = memory_context.max_lines.max(observed.max_lines);
-                memory_context.total_chars = memory_context
-                    .total_chars
-                    .saturating_add(observed.total_chars);
-                memory_context.max_chars = memory_context.max_chars.max(observed.max_chars);
-                memory_context.total_tokens_est = memory_context
-                    .total_tokens_est
-                    .saturating_add(observed.total_tokens_est);
-                memory_context.max_tokens_est =
-                    memory_context.max_tokens_est.max(observed.max_tokens_est);
+                memory_context.merge_totals(observed);
+            }
+            if let Some(observed) = &result.memory_context_turns {
+                turn_context_seen = true;
+                turn_context.merge_totals(observed);
+            }
+            if let Some(observed) = &result.system_prompt {
+                system_prompt_seen = true;
+                system_prompt.merge_totals(observed);
             }
             if let Some(llm_judge) = &result.llm_judge {
                 judge_enabled = true;
@@ -298,11 +410,16 @@ impl Summary {
             summary.llm_judge = Some(judge);
         }
         if memory_context_seen {
-            memory_context.avg_lines = average(memory_context.total_lines, memory_context.calls);
-            memory_context.avg_chars = average(memory_context.total_chars, memory_context.calls);
-            memory_context.avg_tokens_est =
-                average(memory_context.total_tokens_est, memory_context.calls);
+            memory_context.finalize();
             summary.memory_context = Some(memory_context);
+        }
+        if turn_context_seen {
+            turn_context.finalize();
+            summary.memory_context_turns = Some(turn_context);
+        }
+        if system_prompt_seen {
+            system_prompt.finalize();
+            summary.system_prompt = Some(system_prompt);
         }
         summary
     }
@@ -502,6 +619,46 @@ pub fn render_markdown(report: &RunReport) -> String {
         ));
     }
 
+    if let Some(observed) = &report.summary.memory_context_turns {
+        out.push_str("### Memory Context Turn Observation (non-scoring)\n\n");
+        out.push_str("Per-root-turn dynamic memory context materialization vs per-request carry; not used for grading, status, or exit code. Size metrics are over rendered non-empty blocks; `tokens_est` = ceil(chars / 4).\n\n");
+        out.push_str("| Metric | Value |\n| --- | ---: |\n");
+        out.push_str(&format!("| Turns | {} |\n", observed.turns));
+        out.push_str(&format!("| Renders | {} |\n", observed.renders));
+        out.push_str(&format!("| Sent requests | {} |\n", observed.sent_calls));
+        out.push_str(&format!(
+            "| Lines (avg / max) | {:.2} / {} |\n",
+            observed.avg_lines, observed.max_lines
+        ));
+        out.push_str(&format!(
+            "| Chars (avg / max) | {:.2} / {} |\n",
+            observed.avg_chars, observed.max_chars
+        ));
+        out.push_str(&format!(
+            "| Tokens est (avg / max) | {:.2} / {} |\n\n",
+            observed.avg_tokens_est, observed.max_tokens_est
+        ));
+    }
+
+    if let Some(observed) = &report.summary.system_prompt {
+        out.push_str("### System Prompt Observation (non-scoring)\n\n");
+        out.push_str("Observed size of the static `<agos_memory_usage>` system section sent per model request; not used for grading, status, or exit code. `lines` = line count, `chars` = Unicode scalar count (including tags), `tokens_est` = ceil(chars / 4).\n\n");
+        out.push_str("| Metric | Value |\n| --- | ---: |\n");
+        out.push_str(&format!("| Calls | {} |\n", observed.calls));
+        out.push_str(&format!(
+            "| Lines (avg / max) | {:.2} / {} |\n",
+            observed.avg_lines, observed.max_lines
+        ));
+        out.push_str(&format!(
+            "| Chars (avg / max) | {:.2} / {} |\n",
+            observed.avg_chars, observed.max_chars
+        ));
+        out.push_str(&format!(
+            "| Tokens est (avg / max) | {:.2} / {} |\n\n",
+            observed.avg_tokens_est, observed.max_tokens_est
+        ));
+    }
+
     if let Some(judge) = &report.summary.llm_judge {
         out.push_str("### LLM Judge Summary\n\n");
         out.push_str("| Judge Status | Count |\n| --- | ---: |\n");
@@ -586,6 +743,32 @@ pub fn render_markdown(report: &RunReport) -> String {
         if let Some(observed) = &result.memory_context {
             out.push_str(&format!(
                 "- Memory context observation (non-scoring): calls={}, avg_lines={:.2}, max_lines={}, avg_chars={:.2}, max_chars={}, avg_tokens_est={:.2}, max_tokens_est={}\n",
+                observed.calls,
+                observed.avg_lines,
+                observed.max_lines,
+                observed.avg_chars,
+                observed.max_chars,
+                observed.avg_tokens_est,
+                observed.max_tokens_est,
+            ));
+        }
+        if let Some(observed) = &result.memory_context_turns {
+            out.push_str(&format!(
+                "- Memory turn observation (non-scoring): turns={}, renders={}, sent_requests={}, avg_lines={:.2}, max_lines={}, avg_chars={:.2}, max_chars={}, avg_tokens_est={:.2}, max_tokens_est={}\n",
+                observed.turns,
+                observed.renders,
+                observed.sent_calls,
+                observed.avg_lines,
+                observed.max_lines,
+                observed.avg_chars,
+                observed.max_chars,
+                observed.avg_tokens_est,
+                observed.max_tokens_est,
+            ));
+        }
+        if let Some(observed) = &result.system_prompt {
+            out.push_str(&format!(
+                "- System prompt observation (non-scoring): calls={}, avg_lines={:.2}, max_lines={}, avg_chars={:.2}, max_chars={}, avg_tokens_est={:.2}, max_tokens_est={}\n",
                 observed.calls,
                 observed.avg_lines,
                 observed.max_lines,
@@ -787,6 +970,12 @@ mod tests {
             false,
         );
         first.memory_context = Some(MemoryContextStats::from_totals(2, 20, 12, 200, 120, 50, 30));
+        first.memory_context_turns = Some(TurnMemoryContextStats::from_totals(
+            1, 1, 2, 10, 10, 100, 100, 25, 25,
+        ));
+        first.system_prompt = Some(MemoryContextStats::from_totals(
+            2, 20, 10, 2400, 1200, 600, 300,
+        ));
         let mut second = CaseResult::early(
             &sample_case(),
             "real",
@@ -796,6 +985,12 @@ mod tests {
             true,
         );
         second.memory_context = Some(MemoryContextStats::from_totals(1, 4, 4, 40, 40, 10, 10));
+        second.memory_context_turns = Some(TurnMemoryContextStats::from_totals(
+            2, 1, 1, 4, 4, 40, 40, 10, 10,
+        ));
+        second.system_prompt = Some(MemoryContextStats::from_totals(
+            1, 10, 10, 1200, 1200, 300, 300,
+        ));
         let report = RunReport::new(
             "real".to_owned(),
             "model".to_owned(),
@@ -819,13 +1014,45 @@ mod tests {
         assert_eq!(observed.avg_lines, 8.0);
         assert_eq!(observed.avg_chars, 80.0);
         assert_eq!(observed.avg_tokens_est, 20.0);
+        let turns = report
+            .summary
+            .memory_context_turns
+            .as_ref()
+            .expect("turn aggregate");
+        assert_eq!(turns.turns, 3);
+        assert_eq!(turns.renders, 2);
+        assert_eq!(turns.sent_calls, 3);
+        assert_eq!(turns.total_chars, 140);
+        assert_eq!(turns.max_chars, 100);
+        assert_eq!(turns.avg_chars, 70.0);
+        let system = report
+            .summary
+            .system_prompt
+            .as_ref()
+            .expect("system aggregate");
+        assert_eq!(system.calls, 3);
+        assert_eq!(system.total_chars, 3600);
+        assert_eq!(system.max_chars, 1200);
+        assert_eq!(system.avg_chars, 1200.0);
+        assert_eq!(report.summary.failed, 1);
+        assert_eq!(report.summary.errors, 1);
+        assert_eq!(report.summary.passed, 0);
         let markdown = render_markdown(&report);
         assert!(markdown.contains("Memory Context Observation (non-scoring)"));
         assert!(markdown.contains("| Calls | 3 |"));
         assert!(markdown.contains("| Lines (avg / max) | 8.00 / 12 |"));
         assert!(markdown.contains("avg_lines=10.00, max_lines=12"));
+        assert!(markdown.contains("Memory Context Turn Observation (non-scoring)"));
+        assert!(markdown.contains("| Turns | 3 |"));
+        assert!(markdown.contains("| Renders | 2 |"));
+        assert!(markdown.contains("| Sent requests | 3 |"));
+        assert!(markdown.contains("System Prompt Observation (non-scoring)"));
+        assert!(markdown.contains("turns=1, renders=1, sent_requests=2"));
         let json = serde_json::to_string(&report).expect("json");
         assert!(json.contains("\"memory_context\""));
+        assert!(json.contains("\"memory_context_turns\""));
+        assert!(json.contains("\"system_prompt\""));
+        assert!(json.contains("\"sent_calls\""));
         assert!(json.contains("\"avg_tokens_est\""));
         assert!(json.contains("\"max_tokens_est\""));
     }

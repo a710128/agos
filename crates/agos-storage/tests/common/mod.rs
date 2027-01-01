@@ -353,6 +353,8 @@ pub fn create_thread(
         title: Some("source".to_owned()),
         parent_thread_id: None,
         priority: 128,
+
+        origin: agos_domain::ThreadOrigin::User,
     })];
     payloads.extend(extra_payloads);
     enqueue_and_flush(
@@ -406,6 +408,8 @@ where
             title: Some("fork".to_owned()),
             parent_thread_id: Some(source_thread.clone()),
             priority: 128,
+
+            origin: agos_domain::ThreadOrigin::User,
         }),
         EventPayload::ThreadForked(ThreadForkedPayload {
             source_thread_id: source_thread.clone(),

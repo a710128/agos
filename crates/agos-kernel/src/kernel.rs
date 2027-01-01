@@ -8,7 +8,7 @@ use crate::ports::{ForkFactory, HistoryPort, KernelHooks, KernelPorts};
 use agos_bot::BotRecord;
 use agos_domain::{
     BotId, Delivery, HistoryPage, HistoryQuery, HistorySnapshot, IdGenerator, InboxItem, MessageId,
-    SubscriptionId, ThreadId, ToolCallId,
+    SubscriptionId, ThreadId, ThreadOrigin, ToolCallId,
 };
 use agos_scheduler::SchedulerMetrics;
 use agos_storage::{StorageCounts, StorageError};
@@ -48,13 +48,15 @@ pub struct ThreadInfo {
     pub parent_thread_id: Option<ThreadId>,
     /// Thread base priority (0 highest, 255 lowest).
     pub priority: u8,
+    /// Immutable thread origin (`User` chat vs `Automated` code fork/task).
+    pub origin: ThreadOrigin,
     /// Durable lifecycle status.
     pub lifecycle: LifecycleState,
     /// Persistence durability.
     pub durability: Durability,
     /// Ownership relationship.
     pub ownership: Ownership,
-    /// Visibility metadata derived from durability/task tag.
+    /// Visibility metadata derived from origin/durability/task tag.
     pub visibility: ThreadVisibility,
 }
 
@@ -149,17 +151,29 @@ impl Kernel {
                 .as_ref()
                 .and_then(|thread| thread.task_context().task_tag),
         };
-        let visibility = if durability == Durability::Ephemeral || tag.is_some() {
-            ThreadVisibility::Internal
-        } else {
-            ThreadVisibility::Public
+        let origin = match &live {
+            Some(thread) => thread.origin(),
+            None => core
+                .with_storage(|storage| storage.get_thread(thread_id))
+                .ok()
+                .flatten()
+                .map(|record| record.origin)
+                .unwrap_or_default(),
         };
+        let visibility =
+            if origin == ThreadOrigin::User && durability != Durability::Ephemeral && tag.is_none()
+            {
+                ThreadVisibility::Public
+            } else {
+                ThreadVisibility::Internal
+            };
         Ok(ThreadInfo {
             bot_id: meta.bot_id,
             thread_id: meta.thread_id,
             title,
             parent_thread_id: meta.parent,
             priority: meta.priority,
+            origin,
             lifecycle: meta.status,
             durability,
             ownership,

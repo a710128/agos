@@ -279,6 +279,7 @@ mod tests {
             model_projection: agos_thread::ProjectionScope::Full,
             task_tag: None,
             budgets: agos_thread::TaskBudgets::default(),
+            origin: agos_domain::ThreadOrigin::User,
         }
     }
 

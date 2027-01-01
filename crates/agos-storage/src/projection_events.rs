@@ -131,15 +131,16 @@ pub(crate) fn apply_thread_event(
             }
             conn.execute(
                 "INSERT INTO threads
-                 (id, bot_id, title, parent_thread_id, priority, status, head_segment_id,
+                 (id, bot_id, title, parent_thread_id, priority, origin, status, head_segment_id,
                   created_at, created_seq, tombstone_reason)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6, ?7, ?8, NULL)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', ?7, ?8, ?9, NULL)",
                 params![
                     thread_id.as_str(),
                     bot_id.as_str(),
                     payload.title,
                     payload.parent_thread_id.as_ref().map(ThreadId::as_str),
                     i64::from(payload.priority),
+                    payload.origin.as_str(),
                     segment_id.map(SegmentId::as_str),
                     created_i64,
                     seq_i64

@@ -8,7 +8,7 @@ use agos_bot::{
     BotCascadeStep, BotRecord, BotStatus, BotThreadHost, CloseRequest, ThreadKind, ThreadMeta,
     bot_deleted_batch,
 };
-use agos_domain::{BotId, ThreadId};
+use agos_domain::{BotId, ThreadId, ThreadOrigin};
 use agos_model::ModelDriver;
 use agos_scheduler::SchedulerCommand;
 use agos_thread::{
@@ -261,9 +261,11 @@ impl Core {
                     return Err(KernelError::Fork(ForkError::SourceUnavailable));
                 }
                 let point = source_thread.capture_fork_point_via_lane();
+                let mut options = spec.options;
+                options.origin = ThreadOrigin::Automated;
                 self.create_fork_from_point(
                     point,
-                    spec.options,
+                    options,
                     Some(spec.title),
                     self.background_driver(),
                     true,
@@ -305,6 +307,7 @@ impl Core {
             bot_priority,
             driver,
         );
+        config.origin = ThreadOrigin::Automated;
         config.durability = options.durability;
         config.ownership = Ownership::BotRootDetached;
         config.tool_policy = options.tool_policy.clone();
@@ -351,6 +354,7 @@ impl Core {
         config.parent_thread_id = None;
         config.base_priority = base_priority;
         config.bot_base_priority = bot_priority;
+        config.origin = ThreadOrigin::User;
         config.durability = Durability::Durable;
         config.ownership = Ownership::BotRootDetached;
         config.max_model_retries = self.runtime_config.max_model_retries;

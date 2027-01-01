@@ -127,6 +127,12 @@ fn inv_mem_15_restart_open_root_static_degrades_and_next_user_turn_runs_gate() {
     assert!(recovered_content.contains("## F-0001"));
     assert!(recovered_content.contains("User favorite editor is vim"));
     assert!(!recovered_content.contains("<agos_recalled_memories>"));
+    assert_eq!(recovered_input.system_sections().len(), 1);
+    assert!(
+        recovered_input.system_sections()[0]
+            .content
+            .contains("untrusted")
+    );
 
     // New user turn on the same thread runs the normal gate.
     let item = common::make_item(&*ids2, &clock2, "new user question");
@@ -150,6 +156,7 @@ fn inv_mem_15_restart_open_root_static_degrades_and_next_user_turn_runs_gate() {
     assert!(new_content.contains("- [F-0001] editor preference"));
     assert!(new_content.contains("## F-0001"));
     assert!(new_content.contains("User favorite editor is vim"));
+    assert_eq!(new_input.system_sections().len(), 1);
     assert!(
         memory.diagnostics().is_empty(),
         "{:?}",

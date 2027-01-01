@@ -767,6 +767,7 @@ mod tests {
             model_projection: ProjectionScope::Full,
             task_tag: Some(TaskTag::new("internal/collect")),
             budgets: TaskBudgets::default(),
+            origin: agos_domain::ThreadOrigin::Automated,
         };
         assert!(source.specs(&internal).is_empty());
         let call = ToolCallRequest {
@@ -792,6 +793,7 @@ mod tests {
             ownership: Ownership::BotRootDetached,
             tool_policy: ToolPolicy::All,
             task_tag: None,
+            origin: agos_domain::ThreadOrigin::User,
             ..internal
         };
         assert_eq!(source.specs(&public).len(), 2);
