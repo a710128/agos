@@ -1,59 +1,67 @@
 # 记忆检索
 
-状态：accepted（2026-12-29）
+状态：accepted（2027-01-01）
 
 ## 范围
 
-负责：记忆全文索引、只读检索工具、事前检索流程、记忆上下文块内容与预算、检索能力的 `agos-bot` 归属与 hook 接入。
+负责：唤醒注入 `memory_context` 的内容/来源/顺序、主 Thread 使用说明与按需只读记忆工具（读取条目/索引/搜索记忆与 journal、按引用回查原 Thread 历史）、注入预算/省略/降级、派生全文/日期/thread 索引、跨 Thread 共享语义、`agos-bot` memory hooks 接入与 `INV-RET-*`。
 
-不负责：记忆文件格式/归属/修订号与变更同步块（见 [`memory-store.md`](memory-store.md)）、Thread 唤醒顺序与 hook 机制（见 [`threads.md`](threads.md)）、内容块在模型协议中的整体投影（见 [`models.md`](models.md)）、Thread 上下文压缩（见 [`threads.md`](threads.md)）、存储引擎与恢复（见 [`persistence.md`](persistence.md)）。
+不负责：记忆四类存储/条目 schema/确认规则/及时写入/tidy/journal 格式/prompt 资产/配置默认（见 [`memory-store.md`](memory-store.md)）、Thread 唤醒顺序/hook 机制/turn 边界（见 [`threads.md`](threads.md)）、模型协议投影（见 [`models.md`](models.md)）、上下文压缩（见 [`threads.md`](threads.md) 与 M3b）、storage/恢复（见 [`persistence.md`](persistence.md)）。
 
-## 归属与索引
+## 归属、hook 与派生索引
 
-- 记忆检索实现位于 L1 `agos-bot` 的 memory 模块（与 store/maintainer 同包），构造 `ContextHook`（`pre_retrieval`/`inject_context`）与只读记忆工具定义（`ToolHook`）经 kernel 公开注入 API 注入 Thread；不依赖 `agos-storage` 或事件日志。Thread 不认识检索内容/记忆业务语义，只接收通用 hook 注入的 `memory_context` 内容块。**M2 状态**：仅保留 `crates/agos-bot/src/memory/` 边界占位与 `TODO(M3)`，不提供索引、检索工具或事前检索 hook/内容块，均留待 M3 实现。
-- 内核/`agos-bot` 从 Bot 的 memory 文件夹派生可搜索索引（v0 以文本全文检索为主；向量/语义检索推迟，不做 v0 依赖）。索引是派生视图，可随时从普通 Markdown 记忆文件重建；**记忆文件才是记忆内容的事实来源**。
-- Maintainer 可额外维护人工可读的目录/索引页，但它不是内核检索的唯一入口。
-- 记忆检索只返回调用方 Bot 命名空间内的内容；索引与检索工具路径不跨 Bot 泄漏。
+- 记忆检索/注入实现位于 L1 `agos-bot` 的 memory 模块，使用通用 hooks（`ContextHook::inject_context` 与记忆只读工具作为 `ToolHook` 定义）经 kernel 固定顺序注册注入 Thread；不依赖 `agos-storage` 或事件日志；Thread 不认识 memory 术语/类型/路径，只接收通用 hook 的上下文贡献并像普通只读工具一样调用工具。
+- 内核/`agos-bot` 从 Bot 记忆目录派生可搜索索引（v0 以文本全文检索为主；不引入 embedding/向量语义检索，推迟到后续确认）。索引是派生视图，可从规则/知识/事实/日志文件删除重建，**记忆文件才是事实来源**；索引包含全文倒排、日期与 thread/turn 映射；写入后增量更新或按版本/mtime 懒重建；索引损坏自动重建并记录诊断；检索只返回调用方 Bot 命名空间内的结果（`INV-RET-4`）。
+- **M3 状态**：设计已接受（ADR-0027）；当前 M2 代码仅有边界占位，索引、注入、工具待 M3a P1–P2 实现；旧 M2 预检索占位端口代码在 P1/P2 清理（见 [`../architecture/repository.md`](repository.md) 的 M3 清理计划）。
 
-## 事前检索（Pre-retrieval）
+## 唤醒注入与 `memory_context`
 
-每次唤醒在主 Thread 推理前，按 [`threads.md`](threads.md) 的「唤醒顺序」执行事前检索（通过注入的 hook 实现）：
+每次唤醒在主模型调用前，由 memory 的 `ContextHook::inject_context` 追加**一个整合后的记忆块**（`memory_context`，尾部 hook 贡献，不写入 canonical 历史前缀；每次新唤醒按当前记忆生成）：
 
-1. `agos-bot` 的同步 hook 已完成记忆变更同步（必要时在 Thread 状态/事件批次中追加 `MemoryChangeBlock`，见 [`memory-store.md`](memory-store.md)），并追加/消费触发消息批次。
-2. hook 请求 fork 目标 Thread 当前上下文的**只读快照**（经 `HookHost`/Thread 通用能力）；快照必须包含本轮 `MemoryChangeBlock` 与触发消息批次。
-3. 启动临时检索 Subthread（关键路径工作）：
-   - 只读快照、只暴露只读记忆工具；禁止修改记忆、父 Thread 的 inbox 或历史。
-   - 批次内多条用户消息保持为独立、有序的 canonical 消息，禁止合并正文；检索按消息/块顺序处理整个批次。
-   - 判断这批消息是否需要长期记忆；需要时使用只读记忆工具（检索、读取）查找相关记忆，可多轮调用工具；记忆读取直接访问 Bot 普通记忆文件/派生索引（文件式存储，见 [`memory-store.md`](memory-store.md)）。
-   - 产出一段有界的记忆上下文内容：只给出记忆空间**索引**（逻辑引用 + 行范围 + 简要摘要），不包含完整记忆正文；主 Thread 需要细节时通过只读记忆工具读取。
-4. 将结果作为**一个整合后的 `memory_context` 块**追加到原触发消息批次之后，再让主 Thread 正常推理；批次内各项按消息/块顺序合并。一次唤醒最多追加一个 `memory_context` 块。
-5. 临时检索 Subthread 在结果返回、失败或超时后自动终止；其执行 trace 由 `agos-bot`/hook 边界独立保存用于审计，不进入主 Thread 上下文；最终只注入整理后的记忆块。
+1. **当前 `rules.md` 入口/检查说明**：小记忆直接给出 rules 内容/入口；已索引/分片时给出 `rules.md` 索引、各分片作用域/摘要、给模型看的检查顺序与使用说明（如“回答前先按顺序读取 `rules/global.md`，再按任务读取对应项目/主题规则分片，不确定时使用记忆搜索”）。
+2. **`facts.md` / `knowledge.md` 索引或摘要**：条目 ID/scope/tags + 一行摘要 + 逻辑引用/行范围，不包含完整正文。
+3. **记忆使用 prompt 说明**：告诉主 Thread 如何按顺序读取、何时调用只读记忆工具读取完整条目/搜索 journal/回查原 Thread、如何区分索引省略与未命中。
+4. **明确省略提示**：超出预算时按确定顺序截断并在块中给出省略条目数/范围提示，不静默丢弃。
 
 规则：
 
-- 记忆块必须标记来源为记忆子系统，不得伪装成用户角色，见 [`threads.md`](threads.md)。
-- 判断为“不需要记忆”时跳过注入，不产生空块。
-- 检索失败、超时或索引不可用时必须降级为“不注入记忆继续”，不能阻塞或卡死主 Thread。
-- 事前检索在用户消息的关键路径上，其检索子线程必须获得足够高的调度优先级，见 [`scheduler.md`](scheduler.md)。
-- 预算按**行数**计算且可配置；早期宽松默认值为 **200 行**，暂不设严格字节上限。超出预算时采用确定性截断，并在块中给出截断/省略信息。
-- `memory_context` 与 `MemoryChangeBlock` 始终追加在 Thread 尾部，禁止注入系统提示词顶部；稳定记忆索引/说明可以放在系统提示词中（类似 `AGENTS.md`），其变更导致模型前缀缓存失效是可接受的。模型协议投影规则见 [`models.md`](models.md)。
-- 除事前检索外，Thread 在自身推理过程中也可主动调用只读记忆检索工具（模型自发查找）。
+- 记忆块必须标记来源为记忆子系统（`source`/`provenance` 为 memory，使用稳定标记如 `<agos_memory_context>`），不得伪装成用户角色；不修改持久化用户原文或更早轮次。模型协议投影规则见 [`models.md`](models.md)。
+- `memory_context` 与动态 hook 贡献始终在请求尾部，禁止注入系统提示词顶部；稳定系统说明可由模型装配保留，其变化导致前缀缓存失效可接受；canonical 历史前缀的稳定性仍见 `INV-THREAD-8`。
+- 跨 Thread 共享语义：memory 模块写入立即落盘；任何 Thread 下次唤醒即注入当前记忆入口/索引，无需 per-Thread 游标、逐变更通知或旧同步块设计；不活跃 Thread 不累积通知。旧同步游标/变更块设计已随 ADR-0027 取消（后续代码清理见 roadmap/repository）。
+- **降级**：记忆读取/索引生成失败、不可用或为空时必须确定地降级为只注入可用的 rules 入口/使用说明或跳过记忆块继续，不得阻塞或卡死主 Thread；不产生空块（无任何可注入内容时跳过）。
+- v1 不启动独立检索子模型/子线程；先注入规则入口 + 索引 + 使用说明，由主 Thread 按需调用只读工具。若后续评测证明漏读再评估准备步骤/子线程（Q-RET-5）。
+
+## 只读记忆工具与回查
+
+主 Thread 只暴露**只读**记忆工具集合（作为 `ToolHook` 工具定义注入；普通 `NonWaitable` 工具路径，`INV-TOOL-2` 隔离）：
+
+- 读取/列出条目与索引：按逻辑引用/条目 ID/分片读取完整条目；列出索引/分片摘要；搜索 active 记忆（全文检索，按确定性排序返回逻辑引用 + 摘要 + 行范围/ID）。
+- 检索 journal：按日期范围/关键词/thread/turn 搜索 `journal/YYYY-MM-DD.jsonl` 摘要，返回摘要与原始 `thread_id`/`turn_id`/消息/事件引用，只读、按日期分片定位不整篇加载。
+- 按引用回查原 Thread 历史：通过内核通用只读 Thread 历史查询端口（见 [`kernel.md`](kernel.md)、[`threads.md`](threads.md)）按 journal 记录的 `thread_id`/`turn_id`/`message_id` 读取调用方 Bot 内原 Thread 的只读历史片段，供模型回看原对话细节（不暴露真实存储/不修改原 Thread/不跨 Bot）。
+- 工具返回逻辑引用/ID/出处与摘要，绝不返回真实磁盘路径；失败作为模型可见工具错误结果返回，不使 Thread 崩溃；工具**没有**写入/编辑/删除接口。
+- **写入只由 memory 模块后台任务完成**（每 turn 总结/提取与每日 tidy，见 [`memory-store.md`](memory-store.md)）；普通 Thread 与记忆工具不改写记忆或 journal。
+
+## 预算、截断与降级
+
+- 注入 `memory_context` 按**行数**预算（可配置，默认见 [`memory-store.md`](memory-store.md) 的 `memory.wake_context_max_lines`=200 行）；预算分配优先 rules 入口/检查说明，其次 facts/knowledge 索引与使用说明/省略提示；截断必须确定（固定顺序/稳定结果）并给出显式省略信息。
+- 超出预算不得包含完整条目正文/完整 journal 文本/真实路径；主 Thread 需要细节时用只读工具读取。
+- 检索/索引/注入失败、超时或索引不可用时按「唤醒注入与 memory_context」降级放行；检索工具失败作为工具错误结果返回；后台索引重建可异步进行、不阻塞主对话。
 
 ## 约束
 
-- **INV-RET-1**：每条进入 Thread 的用户消息批次在主 Thread 推理前都必须经过事前检索流程（失败或超时降级放行）。
-- **INV-RET-2**：注入的记忆内容必须是显式的 `memory_context` 块，并携带来源引用。
-- **INV-RET-3**：事前检索不得修改目标 Bot 的记忆，只读。
-- **INV-RET-4**：检索索引与检索结果不得跨 Bot 泄漏。
-- **INV-RET-5**：`memory_context` 只包含记忆空间索引（逻辑引用 + 行范围 + 简要摘要），不得包含完整记忆正文或物理磁盘路径；行预算可配置（早期默认 200 行），截断必须确定并提供省略信息。
-- **INV-RET-6**：临时检索 Subthread 必须 fork 只读快照、只能使用只读记忆工具，在结果/失败/超时后自动终止，trace 独立保存且不进入主 Thread 上下文，禁止消费或修改父 Thread 的 inbox/历史。
+- **INV-RET-1**：每次唤醒进入主模型调用前必须注入由当前 Bot 记忆派生的 `memory_context`（rules 入口/检查说明 + facts/knowledge 索引 + 使用说明；可因空/降级跳过），注入失败或索引不可用不得阻塞主 Thread 推理。
+- **INV-RET-2**：注入的记忆内容必须是显式的 `memory_context` 块/尾部 hook 贡献，携带 memory 来源/provenance 与稳定标记，不得伪装用户消息、不得改写持久化原文或 canonical 历史前缀。
+- **INV-RET-3**：唤醒注入与只读记忆工具（读取/列出/搜索、journal 检索、按引用回查）必须只读，不得修改目标 Bot 的记忆、journal 或其他 Thread 历史；写入只由 memory 模块后台任务完成。
+- **INV-RET-4**：检索索引、注入结果与检索工具结果不得跨 Bot 泄漏，且不得暴露真实磁盘路径。
+- **INV-RET-5**：`memory_context` 只包含 rules 入口/检查说明、facts/knowledge 索引或摘要、使用说明与省略提示，不得包含完整条目正文、完整 journal 正文或物理磁盘路径；行预算可配置（默认 200 行），截断必须确定并提供省略信息。
+- **INV-RET-6**：记忆检索索引必须从记忆文件派生、可重建且不作为事实来源；索引缺失/损坏时可降级重建或跳过注入而不阻塞主流程，v0 全文检索为主且不依赖 embedding。
 
-## 事后检查
+## 已解决历史问题
 
-回答完成后对照记忆检查是否违背约束的事后流程暂不设计，不进入 v0。
+- **Q-RET-1**（已解决，保留编号供历史 ADR/正文引用）：v1 不采用独立检索子流程；主 Thread 依据注入索引/使用说明与只读工具按需读取，后续评测再评估（见 Q-RET-5）。
+- **Q-RET-3**（已解决）：v1 无独立检索超时；记忆注入/工具读取失败按降级规则处理，预算默认见配置表。
+- **Q-RET-4**（已解决）：v0 采用文本全文/日期/thread 派生索引与确定性排序；不引入 embedding。
 
 ## 待定问题
 
-- **Q-RET-1**：检索子线程判断“是否需要记忆”的标准与提示词策略；是否与检索合并为一个推理循环。
-- **Q-RET-3**：检索超时阈值与降级策略的具体参数。
-- **Q-RET-4**：全文索引的具体实现与排序/过滤规则；何时引入 embedding 语义检索。
+- **Q-RET-5**：后续若 `bench/memory` 真实模式评测证明主 Thread 漏读记忆，是否引入轻量准备步骤/检索子线程（低优先级、只读、超时降级、独立模型接入）需届时评估；当前不实现。

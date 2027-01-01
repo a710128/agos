@@ -8,10 +8,11 @@ in [`docs/roadmap.md`](docs/roadmap.md). M2 (including the WP-S7 closure audit
 and cleanup) is the current completed baseline: Thread-centric L0/L1/L2 crates,
 scheduler/retry/recovery, inbox and lifecycle semantics, volatile protocol
 stream + snapshot reconciliation, `agos-tools` fake/Job/wait runtime, and the
-`agos-model-rig` adapter wired through the `agos-server` composition root. M3
-(file-backed memory, hooks, maintainer, retrieval, compaction) and M4 (real
-tools/MCP, real provider configuration/network integration, recording/replay)
-remain future milestones. The authoritative design lives in
+`agos-model-rig` adapter wired through the `agos-server` composition root. M3a
+(prompt-driven dynamic file memory, journal, read-only retrieval/injection,
+hooks, tidy) and M3b (compaction), plus M4 (real tools/MCP, real provider
+configuration/network integration, recording/replay) remain future milestones.
+The authoritative design lives in
 [`docs/README.md`](docs/README.md); start with [`docs/product.md`](docs/product.md),
 [`docs/architecture/kernel.md`](docs/architecture/kernel.md),
 [`docs/architecture/repository.md`](docs/architecture/repository.md), and
@@ -45,6 +46,6 @@ cargo test --workspace
 `xtask` wrapper only orchestrates it together with Rust formatting, linting, and
 tests. `python3 scripts/check_docs.py --strict` promotes uncited invariant
 warnings to errors; the only remaining uncited invariants are deliberately
-unimplemented M3/M4 memory, retrieval, real-tool, MCP, and protocol-adaptation
-constraints. See [`docs/README.md`](docs/README.md) for the documentation rules
+unimplemented M3a/M3b/M4 memory, retrieval, compaction, real-tool, MCP, and
+protocol-adaptation constraints. See [`docs/README.md`](docs/README.md) for the documentation rules
 and [`AGENTS.md`](AGENTS.md) for contribution workflow.
