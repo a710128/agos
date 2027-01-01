@@ -44,9 +44,9 @@ v0 包含：
 | **S2** | storage schema/投影/rebuild/恢复快照/同步 publish 入队/parent 校验/图校验 fail-closed/有界 writer | **14 场景崩溃矩阵**（源前缀未落盘/fork init 先入队/存储故障/乱序落库/段损坏/fork-of-fork 依赖/tombstone 前后/ephemeral 崩溃等）；error-context 不依赖全局 seq 专项（构造反序库断言链序）；**运行中写失败 → degraded 后续批次全拒 + 重启丢 tail** 用例；T=100/500/1000 行数成本；fork-of-fork 段链查询基准；旧目录拒绝 |
 | **S3** | kernel facade/注册表/两阶段构造/恢复装配/hook 注册序；bot 所有权/级联/无错终止/收敛（memory 占位） | 构造顺序回归；M2 生命周期场景底稿（tombstone 收敛/级联序/wait 拒绝跨线程/Job 通知矩阵）按新语义重写全过 |
 | **S4** | `ForkOptions` 全量语义/retire/gate/fence/`on_turn_settled`/多 `ExtensionRuntime`/`wait_idle`/background driver 默认 | ephemeral 0 持久行；retire 幂等/无第二 tracking；死锁回归（max_concurrent=1+池=1：gate pending 断言槽=0/队列空；lane 内经 ForkPoint 不自锁；迟到 gate 完成被 fence 丢弃）；idle 无 lost-wake；默认关闭时 S3 全绿 |
-| **S5** | memory 全量 + prompt 资产 + model-rig 离线 + bench real 接线 | **先 store 崩溃注入（tx 前后/逐 rename 间/journal 半行/state 损坏/外部修改哈希冲突）+ `--no-live` 结构干跑，live 后置**；365 天合成累积（open 不读 journal/注入上界/省略计数精确/内存峰值不随天数线性）；tidy 水位幂等；journal 启动对账；防作弊 grep 零命中 |
+| **S5** | memory 全量 + prompt 资产 + model-rig 离线 + bench real 接线 | **先 store 崩溃注入（tx 前后/逐 rename 间/journal 半行/state 损坏/外部修改哈希冲突）+ `--no-live` 结构干跑，live 后置**；365 天合成累积（open 不读 journal/memory_context 完整正文注入无截断/大量条目全展开/大小作为观测指标且统计准确/内存峰值不随天数线性）；tidy 水位幂等；journal 启动对账；防作弊 grep 零命中 |
 | **S6** | tools jobs/wait/subagent 完整 + server/CLI 全 v0 RPC（含 `thread.fork` 参数映射/组合视图/对账规则/Internal 过滤） | e2e CLI：发送/订阅/快照对账（含前缀消息不参与对账）/中断/后台/inbox/fork/生命周期/重启恢复；慢订阅断开隔离；Internal `not_found`；`<agos_tool_unavailable>` 注记；错误码全表 |
-| **S7** | 80 例真实模型 `--jobs 4`（no/naive/oracle/real） | 分模式分批（先 no/real 定功能，再补 naive/oracle）；`manual_rubric` 人工抽检（金标准）；`--llm-judge` 可后置；独立 reviewer 防作弊清单；`check_docs.py --strict` 未引用 INV 清零；性能报告（fork O(1)/恢复线性/注入预算/后台 driver 每例调用与费用增量/collector 积压深度/`load_history_graph` 启动税）；验收后 `main` 保持可发布 |
+| **S7** | 80 例真实模型 `--jobs 4`（no/naive/oracle/real） | 分模式分批（先 no/real 定功能，再补 naive/oracle）；`manual_rubric` 人工抽检（金标准）；`--llm-judge` 可后置；独立 reviewer 防作弊清单；`check_docs.py --strict` 未引用 INV 清零；性能报告（fork O(1)/恢复线性/memory_context 完整正文注入与大小观测指标 lines/chars/tokens_est/后台 driver 每例调用与费用增量/collector 积压深度/`load_history_graph` 启动税）；验收后 `main` 保持可发布 |
 
 ## 编排方向
 

@@ -182,7 +182,7 @@ fn synthetic_365_day_journal_pages_and_bounded_search_inv_mem_10_18() {
 #[test]
 fn render_injection_full_with_many_active_entries_inv_mem_18() {
     // INV-MEM-18: current injection has no hard cap and expands every active
-    // entry in full without omission notices.
+    // entry in full without truncation notices.
     let fixture = Fixture::new("scale-render");
     let bot_id = fixture.bot_id();
     let msg = fixture.msg_id();

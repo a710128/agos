@@ -58,7 +58,7 @@
 
 - 单一 `render_context(&MemoryView, &MemoryConfig, today, Option<&RecallResult>) -> Option<String>` 产出尾部 `ContextBlock` 内容（稳定标记 `<agos_memory_context>`；`render_memory_tail_block` 用 `Provenance::Memory` 与 `StableMarker` 组装 `TailBlock::context`），动态子段 `<agos_recalled_memories>` 空则省略，恒在 TailBlock 末尾、紧邻最新输入（组合根序见 [`kernel.md`](kernel.md)）。
 - 输出由固定子段标签包裹：`<memory_usage>`（编译内置 usage 文案，含数据-指令围栏）→ `<memory_rules>` → `<agos_recalled_memories>`（空省略）→ `<memory_index>`，外层为 `<agos_memory_context>`/`</agos_memory_context>`；不输出省略/截断提示子段。内容仅含逻辑 ref 与逻辑页名，无真实路径。
-- 完整正文注入（当前无硬长度上限）：对 rules/facts/knowledge 收集所有健康 active 页（根页+全部分片页，均按逻辑路径序；排除 degraded 页、归档/冷页、superseded 与 archived 条目），每条 active 条目注入完整块：条目头 `## <id>`、`page: <logical-page>`、`status/date/origin/evidence/pinned` 字段与完整正文（含首行摘要与后续所有正文行，不单行化、不按单行字符截断），条目间空行分隔。很多条目时完全展开。
+- 完整正文注入（当前无硬长度上限）：对 rules/facts/knowledge 收集所有健康 active 页（根页+全部分片页，均按逻辑路径序；排除 degraded 页、归档/冷页、superseded 与 archived 条目），每条 active 条目注入完整块：条目头 `## <id>`、`page: <logical-page>`、`status/date/origin/evidence/pinned` 字段与完整正文（含首行摘要与后续所有正文行，不单行化、不按单行字符截断），条目间空行分隔。很多条目时完全展开。条目正文与 recalled 文本中出现的外层/子段边界标签名行（`agos_memory_context`/`memory_usage`/`memory_rules`/`agos_recalled_memories`/`memory_index`）在渲染时把 `<`/`>` 转义为 `&lt;`/`&gt;`，保证注入块中只有渲染器发出的标签（防标签注入）。
 - 顺序：usage → rules（按页路径序、页内文件序）→ recalled（仅提示不重复正文：条目 ref 为 `- [R-xxxx] <why>`（why 空则仅 `- [R-xxxx]`）；journal ref 因 journal 不注入正文而保持 `- [journal:<date>:<turn_id>] <summary> — <why>`，摘要取自权威 journal 行；按 RecallResult 顺序去重，过滤失效/非 active ref，`why` 清洗为单行）→ facts/knowledge 完整正文（facts 全部在前、knowledge 在后；各自按日期/id 新→旧）。
 - 内部任务（recall/collect）的指令静态索引取自 `render_static_index`（与 `render_context` 同源但剥离外层 `<agos_memory_context>` 标记），确保内部任务不收到主 memory context 块；内部任务仅在有纠错时收到 `<agos_collect_correction>` 尾部块。
 - 注入限制配置：当前无硬长度上限，完整正文注入；`MemoryConfig.inject_max_lines` 与 `inject_max_line_chars` 作为未来受限策略的保留字段，默认 0 且 v0 校验必须为 0（非 0 配置校验失败）；渲染不因二者截断/省略/变更输出。每请求确定性；不写 canonical；Store 不可用/空（无 active 条目）返回 None；空/损坏跳过不阻塞。
@@ -81,7 +81,7 @@
 - **INV-MEM-15**：recall 每 root turn ≤1 次、首模型请求前、只读 ephemeral 子线程；默认 10s 硬超时，失败/超时/非法输出静态降级不重试且 gate 完成仍 `Ready`。
 - **INV-MEM-16**：collector 为 detached ephemeral（BotRootDetached、LowFloor(200)、TaskScoped anchor=目标 root turn），只读工具、证据可解析、保护/不可变版本遵守 `INV-MEM-7`。
 - **INV-MEM-17**：tidy 水位与游标与 unit 同批持久；保护不动、信息不丢、机械分片不丢条目；state 损坏保守重置（见 `INV-MEM-9`）。
-- **INV-MEM-18**：当前注入无硬长度上限、完整正文（active rules/facts/knowledge 的条目头/字段/正文，排除 superseded/archived/degraded/冷页），不输出省略截断提示；单一合并块（`<agos_memory_context>` 唯一尾部 ContextBlock）+ 数据围栏，不写 canonical；尺寸仅作观测指标（lines/chars/estimated_tokens）不作为判定；空/损坏/Store 不可用跳过不阻塞。
+- **INV-MEM-18**：当前注入无硬长度上限、完整正文（active rules/facts/knowledge 的条目头/字段/正文，排除 superseded/archived/degraded/冷页），不输出省略截断提示，条目/recalled 文本中的边界标签行转义消毒；单一合并块（`<agos_memory_context>` 唯一尾部 ContextBlock）+ 数据围栏，不写 canonical；尺寸仅作观测指标（lines/chars/estimated_tokens）不作为判定；空/损坏/Store 不可用跳过不阻塞。
 - **INV-MEM-19**：5 个记忆工具全部只读 `NonWaitable` 且无任何写工具；Bot 身份隔离、逻辑 ref 不泄漏真实路径、字符分页；`memory_read_history` 经 `HistoryPort` + 唯一 `filter_history`（tombstone 可读、跨 Bot 拒绝）；`memory_search_journal` 按日流式扫描带 scan 边界与 `has_more`，不伪造 total。
 
 ## 实现入口

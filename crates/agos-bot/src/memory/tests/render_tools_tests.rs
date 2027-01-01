@@ -999,8 +999,8 @@ fn read_history_filter_tombstone_and_cross_bot_inv_mem_19_5() {
 
 #[test]
 fn render_order_budget_determinism_and_no_canonical_write_inv_mem_18() {
-    // INV-MEM-18: single fenced block, deterministic ordering, bounded omission,
-    // no canonical writes, degraded pages filtered.
+    // INV-MEM-18: single fenced block, deterministic ordering, full-body
+    // injection without truncation, no canonical writes, degraded pages filtered.
     let fixture2 = Fixture::new("render-order-direct");
     let bot2 = fixture2.bot_id();
     let msg2 = fixture2.msg_id();
