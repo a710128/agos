@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 agos-domain = { path = "../agos-domain" }
 agos-thread = { path = "../agos-thread" }

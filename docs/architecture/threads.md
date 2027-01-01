@@ -30,7 +30,7 @@
 ## Inbox、消息、Turn 与 Step
 
 - 所有可工作输入统一为持久 `InboxItem{id, type, delivery, wake, source, content, dedup_key, metadata, created_at}`：`type` 为 `user | synthetic`，`delivery` 为 `steer | queue`（默认 `steer`），`wake` 只控制是否唤醒，`metadata` 交付时原样带到 Message。
-- 入队幂等：同 `id + thread_id + type` 已存在待交付或已交付消息返回既有项，不追加事件；同 id 但字段不匹配返回 conflict。`v0.thread.send` 另以 `(thread_id, dedup_key)` 去重。
+- 入队幂等：同 `id + thread_id + type` 已存在待交付或已交付消息返回既有项，不追加事件；同 id 字段不匹配返回 conflict。`v0.thread.send` 另以 `(thread_id, dedup_key)` 去重；Thread 侧 `own_dedup_exists` 只扫 own 段与 pending inbox，不扫共享前缀。`wake=false` 项不唤醒、不单独激活 root turn，只随下一次唤醒/边界交付。
 - 交付：在安全 Step 边界把待交付项原子提升为 canonical Message（`inbox.delivered`），不合并多条用户消息正文。`steer` 在边界前已入队者按入队序合并一批交付；`queue` 在内部续接全部结束后按 FIFO 每次一条，每次先交付已到达的 steers。
 - `inbox.cancelled` 只取消待交付项；`inbox.delivery.changed` 只改待交付项 delivery；对已交付/不存在项 conflict。
 - 一次唤醒由一个或多个顺序 turn 组成；`turn_id` 唯一标识模型请求 turn，`trigger_message_id` 是触发消息，内部续接沿用同一触发周期且不重复交付 inbox。
@@ -51,7 +51,7 @@
 - **捕获与重入**：fork 捕获在源 lane 内、调用任何外部 hook 之前完成（`capture_fork_point()`，O(1) Arc clone + O(active) 活跃快照：`ForkPoint{source, bot, head, open_tools, open_turns, active_jobs}`）。捕获后在 lane 外调 `fork_from_point`，绝不回调源 lane。
 - 外部发起 fork（`HookHost::spawn_task_thread` 的 `ForkFrom`、`Kernel::fork_thread`）：kernel 经源 lane 往返（`submit_lane` 捕获命令并等待结果）取得 `ForkPoint` 后在 lane 外创建；从源 lane 内调用 `spawn_task_thread` 返回 `HostError::Reentrant`。
 - **初始化（单个 init 段，parent=捕获 head）**：`thread.created{parent_thread_id(按 ownership), priority}` → `thread.forked{source_thread_id, prefix_head_segment_id, referenced_active_jobs}` → O(active) 取消收尾（未终态工具 `tool.call.failed(cancelled)` + is_error 结果；未响应 `model.requested` 补 `model.failed(cancelled)`；responded 未 checkpoint 补 `step.checkpointed`；均标 `turns.history_only`，只进错误链/历史呈现、不进活跃恢复）→ 可选 hint（synthetic、`wake=false`、直接交付）。
-- **零复制**：0 条前缀事件/消息/turn/tool/job/投影行；不重映射 ID；新 ID 只给 fork 自产内容；fork 活跃 inbox/tool_calls/jobs/turns 为空；源 Job 通知只归源；fork dedup 只查 own tail；`wait` 拒绝跨线程。fork-of-fork 捕获 fork1 的 head（链不展开），仍 O(1)。
+- **零复制**：0 条前缀事件/消息/turn/tool/job/投影行；不重映射 ID；新 ID 只给 fork 自产内容；fork 活跃 inbox/tool_calls/jobs/turns 为空；源 Job 通知只归源；fork dedup 只查 own tail；`wait` 拒绝跨线程。fork-of-fork 捕获 fork1 的 head（链不展开），仍 O(1)。init 的 hint 以 `inbox.delivered`（synthetic、wake=false）直接交付并写入 init 段 messages；历史收尾 turn 记入内存 `history_only_turns`，不进入活跃 ledger。
 - **删除**：durable fork 写 own tail tombstone O(1)；ephemeral `retire_thread` O(1) 幂等、零存储，从注册表/所有权/调度/订阅移除，busy 在清理完成后才清。
 - **投影稳定**：共享前缀与源 fork 时点逐字节一致（归一化不含 ID/时间戳）；收尾/hint 只追加在前缀之后。
 
@@ -77,7 +77,7 @@ pub struct TaskSpec {                      // 内部任务线程的唯一申请�
 ```
 
 - 优先级数值方向见 [`glossary.md`](../glossary.md)（0 最高、255 最低，数值越大优先级越低）。解析：`EqualSource` = 源 base（subthread）或 bot base（detached/Fresh）；`LowFloor(f)` = `max(f, 源/bot base)`（detached 内部任务默认 `LowFloor(200)`）；`Fixed(v)` = 显式值。SourceSubthread 最终 base 一律 `max(source_base, 解析值)`，子线程不可高于源。内部任务不建 WaitingChild 边（无优先级继承环）。
-- **TaskScoped 窗口**：`TaskWindow{recent, anchor}`，anchor ∈ `TriggerBatch`（recall：触发批次原文）| `RootTurn(RootTurnKey)`（collector：目标 root turn）| `Fresh`（tidy：无 anchor，指令即输入）。`recent` 相对 anchor 往前计算（默认 6 条，紧凑工具块），模型输入不含 anchor 之后的任何消息；即使 fork 时前缀已包含后续对话，投影按 anchor 在链上定位——从 head 回扫至触发/边界消息即停，O(目标 turn + 其后 tail)，非全链扫描。
+- **TaskScoped 窗口**：`TaskWindow{recent, anchor}`，anchor ∈ `TriggerBatch`（recall：触发批次原文）| `RootTurn(RootTurnKey)`（collector：目标 root turn）| `Fresh`（tidy：无 anchor，指令即输入）。`recent` 相对 anchor 往前计算（默认 6 条，紧凑工具块），模型输入不含 anchor 之后的任何消息；即使 fork 时前缀已包含后续对话，投影按 anchor 在链上定位——从 head 回扫至触发/边界消息即停，O(目标 turn + 其后 tail)，非全链扫描。实现口径：窗口包含 anchor 边界消息本身、最多 `recent` 条；`TriggerBatch` 取最近一个非 synthetic 的 `inbox.delivered` 批次并跳过当前 root 触发批次（使 fork 任务锚定源前缀触发批次），`RootTurn` 边界取该 root 的 trigger/reply/tool result 最后一条，`Fresh` 消息窗为空；TaskScoped 的 hint/任务指令以 `<agos_task_instruction>` Context TailBlock 提供，不进入 canonical 消息窗。
 - `ForkPoint` 无 `terminal_error` 字段；错误注记每请求按当前状态重算。
 - 内部任务表：
 
@@ -142,7 +142,11 @@ pub trait HookHost: Send + Sync {
 }
 ```
 
-- 其它端口 trait 与任务类型（`ContextHook`、`ToolSource`、`LifecycleObserver`、`PreResponseGate`、`ExtensionRuntime`、`ToolSpec`、`ToolPolicy`、`TaskSpec`、`ForkOptions`、`ForkPoint`、`TaskContext`、`PreResponseCtx`、`GateDecision`/`GateOutcome`、`IdleStatus`、`TimerKey`/`TimerGuard`、`DeadlineToken`、`TaskWindow`/`ProjectionScope`）都在 `agos-thread` 定义。
+- 其它端口 trait 与任务类型（`ContextHook`、`ToolSource`、`LifecycleObserver`、`PreResponseGate`、`ExtensionRuntime`、`ToolSpec`、`ToolPolicy`、`TaskSpec`、`ForkOptions`、`ForkPoint`、`TaskContext`、`PreResponseCtx`、`GateDecision`/`GateOutcome`、`IdleStatus`、`TimerKey`/`TimerGuard`、`DeadlineToken`、`TaskWindow`/`ProjectionScope`）都在 `agos-thread` 定义；`GateId` 复用 domain。
+- 具体形状（S1 定稿）：`ToolSource{specs(&TaskContext)->Vec<ToolSpec>; start(ToolCallRequest,&TaskContext)->Result<ToolExecution,ToolError>}`，`ToolSpec{name: ToolName, description, parameters: JsonValue, waitability: Waitability}`，`ToolPolicy{All, Allow(BTreeSet<ToolName>), None}`；`ContextHook::on_wake(&WakeCtx)->Vec<TailBlock>`（只读快照含 `LogicalHistory` 与已交付 id）；`PreResponseGate::prepare_turn(&PreResponseCtx,&dyn ThreadHost)->GateDecision`；`LifecycleObserver::{on_turn_settled,&on_thread_closed,&on_restore}`。
+- `ExtensionRuntime` 全形：`startup(&[BotId])`、`restore_thread(&RestoreCtx)`（经 `LedgerSource::load_rows -> Vec<OpaqueRow>`）、`bot_created/deleted`、`busy_snapshot()->BusySnapshot`、`wait_idle(Duration)->IdleStatus`（`Idle|Busy(BusySnapshot)|ParkedRemain{count}`）、`work_counts()->WorkCounts{running_jobs,backgrounded_jobs}`、`converge_closed_threads(&[ThreadId])`、`shutdown`；错误为 `ExtError`，未实现方法有默认 no-op。
+- `ForkPoint{source,bot,head,open_tools:Vec<OpenToolSnapshot>,open_turns:Vec<OpenTurnSnapshot>,active_jobs,source_base_priority,bot_base_priority}`；`OpenTurnState=Requested|RespondedUncheckpointed{consumed_message_ids}`；`ForkError` 区分 SourceUnavailable/InvalidOptions/Internal。`ThreadCommand` 含 EnqueueInbox/Wake/Interrupt/Terminate/Delete/GateComplete/InboxCancel/InboxSetDelivery/RetryDue/CaptureForkPoint；`Thread::new` 空链/Active/Idle/空 inbox，`Thread::new_root` 封存 `thread.created` init 段，`Thread::from_fork(_titled)`/`init_from_fork` 纯内存构造（不落盘）。
+- 订阅：`Thread::subscribe/unsubscribe` 生成 `subscription_` id；publish 同步调每个 `on_batch_published`（入队），`on_delivery` 每订阅由宿主 `spawn_blocking` 异步单飞 FIFO；慢订阅不影响发布/lane。`HistoryChain{head: Option<Arc<HistorySegment>>, draft: SegmentDraft{events,messages}}`，每 durable 事务封一个新段（`seg_` 由 host ids 注入），纯 volatile 不封段；`OwnHistory`/`own_dedup_exists` 仅遍历 owner 为自身的 own 段。
 - 定时器两套并存：`schedule_timer`（Thread 循环内部定时：重试等待、gate 超时等，到点投递 lane 命令，取消后不触发）与 `schedule_deadline`（扩展任务语义截止，到点 `interrupt_thread` 协作取消）。
 - `spawn_blocking` 两态并存：`ThreadHost` 是 fire-and-forget（丢任务无所谓）；`HookHost` 是 try_spawn（shutdown 返回错误不静默丢）。
 - `ThreadHost::schedule_retry` 只投递内存重试等待；`wait` 跨线程拒绝，`begin_wait` 仅创建者父线程可等待自己的子线程。
