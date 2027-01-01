@@ -28,6 +28,11 @@ pub fn journal_index_file(date: &str) -> String {
     format!("index/journal/{date}.jsonl")
 }
 
+/// Relative path of one derived per-day lightweight journal key index file.
+pub fn journal_keys_file(date: &str) -> String {
+    format!("index/journal-keys/{date}.jsonl")
+}
+
 /// Derived index manifest (entry count + journal dates with index shards).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexManifest {
@@ -313,6 +318,72 @@ impl JournalIndexRecord {
     }
 }
 
+/// Lightweight per-record journal key view (idempotency key + record id + line).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournalKeyRecord {
+    /// Journal record ID.
+    pub id: String,
+    /// Journal date.
+    pub date: String,
+    /// 1-based line in the daily journal file.
+    pub line: usize,
+    /// Source thread id.
+    pub thread_id: String,
+    /// Turn id.
+    pub turn_id: String,
+}
+
+impl JournalKeyRecord {
+    /// Build a key record from a full journal record and line number.
+    pub fn from_journal_record(record: &JournalRecord, line: usize) -> Self {
+        Self {
+            id: record.id.clone(),
+            date: record.date.clone(),
+            line,
+            thread_id: record.thread_id.clone(),
+            turn_id: record.turn_id.clone(),
+        }
+    }
+
+    /// Serialize as compact JSON.
+    pub fn to_json(&self) -> String {
+        json!({
+            "schema_version": INDEX_SCHEMA_VERSION,
+            "kind": "journal_key",
+            "id": &self.id,
+            "date": &self.date,
+            "line": self.line,
+            "thread_id": &self.thread_id,
+            "turn_id": &self.turn_id,
+        })
+        .to_string()
+    }
+
+    /// Parse one key index line.
+    pub fn parse(line: &str) -> Result<Self, String> {
+        let value: Value =
+            serde_json::from_str(line).map_err(|_| "invalid journal key JSON".to_owned())?;
+        let object = value
+            .as_object()
+            .ok_or_else(|| "journal key must be an object".to_owned())?;
+        if required_str(object, "kind")? != "journal_key" {
+            return Err("index line kind is not journal_key".to_owned());
+        }
+        let schema = required_u64(object, "schema_version")?;
+        if schema != u64::from(INDEX_SCHEMA_VERSION) {
+            return Err("unsupported journal key schema_version".to_owned());
+        }
+        Ok(Self {
+            id: required_str(object, "id")?.to_owned(),
+            date: required_str(object, "date")?.to_owned(),
+            line: usize::try_from(required_u64(object, "line")?)
+                .map_err(|_| "line out of range".to_owned())?,
+            thread_id: required_str(object, "thread_id")?.to_owned(),
+            turn_id: required_str(object, "turn_id")?.to_owned(),
+        })
+    }
+}
+
 /// Complete derived index snapshot (explicit full snapshot API).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DerivedIndex {
@@ -383,6 +454,34 @@ pub fn parse_journal_day_index(text: &str) -> Result<Vec<JournalIndexRecord>, St
     let mut records = Vec::new();
     for line in text.lines().filter(|line| !line.trim().is_empty()) {
         records.push(JournalIndexRecord::parse(line)?);
+    }
+    Ok(records)
+}
+
+/// Render per-day journal key index JSONL text.
+pub fn render_journal_day_keys(records: &[JournalIndexRecord]) -> String {
+    let mut text = String::new();
+    for record in records {
+        text.push_str(
+            &JournalKeyRecord {
+                id: record.id.clone(),
+                date: record.date.clone(),
+                line: record.line,
+                thread_id: record.thread_id.clone(),
+                turn_id: record.turn_id.clone(),
+            }
+            .to_json(),
+        );
+        text.push('\n');
+    }
+    text
+}
+
+/// Parse per-day journal key index JSONL text.
+pub fn parse_journal_day_keys(text: &str) -> Result<Vec<JournalKeyRecord>, String> {
+    let mut records = Vec::new();
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        records.push(JournalKeyRecord::parse(line)?);
     }
     Ok(records)
 }

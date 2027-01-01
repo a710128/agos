@@ -28,7 +28,9 @@ pub use entry::{
     parse_entries_file, parse_entry_locator, serialize_entries_file, validate_evidence_ref,
 };
 pub use error::{MemoryError, MemoryResult};
-pub use index::{DerivedIndex, EntryIndexRecord, JournalIndexRecord};
+pub use index::{
+    DerivedIndex, EntryIndexRecord, IndexManifest, JournalIndexRecord, JournalKeyRecord,
+};
 pub use journal::{
     JOURNAL_SCHEMA_VERSION, JournalAppend, JournalHit, JournalQuery, JournalRecord,
     JournalRecordView,

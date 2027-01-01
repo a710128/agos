@@ -19,9 +19,17 @@ pub const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
 /// Temporary file name marker used for stale-temp cleanup.
 const TEMP_PREFIX: &str = ".agos-tmp-";
 
-/// Validate bytes as UTF-8 text without NUL or disallowed control characters.
+/// Validate bytes as UTF-8 text without NUL or disallowed control characters,
+/// applying the source memory text file 8 MiB limit.
 pub fn validate_text_bytes(bytes: &[u8]) -> Result<&str, MemoryError> {
-    if bytes.len() > MAX_FILE_BYTES {
+    validate_text_bytes_with_limit(bytes, Some(MAX_FILE_BYTES))
+}
+
+fn validate_text_bytes_with_limit(
+    bytes: &[u8],
+    max_bytes: Option<usize>,
+) -> Result<&str, MemoryError> {
+    if max_bytes.is_some_and(|limit| bytes.len() > limit) {
         return Err(MemoryError::TooLarge(
             "file exceeds maximum memory text size".to_owned(),
         ));
@@ -261,6 +269,22 @@ pub(crate) fn resolve_existing_dir_secure(
 /// Read a text file optionally; missing files return `Ok(None)`. Corrupt text
 /// returns a content error that callers diagnose/quarantine.
 pub(crate) fn read_optional_text(root: &Path, relative: &Path) -> MemoryResult<Option<String>> {
+    read_optional_text_with_limit(root, relative, Some(MAX_FILE_BYTES))
+}
+
+/// Read a derived-index text file optionally without the source file size cap.
+pub(crate) fn read_optional_text_unbounded(
+    root: &Path,
+    relative: &Path,
+) -> MemoryResult<Option<String>> {
+    read_optional_text_with_limit(root, relative, None)
+}
+
+fn read_optional_text_with_limit(
+    root: &Path,
+    relative: &Path,
+    max_bytes: Option<usize>,
+) -> MemoryResult<Option<String>> {
     let path = resolve_secure(root, relative, false)?;
     let metadata = match fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
@@ -272,13 +296,13 @@ pub(crate) fn read_optional_text(root: &Path, relative: &Path) -> MemoryResult<O
             "memory text file must be a regular file".to_owned(),
         ));
     }
-    if metadata.len() > MAX_FILE_BYTES as u64 {
+    if max_bytes.is_some_and(|limit| metadata.len() > limit as u64) {
         return Err(MemoryError::TooLarge(
             "file exceeds maximum memory text size".to_owned(),
         ));
     }
     let bytes = fs::read(&path).map_err(|error| MemoryError::io("read", &error))?;
-    let text = validate_text_bytes(&bytes)?.to_owned();
+    let text = validate_text_bytes_with_limit(&bytes, max_bytes)?.to_owned();
     Ok(Some(text))
 }
 
@@ -348,12 +372,31 @@ pub(crate) fn apply_staged_text_files(
     files: &[(PathBuf, Vec<u8>)],
     temp_seq: &mut u64,
 ) -> MemoryResult<()> {
+    apply_staged_text_files_with_limit(root, files, temp_seq, true)
+}
+
+/// Apply staged derived-index files without the source 8 MiB text cap.
+pub(crate) fn apply_staged_text_files_unbounded(
+    root: &Path,
+    files: &[(PathBuf, Vec<u8>)],
+    temp_seq: &mut u64,
+) -> MemoryResult<()> {
+    apply_staged_text_files_with_limit(root, files, temp_seq, false)
+}
+
+fn apply_staged_text_files_with_limit(
+    root: &Path,
+    files: &[(PathBuf, Vec<u8>)],
+    temp_seq: &mut u64,
+    enforce_limit: bool,
+) -> MemoryResult<()> {
     if files.is_empty() {
         return Ok(());
     }
     let mut seen = std::collections::BTreeSet::new();
+    let max_bytes = enforce_limit.then_some(MAX_FILE_BYTES);
     for (relative, bytes) in files {
-        validate_text_bytes(bytes)?;
+        validate_text_bytes_with_limit(bytes, max_bytes)?;
         if !seen.insert(relative.clone()) {
             return Err(MemoryError::StagedWrite(
                 "duplicate path in staged write set".to_owned(),
@@ -544,17 +587,31 @@ pub(crate) fn append_text_bytes(root: &Path, relative: &Path, bytes: &[u8]) -> M
     fsync_directory(parent)
 }
 
-/// Copy an existing regular memory file to a sibling `.bak[.N]` backup without
-/// overwriting any existing backup. Returns whether a backup was created.
-pub(crate) fn backup_relative(root: &Path, relative: &Path) -> MemoryResult<bool> {
+/// Outcome of a sibling backup request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BackupOutcome {
+    /// A new backup file was created.
+    Created,
+    /// An identical existing backup was reused; no new file was created.
+    Reused,
+    /// No source file existed / nothing backed up.
+    NotNeeded,
+}
+
+/// Back up an existing regular memory file to a sibling `.bak[.N]` path without
+/// overwriting existing backups. Identical existing backup content is reused
+/// instead of creating unbounded `.bak.N` copies.
+pub(crate) fn backup_relative(root: &Path, relative: &Path) -> MemoryResult<BackupOutcome> {
     let path = resolve_secure(root, relative, false)?;
     let metadata = match fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(BackupOutcome::NotNeeded);
+        }
         Err(error) => return Err(MemoryError::io("inspect", &error)),
     };
     if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Ok(false);
+        return Ok(BackupOutcome::NotNeeded);
     }
     let bytes = fs::read(&path).map_err(|error| MemoryError::io("read", &error))?;
     let parent = path
@@ -564,11 +621,30 @@ pub(crate) fn backup_relative(root: &Path, relative: &Path) -> MemoryResult<bool
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| MemoryError::InvalidPath("backup path has no file name".to_owned()))?;
+    let backup_prefix = format!("{file_name}.bak");
+    if let Ok(entries) = fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name != backup_prefix && !name.starts_with(&format!("{backup_prefix}.")) {
+                continue;
+            }
+            let candidate = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&candidate) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            if fs::read(&candidate).ok().as_deref() == Some(bytes.as_slice()) {
+                return Ok(BackupOutcome::Reused);
+            }
+        }
+    }
     for attempt in 0..10_000_u32 {
         let backup_name = if attempt == 0 {
-            format!("{file_name}.bak")
+            backup_prefix.clone()
         } else {
-            format!("{file_name}.bak.{attempt}")
+            format!("{backup_prefix}.{attempt}")
         };
         let backup_path = parent.join(backup_name);
         if fs::symlink_metadata(&backup_path).is_ok() {
@@ -591,7 +667,7 @@ pub(crate) fn backup_relative(root: &Path, relative: &Path) -> MemoryResult<bool
         drop(file);
         restrict_file_permissions(&backup_path)?;
         fsync_directory(parent)?;
-        return Ok(true);
+        return Ok(BackupOutcome::Created);
     }
     Err(MemoryError::StagedWrite(
         "unable to allocate backup file name".to_owned(),
