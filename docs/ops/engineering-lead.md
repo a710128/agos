@@ -45,7 +45,8 @@
 截至当前（日期与提交以 git 为准）：
 
 - 文档体系、ADR-0001..0027（含 ADR-0026 分层与 ADR-0027 prompt 驱动动态文件记忆/tidy）与治理脚本已合入 main；M1、M2（含 WP-S7 收口）已完成并冻结，主线包含完整 Rust workspace 与 M2 行为基线。
-- 正在进行/后续：M3a 记忆闭环（P0 文档/ADR 对齐已完成于本包文档改动；P1 文件存储与只读/隔离；P2 及时写入与唤醒注入/检索含 bench real 首次接线；P3 每日 tidy 与无限累积治理；P4 prompt/评测迭代）与 M3b 上下文压缩（P5，M3 最后独立子包）；M4 真实工具/MCP/真实 provider 配置联调/录制回放。
+- 已完成：P0 文档/ADR 对齐、M3a P1 文件记忆存储与只读/隔离基础（`agos-bot::memory` 文件布局/schema/单写者/原子写/损坏恢复/Bot 身份与删除 gate/配置结构/只读查询与可构造只读工具，manifest 守卫更新）。
+- 正在进行/后续：M3a 记忆闭环其余部分（P2 及时写入与唤醒注入/检索含 bench real 首次接线；P3 每日 tidy 与无限累积治理；P4 prompt/评测迭代）与 M3b 上下文压缩（P5，M3 最后独立子包）；M4 真实工具/MCP/真实 provider 配置联调/录制回放。
 - 待定问题在各归属文档的 `Q-*`；当前阶段未实现行为的 `INV` 在默认 docs 检查中是 warning，阶段完成报告需列出本阶段已实现 INV 并确保有测试；v0 完成时 `--strict` 必须通过。
 - 历史讨论中已确认、但需以 docs 当前正文为准的主要决策：见 `docs/architecture/` 与 `docs/decisions/`（尤其 ADR-0026、ADR-0027）。
 
