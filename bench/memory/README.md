@@ -93,7 +93,7 @@ LLM_CENTER_API_KEY=... cargo run -p agos-memory-bench -- \
 
 # 可选 LLM rubric judge（默认关闭；不传时报告与旧版兼容）
 LLM_CENTER_API_KEY=... cargo run -p agos-memory-bench -- \
-  --memory oracle --jobs 2 --llm-judge \
+  --memory oracle --jobs 4 --llm-judge \
   --judge-model deepseek-v4.1-flash-mb \
   --judge-base-url https://llm-center.modelbest.co/v1 \
   --case RULES-R-SHOULD-01,FACTS-R-SHOULD-01
