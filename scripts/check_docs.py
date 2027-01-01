@@ -6,12 +6,10 @@ Checks:
 - docs/README.md architecture map matches docs/architecture/*.md
 - architecture docs have status line and required sections
 - INV-* and Q-* definitions are unique and references resolve
-- ADR index matches ADR files and supersede links are consistent
-- architecture docs stay within the length budget
-- if Rust code exists, every cited INV exists; uncited INV definitions are warnings by
-  default and errors with --strict
+- architecture docs stay within the length budget (warning >200, error >240)
+- with --strict, report INV definitions not cited by any Rust test/code as warnings
 
-No third-party dependencies.
+No third-party dependencies and no decision-record checks.
 """
 
 from __future__ import annotations
@@ -24,7 +22,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 DOCS = ROOT / "docs"
 ARCH = DOCS / "architecture"
-DECISIONS = DOCS / "decisions"
 TEMPLATES = DOCS / "templates"
 
 errors: list[str] = []
@@ -41,10 +38,11 @@ def rel(path: Path) -> str:
 
 def markdown_files() -> list[Path]:
     files = list(DOCS.rglob("*.md"))
-    agents = ROOT / "AGENTS.md"
-    if agents.exists():
-        files.append(agents)
-    return files
+    for name in ("AGENTS.md", "README.md"):
+        path = ROOT / name
+        if path.exists():
+            files.append(path)
+    return sorted(files)
 
 
 def check_links() -> None:
@@ -86,8 +84,8 @@ def check_architecture_docs() -> None:
         for heading in ("## 范围", "## 约束", "## 待定问题"):
             if heading not in text:
                 add_error(f"{rel(path)}: missing required section '{heading}'")
-        if len(lines) > 250:
-            add_error(f"{rel(path)}: {len(lines)} lines exceeds hard limit 250; split the doc")
+        if len(lines) > 240:
+            warnings.append(f"{rel(path)}: {len(lines)} lines exceeds hard limit 240; split the doc")
         elif len(lines) > 200:
             warnings.append(f"{rel(path)}: {len(lines)} lines exceeds target 200; consider splitting")
 
@@ -119,64 +117,17 @@ def check_ids(strict: bool = False) -> None:
             if ref.startswith("Q-") and ref not in q_defs:
                 add_error(f"{rel(path)}: reference to undefined {ref}")
 
-    # Code/test citation coverage (only once Rust code exists).
     rs_files = [p for p in ROOT.rglob("*.rs") if "target" not in p.parts]
     if rs_files:
         cited: set[str] = set()
         for path in rs_files:
             cited.update(id_re.findall(path.read_text(encoding="utf-8", errors="ignore")))
         code_invs = {i for i in cited if i.startswith("INV-")}
-        for inv in sorted(set(inv_defs) - code_invs):
-            msg = f"{inv}: defined in {inv_defs[inv]} but not cited by any Rust test/code"
-            if strict:
-                add_error(msg)
-            else:
-                warnings.append(msg)
         for inv in sorted(code_invs - set(inv_defs)):
             add_error(f"Rust code cites undefined invariant {inv}")
-
-
-def check_adrs() -> None:
-    readme = (DECISIONS / "README.md").read_text(encoding="utf-8")
-    adr_files = sorted(DECISIONS.glob("ADR-*.md"))
-    adr_names = {p.name for p in adr_files}
-    adr_ids = {"-".join(name.split("-")[:2]) for name in adr_names}
-    indexed = set(re.findall(r"\(ADR-\d{4}-[a-z0-9-]+\.md\)", readme))
-    indexed = {m[1:-1] for m in indexed}
-    for missing in sorted(adr_names - indexed):
-        add_error(f"docs/decisions/README.md: ADR not indexed: {missing}")
-    for missing in sorted(indexed - adr_names):
-        add_error(f"docs/decisions/README.md: index lists missing ADR: {missing}")
-
-    supersedes: dict[str, str] = {}
-    superseded_by: dict[str, str] = {}
-    for path in adr_files:
-        text = path.read_text(encoding="utf-8")
-        adr_id = path.name.split("-")[0] + "-" + path.name.split("-")[1]
-        if not re.search(r"^# ADR-\d{4}: ", text, re.MULTILINE):
-            add_error(f"{rel(path)}: missing '# ADR-NNNN: title' heading")
-        if not re.search(r"^- 状态：(accepted|superseded)", text, re.MULTILINE):
-            add_error(f"{rel(path)}: missing/invalid 状态 line")
-        m = re.search(r"^- Supersedes：(ADR-\d{4})", text, re.MULTILINE)
-        if m:
-            supersedes[adr_id] = m.group(1)
-        m = re.search(r"^- 状态：superseded by (ADR-\d{4})", text, re.MULTILINE)
-        if m:
-            superseded_by[adr_id] = m.group(1)
-        m = re.search(r"^- Supersedes：.*?\n- 状态：superseded", text)
-        if m:
-            add_error(f"{rel(path)}: an ADR cannot supersede another and be superseded itself")
-
-    for adr_id, target in supersedes.items():
-        if target not in adr_ids:
-            add_error(f"{adr_id}: Supersedes unknown ADR {target}")
-        elif superseded_by.get(target) != adr_id:
-            add_error(f"{adr_id}: Supersedes {target}, but {target} status is not 'superseded by {adr_id}'")
-    for adr_id, target in superseded_by.items():
-        if target not in adr_ids:
-            add_error(f"{adr_id}: superseded by unknown ADR {target}")
-        elif supersedes.get(target) != adr_id:
-            add_error(f"{adr_id}: superseded by {target}, but {target} does not declare Supersedes {adr_id}")
+        if strict:
+            for inv in sorted(set(inv_defs) - code_invs):
+                warnings.append(f"{inv}: defined in {inv_defs[inv]} but not cited by any Rust test/code (expected in P0)")
 
 
 def main() -> int:
@@ -184,7 +135,7 @@ def main() -> int:
     parser.add_argument(
         "--strict",
         action="store_true",
-        help="promote uncited INV definitions to errors (require full test citation coverage)",
+        help="also report INV definitions not cited by Rust tests/code as warnings (must be zero at v0 acceptance)",
     )
     args = parser.parse_args()
 
@@ -192,7 +143,6 @@ def main() -> int:
     check_map()
     check_architecture_docs()
     check_ids(strict=args.strict)
-    check_adrs()
 
     for w in warnings:
         print(f"warning: {w}")

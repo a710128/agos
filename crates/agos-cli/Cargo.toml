@@ -11,10 +11,8 @@ name = "agos"
 path = "src/main.rs"
 
 [dependencies]
-agos-client = { path = "../agos-client" }
-
-[dev-dependencies]
-agos-testkit = { path = "../agos-testkit" }
+agos-protocol = { path = "../agos-protocol" }
+agos-domain = { path = "../agos-domain" }
 
 [lints]
 workspace = true

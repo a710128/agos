@@ -1,21 +1,16 @@
-//! Agos L2 server library: composition root, configuration, lifecycle, UDS
-//! transport, and protocol dispatch over the L1 kernel.
+//! Product composition root and Agos server binary.
 //!
-//! Spec: docs/architecture/kernel.md, docs/architecture/protocol.md
+//! Spec: docs/architecture/protocol.md
 
 #![forbid(unsafe_code)]
 
-mod composition;
-mod config;
-mod errors;
-mod hub;
-mod id;
-mod logging;
-mod outbound;
-mod server;
-
-pub use agos_model_rig::{RigConfigError, RigModelConfig, RigProvider};
-pub use composition::{ModelDriverConfig, build_model_driver};
-pub use config::{CliArgs, ConfigError, EnvVars, LogLevel, ServerConfig, parse_cli_args};
-pub use logging::Logger;
-pub use server::{Server, ServerError, ServerPorts};
+// Declared architecture dependencies; replaced by real usage in later slices.
+#[allow(unused_imports)]
+use agos_bot as _;
+use agos_domain as _;
+use agos_kernel as _;
+use agos_model as _;
+use agos_model_rig as _;
+use agos_protocol as _;
+use agos_storage as _;
+use agos_tools as _;

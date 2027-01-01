@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 agos-domain = { path = "../agos-domain" }
 agos-thread = { path = "../agos-thread" }
+agos-model = { path = "../agos-model" }
 serde_json = { workspace = true }
 
 [lints]

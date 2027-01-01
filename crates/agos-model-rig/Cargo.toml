@@ -8,17 +8,6 @@ publish.workspace = true
 
 [dependencies]
 agos-model = { path = "../agos-model" }
-futures = "0.3"
-http = "1"
-rig-core = { version = "=0.47.2", features = ["reqwest"] }
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net"] }
-
-[dev-dependencies]
-bytes = "=1.12.2"
-h2 = "=0.4.21"
-rig-reqwest = "=0.47.2"
-rustls = { version = "=0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
-tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
 
 [lints]
 workspace = true

@@ -1,155 +1,67 @@
-# 客户端-服务端协议
+# 协议、Server 与 CLI
 
-状态：accepted（2026-12-29）
+状态：accepted（2027-01-01）
 
 ## 范围
 
-负责：客户端-服务端传输、v0 协议 schema（方法、线格式、事件、错误、版本化）、Thread 原始实时订阅流（volatile 语义、推送顺序与事件语义、订阅注册与权威快照对账）、生命周期/中断/后台/inbox 控制与调度指标的协议表面、对外 MCP 适配器的定位。
+负责：
 
-不负责：内核职责划分（见 `kernel.md`）、内部对象/inbox/synthetic 语义（见 `threads.md`）、调度指标字段与算法（见 `scheduler.md`）、事件类型/payload 归属与持久化模型（见 `persistence.md`）、工具语义（见 `tools.md`）、CLI 参数解析（见 `kernel.md`）。
+- 客户端-服务端传输（UDS）、JSON-RPC 2.0 + NDJSON 编解码、方法表、错误码与 1MiB 行上限。
+- `v0.thread.event` wire 形状、EventHub、volatile 订阅与权威快照对账、慢订阅隔离、Internal 过滤、组合历史 `thread.get`。
+- `v0.thread.fork` 参数映射、配置读取点 `config.rs`、Server 结构与 client/CLI 表面。
 
-## 角色与传输
+不负责：
 
-- Server 是长期运行的内核进程；Client 不直接访问内核存储。
-- v0 传输采用 **JSON-RPC 2.0**，消息以换行分隔 JSON（NDJSON：UTF-8，单条消息以 LF 结尾，禁止 CR/CRLF）承载在 Unix domain socket 上；单连接复用请求、响应与 Server 推送通知；后续可增加其他传输但语义同一套协议。
-- 禁止 JSON-RPC batch 数组；单条 NDJSON 行（含换行符前内容）上限 **1 MiB**。
-- 领域 ID 为不透明字符串，带前缀 UUIDv7：`bot_`、`thr_`、`msg_`、`turn_`、`sub_`、`call_`；Client 必须视为不透明。Job 身份复用 `call_id`；订阅 ID 使用 `subscription_` 前缀，不得使用 `sub_`。
-- JSON-RPC 请求 ID 由 Client 提供（字符串/数字/`null`），Server 原样回传；其他类型非法。Client 通知（无 `id`）忽略不回复；连接断开自动清理该连接全部订阅；同一连接允许多个 Thread 订阅并多路复用。
-- **状态变更响应时机**：协议不承诺响应在 SQLite 落盘后返回。Server 在 Thread lane 内完成状态转换并发布事件后立即返回成功/失败结果；事件可能先于落盘被订阅者看到，意外重启可能丢失尚未落盘的尾部状态/事件（接受取舍，见 [`persistence.md`](persistence.md)）。不存在因 storage 失败而回滚/重载或返回内部错误的事务失败路径。
+- 领域事件类型/payload/信封（见 [`persistence.md`](persistence.md)）；协议层无独立事件 DTO，domain 事件即 wire 事件。
+- Thread/fork 语义（见 [`threads.md`](threads.md)）、调度指标语义（见 [`scheduler.md`](scheduler.md)）、记忆语义（见 [`memory-store.md`](memory-store.md)、[`memory-retrieval.md`](memory-retrieval.md)）、组合根构造（见 [`kernel.md`](kernel.md)）。
 
-## 线格式
+## 方法与 wire
 
-所有 wire 时间戳使用 `created_at`，类型为 **u64 Unix 毫秒（UTC）**。
-
-- **Bot**：`{id, name?, status, created_at}`；`name` 可选字符串；**`status` 必填**，`active`/`deleted`。`priority` 为内部字段，M2 线格式不暴露。
-- **Thread**：`{id, bot_id, title?, status, created_at}`；`title` 可选；**`status` 必填**，`active`/`terminated`/`deleted`（见 [ADR-0019](../decisions/ADR-0019-infallible-idempotent-termination-and-convergence.md) 与 [`threads.md`](threads.md)）。`parent_thread_id` 与 `base_priority` 为内部字段，M2 不通过公开 RPC 暴露。
-- **Message**：`{id, thread_id, item_type, source, content, wake, dedup_key, created_at, metadata?}`；`item_type` 为 inbox 交付产生时 `user`/`synthetic`（与 `inbox.delivered` 的 `item_type` 及 inbox 项 `type` 一致），模型回复/工具结果等非 inbox 消息为 `null`；`metadata` 可选任意 JSON。
-- **InboxItem**：`{id, thread_id, type, delivery, wake, source, content, dedup_key, created_at, metadata?}`；`type` 本版 `user`/`synthetic`（未来控制项加性扩展，客户端容忍未知类型不误当 user），`delivery` 为 `steer`/`queue`。
-- **ContentBlock**：带类型标签的 JSON 对象。`type="text"`：`{"type":"text","text":"...","provenance":{...}}`；服务端权威 Message 可按加性规则输出 `tool_call`（`{type, call_id, name, input, provenance}`）与 `tool_result`（`{type, call_id, content, is_error, provenance}`）；Client 通过 `v0.thread.send` 提交的 content 仅允许不带 `provenance` 的 `text` 块，禁止工具块或其他类型（`-32602`）；Client 必须容忍未知未来块类型并以权威 Message 对账。
-- **`source` / `provenance`**：带 `kind` discriminator 的 tagged JSON。`source.kind` 取值 `user`、`client`（`client_id`）、`model`、`tool`（`name`）、`subthread`（`thread_id`）、`system`、`memory`、`timer`（`timer_id`）、`webhook`（`webhook_id`）；`provenance` 额外支持 `system`，`model` provenance 携带 `driver` 与 `model`。Client 提交的顶层 `source`/`provenance` 被忽略，Server 按调用身份盖章。
-
-## 版本化
-
-- 版本化采用**加性演进**：接收方忽略未知字段与未知事件；新增可选字段或事件非破坏性。这是向前可扩展，不是旧版兼容。
-- 必填字段不做可选兼容：M2 起 Bot/Thread DTO 始终携带必填 `status`；服务端不接受缺少当前必填字段的旧请求，客户端不依赖服务端省略新必填字段。
-- 破坏性变更必须引入新的方法或事件版本（例如替代版本方法），不得原地改变既有版本语义。下文未列出的可选方法可在 v0 内按同样规则补充。
-
-## 方法
-
-| 方法 | 参数 → 结果 |
+| 方法 | 说明 |
 |---|---|
-| `v0.bot.create` | `{name?, priority?}` → `{bot}`；`priority` 为 0–255 整数、默认 128，越界 `-32602` |
-| `v0.bot.get` | `{bot_id}` → `{bot}`；tombstone 仍返回实体与 `status` |
-| `v0.bot.delete` | `{bot_id}` → `{affected_thread_ids: [string]}`；无错误返回、幂等、总能收敛（目标不存在/已删除返回空列表） |
-| `v0.thread.create` | `{bot_id, title?}` → `{thread}`；已删除 Bot 返回 `-32002 conflict` |
-| `v0.thread.get` | `{thread_id}` → `{thread, messages}`；`messages` 为 Thread 当前权威已提交历史（不含待交付 inbox），tombstone 仍返回实体与只读历史 |
-| `v0.thread.send` | `{thread_id, content, delivery?, wake?, dedup_key?}` → `{message, deduplicated}` |
-| `v0.thread.terminate` | `{thread_id}` → `{affected_thread_ids: [string]}`；无错误返回、幂等、总能收敛 |
-| `v0.thread.delete` | `{thread_id}` → `{affected_thread_ids: [string]}`；无错误返回、幂等、总能收敛 |
-| `v0.thread.interrupt` | `{thread_id, resume?}` → `{interrupted: boolean}`；幂等 no-op 返回 false、无操作错误 |
-| `v0.thread.background` | `{thread_id}` → `{backgrounded_job_ids: [string]}` |
-| `v0.thread.inbox` | `{thread_id}` → `{items: [InboxItem]}`（按入队序的待交付项，tombstone 只读保留） |
-| `v0.thread.inbox.cancel` | `{thread_id, inbox_id}` → `{}` |
-| `v0.thread.inbox.steer` | `{thread_id, inbox_id}` → `{}` |
-| `v0.thread.inbox.queue` | `{thread_id, inbox_id}` → `{}` |
-| `v0.thread.subscribe` | `{thread_id}` → `{subscription_id, thread_id}`；只建立 Thread 原始实时事件流（volatile；不返回 cursor、不接受 after_seq） |
-| `v0.thread.unsubscribe`（可选；Server 实现） | `{subscription_id}` → `{}` |
-| `v0.scheduler.metrics` | `{}` → `SchedulerMetrics` 对象（字段见 [`scheduler.md`](scheduler.md) 的「可观测指标」） |
-| 通知 `v0.thread.event`（Server→Client） | `{subscription_id, thread_id, event}` |
+| `v0.bot.create/get/delete` | 生命周期；无错幂等级联 |
+| `v0.thread.create/get/send` | `get` 返回 `{thread, messages}` 组合逻辑历史（共享前缀 + tail）；`Message.thread_id` 惰性改写为查看者线程（存储/共享段保留源值） |
+| `v0.thread.terminate/delete/interrupt/background` | 沿用冻结语义；gate pending 期间 `background` 返回 `conflict` |
+| `v0.thread.fork` | `{thread_id, title?, priority?} → {thread}`；见下方映射 |
+| `v0.thread.inbox` + `v0.thread.inbox.cancel/steer/queue` | inbox 控制 |
+| `v0.thread.subscribe/unsubscribe` | 仅 `{thread_id} → {subscription_id, thread_id}`；volatile 流 + 权威快照对账 |
+| `v0.scheduler.metrics` | 内存计数快照；含 internal/ephemeral 线程计数并标注 internal（只给计数，不暴露身份） |
 
-- **生命周期操作语义**：三个生命周期方法参数只有目标 ID，结果统一 `{affected_thread_ids}` 列表（本次内存中实际新转为终态的根与级联 Thread，顺序与 tombstone 事件顺序一致）。合法参数下**不返回错误**：目标不存在/已终态/重复调用返回成功与空列表且不追加事件；已 `terminated` 再 delete 允许并升级为 `deleted`（返回根及本次升级列表）；`deleted` 上 terminate 成功返回空列表且不降级。级联规则/确定性顺序/重启收敛见 [`threads.md`](threads.md) 与 [`persistence.md`](persistence.md)；响应在 Thread 状态转换与事件发布后返回，不等待 storage 落盘，不等待在途 Step。
-- `v0.bot.delete` 不向 thread 订阅推送 `bot.deleted`（客户端经 `v0.bot.get` 查询）；`thread.delete`/`bot.delete` 级联时每个旗下 Thread 在自己的订阅流中收到 `thread.deleted`。
-- tombstone 后该 Thread 不再有新 turn/工具/inbox 事件；Thread 订阅流以最终 `thread.terminated`/`thread.deleted` 为最后事件（`terminated` 升级 `deleted` 时以 `thread.deleted` 为最后）。M2 RPC 不提供 `reason` 参数（payload `reason` 为 `null`）。
-- M2 **不新增 `wait` 相关 RPC/CLI**：`wait` 是测试/模型工具（Agos 扩展，见 [`tools.md`](tools.md)），通过工具定义暴露给模型，走普通 `tool.call.*` 实时事件流（与其他事件同一推送顺序），不新增独立 wire 事件/RPC。
-- M2 **不提供公开 fork RPC/CLI**：fork 仅内部/测试 API 或工具 hook；`thread.forked` 为持久域事件，不单独推送 wire 事件；fork 产生的 synthetic 消息通过 `inbox.delivered` 与 `thread.get` 可见，源线程订阅不受影响。
+- JSON-RPC 2.0 over NDJSON；每行上限 1MiB；错误码：`not_found`/`conflict`/`invalid_params`/`unsupported`/`internal`；`quota_exceeded` 为可重试错误（见 [`scheduler.md`](scheduler.md)）。
+- `v0.thread.event` 外层仅 `{subscription_id, thread_id, event}`；`event` 是 domain 事件 serde 原样透传：协议层零事件映射、零序号。domain serde 形状即 wire 形状，加性演进、容忍未知字段。
+- `v0.thread.fork` 映射：`title → hint`（合成任务指令文本；缺省保持 `<agos_forked>` 默认 hint 语义）、`priority → Fixed(u8)`（clamp 不高于源 base，数值不小于源 base）、缺省 `EqualSource`；固定 `durability=Durable`、`ownership=SourceSubthread`、`model_projection=Full`、`tool_policy=All`、`task_tag=None`；CLI `agos thread fork`。
+- `v0.thread.get`：组合逻辑历史按段链顺序返回共享前缀 + own tail；消息 `thread_id` 惰性改为查看者线程；`after_message_id` 分页跨前缀/tail 边界按逻辑历史顺序连续（前缀中的消息 id 可作游标值）。
+- Internal 线程（visibility 由 task_tag/durability 派生）对协议一律 `not_found`，不泄露存在性；EventHub 不挂 Internal 订阅，其事件不进协议流。
+- v0 无向前兼容：字段/方法一步到位，不做旧 DTO 可选兼容；旧数据目录拒绝启动（见 [`persistence.md`](persistence.md)）。
 
-### 中断、后台与 inbox 控制语义
+## 订阅与快照对账
 
-- `v0.thread.interrupt`：默认 `resume=false`。Thread lane 按 [`threads.md`](threads.md) 的关闭事件顺序更新内存状态并发布取消终态（未终态工具 `tool.call.failed(cancelled)`、关联/剩余未终态 Job `job.completed(cancelled)`（不投递 synthetic 通知）、`is_error=true` 取消结果消息 `message.appended`、开放 turn `model.failed(cancelled)`/必要 `step.checkpointed`）与每受影响 Thread 的 `execution.interrupted(reason="user")`，随后立即返回 `{interrupted:true}`；**不等待 storage 确认、无事务失败错误路径**。`interrupted=true` 表示存在活跃执行/待执行意图并已取消；空闲/无活跃意图/重复/tombstone 返回 `{interrupted:false}` 且无事件（幂等 no-op）。随后异步通知在途模型/工具取消，RPC 不等待退出；槽位在工作线程/驱动实际返回后幂等释放，迟到结果/完成通知丢弃且不再投递已结束等待/turn；Thread 保持 `active`、不写 tombstone、保留全部待交付/已交付 inbox 与只读历史、不自动续跑；`resume=true` 仅在存在可提升 `steer`/控制输入时新唤醒（`queue` 保持等待）。递归活跃后代规则见 [`threads.md`](threads.md)。
-- `v0.thread.background`：把当前阻塞该 Thread 的前台可后台工具转为后台观察，返回被转后台 Job ID 列表（`job_id` 即起源 `call_id`，按 Job 开始/阻塞顺序；无阻塞返回空列表且无事件，tombstone 返回空列表）。Thread lane 原子更新状态并发布 `job.backgrounded`、原工具 `tool.call.completed(status="ok", result.status="running")` 与结果消息、转后台系统 synthetic 提醒 `inbox.enqueued` 后立即返回 `backgrounded_job_ids`，不等待 storage、不回滚；等待边引用移除/优先级还原由调度核心串行命令处理（规则见 [`threads.md`](threads.md)）；不取消工作，注册 synthetic 完成通知（`notification_id`，`notification_state=pending`）。
-- `v0.thread.inbox`：按 `(thread_id, enqueue seq)` 返回待交付 inbox 项（含 tombstone 只读保留项）；待交付项顺序即入队顺序；不包含已交付历史消息。
-- `v0.thread.inbox.cancel`：取消尚未交付的待交付项（不写历史、不唤醒、不建等待边）；重复/已交付/不存在项返回 `-32002`、`agos_code="inbox_conflict"`、`retryable=false`；tombstone 返回 conflict。
-- `v0.thread.inbox.steer`：把待交付项 `delivery` 从 `queue` 改为 `steer`（追加 `inbox.delivery.changed`）并触发 wake；`v0.thread.inbox.queue` 把待交付项 `steer` 改为 `queue`（追加 `inbox.delivery.changed`，不额外 wake）；对已交付/不存在/tombstone 项或目标 delivery 与当前相同的项返回 `inbox_conflict`（不做无事件假成功）。
+- 订阅是纯 volatile 实时流：无游标、无历史重放、无修订纪元状态；只保证同一订阅/连接内的推送顺序（FIFO 单飞 + NDJSON 保序）与事件语义（`turn_id`/`reply_message_id`/`block_index`、`message_id`、`call_id` 等）。事件可能先于落盘可见。
+- 断连、慢消费者或队列满时断开该订阅/连接，不阻塞 Thread/其他订阅者；断线期间事件可能丢失，客户端断线/重启后重新 subscribe 并重新拉权威快照。
+- **快照对账规则**：客户端先 subscribe 并缓冲实时事件，再拉权威快照（`thread.get`/历史/inbox）作为基线，应用缓冲事件后再应用实时增量。快照基线 = 订阅建立后收到的首个事件；**共享前缀消息没有对应的订阅事件，不参与对账**（对账算法跳过无对应事件的前缀消息，不误判缺失/重复）。
+- 客户端 helper 统一封装连接/请求/订阅/快照对账（`agos-cli` lib = client，bin = CLI）。
 
-### `v0.thread.send` 语义
+## Server 与 CLI 表面
 
-- `content` 仅允许文本块数组且块不得携带 `provenance`；Server 分配 Message ID、时间戳、来源与 provenance。`delivery` 可选 `steer`（默认）/`queue`；`wake` 可选布尔默认 `true`（仅控制是否唤醒，不影响持久性；`wake=false` 只入队不唤醒）。`send` 只入队 `user` 类型项；synthetic 由内部/Job/恢复机制投递。
-- 目标 Thread 为 `terminated`/`deleted` 或其 Bot 为 `deleted` 时统一返回 `-32002`、`agos_code="conflict"`、`retryable=false`，不写消息/事件（先于去重与准入检查）。
-- 调度准入：若本次发送会为当前没有调度 turn 的 Active Thread 新建排队条目且全局排队 turn 数已达 `max_queued_turns`，返回 `-32004`、`agos_code="quota_exceeded"`、`retryable=true`，不写消息/事件（规则见 [`scheduler.md`](scheduler.md)）；`wake=false` 或只追加到已有 turn 的消息不受该上限拒绝。
-- 去重键按 `(thread_id, dedup_key)` 生效；未提供时默认消息 ID。重复发送返回原始 Message，`deduplicated=true`，不追加事件（`INV-PROTO-5`）。同 id/thread/type 但幂等字段冲突返回 conflict。
-
-### `v0.thread.subscribe` 与 `v0.scheduler.metrics` 语义
-
-- **原始 Thread 实时事件流（volatile）**：client 订阅直接挂接 Thread 的原始事件流（经 kernel/protocol 订阅适配器实现 domain 订阅契约，不做业务字段映射）；同一订阅/连接内事件按推送顺序（FIFO 单飞投递 + NDJSON 保序）与事件自身语义（`turn_id`/`reply_message_id`/`block_index`、`message_id`、`call_id` 等）保证实时定序，**可能在持久化之前被看到**，不承诺“客户端只看到已落盘事件”，不等待 storage 确认/内部全局 seq；协议没有事件级/线程级序号。
-- **注册**：`v0.thread.subscribe` 只接受 `{thread_id}` 并返回 `{subscription_id, thread_id}`；不返回 `cursor`、不接受 `after_seq`、不发送 `replay_complete`、不从 storage 重放历史事件、不引入 epoch/timeline。Server 必须在同一原子临界区挂接 Thread 实时订阅并返回注册结果，注册成功响应先于该订阅通知。
-- **volatile 语义**：连接期间按序推送实时事件，不承诺跨重连/跨重启增量补齐。断连、慢消费者或队列满时断开该订阅/连接并记录诊断，不阻塞 Thread 或其他订阅者；断线期间事件可能丢失。推送顺序仅保证同一订阅/连接内保序，**不是跨重连/跨重启游标**；客户端不得用旧推送位置请求重放或假定跨重启有效。storage 异步最佳努力持久化仅用于重启恢复/历史查询/审计，不承担客户端断线续传（见 [`persistence.md`](persistence.md)）。
-- **客户端快照对账流程**：1) 发起 `v0.thread.subscribe` 并开始缓冲该订阅的实时事件；2) 拉取权威快照（`v0.thread.get` 的 Thread/`messages` 历史、`v0.thread.inbox` 等）；3) 以快照作为权威基线并按序应用缓冲的实时事件（快照已覆盖的变更按权威数据去重/对账，无法对账时重新拉取快照）；4) 此后实时事件作为增量应用；断线/重启后重新 subscribe + 重新拉取权威快照（不携带旧 cursor/after_seq）。
-- `v0.thread.unsubscribe` 以 `{subscription_id}` 取消当前连接订阅，成功 `{}`；未知 `subscription_id` 返回 `-32001`、`agos_code="subscription_not_found"`。
-- `v0.scheduler.metrics` 参数 `{}`，结果为调度核心内存计数的 `SchedulerMetrics` 快照对象（字段与语义见 [`scheduler.md`](scheduler.md)）；重启后计数清零，不持久化。
-
-## 流式事件
-
-`v0.thread.event` 通知外层带 `{subscription_id, thread_id, event}`；`event` 为 Thread 原始 domain 流事件（durable 与 ephemeral 同流，包含 turn、inbox、tool、job、model、lifecycle 等全部事件类型，字段同 [`persistence.md`](persistence.md) payload schema，`type` 为事件 kind；不限于 turn 事件，也不在事件内嵌事件级序号）。事件顺序只由同一订阅/连接内推送顺序（FIFO 单飞投递 + NDJSON 保序）与事件自身语义（`turn_id`/`reply_message_id`/`block_index`、`message_id`、`call_id` 等）决定；**推送顺序不是跨重连/跨重启游标**。storage 内部全局 `seq` 不暴露给协议，不承担实时定序或断线续传。
-
-- `turn.started`：`{turn_id, trigger_message_id, reply_message_id}`，一次模型请求 turn 开始。
-- `turn.block.started`：`{turn_id, reply_message_id, block_index, block_type}`，声明回复 Message 某内容块开始流式产出；`block_index` 为回复 Message `content` 的 0-based u32 下标（覆盖所有块类型），严格递增不跳号不复用；块先显式声明；`block_type` 与 ContentBlock JSON `type` 一致（当前 `text`，未来加性；Client 容忍未知类型并以 `turn.completed` 对账）。
-- `turn.text.delta`：`{turn_id, reply_message_id, block_index, delta}`，文本增量；只可追加到已通过 `turn.block.started` 启动且未关闭的 `block_index`；Client 忽略/标记非法 delta 并以 `turn.completed` 权威 Message 对账；当前无 `turn.block.completed`，块关闭由下一个块开始、`turn.completed` 或 `turn.failed` 隐含。
-- `turn.completed`：`{turn_id, reply_message_id, message, finish_reason, usage?}`；携带 Thread 权威 Message（来自 Thread 已确定状态，可能尚未落盘）；`finish_reason` 为封闭 enum，wire snake_case 仅允许 `stop`/`length`/`tool_calls`/`content_filter`/`error`/`unknown`，其他字符串非法；`content_filter`/`error`/`unknown` 在模型仍返回有效响应时合法；`usage` 可选任意 JSON，内核/协议不解释。
-- `turn.failed`：`{turn_id, error}`，仅用于终态不可重试失败（含强制终止/中断/重启清理 `cancelled`、恢复耗尽 `resume_exhausted`、重试耗尽 `retry_exhausted`）且没有有效完成响应的情况；`error` 为 `{agos_code, message, retryable}`，持久态终态错误 `retryable` 恒为 `false`；可重试模型失败不持久化不产生 `turn.failed`。模型返回有效响应时即使 `finish_reason` 为 `content_filter`/`error`/`unknown` 也走 `turn.completed`。`turn.failed` 隐含关闭当前已打开块，此后不得再发 delta。模型调用等异步失败通过事件表达，不作为对应 RPC 请求同步错误返回。
-- `tool.call.started`：`{type:"tool.call.started", call_id, turn_id, reply_message_id, provider_call_id, tool_name, input, idempotency_key, attempt}`，字段与持久 payload 一致（`provider_call_id` 可为 `null`；M2 `attempt` 恒为 1；不含 waitability）。
-- `tool.call.completed`：`{type:"tool.call.completed", call_id, status, result, error, duration_ms}`，`status` 为 `ok`/`error`，字段约束同 [`persistence.md`](persistence.md)；工具级失败是模型可见结果，不导致 Thread 崩溃；可后台前台阻塞调用在 `background=true` 或 `thread.background` 时以 `status="ok"` 返回 `status="running"`（已转后台）结果。等待工具的 `error`/`cancelled` 走此 `status="error"` 工具级错误结果，区别于其自身中断/终止的 `tool.call.failed(cancelled)`。
-- `tool.call.failed`：`{type:"tool.call.failed", call_id, error}`，执行异常/取消/重启清理（重启/中断/终止清理统一 `agos_code="cancelled"`，执行异常用对应非重试码，`retryable=false`），区别于工具返回错误结果；被中断/终止/重启清理的等待工具调用同样走此事件并生成 `is_error=true` 工具结果消息。
-- `inbox.delivered`：`{type:"inbox.delivered", inbox_id, item_type, message}`，一条 user/synthetic inbox 项已交付为可见 canonical Message（含后台 Job 完成/取消通知、子线程结果、重启续接与系统提醒）；`item_type` 与 `message.item_type` 一致；消息保留非用户 `source`/`provenance`/`metadata` 与标记；后台通知不单独发明 Job 事件线类型（Job 持久事件仅内部 ledger）。
-- `thread.terminated`：`{type:"thread.terminated", operation:"terminate", caused_by, reason, cancelled_open_turns}`，字段同 [`persistence.md`](persistence.md) tombstone payload。
-- `thread.deleted`：`{type:"thread.deleted", operation:"delete", caused_by, reason, cancelled_open_turns}`。
-- ephemeral 事件 `turn.block.started` / `turn.text.delta` 不持久化，但仍经原始流实时推送；持久事件与 ephemeral 事件共享同一实时流，按同一推送顺序传递。断连/慢消费者/重启可造成事件缺失；Client 必须容忍事件缺失与未知事件类型（加性演进），不得因未知事件断开或报错，并以 `thread.get`/`thread.inbox` 同步权威状态对账。
-
-## 错误
-
-### 帧错误与关闭策略
-
-- 单行超过 1 MiB、包含 CR/CRLF、非法 UTF-8 属致命 framing 错误：Server 发送 JSON-RPC `-32700` Parse error（`id=null`）后关闭连接。
-- 能按行读出但内容不是合法 JSON：返回 `-32700` Parse error，连接继续。
-- 合法 JSON 但违反请求结构（batch 数组、缺 `jsonrpc`/`method`、`id` 类型非法）：返回 `-32600` Invalid Request，连接继续。
-
-### 错误码
-
-- 标准 JSON-RPC 2.0：`-32700` Parse error、`-32600` Invalid Request、`-32601` Method not found、`-32602` Invalid params（参数缺失/类型错误、非法 ID 格式、非法 priority、非法 delivery、client 块携带 provenance 或提交非文本块等）、`-32603` Internal error（内部/IO 错误）。`error.data` 可携带任意 JSON 或省略。
-- 应用错误码：`-32001` not_found、`-32002` conflict、`-32003` forbidden、`-32004` unavailable/quota。应用错误的 `error.data` **必须**为包含 `agos_code`（机器可读字符串）与 `retryable`（布尔）的 JSON 对象；缺失/类型错误必须被拒绝，额外字段按加性规则忽略：
-  - `-32001`：`agos_code` 取 `bot_not_found`、`thread_not_found` 或 `subscription_not_found`，`retryable=false`。生命周期终止/删除操作不使用该错误（不存在按幂等空列表成功）。
-  - `-32002`：`agos_code="conflict"`（生命周期/状态冲突：向 terminated/deleted Thread 发送、在已删除 Bot 下创建/发送、tombstone 上 inbox 控制）、`idempotency_conflict`（工具幂等键冲突）、`inbox_conflict`（inbox 已交付/不存在/类型冲突、tombstone 上 inbox 控制），`retryable=false`；冲突不得写消息或事件。
-  - `-32003`：M2 暂无使用场景（权限模型 M4 落地）。
-  - `-32004`：`agos_code="quota_exceeded"`，`retryable=true`（`v0.thread.send` 排队 turn 准入拒绝）；后续里程碑可按加性规则引入其他 `-32004` 的 `agos_code`。
-- `turn.failed` 内 `error` 不属于 RPC 错误，其形状见「流式事件」；终态错误 `agos_code` 可为 `cancelled`/`resume_exhausted`/`retry_exhausted` 或 ModelError 分类码，`retryable` 恒为 `false`。
-
-## MCP 适配
-
-- 内核作为 MCP client 接入工具（见 [`tools.md`](tools.md)）。
-- 内核附带薄的 MCP server 适配器，将“向 Bot/Thread 发送消息”等能力暴露给 MCP 客户端；适配器是 Client 的一种，不是内核主协议。
-- MCP 协议本身不进入内核核心对象模型。
-
-## 测试计划
-
-- **原始 volatile 订阅契约（引用 `INV-PROTO-4`）**：subscribe 仅接受 `{thread_id}` 且返回 `{subscription_id, thread_id}`（无 cursor/after_seq/replay_complete/epoch/timeline）；subscribe 成功响应先于该订阅通知；同一订阅/连接内实时事件按推送顺序（FIFO 单飞 + NDJSON 保序）与事件自身语义（`turn_id`/`reply_message_id`/`block_index`、`message_id`、`call_id` 等）判定顺序，不依赖事件级/线程级序号；ephemeral 不持久化但仍实时推送；断连/慢消费者/队列满断开该订阅/连接且不阻塞 Thread/其他订阅者，断线期间事件可能丢失；客户端执行 subscribe 并缓冲实时事件→拉取 `thread.get`/`thread.inbox` 权威快照→快照基线对账并应用缓冲事件→后续增量应用的流程，断线/重启后重新 subscribe + 重新拉快照（不携带旧 cursor/after_seq）；推送顺序不作跨重连/跨重启游标，客户端不得用旧内容请求重放或假定缺口可补齐；tombstone 为流中最后事件；未知事件类型容忍。
-- **方法与事件语义（引用 `INV-PROTO-5/6/7`、`INV-SCHED-*`、`INV-PERSIST-*`、`INV-THREAD-9`）**：`send` 去重/conflict/quota 准入不写事件；生命周期 terminate/delete/bot.delete 合法参数无错误返回（不存在/已终态/重复空列表，升级/不降级，确定性顺序）、响应不等 storage、订阅收到最终 tombstone；`background` 无阻塞空列表/转换事件/不写取消终态；`interrupt` 空闲/重复/tombstone 返回 false 无事件、活跃执行即时返回并后续收到取消终态与 `execution.interrupted`（响应/事件先于落盘可见可接受）；inbox 控制冲突不写事件；`turn.completed`/`turn.failed`/tool 事件字段与 domain 事件一致；订阅通知不携带 storage 内部全局 seq；`scheduler.metrics` 字段与内存快照一致且重启清零；Client 容忍未知事件/块类型并以权威 Message 对账。
+- `agos-server` 是 L2 产品组合根：`composition.rs` 按 [`kernel.md`](kernel.md) 的两阶段序列构造 driver/tools/memory/storage 适配器并注入 kernel；`server.rs` 为 UDS 监听与纯 std 线程模型（不引入 tokio）；`hub.rs` 为 EventHub 直接实现 domain `ThreadSubscriber` 挂接 Thread 原始流，hub 锁不跨事件编码/发送持有，清理连接时退订全部订阅；`config.rs` 为 `config.toml` 严格校验的唯一读取点（未知键/越界值报错）。
+- 运行目录：`<home>/data/agos.db`、`<home>/bots/<bot_id>/memory/`、`<home>/run/agos.sock`、`<home>/run/server.lock`、`<home>/config.toml`；目录 0700、socket/数据库文件 0600；Server 前台运行、日志写 stderr。
+- CLI 只做 Client（依赖见 [`repository.md`](repository.md)），不读 `config.toml`；子命令覆盖 bot/thread（create/get/send/terminate/delete/interrupt/background/fork/inbox 控制）/subscribe/unsubscribe/scheduler metrics；`stdout` 输出确定性 JSON，`stderr` 输出错误，退出码 `0` 成功 / `1` 运行错误 / `2` 用法错误。
+- `agos-model-rig` 经 server 组合根构造注入；Mock 默认可用；真实 provider 配置/网络联调在后续切片按需扩展，不在协议层硬编码。
 
 ## 约束
 
-- **INV-PROTO-1**：所有外部交互必须通过该协议进入 Server；Client 不得直接读写内核存储或绕过调度/隔离。
-- **INV-PROTO-2**：协议消息使用 Agos 内部语义（消息、内容块、来源），不得让供应商协议格式泄漏到协议层。
-- **INV-PROTO-3**：v0 协议不提供绕过内核记忆隔离的接口（不暴露真实记忆路径、不暴露跨 Bot 读取）。
-- **INV-PROTO-4**：每次 `v0.thread.subscribe` 只建立原始 Thread 实时事件流（volatile）：参数仅 `{thread_id}`，结果仅 `{subscription_id, thread_id}`，不返回 cursor、不接受 after_seq、不发送 replay_complete、不从 storage 重放历史事件、不引入 epoch/timeline；subscribe 成功响应先于该订阅通知。`v0.thread.event` 外层只有 `{subscription_id, thread_id, event}`，不携带事件级/线程级序号；同一订阅/连接内实时事件按推送顺序（FIFO 单飞投递 + NDJSON 保序）传递，事件顺序只由推送顺序与事件自身语义（`turn_id`/`reply_message_id`/`block_index`、`message_id`、`call_id` 等）判定；推送顺序仅用于连接内实时流，不是跨重连/跨重启游标，客户端不得用旧内容请求重放或假定跨重启有效；连接期间按序推送实时事件，断连/慢消费者/队列满时断开该订阅/连接且不阻塞 Thread 或其他订阅者，断线期间事件可能丢失，不承诺跨重连增量补齐；协议不承诺客户端只看到已提交/已落盘事件，storage 异步最佳努力持久化仅用于重启恢复/历史查询/审计，不承担客户端断线续传；客户端必须按「subscribe 并缓冲实时事件 → 拉取权威快照（`thread.get`/`thread.inbox` 等）→ 快照基线对账并应用缓冲事件 → 后续增量」流程使用快照对账，断线/重启后重新 subscribe + 重新拉快照（不携带旧 cursor/after_seq），并容忍事件缺失与未知事件；`thread.terminated`/`thread.deleted` 为该 Thread 流中最后事件，其后不得再有 turn/工具/inbox 交付事件（`terminated` 升级 `deleted` 时以 `thread.deleted` 为最后）。
-- **INV-PROTO-5**：同一 Thread 中重复 `(thread_id, dedup_key)` 的发送不得追加事件或产生新消息。
-- **INV-PROTO-6**：流式块必须由 `turn.block.started` 显式声明；`block_index` 为 0-based u32 且严格递增、无跳号、无复用；块关闭由下一个块开始、`turn.completed` 或 `turn.failed` 隐含；`turn.text.delta` 只可引用已启动且未关闭的块，Server 不得发出非法 delta；`turn.completed` 或 `turn.failed` 之后不得再发出块或 delta 事件；Client 必须能忽略/标记非法 delta 并以 `turn.completed` 的 Message 对账。
-- **INV-PROTO-7**：`turn.completed.finish_reason` 的 wire 值必须属于封闭枚举 `stop`/`length`/`tool_calls`/`content_filter`/`error`/`unknown`，其他字符串必须被反序列化拒绝；`usage` 为可选任意 JSON 值，内核与协议不解释。
+- **INV-PROTO-1**：协议订阅是 volatile 实时流 + 权威快照对账；订阅与事件不含游标、重放状态或修订纪元字段，断线不续传。
+- **INV-PROTO-2**：共享前缀消息没有对应订阅事件，快照对账必须跳过这些前缀消息，不误判缺失/重复；跨前缀/tail 的 `after_message_id` 分页按逻辑历史连续。
+- **INV-PROTO-3**：Internal 线程对协议一律 `not_found`（不泄露存在性）；EventHub 不挂 Internal 订阅、其事件不进协议流。
+- **INV-PROTO-4**：事件原样透传：`v0.thread.event` 外层仅 `{subscription_id, thread_id, event}`，协议层零字段映射、零序号；domain serde 形状即 wire 形状，加性演进。
 
-## 已解决历史问题
+## 实现入口
 
-- **Q-PROTO-5**（已解决，不计入待定问题，保留编号供历史 ADR/正文引用）：生命周期方法名、参数/结果 schema 与落地里程碑已冻结为本文「方法」中的 `v0.bot.delete`、`v0.thread.terminate`、`v0.thread.delete`（M2 落地）。
-- **Q-PROTO-6**（已解决，不计入待定问题，保留编号供历史 ADR/正文引用）：已关闭；最终决定采用 volatile 实时流 + 权威快照对账，不提供跨重连/跨重启 cursor/after_seq/replay_complete/epoch/timeline（见 [ADR-0022](../decisions/ADR-0022-volatile-thread-subscription-stream-and-snapshot-reconciliation.md) 与本文正文）。
+- `agos-protocol`（`Spec: docs/architecture/protocol.md`）：JSON-RPC 2.0 + NDJSON 编解码、方法表、错误码；无独立事件 DTO。
+- `agos-server`（`Spec: docs/architecture/protocol.md`）：组合根/UDS/EventHub/config/v0 路由/Internal 过滤/组合历史；依赖 kernel/bot/protocol/tools/model-rig/storage/domain/model/toml。
+- `agos-cli`（`Spec: docs/architecture/protocol.md`）：lib = client，bin = `agos` CLI；只依赖 protocol + domain，不依赖 kernel。
+- 骨架阶段仅模块占位；实现按 roadmap S1/S6 落地。
 
 ## 待定问题
 
-- **Q-PROTO-2**：鉴权、多用户与远程 TCP 传输何时引入。
-- **Q-PROTO-3**：MCP 适配器暴露哪些 operation 与资源；是否需要资源订阅。
-- **Q-PROTO-4**：M2 之外后续里程碑的事件名称与载荷（例如记忆检索/上下文注入提示、工具调用参数流式增量、Job 进度/状态事件等）；M2 工具、生命周期与 inbox.delivered 事件已在本规范冻结。
+无。

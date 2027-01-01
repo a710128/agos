@@ -1,22 +1,16 @@
-//! M3 memory subsystem boundary placeholder (not implemented in M2).
+//! Memory subsystem module layout placeholder.
 //!
-//! Spec: docs/architecture/memory-store.md, docs/architecture/memory-retrieval.md
-//!
-//! TODO(M3): implement the file-backed Markdown memory namespace, read/write
-//! and retrieval tools, context/lifecycle hooks, the single memory maintainer
-//! Thread, and the revision/change-block sync in this module. M2 lands only
-//! this package boundary, creates no memory tools, performs no memory I/O, and
-//! exposes no namespace access beyond the Bot lifecycle status gate below.
+//! Spec: docs/architecture/memory-store.md
 
-pub mod files;
-pub mod hooks;
-pub mod maintainer;
-pub mod paths;
+#![forbid(unsafe_code)]
 
-use agos_domain::{Bot, BotStatus};
-
-/// Lifecycle-only namespace gate: deleted Bots have no accessible memory
-/// namespace. M3 will enforce identity-scoped access on top of this boundary.
-pub fn namespace_accessible(bot: &Bot) -> bool {
-    bot.status() == BotStatus::Active
-}
+mod collect;
+mod fs;
+mod journal;
+mod prompts;
+mod queue;
+mod recall;
+mod render;
+mod store;
+mod tidy;
+mod tools;

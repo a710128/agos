@@ -4,13 +4,12 @@
 Usage:
     python3 scripts/check_docs_impact.py --base <ref>
 
-A change needs docs when files under crates/ or src/ with .rs extension change.
-If docs/ changed in the same change, it passes. Otherwise at least one commit in
-<base>..HEAD must contain a body line:
+Product code is Rust source under crates/. If product code changed in the working
+tree or in <base>..HEAD and no docs/ file changed, at least one commit in
+<base>..HEAD (or the working tree change) must declare:
     Docs-Impact: none - <reason>
-
-The check only enforces that docs impact was considered; reviewers and tests
-judge semantic correctness.
+or list docs in a Docs-Impact line. The check only enforces that docs impact was
+considered; reviewers and tests judge semantic correctness.
 """
 
 from __future__ import annotations
@@ -19,6 +18,8 @@ import argparse
 import re
 import subprocess
 import sys
+
+ROOT_DOC_PREFIX = "docs/"
 
 
 def git(*args: str) -> str:
@@ -40,10 +41,10 @@ def main() -> int:
             changed.add(line.strip())
 
     code_changed = [
-        p for p in changed
-        if p.endswith(".rs") and (p.startswith("crates/") or p.startswith("src/"))
+        p for p in sorted(changed)
+        if p.endswith(".rs") and p.startswith("crates/")
     ]
-    docs_changed = [p for p in changed if p.startswith("docs/")]
+    docs_changed = [p for p in sorted(changed) if p.startswith(ROOT_DOC_PREFIX)]
 
     if not code_changed:
         print("docs impact check passed (no product-code changes)")
@@ -53,14 +54,14 @@ def main() -> int:
         return 0
 
     messages = git("log", f"{args.base}..HEAD", "--format=%B")
-    if re.search(r"^Docs-Impact:\s*none\s*-\s*\S+", messages, re.MULTILINE):
-        print("docs impact check passed (explicit Docs-Impact: none reason)")
+    if re.search(r"^Docs-Impact:\s*(?:none\s*-\s*\S+|docs/\S+)", messages, re.MULTILINE):
+        print("docs impact check passed (explicit Docs-Impact declaration)")
         return 0
 
     print("FAILED: product-code files changed without docs/ changes:")
     for p in code_changed:
         print(f"  {p}")
-    print("Update the owning docs and/or add/ADRs, or add a commit body line:")
+    print("Update the owning docs under docs/architecture/, or add a commit body line:")
     print("  Docs-Impact: none - <specific reason>")
     return 1
 

@@ -19,6 +19,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Check docs
         run: python3 scripts/check_docs.py
+      - name: Check dependency and source gates
+        run: python3 scripts/check_deps.py
+      - name: Self-test dependency and source gates
+        run: python3 scripts/check_deps.py --self-test
+      - name: Check forbid unsafe_code
+        run: |
+          for f in crates/*/src/lib.rs crates/*/src/main.rs xtask/src/main.rs; do
+            [ -f "$f" ] || continue
+            grep -q '#!\[forbid(unsafe_code)\]' "$f" || { echo "missing forbid(unsafe_code): $f"; exit 1; }
+          done
       - name: Check formatting
         run: cargo fmt --check
       - name: Clippy
@@ -38,9 +48,7 @@ jobs:
         run: cargo +1.97.1 check --workspace --locked
 
   deny:
-    # Non-blocking supplemental license/advisory check. The workflow file and
-    # deny.toml are validated locally with cargo metadata only; cargo-deny is
-    # not installed in the current development environment.
+    # Non-blocking supplemental license/advisory check.
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:

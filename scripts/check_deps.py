@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""Check Agos crate dependency boundaries and source hygiene.
+
+Usage:
+    python3 scripts/check_deps.py
+    python3 scripts/check_deps.py --self-test
+
+No third-party dependencies.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+# Declarative dependency matrix from docs/architecture/repository.md.
+L0 = {"agos-domain", "agos-model", "agos-scheduler", "agos-thread", "agos-storage", "agos-runtime-host"}
+L1 = {"agos-kernel", "agos-bot"}
+L2 = {"agos-protocol", "agos-tools", "agos-model-rig", "agos-server", "agos-cli", "agos-testkit", "agos-memory-bench"}
+LAYERS = {n: "L0" for n in L0} | {n: "L1" for n in L1} | {n: "L2" for n in L2}
+
+NORMAL_ALLOWED = {
+    "agos-domain": {"serde"},
+    "agos-model": {"agos-domain", "serde", "serde_json"},
+    "agos-scheduler": {"agos-domain"},
+    "agos-thread": {"agos-domain", "agos-model"},
+    "agos-storage": {"agos-domain", "rusqlite"},
+    "agos-runtime-host": {"agos-domain", "agos-scheduler"},
+    "agos-kernel": {"agos-domain", "agos-model", "agos-scheduler", "agos-thread", "agos-storage", "agos-runtime-host", "agos-bot"},
+    "agos-bot": {"agos-domain", "agos-thread", "agos-model", "serde_json"},
+    "agos-protocol": {"serde", "serde_json", "agos-domain"},
+    "agos-tools": {"agos-domain", "agos-thread", "agos-model", "serde_json"},
+    "agos-model-rig": {"agos-model", "rig-core", "tokio", "reqwest"},
+    "agos-server": {"agos-kernel", "agos-bot", "agos-protocol", "agos-tools", "agos-model-rig", "agos-storage", "agos-domain", "agos-model", "toml"},
+    "agos-cli": {"agos-protocol", "agos-domain"},
+    "agos-testkit": {"agos-protocol", "serde_json"},
+    "agos-memory-bench": {"agos-kernel", "agos-model", "agos-model-rig", "agos-tools", "agos-storage", "agos-thread", "agos-domain", "agos-bot"},
+    "xtask": set(),
+}
+ALLOWED_DEV = {name: {"agos-testkit"} for name in NORMAL_ALLOWED}
+ALLOWED_BUILD = {name: set() for name in NORMAL_ALLOWED}
+
+# Allowlist entries: path glob -> (terms, reason). "*" matches any term.
+ALLOWLIST = {
+    "scripts/check_deps.py": ({"*"}, "checker defines forbidden-term patterns itself"),
+    "bench/**": ({"*"}, "frozen benchmark assets are outside product scope"),
+}
+SOURCE_RULES = {
+    "agos-thread": (re.compile(r"\b(?:memory|remember|recall|tidy|memory_[a-z_]+|fake_[a-z_]+)\b", re.I), "agos-thread must not contain memory terms or concrete tool names"),
+    "agos-scheduler": (re.compile(r"std::(?:fs|net|thread|process)\b|\bsleep\b|\bTcpStream\b|\bUdpSocket\b|\btokio\b|\brusqlite\b|Instant::now|SystemTime::now"), "agos-scheduler must stay pure (no IO/sleep/threads)"),
+    "agos-kernel": (re.compile(r"\b(?:agos_tools|agos_model_rig|agos_protocol)\b|\bimport\s+protocol\b|\b(?:memory|remember|recall|tidy)\b", re.I), "agos-kernel must not import L2/protocol or use memory terms"),
+}
+ANTI_CHEAT = re.compile(
+    r"bench/memory|oracle_memory|\b(?:RULES|HOWTO|FACTS|SYSTEM)-(?:(?:W|R)-(?:SHOULD|SHOULD-NOT)-)?\d+\b"
+    r"|\b(?:manual_rubric|must_include|must_include_any|must_exclude|threshold_basis)\b"
+)
+OBSOLETE_TERMS = [
+    "thread_seq", "after_seq", "replay_complete", "epoch", "promoted_seq", "copied_from", "copied.event_count",
+    "ThreadForkedCopiedPayload", "ForkIdMap", "fork_state", "referenced_jobs_from_events", "pre_retrieval",
+    "MemoryRevision", "last_memory_revision", "MemoryChangeBlock", "background_threads", "owned_threads",
+    "prepare-commit", "failure_reload", "SchedulerApi", "with_memory_config", "maintainer Thread", r"\bcursor\b", r"\breplay\b",
+]
+
+def _text_files(base: Path, suffixes: set[str] | None = None) -> list[Path]:
+    if not base.exists():
+        return []
+    return [p for p in sorted(base.rglob("*")) if p.is_file() and "target" not in p.parts and (suffixes is None or p.suffix in suffixes)]
+
+def _is_allowed(relpath: str, term: str, allowlist: dict) -> bool:
+    return any(fnmatch.fnmatch(relpath, pat) and ("*" in terms or term in terms) for pat, (terms, _) in allowlist.items())
+
+def check_source_text(crate: str, relpath: str, text: str, allowlist: dict = ALLOWLIST) -> list[str]:
+    errors: list[str] = []
+    if crate in SOURCE_RULES:
+        pattern, message = SOURCE_RULES[crate]
+        match = pattern.search(text)
+        if match and not _is_allowed(relpath, crate, allowlist):
+            errors.append(f"{relpath}: {message} (matched {match.group(0)!r})")
+    if crate == "agos-bot" and re.search(r"\bstd::fs\b|\bfs::", text):
+        if not relpath.endswith("src/memory/fs.rs") and not _is_allowed(relpath, "std::fs", allowlist):
+            errors.append(f"{relpath}: only agos-bot memory/fs.rs may use std::fs")
+    if crate != "agos-memory-bench":
+        match = ANTI_CHEAT.search(text)
+        if match and not _is_allowed(relpath, "anti-cheat", allowlist):
+            errors.append(f"{relpath}: anti-cheat pattern forbidden in product source/assets: {match.group(0)!r}")
+    return errors
+
+def check_obsolete_text(relpath: str, text: str, allowlist: dict = ALLOWLIST) -> list[str]:
+    errors: list[str] = []
+    for term in OBSOLETE_TERMS:
+        match = re.search(term, text)
+        if match and not _is_allowed(relpath, term, allowlist):
+            errors.append(f"{relpath}: obsolete concept term {match.group(0)!r} must not remain")
+    return errors
+
+def check_dependency_graph(records: dict[str, dict]) -> list[str]:
+    errors: list[str] = []
+    if set(records) != set(NORMAL_ALLOWED):
+        unknown, missing = sorted(set(records) - set(NORMAL_ALLOWED)), sorted(set(NORMAL_ALLOWED) - set(records))
+        if unknown:
+            errors.append(f"unknown workspace package(s): {', '.join(unknown)}")
+        if missing:
+            errors.append(f"missing workspace package(s): {', '.join(missing)}")
+        return errors
+    for name, record in sorted(records.items()):
+        normal, dev, build = set(record["normal"]), set(record["dev"]), set(record["build"])
+        for kind, deps, allowed in (("normal", normal, NORMAL_ALLOWED[name]), ("dev", dev, ALLOWED_DEV[name]), ("build", build, ALLOWED_BUILD[name])):
+            extra = sorted(deps - allowed)
+            if extra:
+                errors.append(f"{name}: forbidden {kind} dependencies: {', '.join(extra)}")
+        for dep in sorted(normal):
+            if LAYERS[name] in {"L0", "L1"} and LAYERS.get(dep) == "L2":
+                errors.append(f"{name}: {LAYERS[name]} crate must not depend on L2 crate {dep}")
+            if name == "agos-thread" and dep in {"agos-scheduler", "agos-storage", "agos-bot"}:
+                errors.append(f"{name}: forbidden edge to {dep}")
+            if name == "agos-kernel" and dep in {"agos-tools", "agos-model-rig", "agos-protocol", "agos-cli", "agos-server"}:
+                errors.append(f"{name}: forbidden edge to {dep}")
+            if (name, dep) in {("agos-storage", "agos-thread"), ("agos-thread", "agos-storage")}:
+                errors.append(f"{name}: storage and thread must have zero dependency either way")
+            if dep == "agos-model-rig" and name not in {"agos-server", "agos-memory-bench"}:
+                errors.append(f"{name}: only server (product) and memory-bench (test) may depend on agos-model-rig")
+            if dep == "agos-memory-bench":
+                errors.append(f"{name}: no crate may depend on test-only agos-memory-bench")
+            if dep == "agos-testkit":
+                errors.append(f"{name}: agos-testkit may only appear in dev-dependencies")
+        for dep in sorted(dev | build):
+            if dep == "agos-memory-bench":
+                errors.append(f"{name}: no crate may depend on test-only agos-memory-bench")
+        if "agos-testkit" in build:
+            errors.append(f"{name}: agos-testkit may only appear in dev-dependencies")
+        if name == "agos-memory-bench" and record.get("publish", True):
+            errors.append("agos-memory-bench: publish must be false")
+    return errors
+
+def load_metadata() -> dict[str, dict]:
+    out = subprocess.run(["cargo", "metadata", "--no-deps", "--format-version", "1"], cwd=ROOT, check=True, capture_output=True, text=True).stdout
+    records: dict[str, dict] = {}
+    for pkg in json.loads(out)["packages"]:
+        record = {"normal": set(), "dev": set(), "build": set(), "publish": True}
+        for dep in pkg.get("dependencies", []):
+            kind = dep.get("kind") or "normal"
+            if kind in record:
+                record[kind].add(dep["name"])
+        publish = pkg.get("publish")
+        record["publish"] = not (publish == [] or publish is False)
+        records[pkg["name"]] = record
+    return records
+
+def check_repo() -> list[str]:
+    errors = check_dependency_graph(load_metadata())
+    crates_dir = ROOT / "crates"
+    for crate_dir in sorted(crates_dir.iterdir()) if crates_dir.exists() else []:
+        if not crate_dir.is_dir():
+            continue
+        for path in _text_files(crate_dir / "src"):
+            rel, text = str(path.relative_to(ROOT)), path.read_text(encoding="utf-8", errors="ignore")
+            errors.extend(check_source_text(crate_dir.name, rel, text))
+            errors.extend(check_obsolete_text(rel, text))
+    scan_files: list[Path] = []
+    for item in ("docs", "crates", "xtask", "examples", ".github"):
+        scan_files.extend(_text_files(ROOT / item))
+    for item in ("README.md", "AGENTS.md"):
+        path = ROOT / item
+        if path.exists():
+            scan_files.append(path)
+    for path in scan_files:
+        rel = str(path.relative_to(ROOT))
+        if rel.startswith("crates/") and "/src/" in rel:
+            continue  # already scanned with crate source rules above
+        errors.extend(check_obsolete_text(rel, path.read_text(encoding="utf-8", errors="ignore")))
+    return errors
+
+def self_test() -> int:
+    failures: list[str] = []
+
+    def base_records() -> dict[str, dict]:
+        return {name: {"normal": set(), "dev": set(), "build": set(), "publish": name != "agos-memory-bench"} for name in NORMAL_ALLOWED}
+
+    def expect_error(label: str, errors: list[str]) -> None:
+        if not errors:
+            failures.append(f"self-test: expected error for {label}")
+
+    if check_dependency_graph(base_records()):
+        failures.append("self-test: baseline dependency graph must be valid")
+    for label, name, kind, dep in [
+        ("thread-scheduler", "agos-thread", "normal", "agos-scheduler"),
+        ("kernel-tools", "agos-kernel", "normal", "agos-tools"),
+        ("server-cli", "agos-server", "normal", "agos-cli"),
+        ("domain-testkit-normal", "agos-domain", "normal", "agos-testkit"),
+        ("protocol-model-rig", "agos-protocol", "normal", "agos-model-rig"),
+        ("product-bench", "agos-tools", "normal", "agos-memory-bench"),
+        ("domain-build-serde", "agos-domain", "build", "serde"),
+        ("testkit-kernel-normal", "agos-testkit", "normal", "agos-kernel"),
+    ]:
+        records = base_records()
+        records[name][kind].add(dep)
+        expect_error(f"dependency {label}", check_dependency_graph(records))
+    records = base_records()
+    records["agos-memory-bench"]["publish"] = True
+    expect_error("memory-bench publish", check_dependency_graph(records))
+    records = base_records()
+    records["agos-cli"]["dev"].add("agos-testkit")
+    if check_dependency_graph(records):
+        failures.append("self-test: dev-only agos-testkit must be allowed")
+    for label, crate, rel, text in [
+        ("thread-memory", "agos-thread", "crates/agos-thread/src/lib.rs", "fn f() { /* memory_read */ }"),
+        ("scheduler-sleep", "agos-scheduler", "crates/agos-scheduler/src/lib.rs", "fn f() { sleep(1); }"),
+        ("kernel-tools-import", "agos-kernel", "crates/agos-kernel/src/lib.rs", "use agos_tools::Tool;"),
+        ("bot-std-fs", "agos-bot", "crates/agos-bot/src/store.rs", "use std::fs::File;"),
+        ("anti-cheat", "agos-tools", "crates/agos-tools/src/lib.rs", "const P: &str = \"bench/memory\";"),
+    ]:
+        expect_error(f"source {label}", check_source_text(crate, rel, text))
+    if check_source_text("agos-bot", "crates/agos-bot/src/memory/fs.rs", "use std::fs::File;"):
+        failures.append("self-test: memory/fs.rs must be allowed to use std::fs")
+    if check_source_text("agos-thread", "crates/agos-thread/src/lib.rs", "pub fn schedule() {}"):
+        failures.append("self-test: clean thread source must pass")
+    expect_error("obsolete term", check_obsolete_text("docs/x.md", "contains thread_seq field", {}))
+    if check_obsolete_text("docs/x.md", "uses epoch", {"docs/x.md": ({"epoch"}, "documented exception")}):
+        failures.append("self-test: allowlisted term must pass")
+    for failure in failures:
+        print(f"FAIL {failure}")
+    if failures:
+        return 1
+    print("check_deps self-test passed")
+    return 0
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Validate Agos dependency boundaries and source hygiene.")
+    parser.add_argument("--self-test", action="store_true", help="run negative fixture self-tests")
+    args = parser.parse_args()
+    if args.self_test:
+        return self_test()
+    errors = check_repo()
+    for error in errors:
+        print(f"error: {error}")
+    if errors:
+        print(f"FAILED: {len(errors)} error(s)")
+        return 1
+    print("deps check passed")
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main())

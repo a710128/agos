@@ -1,88 +1,87 @@
 # Agos 设计文档
 
-本目录是 Agos 设计的唯一规范来源。代码、测试、提交说明与后续文档都必须与本目录一致。
-本文档是写给未来维护者（包括 AI Agent）的操作手册，不只是目录索引。
+本目录是 Agos 当前设计的唯一规范来源。代码、测试与提交说明必须与本目录一致。
+本文件是维护者的操作手册：文档地图、维护规则与校验方式。
 
-当前实现基线：**M2（含 WP-S7 收口清理、回归补齐与验收）已完成并冻结**；M3（文件式记忆、hooks、maintainer、检索、上下文压缩）与 M4（真实工具、MCP、真实 provider 配置联调、录制回放）为后续里程碑，范围与边界见 [`roadmap.md`](roadmap.md)。
+当前状态：**P0 完成文档、15-crate 骨架与门禁重建**；行为实现按 [`roadmap.md`](roadmap.md) 的 S1–S7 切片推进。旧基线 `main` 的 `17b863b` 已打 tag `m2-final`。
 
 ## 文档模型与权威顺序
 
 | 类型 | 位置 | 作用 | 是否规范 |
 |---|---|---|---|
-| 产品说明 | `product.md` | 产品假设、目标、非目标、设计原则 | 是 |
-| 术语表 | `glossary.md` | 全项目统一术语 | 是 |
-| 架构规范 | `architecture/*.md` | 当前已接受的行为与系统边界 | 是 |
-| 决策记录（ADR） | `decisions/ADR-*.md` | 为什么做出某个关键决策、考虑过哪些替代方案 | 历史记录，解释性 |
-| 路线图 | `roadmap.md` | 版本范围与里程碑，可调整 | 计划 |
+| 产品说明 | [`product.md`](product.md) | 产品假设、目标、非目标、设计原则 | 是 |
+| 术语表 | [`glossary.md`](glossary.md) | 全项目统一术语 | 是 |
+| 架构规范 | `architecture/*.md` | 当前系统行为、接口与边界 | 是 |
+| 路线图 | [`roadmap.md`](roadmap.md) | v0 范围、P0–S7 切片与验收 | 计划 |
+| 模板 | [`templates/architecture.md`](templates/architecture.md) | 新增架构文档模板 | 否 |
+| 工程负责人指南 | [`ops/engineering-lead.md`](ops/engineering-lead.md) | 工程协作方式 | 否 |
 
-- 当前行为以 `architecture/` 为准；ADR 只解释历史原因，不定义当前行为。若 ADR 与架构规范冲突，说明 ADR 需要被取代，必须修正，不能忽略。
-- 规范文档中的关键词：**MUST / MUST NOT** 是硬约束，**SHOULD** 是默认做法，偏离需要说明理由。
-- 产品级取舍看 `product.md`；实现与接口看对应的架构文档；术语含义只看 `glossary.md`。
+- 规范正文只写当前设计事实；不写修订史，不设决策记录或任何变相决策日志。决策理由写在提交说明与 git 历史里。
+- 关键词：**MUST / MUST NOT** 或 **必须 / 禁止** 是硬约束，**SHOULD** 是默认做法。
+- 产品取舍看 [`product.md`](product.md)；实现与接口看归属架构文档；术语只看 [`glossary.md`](glossary.md)。
 
 ## 文档地图（每个主题只有一个家）
 
 | 文档 | 唯一负责（canonical for） |
 |---|---|
-| `architecture/kernel.md` | 内核与用户态边界、L1 运行时外壳职责与公开注入 API、CS 架构、Server 运行模型与启动生命周期、运行目录与配置、CLI 表面、MCP 在内核中的位置 |
-| `architecture/threads.md` | Bot / Thread / Subthread 生命周期与所有权级联、Thread 类职责与执行模型（per-thread 串行 lane、Thread 间并行、Step 内工具并行、统一 subscribe、hooks、waitability 抽象、无错幂等终止/由 agos-bot 经 kernel 端口编排）、中断/后台与 inbox 语义、消息与唤醒顺序、内部 thread 金标准格式与内容块、fork 前缀语义、上下文装配与压缩 |
-| `architecture/memory-store.md` | 记忆在 agos-bot 的归属与文件式 Markdown 直接读写模型、记忆命名空间与隔离、记忆工具权限、唯一 maintainer、写入与修订号、记忆变更同步（level-triggered） |
-| `architecture/memory-retrieval.md` | 记忆全文索引、检索工具、事前检索流程、记忆上下文块内容与预算、agos-bot hook 接入 |
-| `architecture/scheduler.md` | 全局与模型池并发槽、线程派生运行状态、数字优先级与等待关系继承、排队顺序与准入、全局重试等待队列、SchedulerApi 与纯策略边界、宿主/定时器位置、终止/取消与调度指标 |
-| `architecture/persistence.md` | 事件类型/信封/订阅契约归属分层、最佳努力异步持久化（统一 subscribe）、事件 payload schema、inbox/工具/Job 派生 ledger、持久化节点与恢复收敛、幂等性与后台任务重启矩阵、无事务 tombstone 级联收敛 |
-| `architecture/models.md` | ModelDriver 适配器边界与投影、L0 agos-model/L2 agos-model-rig 划分与组合根注入、中性错误/取消、真实驱动与 Mock 驱动、MSRV |
-| `architecture/tools.md` | Thread 通用工具抽象与 hooks、L2 agos-tools 扩展（工具/Job/wait/subagent/fake）与组合根注入、waitability 不持久化与当前注册表匹配、工具失效注记（`<agos_tool_unavailable>` 投影尾部系统注记）、工具执行模型、MCP client、v0 权限边界 |
-| `architecture/protocol.md` | 客户端-服务端传输、RPC 表面、原始 volatile Thread 实时订阅流（推送顺序/事件语义、注册、权威快照对账）、流式事件、对外 MCP 适配器 |
-| `architecture/repository.md` | 仓库目录与 Cargo workspace 结构、L0/L1/L2 分层、crate 划分与依赖方向（含 manifest 守卫要求）、WP-S1..S7 拆分阶段、测试与源码布局约定 |
-| `roadmap.md` | v0 范围、里程碑、明确推迟的内容 |
+| [`architecture/kernel.md`](architecture/kernel.md) | L0/L1/L2 分层与最小内核、两块 L1（薄 kernel 与 bot）、两阶段构造、端口与扩展装配、hook 注册与组合根顺序、统一 idle 与停机顺序、Bot 聚合与 Thread 所有权树/级联/重启收敛 |
+| [`architecture/threads.md`](architecture/threads.md) | Thread 状态机与生命周期、串行 lane、inbox 与 delivery、turn/step、共享不可变历史段与逻辑视图、轻量 fork 与初始化、预响应 gate、富 `TurnSettled`、`ForkOptions`/`TaskSpec`/`TaskWindow` 与内部任务表面、hook 执行点 |
+| [`architecture/scheduler.md`](architecture/scheduler.md) | 纯策略调度核心、并发槽与模型池、优先级与有效优先级继承、等待边、队列与准入、重试等待、`DispatchSink`/`WakeSink`、runtime-host 驱动与全局定时线程、指标 |
+| [`architecture/persistence.md`](architecture/persistence.md) | 领域事件模型（信封/批次/payload/durable 与 volatile）、订阅契约、`event_log` 与共享段链存储 schema、同步入队与有界 FIFO writer、fail-stop degraded、投影重建、启动恢复、fork 存储 |
+| [`architecture/models.md`](architecture/models.md) | `ModelDriver` 边界、`agos-model`/`agos-model-rig` 划分、`ModelInput`/`ModelEvent`/`ModelError`/取消、Mock、投影与 `TailBlock`、归一化与指纹、真实驱动 |
+| [`architecture/tools.md`](architecture/tools.md) | `ToolSpec`/`ToolPolicy`、工具注册与单一 owner、派发与幂等、Job/wait/subagent、waitability、工具失效注记、fake 边界、只读服务适配器 |
+| [`architecture/memory-store.md`](architecture/memory-store.md) | `agos-bot` memory 模块的存储面：文件布局与格式、journal/state、单写者与原子提交、保护/版本/evidence、degraded 页、恢复与 fail-closed、`MemoryConfig`/`MemorySubsystem` |
+| [`architecture/memory-retrieval.md`](architecture/memory-retrieval.md) | 记忆启动序列与 journal 对账、recall、collector、tidy、上下文注入 `render_context`、5 个只读工具、prompt 资产与版本 |
+| [`architecture/protocol.md`](architecture/protocol.md) | JSON-RPC 2.0 + NDJSON 线格式、v0 方法表与错误码、UDS 与 EventHub、volatile 订阅与快照对账、Internal 过滤、组合历史、client/CLI 表面 |
+| [`architecture/repository.md`](architecture/repository.md) | workspace 与 15-crate 地图、L0/L1/L2 依赖矩阵与禁止边、类型/trait 唯一定义点、工具链与 MSRV、门禁脚本/xtask/CI |
+| [`architecture/testing.md`](architecture/testing.md) | 测试布局、确定性 Mock 与夹具、INV 引用规则、崩溃/恢复/性能/防作弊验证、检查命令与验收门槛 |
+| [`roadmap.md`](roadmap.md) | v0 范围、非目标、P0–S7 切片内容与验收 |
 
 ## 维护规则
 
-1. **单一归属**：一个关键决策只在一个规范文档中定义。其他文档只能链接到它，不得复述规则、数字、状态列表或流程。需要引用时写“见 `memory-store.md` 的「隔离」”。发现重复立即删掉其中一处并改成链接。
-2. **文档大小**：每份文档只负责一个领域，目标不超过约 200 行。超过时按子问题拆分，并更新上面的地图。不要把所有内容塞进一个文件。
-3. **只写当前事实**：架构规范使用现在时描述当前已接受设计，不写变更历史、不写“以前是……”。历史与理由放 ADR。规范里不要保留已废弃的方案，除非明确标为 Open Question。
-4. **ADR 不可变**：已接受的 ADR 不改正文。决策被推翻时新增一条 ADR，写明 `Supersedes: ADR-xxxx`，只改动旧 ADR 的状态行为 `Superseded by ADR-xxxx`，同时更新对应架构规范。小修订直接改规范，不需要 ADR。
-5. **待定问题就地维护**：未决问题写在其归属文档末尾，编号 `Q-<领域>-<序号>`。问题解决后，把结论写进规范正文并从「待定问题」移除；确需保留已解决编号供历史 ADR/正文引用时，仅可放入该文档的「已解决历史问题」小节（不计入待定问题）；重要取舍同时补 ADR。不要建立集中的 FAQ/待定列表，避免多处过时。
-6. **可测试的约束带编号**：架构文档中的硬约束编号为 `INV-<领域>-<序号>`。测试名称或注释必须引用对应编号，例如 `INV-SCHED-2`。修改约束时同步修改编号定义与测试。每个 `INV` 最终必须至少被一处测试引用；对应行为实现后测试必须立即引用其 `INV`，不得削弱或删除已有约束测试来让检查通过。分阶段开发期间，已定义但尚未被代码/测试引用的 `INV` 默认只产生 warning，引用未定义的 `INV` 始终是 error。默认检查始终运行；每个阶段完成时必须审阅默认检查的 warning，确保本阶段已实现行为对应的 `INV` 全部被测试引用（零未引用），worker 报告必须列出这些 `INV` 及对应测试。`scripts/check_docs.py --strict` 将所有未引用 `INV` 提升为 error，只有当全部文档约束预期均已覆盖时才运行；v0/完整发布验收必须运行 `--strict`。
-7. **文档与代码同一变更**：改变行为、接口、边界、状态机或配置语义时，必须在同一个变更中更新归属文档。只改代码不改规范视为未完成。
-8. **冲突时停止**：若代码与规范不一致，或两份文档矛盾，不要自行选择一边。先指出冲突并请求确认，再把规范改对或把代码改对。
-9. **文档先于实现**：新子系统或跨子系统改动先更新规范与必要的 ADR，再写代码。实现中的新发现如果改变设计，先改文档。
-9.1 **不清楚必须问用户，禁止自行决策**：开发过程中遇到任何设计上不清楚或有歧义的地方——无论产品功能/行为还是技术方案/架构——必须停下来询问用户，不得假设、猜测或自行选定默认方案。未确认前只能作为归属文档中的 `Q-<领域>-<编号>` 记录并等待用户决定。
-10. **链接可用**：跨文档引用使用相对 Markdown 链接，尽量带小节名。不要复制粘贴整段内容。
+1. **单一归属**：一个规则只在一份规范里定义。其他文档链接它或引用其 `INV-*`/`Q-*`，不得复述规则、数字、状态列表或流程。
+2. **篇幅**：每份文档目标 ≤200 行，硬上限 240 行；超过按子问题拆分并更新地图。
+3. **只写当前事实**：使用现在时描述当前设计；不写变更历史，不保留已废弃方案，不引用旧决策记录或临时报告。决策理由写提交说明与 git 历史。
+4. **无决策记录**：本仓库没有决策记录目录或决策日志。需要改变设计时直接重写归属文档的当前事实，并在提交说明中说明理由与被删除的旧概念。
+5. **待定问题就地维护**：未决问题写在其归属文档末尾，编号 `Q-<领域>-<序号>`。解决后把结论写进规范正文并删除该 `Q`；不要建集中列表。
+6. **不变量带编号**：硬约束编号 `INV-<领域>-<序号>`，按领域归类（`DOM`/`HIST`/`THR`/`PERS`/`MOD`/`KER`/`BOT`/`MEM`/`PROTO`），每个编号只在一份文档定义。测试名称或注释必须引用对应 `INV`；引用未定义 `INV` 是 error。已实现行为的 `INV` 必须有测试引用；`check_docs.py --strict` 报告未引用 `INV`，v0 验收必须清零。
+7. **文档与代码同一变更**：改变行为、接口、边界、状态机或配置语义时，必须在同一变更中更新归属文档。未实现的行为不得伪造 `INV` 测试引用。
+8. **冲突时停止**：代码与规范矛盾，或两份规范矛盾时，不自行选择一边；先报告并等待确认。
+9. **不清楚必须问**：开发中遇到设计歧义必须停下询问用户，不得自行假设默认值；未决前只能记录为归属文档的 `Q-*`。
+10. **方案变更连带清理**：推翻旧方案时必须删除旧概念、旧字段、旧接口、旧测试与旧文档，不保留兼容层；提交/PR 附被推翻概念清单、全仓 grep 零命中证据、受影响 `INV`/测试清单。
+11. **文档影响声明**：每次提交/PR 必须包含 `Docs-Impact:`：
+    - 有文档变更：`Docs-Impact: docs/architecture/xxx.md, ...`
+    - 确实无需文档：`Docs-Impact: none - <具体理由>`
+12. **链接可用**：跨文档引用使用相对 Markdown 链接，尽量带小节名，不复制整段内容。
 
-## 决策如何进入文档
-
-新结论出现时按下表分流，不允许只停留在聊天、提交说明或代码注释里：
+## 结论如何进入文档
 
 | 情况 | 必须做什么 |
 |---|---|
-| 结论属于已有主题 | 直接修改对应 `architecture/*.md` 的规范正文；同步更新或新增 `INV`，解决并删除对应 `Q` |
-| 推翻一条已接受的关键决策 | 新增 ADR 写 `Supersedes`，旧 ADR 只改状态行，并修改规范正文 |
-| 跨子系统、有替代方案、未来可能被质疑的选择 | 新增 ADR 记录理由，同时把当前行为写进规范正文 |
-| 尚无结论 | 在归属文档末尾新增 `Q-<领域>-<编号>` |
-| 新主题/新子系统 | 按 `docs/templates/architecture.md` 新建文档，更新上面的地图，必要时补 ADR |
-| 普通目录/crate 增删、重命名、文件移动或模块重组 | 只更新 `architecture/repository.md`，不新建 ADR |
-| 改变 workspace 模型、依赖方向或公共/系统边界 | 新建或取代 ADR，并同步更新 `architecture/repository.md` |
+| 结论属于已有主题 | 修改归属 `architecture/*.md` 正文；同步更新/新增/删除 `INV` 与 `Q` |
+| 跨子系统或改变边界的设计 | 修改所有受影响归属文档；把理由与旧概念删除清单写入提交说明 |
+| 尚无结论 | 在归属文档末尾新增 `Q-<领域>-<序号>`，等待用户决定 |
+| 新主题/新子系统 | 按 [`templates/architecture.md`](templates/architecture.md) 新建文档并更新本文件地图 |
+| 普通目录/crate/模块重组 | 只更新 `architecture/repository.md` |
+| 改变 workspace/依赖方向/公共边界 | 更新 `architecture/repository.md` 与 `scripts/check_deps.py` 矩阵并跑门禁 |
 
-变更流程：先判断归属并更新规范 → 确认设计 → 实现 → 测试引用 `INV` → 运行校验。
+## 校验与模板
 
-每次提交/PR 必须声明文档影响（提交信息正文或 PR 描述中的一行）：
-
-- 有文档变更：`Docs-Impact: docs/architecture/xxx.md, docs/decisions/ADR-xxxx-xxx.md`
-- 确实无需文档：`Docs-Impact: none - <具体理由>`
-
-产品代码（未来 `crates/`、`src/` 下的 Rust 文件）发生变更却没有 `docs/` 变更时，必须显式写 `Docs-Impact: none - <理由>`，否则检查失败。该声明强制每次改动显式回答“文档是否变”，语义正确性仍由评审与测试保证。
-
-## 模板与校验
-
-- 架构文档统一使用 [`templates/architecture.md`](templates/architecture.md)：状态行、范围（负责/不负责）、模型与规则、约束 `INV-*`、待定问题 `Q-*`；有代码后补充实现入口。
-- 本地/CI 校验命令：`python3 scripts/check_docs.py`（默认检查，始终运行）。检查相对链接、地图与文件对应、必填章节、ID 唯一性、ADR 索引一致性、文件长度；当仓库出现 Rust 文件后，引用未定义 `INV` 为 error，已定义但未被代码/测试引用的 `INV` 默认产生 warning。`python3 scripts/check_docs.py --strict` 将全部未引用 `INV` 提升为 error，仅当全部文档约束预期均已覆盖时运行，v0/完整发布验收必须运行（阶段完成要求见维护规则 6）。
-- 文档影响检查：`python3 scripts/check_docs_impact.py --base <ref>`（CI/提交前使用；`<ref>` 为比较基线）。
+- 本地/CI 校验：
+  - `python3 scripts/check_docs.py`：检查相对链接、地图与文件对应、状态行、必填章节、`INV`/`Q` 定义唯一与引用存在、行数上限；默认模式不要求未引用 `INV` 清零。
+  - `python3 scripts/check_docs.py --strict`：额外报告未被任何 Rust 测试/代码引用的 `INV`（warning；v0 验收必须为零）。
+  - `python3 scripts/check_deps.py` 与 `--self-test`：按 [`architecture/repository.md`](architecture/repository.md) 检查真实 manifest 依赖矩阵、分 crate 源码禁词、防作弊与常驻旧概念禁词，并运行负例自测。
+  - `cargo xtask check`：串联 docs → deps（含 self-test）→ `cargo fmt --check` → clippy → test。
+  - `python3 scripts/check_docs_impact.py --base <ref>`：检查产品代码变更是否声明了文档影响。
+- 架构文档统一使用 [`templates/architecture.md`](templates/architecture.md)：状态行、负责/不负责、规则、`INV-*`、实现入口、待定问题。
 
 ## 推荐阅读顺序
 
-- 第一次接触项目：`product.md` → `glossary.md` → `architecture/kernel.md` → `architecture/repository.md` → `roadmap.md`
-- 改调度：`architecture/scheduler.md` + `architecture/persistence.md` + `architecture/threads.md`
-- 改记忆：`architecture/memory-store.md` + `architecture/memory-retrieval.md` + `architecture/scheduler.md`
-- 接模型或工具：`architecture/models.md` + `architecture/tools.md` + `architecture/threads.md`
-- 改对外接口：`architecture/protocol.md` + `architecture/kernel.md`；改持久化/恢复：`architecture/persistence.md` + `architecture/threads.md`
-- 改仓库结构、crate 划分或新增 crate：`architecture/repository.md` + `AGENTS.md`
+- 第一次接触：`product.md` → `glossary.md` → `architecture/kernel.md` → `architecture/repository.md` → `roadmap.md`
+- 改 Thread/fork：`architecture/threads.md` + `architecture/persistence.md`
+- 改调度：`architecture/scheduler.md` + `architecture/threads.md`
+- 改记忆：`architecture/memory-store.md` + `architecture/memory-retrieval.md` + `architecture/threads.md`
+- 接模型/工具：`architecture/models.md` + `architecture/tools.md` + `architecture/threads.md`
+- 改协议/CLI：`architecture/protocol.md` + `architecture/kernel.md`
+- 改持久化/恢复：`architecture/persistence.md` + `architecture/threads.md` + `architecture/models.md`
+- 改仓库/门禁：`architecture/repository.md` + `architecture/testing.md` + `AGENTS.md`

@@ -1,59 +1,85 @@
-# 记忆检索
+# 记忆检索、收集与整理
 
-状态：accepted（2026-12-29）
+状态：accepted（2027-01-01）
 
 ## 范围
 
-负责：记忆全文索引、只读检索工具、事前检索流程、记忆上下文块内容与预算、检索能力的 `agos-bot` 归属与 hook 接入。
+负责：
 
-不负责：记忆文件格式/归属/修订号与变更同步块（见 [`memory-store.md`](memory-store.md)）、Thread 唤醒顺序与 hook 机制（见 [`threads.md`](threads.md)）、内容块在模型协议中的整体投影（见 [`models.md`](models.md)）、Thread 上下文压缩（见 [`threads.md`](threads.md)）、存储引擎与恢复（见 [`persistence.md`](persistence.md)）。
+- memory 启动序列（与存储侧共同完成）、journal 对账、recall（turn-start）、collector（turn-end）、tidy。
+- 上下文注入 `render_context`、5 个只读记忆工具、数据-指令围栏与预算/省略提示。
+- prompt 资产位置、版本常量、内置方式与防作弊约束。
+- recall/collector/tidy 的模型与工具边界、失败/超时/降级/重试/park 策略。
 
-## 归属与索引
+不负责：
 
-- 记忆检索实现位于 L1 `agos-bot` 的 memory 模块（与 store/maintainer 同包），构造 `ContextHook`（`pre_retrieval`/`inject_context`）与只读记忆工具定义（`ToolHook`）经 kernel 公开注入 API 注入 Thread；不依赖 `agos-storage` 或事件日志。Thread 不认识检索内容/记忆业务语义，只接收通用 hook 注入的 `memory_context` 内容块。**M2 状态**：仅保留 `crates/agos-bot/src/memory/` 边界占位与 `TODO(M3)`，不提供索引、检索工具或事前检索 hook/内容块，均留待 M3 实现。
-- 内核/`agos-bot` 从 Bot 的 memory 文件夹派生可搜索索引（v0 以文本全文检索为主；向量/语义检索推迟，不做 v0 依赖）。索引是派生视图，可随时从普通 Markdown 记忆文件重建；**记忆文件才是记忆内容的事实来源**。
-- Maintainer 可额外维护人工可读的目录/索引页，但它不是内核检索的唯一入口。
-- 记忆检索只返回调用方 Bot 命名空间内的内容；索引与检索工具路径不跨 Bot 泄漏。
+- 文件布局/格式、单写者原子提交、保护/版本、degraded 页（见 [`memory-store.md`](memory-store.md)）。
+- Thread/lane/gate/settled/任务表（见 [`threads.md`](threads.md)）、调度与优先级（见 [`scheduler.md`](scheduler.md)）。
+- 模型驱动/投影（见 [`models.md`](models.md)）、hook 注册序（见 [`kernel.md`](kernel.md)）、事件持久化（见 [`persistence.md`](persistence.md)）。
 
-## 事前检索（Pre-retrieval）
+## 启动与 journal 对账
 
-每次唤醒在主 Thread 推理前，按 [`threads.md`](threads.md) 的「唤醒顺序」执行事前检索（通过注入的 hook 实现）：
+- memory startup 在 storage 打开、段图加载、线程 restore/recover 之后执行（顺序见 [`persistence.md`](persistence.md)）：打开合法 Bot Store（redo-tx roll-forward、撕裂行截断）、journal 对账、载 pending 入队、重挂 tidy。
+- **journal 对账**：用 durable turns 投影找出“已终态 root turn 但无 journal 行”（按 `(bot_id, root_turn_id)`）的项，补派 collector（限一次、权限内），量小成本可控；跨重启由 pending 落盘 + journal 身份兜底恰一次。
+- 重启后开放 root turn 无 RecallResult 缓存 → 静态降级；新 root turn 正常走 gate。
+- 缺段/Store 结构损坏/tx 损坏仍 fail-closed（不静默空/截断）；空/损坏/Store 不可用时注入跳过不阻塞。
 
-1. `agos-bot` 的同步 hook 已完成记忆变更同步（必要时在 Thread 状态/事件批次中追加 `MemoryChangeBlock`，见 [`memory-store.md`](memory-store.md)），并追加/消费触发消息批次。
-2. hook 请求 fork 目标 Thread 当前上下文的**只读快照**（经 `HookHost`/Thread 通用能力）；快照必须包含本轮 `MemoryChangeBlock` 与触发消息批次。
-3. 启动临时检索 Subthread（关键路径工作）：
-   - 只读快照、只暴露只读记忆工具；禁止修改记忆、父 Thread 的 inbox 或历史。
-   - 批次内多条用户消息保持为独立、有序的 canonical 消息，禁止合并正文；检索按消息/块顺序处理整个批次。
-   - 判断这批消息是否需要长期记忆；需要时使用只读记忆工具（检索、读取）查找相关记忆，可多轮调用工具；记忆读取直接访问 Bot 普通记忆文件/派生索引（文件式存储，见 [`memory-store.md`](memory-store.md)）。
-   - 产出一段有界的记忆上下文内容：只给出记忆空间**索引**（逻辑引用 + 行范围 + 简要摘要），不包含完整记忆正文；主 Thread 需要细节时通过只读记忆工具读取。
-4. 将结果作为**一个整合后的 `memory_context` 块**追加到原触发消息批次之后，再让主 Thread 正常推理；批次内各项按消息/块顺序合并。一次唤醒最多追加一个 `memory_context` 块。
-5. 临时检索 Subthread 在结果返回、失败或超时后自动终止；其执行 trace 由 `agos-bot`/hook 边界独立保存用于审计，不进入主 Thread 上下文；最终只注入整理后的记忆块。
+## Recall（turn-start）
 
-规则：
+- 每 root turn ≤1 次、在首模型请求前、经 pre-response gate。空记忆/关闭短路（不建线程、不调模型、直接 `Ready`）。
+- 配置：ephemeral `SourceSubthread` + `EqualSource` + `TaskScoped`（anchor=触发批次原文 + ≤6 条/4000 字符窗口）+ 只读工具 + 独立后台 driver。
+- 输入含 `current_date`、静态索引摘要（与 `render_context` 同源）、输出契约与数据-指令围栏。输出严格 JSON：`{"relevant":[{"ref","why"}],"missing"?}`。
+- 模块按权威快照校验 ref/active/数量（≤8 项、`why` 清洗限长、无路径）；摘要由模块从权威快照渲染，不信任模型引文。
+- 默认 **10s 硬超时**（可配置；配置文档突出 5s 档建议）/失败/非法输出 → 静态降级、不重试（attempt 内部状态 Degraded，gate 完成仍 `Ready`）；超时/失败/非法输出都调 `complete_turn_gate(gat_, Ready)` 继续激活。
+- 缓存 `RecallResult(root_key)`：同 root turn 续接/重试复用，按最新快照过滤失效 ref；gate pending 期间后到 steer 不重开 recall；interrupt 清 gate 并级联取消（SourceSubthread）；`GateOutcome::Declined` 拒绝该 root turn 激活（输入留 pending inbox）。
 
-- 记忆块必须标记来源为记忆子系统，不得伪装成用户角色，见 [`threads.md`](threads.md)。
-- 判断为“不需要记忆”时跳过注入，不产生空块。
-- 检索失败、超时或索引不可用时必须降级为“不注入记忆继续”，不能阻塞或卡死主 Thread。
-- 事前检索在用户消息的关键路径上，其检索子线程必须获得足够高的调度优先级，见 [`scheduler.md`](scheduler.md)。
-- 预算按**行数**计算且可配置；早期宽松默认值为 **200 行**，暂不设严格字节上限。超出预算时采用确定性截断，并在块中给出截断/省略信息。
-- `memory_context` 与 `MemoryChangeBlock` 始终追加在 Thread 尾部，禁止注入系统提示词顶部；稳定记忆索引/说明可以放在系统提示词中（类似 `AGENTS.md`），其变更导致模型前缀缓存失效是可接受的。模型协议投影规则见 [`models.md`](models.md)。
-- 除事前检索外，Thread 在自身推理过程中也可主动调用只读记忆检索工具（模型自发查找）。
+## Collector（turn-end）
+
+- 触发：`on_turn_settled`（每 `RootTurnKey` 恰一次，见 `INV-THR-6`）→ 锁内 O(1) busy ingress（busy++，先于异步派发）→ **pending 先落 `state.json` 再调模型** → 每 Bot 串行队列取出（每 Bot 并发 1）→ retire 前保持 busy。
+- 执行：`BotRootDetached` + `Ephemeral` + `LowFloor(200)` + `TaskScoped`（anchor=目标 root turn）+ 只读工具（核实/去重）+ 独立后台 driver；严格 JSON `{summary, writes[], layout?}` → 宿主校验 → 单批提交（journal 行 + 条目 ops + 清 pending）→ retire。
+- 无操作（`writes: []`）是成功（journal 行照写）；校验失败同线程纠错 ≤2 次后 park 并诊断（退避 1s→60s ×2 封顶，重派 ≤3 次），不阻塞后续；同 Thread 严格按 root turn 顺序。
+- 源已删/历史尾部未持久：detached + 只读历史端口（tombstone 可读）仍可完成；历史不可读 → park + 诊断，不伪造。最终回复经 `HookHost::thread_history` 按 `final_reply_message_id` 回查。
+- 每 root turn 恰一行 journal；崩溃窗口（终态 root turn 未落 journal）由启动对账补派兜底。
+
+## Tidy
+
+- 触发条件：时间窗口（默认 03:00–08:00 本地）+ Bot 空闲 + `watermark < yesterday`；空闲追赶不限窗口（防 24/7 忙永不整理）。
+- 新 pending 取消在途 tidy（未提交游标不变）；执行身份 `BotRootDetached` + `Ephemeral` + `LowFloor(200)` + `TaskScoped(Fresh)`。
+- 按 unit（kind → 页 → journal 日期窗口，单 unit 有界）输出增量 `writes + layout`（未列条目原地保留）；校验：仅当前 unit 范围 ID、保护条目仅原样移动、evidence 只增不丢、journal 硬拒、不删条目。
+- 游标与 unit 同批持久；全部 unit 完成才推进 watermark；崩溃从游标续跑。
+- 软目标（页 120 行、shard 200 行）只是 prompt 启发；**机械分片安全阀**：页超 256KiB 或 2000 行时按完整条目搬入自动子页并更新索引，不丢条目。
+- active 常驻；archive/superseded 惰性加载（open 不读 journal、不载冷页）；degraded/frozen 页不移动（见 `INV-MEM-8`）。
+
+## 注入与只读工具
+
+- 单一 `render_context(&MemoryView, &Config, today, Option<&RecallResult>) -> Option<String>` 产出尾部 `ContextBlock`（稳定标记 `<agos_memory_context>`；动态子段 `<agos_recalled_memories>` 空则省略），恒在 TailBlock 末尾、紧邻最新输入（组合根序见 [`kernel.md`](kernel.md)）。
+- 顺序：usage → rules（未分片 = 每条完整单行；分片 = root header + 模块生成页目录 + read 指引）→ recalled → facts/knowledge 索引（新→旧）→ 省略提示（分项精确计数）。
+- 预算：总行预算 200 + 单行显示上限；超限整条省略 + 精确计数 + read 指引，**不截断存储**；每模型请求取最新快照、重试复用、不写 canonical；数据-指令围栏；空/损坏/Store 不可用跳过不阻塞。
+- 5 个只读工具（全部 `NonWaitable`、Bot 身份隔离、无路径泄漏、字符分页）：
+  - `memory_list{kind?,status?,page?,include_pages?,limit,offset}`
+  - `memory_read{refs:[id|page:...], max_chars, offset}`
+  - `memory_search{query,kind?,status?=active,limit}`（active 全文子串）
+  - `memory_search_journal{query?,date_from?,date_to?,thread_id?,turn_id?,limit}`（按日流式摘要检索 + scan 边界/has_more，不伪造全量 total；原文经 ref 回查）
+  - `memory_read_history{thread_id,turn_id?,message_id?,after_message_id?,char_offset?,max_chars,limit}`（经 `thread_history` + 唯一 `filter_history`，tombstone 可读）
+- **没有任何记忆写工具**：主模型与内部任务都只读，写只经 collector/tidy JSON → 宿主校验 → 单写者提交。
+- prompt 资产：`crates/agos-bot/src/memory/prompts/{usage,recall,collect,tidy}.md`，`include_str!` 编译内置 + 版本常量（`collect@N` 等）记入 journal 行与 bench 报告；改 prompt 必升版本；v0 无运行时覆盖；资产与产品源码禁止引用 bench/case/oracle/评分字段（防作弊扫描覆盖非 `.rs` 资产）。
 
 ## 约束
 
-- **INV-RET-1**：每条进入 Thread 的用户消息批次在主 Thread 推理前都必须经过事前检索流程（失败或超时降级放行）。
-- **INV-RET-2**：注入的记忆内容必须是显式的 `memory_context` 块，并携带来源引用。
-- **INV-RET-3**：事前检索不得修改目标 Bot 的记忆，只读。
-- **INV-RET-4**：检索索引与检索结果不得跨 Bot 泄漏。
-- **INV-RET-5**：`memory_context` 只包含记忆空间索引（逻辑引用 + 行范围 + 简要摘要），不得包含完整记忆正文或物理磁盘路径；行预算可配置（早期默认 200 行），截断必须确定并提供省略信息。
-- **INV-RET-6**：临时检索 Subthread 必须 fork 只读快照、只能使用只读记忆工具，在结果/失败/超时后自动终止，trace 独立保存且不进入主 Thread 上下文，禁止消费或修改父 Thread 的 inbox/历史。
+- **INV-MEM-11**：每 root turn 恰一行 journal（身份 `(bot_id, root_turn_id)`）；崩溃窗口由启动对账补派 collector（限一次）兜底，恰一次。
+- **INV-MEM-12**：collector pending 必须先落 `state.json` 再调模型；每 Bot 并发 1，同 Thread 按 root turn 顺序。
+- **INV-MEM-13**：collector 无操作（`writes: []`）是成功（journal 行照写），不得视为失败。
+- **INV-MEM-14**：collector 校验失败同线程纠错 ≤2 次后 park 并诊断（退避 1s→60s ×2 封顶、重派 ≤3 次），不阻塞后续；历史不可读时 park 不伪造。
+- **INV-MEM-15**：recall 每 root turn ≤1 次、首模型请求前、只读 ephemeral 子线程；默认 10s 硬超时，失败/超时/非法输出静态降级不重试且 gate 完成仍 `Ready`。
+- **INV-MEM-16**：collector 为 detached ephemeral（BotRootDetached、LowFloor(200)、TaskScoped anchor=目标 root turn），只读工具、证据可解析、保护/不可变版本遵守 `INV-MEM-7`。
+- **INV-MEM-17**：tidy 水位与游标与 unit 同批持久；保护不动、信息不丢、机械分片不丢条目；state 损坏保守重置（见 `INV-MEM-9`）。
+- **INV-MEM-18**：注入有界（总行预算 200 + 精确省略计数）、单一合并块（`<agos_memory_context>` 唯一尾部 ContextBlock）+ 数据围栏，不写 canonical；空/损坏/Store 不可用跳过不阻塞。
 
-## 事后检查
+## 实现入口
 
-回答完成后对照记忆检查是否违背约束的事后流程暂不设计，不进入 v0。
+- `agos-bot` 的 `memory` 模块（`Spec: docs/architecture/memory-retrieval.md`）：`recall`/`collect`/`tidy`/`render`/`queue`/`tools`/`prompts`。
+- 骨架阶段仅模块占位与 prompt 目录预留；实现按 roadmap S5 落地。
 
 ## 待定问题
 
-- **Q-RET-1**：检索子线程判断“是否需要记忆”的标准与提示词策略；是否与检索合并为一个推理循环。
-- **Q-RET-3**：检索超时阈值与降级策略的具体参数。
-- **Q-RET-4**：全文索引的具体实现与排序/过滤规则；何时引入 embedding 语义检索。
+无。
