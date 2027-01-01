@@ -2,11 +2,20 @@
 //!
 //! Spec: docs/architecture/tools.md
 
+pub mod host;
+pub mod shell;
+pub mod subagent;
+
+pub use host::FakeHost;
+pub use shell::{FakeShell, FakeShellAction, register_fake_shell};
+pub use subagent::{FakeSubagent, FakeSubagentAction, register_fake_subagent};
+
+use crate::engine::{ToolEmission, ToolEngineSink};
 use crate::runtime::{ToolHandler, ToolRuntime};
 use agos_domain::JsonValue;
 use agos_thread::{TaskContext, ToolCallRequest, ToolError, ToolExecution, ToolSpec};
 use std::collections::BTreeMap;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 fn extract_text(input: &JsonValue) -> String {
@@ -35,6 +44,11 @@ fn echo_parameters() -> JsonValue {
     JsonValue::Object(BTreeMap::from([
         ("type".to_owned(), JsonValue::String("object".to_owned())),
         ("properties".to_owned(), JsonValue::Object(properties)),
+        (
+            "required".to_owned(),
+            JsonValue::Array(vec![JsonValue::String("text".to_owned())]),
+        ),
+        ("additionalProperties".to_owned(), JsonValue::Bool(false)),
     ]))
 }
 
@@ -99,29 +113,41 @@ impl FakeGate {
 
     /// Number of calls that entered the gate.
     pub fn entered_count(&self) -> usize {
-        self.state.lock().unwrap().entered
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entered
     }
 
     /// Maximum concurrent calls observed inside the gate.
     pub fn max_concurrent(&self) -> usize {
-        self.state.lock().unwrap().max_concurrent
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .max_concurrent
     }
 
     /// Current number of active calls inside the gate.
     pub fn active_count(&self) -> usize {
-        self.state.lock().unwrap().active
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .active
     }
 
     /// Wait until at least `count` calls entered or the timeout expires.
     pub fn wait_entered(&self, count: usize, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         while state.entered < count {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return false;
             }
-            let (guard, _) = self.cv.wait_timeout(state, remaining).unwrap();
+            let (guard, _) = self
+                .cv
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
             state = guard;
         }
         true
@@ -129,28 +155,28 @@ impl FakeGate {
 
     /// Release one waiting call.
     pub fn release_one(&self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.permits += 1;
         self.cv.notify_all();
     }
 
     /// Release all waiting and future calls until closed.
     pub fn release_all(&self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.open = true;
         self.cv.notify_all();
     }
 
     /// Close the gate so waiting/future calls fail as cancelled.
     pub fn close(&self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.closed = true;
         self.cv.notify_all();
     }
 
-    /// Build a tool spec for this gate with the given name.
+    /// Build a permissive tool spec for this gate with the given name.
     pub fn spec(&self, name: impl Into<String>) -> ToolSpec {
-        ToolSpec::new(name.into(), echo_parameters())
+        ToolSpec::new(name.into(), JsonValue::Null)
     }
 
     /// Build the handler that blocks until released.
@@ -158,7 +184,7 @@ impl FakeGate {
         let gate = Arc::clone(self);
         Arc::new(move |call: &ToolCallRequest, _ctx: &TaskContext| {
             let text = extract_text(&call.input);
-            let mut state = gate.state.lock().unwrap();
+            let mut state = gate.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.entered += 1;
             state.active += 1;
             if state.active > state.max_concurrent {
@@ -178,7 +204,7 @@ impl FakeGate {
                     state.permits -= 1;
                     break;
                 }
-                state = gate.cv.wait(state).unwrap();
+                state = gate.cv.wait(state).unwrap_or_else(PoisonError::into_inner);
             }
             state.active -= 1;
             gate.cv.notify_all();
@@ -193,6 +219,46 @@ impl FakeGate {
     /// Register a named gate tool in a runtime; returns whether it became the owner.
     pub fn register(self: &Arc<Self>, runtime: &mut ToolRuntime, name: impl Into<String>) -> bool {
         runtime.register(self.spec(name), self.handler())
+    }
+}
+
+/// Recording sink collecting engine emissions in order.
+#[derive(Debug, Default)]
+pub struct CollectingSink {
+    emissions: Mutex<Vec<ToolEmission>>,
+}
+
+impl CollectingSink {
+    /// Construct an empty sink.
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Snapshot collected emissions.
+    pub fn emissions(&self) -> Vec<ToolEmission> {
+        self.emissions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Drain collected emissions.
+    pub fn take(&self) -> Vec<ToolEmission> {
+        std::mem::take(
+            &mut *self
+                .emissions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+}
+
+impl ToolEngineSink for CollectingSink {
+    fn emit(&self, emission: ToolEmission) {
+        self.emissions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(emission);
     }
 }
 
@@ -258,6 +324,17 @@ mod tests {
                 .start(call("fake_echo", JsonValue::Null), &denied)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn fake_echo_validates_required_arguments() {
+        let mut runtime = ToolRuntime::new();
+        assert!(register_fake_echo(&mut runtime));
+        let ctx = context(ToolPolicy::All);
+        let error = runtime
+            .start(call("fake_echo", JsonValue::Object(BTreeMap::new())), &ctx)
+            .expect_err("missing text");
+        assert_eq!(error.agos_code.as_deref(), Some("missing_argument"));
     }
 
     #[test]

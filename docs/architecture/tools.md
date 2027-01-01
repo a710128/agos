@@ -20,30 +20,34 @@
 
 ## 工具表面与派发
 
-- `ToolSpec{name, description, parameters, waitability}`；`waitability` 为 `Waitable | NonWaitable`，**不持久化**，每次按当前注册表分类。
-- `ToolPolicy{All, Allow(BTreeSet<ToolName>), None}` 在 specs 与 dispatch 同源过滤：允许列表决定模型可见工具与实际可派发工具，二者不可能漂移。
-- **单一 owner 映射**：`tool_name → hook`；重名首者生效并记录诊断。specs、dispatch、未知工具错误与工具失效注记扫描使用同一映射；同名分类变化只影响后续请求，不迁移/取消已有 Job。
-- 派发：同一 Step 内多个工具调用在共享执行池并行执行（不占模型槽）；工具结果写回为独立 canonical Message（见 [`threads.md`](threads.md)）。工具失败只作为工具结果/错误反馈，不使 Thread 崩溃、不丢输入。
-- 幂等：工具调用键 `(bot_id, idempotency_key)`，同键同规范参数返回缓存结果，不同参数报 `idempotency_conflict`；`ToolIdempotencyGuard` 与只读 `HookLedgerSource` 由 server 组合根用 storage 实现适配后注入，`agos-tools` 不接触 storage 类型/SQL。
-- 工具只读服务经组合根注入适配器；memory 的只读工具是 `agos-bot` 自己的 `ToolSource`，闭包捕获 Store 快照（见 [`memory-retrieval.md`](memory-retrieval.md)）。主模型与内部任务都没有任何记忆写工具。
-- fake 工具（`fake_echo`、`fake_gate`、`fake_shell`、`fake_subagent` 等）只在 `test-support` feature 编译；生产默认工具注册表为空、不编译 fake。
-- S1 最小壳：`ToolRuntime` 是唯一 owner 映射（`BTreeMap<ToolName, entry>` + 注册序 + 重名首者诊断 `diagnostics`），`ToolSource::specs` 与 `start` 对同一映射应用 `TaskPolicy` 过滤并返回同一错误码（`tool_not_allowed`/`unknown_tool`）；`test-support`（或 crate 测试构建）提供 `fake_echo`（回显输入文本）与 `FakeGate`（`wait_entered`/`release_one`/`release_all`/`close`，统计 `max_concurrent` 供并发/取消测试）。Job/wait/subagent 语义留 S6。`ToolRuntime`/Thread 目前把 `ToolSpec.parameters: JsonValue` 以 null schema 传给 `ToolDefinition`（thread 不依赖 serde_json）；由 S6 负责在模型层做 JsonValue→模型参数 schema 转换，S6 前不得接真实驱动并宣称完整工具 schema 支持（见 `models.md`）。
+- `ToolSpec{name, description, parameters, waitability}`；`waitability` 为 `Waitable | NonWaitable`，**不持久化**，每次按当前注册表分类（`ToolRuntime::waitability`/`update_waitability`）；同名分类变化只影响后续请求，不迁移/取消已有 Job。
+- `ToolPolicy{All, Allow(BTreeSet<ToolName>), None}` 在 specs 与 dispatch 同源过滤：允许列表决定模型可见工具与实际可派发工具，二者不可能漂移；策略拒绝返回 `tool_not_allowed`，允许但未注册返回 `unknown_tool`。
+- **单一 owner 映射**：`tool_name → entry`；重名首者生效并记录诊断。`ToolRuntime` 是 tools bundle 内唯一真相，`ToolSource::specs`/`start`/`dispatch`/失效注记扫描使用同一映射；kernel 的 composite `ToolSource` 只按 bundle 注册序做跨 source 首者合并并记录同一规则诊断，不维护第二份 tools 内名字表。
+- 派发：`ToolRuntime::dispatch(call, task, env, options)` 接受注入的 `DispatchEnv{host?, hook_host?, executor?, thread_service?}`；同一 Step 内多个工具调用由 Thread 在共享执行池并行调用，工具阶段不占模型槽。`ToolSource::start` 等价于无线程 host 的默认 dispatch（兼容旧调用）。
+- 参数校验：`ToolSpec.parameters` 支持 JSON schema 子集 `type`（字符串或数组）、`required`、`properties`、`additionalProperties`（存在对象关键字时默认 `false`，未知参数拒绝）、`items`、`enum`、`minimum`、`maximum`；`Null` schema 不约束（兼容旧工具）。校验失败作为模型可见工具错误返回，不使 Thread 崩溃。
+- 稳定错误码（`agos_tools::codes`）：`unknown_tool`、`tool_not_allowed`、`invalid_arguments`、`missing_argument`、`invalid_argument_type`、`unknown_argument`、`idempotency_conflict`、`not_backgroundable`、`job_not_found`、`wait_rejected`、`cancelled`、`tool_panic`、`spawn_failed`、`subagent_unavailable`、`subagent_spawn_failed`、`subagent_failed`、`fake_shell_failed`。工具失败返回错误结果/错误，`ToolExecution.is_error` 仍表示模型可见错误结果。
+- 工具实现：兼容 `ToolHandler` 闭包；新实现实现 `ToolInvoker`（`prepare` 可在 `job.started` 前创建 subagent 子线程；`invoke` 接收 `ToolCallContext`）。上下文含 `bot_id`/`thread_id`/`task_tag`/`tool_policy`/`request`（调用 id、attempt）/`waitability`/`job_type`/`background`/`job_id`/`cancellation`/`host`/`hook_host`/只读 `ToolThreadService`/`ids`；`bind_child_thread` 可回填子线程。派发与 `prepare`/`invoke` 均用 panic 隔离，panic 返回 `tool_panic` 或使 Job 以错误结束，不崩 Thread。
+- 幂等：键 `(bot_id, idempotency_key)`；`ToolIdempotencyGuard::{lookup, record}` 与只读 `HookLedgerSource::load_rows(bot, thread, extension)`（opaque `HookLedgerRow{extension, key, payload}`）由组合根用 storage 适配后注入，`agos-tools` 不接触 storage 类型/SQL。同键同工具同规范参数（JSON 规范文本）返回缓存结果（含缓存错误），不同工具/参数返回 `idempotency_conflict`。默认 `ToolRuntime::new()` 使用内存 guard，组合根用 `with_ports`/`with_guard` 注入持久适配器；`MemoryIdempotencyGuard`/`MemoryHookLedger` 供测试。工具只读服务经组合根注入适配器；memory 的只读工具是 `agos-bot` 自己的 `ToolSource`，闭包捕获 Store 快照（见 [`memory-retrieval.md`](memory-retrieval.md)）。主模型与内部任务都没有任何记忆写工具。
 
 ## Job、wait 与 subagent
 
-- 后台任务 Job 身份复用起源 `call_id`（`call_<uuidv7>`）；只有显式可后台工具（如 fake shell/subagent）可 `background:true` 后台运行或被 `thread.background` 转为后台观察；普通工具在 Step 内完成。
-- 通知只归所属线程：Job 完成/失败/取消经 synthetic inbox 通知所属线程（默认 steer/wake；重启取消通知 `wake=false`）；fork 不继承源 Job 通知；`thread.background` 转后台后子线程/Job 继续运行，原前台调用以成功结果 `status="running"` 返回并注册合成通知。
-- `wait` 工具只等待当前 Thread 自己的后台任务；只有创建者父线程可等待自己的子线程（兄弟/祖父/fork/其他线程拒绝且不建等待边、不泄露状态）。等待成功取得结果时抑制/取消重复合成通知（`notification_state=consumed_by_wait`），并发等待共享结果且通知只处理一次。`timeout_ms` 到期只结束本次等待、不取消任务、不转后台、不消费结果；同刻任务终态与超时先检查终态不误报/不丢结果。
-- `thread.background`（协议方法）把当前阻塞该 Thread 的前台可后台工具转后台观察：无阻塞前台 Job 返回空列表且无事件；已转后台调用不占模型槽；等待引用移除/优先级还原由调度核心串行处理（见 [`scheduler.md`](scheduler.md)）。
-- subagent：运行在子线程上的代理执行单元（fake 提供测试版本）；子线程重启不自动恢复，未完成工作统一清理为 cancelled；权属与级联见 [`kernel.md`](kernel.md)、[`threads.md`](threads.md)。
-- 恢复 at-most-once：未终态工具/Job 统一清理为 cancelled，不重跑；终态复用，不重复追加事件；过期未完成 Job 取消并按通知矩阵补/不补通知（见 [`persistence.md`](persistence.md)）。
+- **Job 身份与事件**：Job id 复用起源 `call_id`（`call_<uuidv7>`）。`ToolEngine` 产生有序 `ToolEmission`（`Event{bot_id, thread_id, payload}` 或 `Notification{bot_id, thread_id, item}`），由组合根注入 `ToolEngineSink` 同步 O(1) 入队，或从 `take_emissions()` 取出；Thread/kernel 负责发布持久事件/入队 inbox。引擎产生 `job.started`、`job.backgrounded`、`job.completed`、`job.wait_consumed`、wait 消费时的 `inbox.cancelled(wait_consumed)` 与合成通知。
+- 只有 `Waitable` 工具可后台：`DispatchOptions.background` 或输入对象 `background:true`（schema 需允许）使调用立即以成功结果 `status="running"`（`result` JSON 同形）返回；`NonWaitable` 请求后台返回 `not_backgroundable`。普通工具在 Step 内完成；前台 `Waitable` 调用同样走 Job 记录（无通知），完成后返回结果。
+- 后台执行在注入的 `ToolExecutor`（`HookHost::spawn_blocking`、`ThreadHost::spawn_blocking` 或默认 `ThreadExecutor`）上运行，不占模型槽；`job.started{background:true}` 必须带 `notification_id`。取消/中断/终止通过协作取消令牌收敛，终态 Job 忽略迟到/重复完成（不重跑、不重复追加事件/通知）。
+- 通知只归所属线程：Job 完成/失败/取消经合成 inbox 通知 `thread_id`（`ItemType::Synthetic`、默认 `Delivery::Steer`、`wake=true`、`metadata{notice,job_id,status}`）；恢复/关闭取消通知 `wake=false`；fork 不继承源 Job 通知。`ToolEngine::mark_notification_delivered` 记录已投递。
+- `thread.background`：`ToolRuntime::background_thread(thread_id)`/`ToolEngine::background_thread` 把该线程当前阻塞的前台 Job 转后台观察（不取消工作），分配 `notification_id`、发 `job.backgrounded`，原前台调用返回 `status="running"`；无匹配返回空列表且无事件；已转后台/终态 Job 不再转换。
+- `wait` 工具（`register_wait_tool` 注册，name=`wait`，`NonWaitable`；schema `{job_id?|child_thread_id?, timeout_ms?}` 恰一目标）：只等待当前 Thread 自己的 Job 或创建者父线程等待自己的 subagent 子线程；跨线程/兄弟/祖父/fork/非创建者返回 `wait_rejected`，不建等待边、不泄露状态、不改通知。Job 等待状态 `ok|error|running|timeout`；子线程等待通过 `ThreadHost::begin_wait/end_wait` 建/释放等待边（`begin_wait` 拒绝时无等待边/无 `end_wait`）。`timeout_ms` 到期只结束本次等待，不取消任务、不转后台、不消费结果；同刻终态与超时先检查终态。等待成功消费结果时 `notification_state=consumed_by_wait`，抑制/取消重复合成通知（已 admitted 的通知发 `inbox.cancelled(wait_consumed)`），并发等待共享结果且 `job.wait_consumed`/通知只处理一次（`wait_call_ids` 排序去重）。
+- subagent：`register_subagent_tool` 通过 `HookHost::spawn_task_thread(TaskSpec{ForkFrom, SourceSubthread, tool_policy 继承源})` 创建子线程并登记 `SubagentInfo{child_thread_id,parent_thread_id,bot_id,job_id,status,...}`；kernel 在子线程结算时调用 `complete_subagent_for_kernel`/`ToolEngine::complete_subagent_child` 交付 `Completed|Failed|Cancelled`，等待工具侧 handler 返回并完成 Job。子线程重启不自动恢复，未完成工作统一 cancelled；权属与级联见 [`kernel.md`](kernel.md)、[`threads.md`](threads.md)。`fake_subagent` 提供脚本化完成/失败/阻塞/取消控制器并走同一引擎/通知/等待边。
+- 恢复 at-most-once：`plan_tool_recovery(open_tools, jobs)` 计算未终态工具/Job 取消（通知 `wake=false`）与终态复用清单；`ToolEngine::apply_recovery(bot, thread, jobs, open_tools)` 将恢复事实同步为内存状态（运行中 → cancelled、已终态复用，不重跑、不追加事件）；实时取消用 `cancel_thread_jobs(..., wake=false)`（幂等、迟到结果丢弃）。`ExtensionRuntime::restore_thread` 读取只读 ledger 的 `kind=job` opaque 行并应用同一恢复。过期未完成 Job 的持久取消/补通知由 Thread 恢复负责（见 [`persistence.md`](persistence.md)）。
 
 ## Waitability 与工具失效注记
 
-- Waitability 不持久化：`tool.call.started`/`tool_calls` 无 waitability 字段；恢复/fork 未终态一律取消不重跑，已终态历史不改写。
-- 工具失效注记：当已持久历史（含 fork 前缀/Job 事实）引用的工具名在当前注册表中缺失/改名时，模型投影在全部 canonical 消息投影之后输出确定性 `Notice`（稳定标记 `<agos_tool_unavailable>`，provenance `system`），列出缺失工具名与来源引用；排序去重、幂等、每请求按当前注册表重算。
-- 注记只存在于模型投影尾部：不写 canonical history、不写事件、不改旧前缀；fork 的注记只追加在共享前缀之后且不写源 Thread；重启/压缩后按已持久记录重新检测。同名分类变化不触发注记，已有 Job 不迁移/取消。
-- 注记与错误上下文注记（`<agos_error_context>`）独立并存；无缺失工具时不输出。
+- Waitability 不持久化：`tool.call.started`/`tool_calls`/Job 事件无 waitability 字段；恢复/fork 未终态一律取消不重跑，已终态历史不改写；同名分类变化不迁移/取消已有 Job。
+- 工具失效注记：`collect_tool_references(history)` 扫描逻辑历史（含共享 fork 前缀）中的 `tool_call` 消息块、工具结果消息/provenance、`tool.call.started`、`job.started` 引用；入口 `tool_unavailable_notice(references_or_history, is_available)`、`tool_unavailable_notice_for_history`、`tool_unavailable_notice_with_extra(history, snapshot/fork-prefix refs)`、`restored_tool_references(open_tools, jobs)` 与 `ToolRuntime` 的 `ContextHook::on_wake` 返回确定性 `Notice`（marker `<agos_tool_unavailable>`、provenance `system`），按缺失工具名排序去重并列出稳定来源引用。每请求按当前注册表重算，不写 canonical/事件、不改旧前缀，fork 只追加不写源；无缺失返回 `None`；同名分类变化不触发；与 `<agos_error_context>` 独立并存。
+
+## Fake 工具与 feature 边界
+
+- fake 工具只在 `test-support` feature 或 crate 测试构建编译（`src/fakes.rs` 及子模块），生产默认注册表为空、不含 fake。`fake_echo`（schema 校验 `text` 必填）、`FakeGate`（`wait_entered`/`release_one`/`release_all`/`close`，统计 `max_concurrent`）、`FakeShell`（`Waitable`/`JobType::Shell`；`schedule_complete/fail/block/cancel` 与 `release_next/fail_next/cancel_next/release_all/cancel_all`，条件变量/协作取消控制，无 sleep；`wait_entered/wait_cancelled/wait_idle` 与计数）、`FakeSubagent`（`Waitable`/`JobType::Subagent`；`schedule_complete/fail/block/cancel`、`complete/fail/cancel(child)`、`wait_children`/`child_ids`）与 `FakeHost`（记录等待边/通知/子线程创建，可拒绝 wait 或关闭 spawn）、`CollectingSink`。注册 helper `register_fake_echo`/`register_fake_shell`/`register_fake_subagent`/`register_wait_tool`/`register_subagent_tool` 供测试与 kernel 集成测试使用；fake 不执行真实 shell/网络/文件系统操作。
 
 ## 约束
 
@@ -58,8 +62,7 @@
 
 ## 实现入口
 
-- `agos-tools`（`Spec: docs/architecture/tools.md`）：工具注册/派发/幂等守卫/Job/wait/subagent/policy 过滤/fake（`test-support`）。
-- 骨架阶段仅模块占位；实现按 roadmap S1/S3/S6 落地。
+- `agos-tools`（`Spec: docs/architecture/tools.md`）：`runtime`（注册/上下文/策略/校验/派发/幂等/panic 隔离）、`engine`/`job_types`（Job/通知/wait/subagent 状态与排放）、`wait`/`subagent`（内置工具）、`schema`、`idempotency`（guard/只读 ledger 端口与内存实现）、`recovery`、`unavailable`、`extension`（`ContextHook`/`LifecycleObserver`/`ExtensionRuntime` 适配）、`fakes`（`test-support`）。生产默认注册表为空；S6b 由 kernel/组合根接线端口、事件 sink 与 fake 注入。
 
 ## 待定问题
 

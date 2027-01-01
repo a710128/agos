@@ -31,7 +31,7 @@
 | `agos-kernel` | L1 | 薄编排：两阶段构造、注册表、facade、subscribe 接线、启动/恢复装配、端口实现（`ThreadHost/HookHost/BotThreadHost`）、hook 固定顺序注册、`ExtensionRuntime` 注册表、`wait_for_extension_idle`、retire/ephemeral 清理 | L0 全部 + `agos-bot` |
 | `agos-bot` | L1 | Bot 聚合/生命周期事件、`BotDirectory` 所有权树、确定性级联与重启收敛计划、memory 模块（store/journal/render/queue/recall/collect/tidy/只读工具/prompts/fs）与 `MemorySubsystem` | `agos-domain`, `agos-thread`, `agos-model`, `serde_json` |
 | `agos-protocol` | L2 | JSON-RPC 2.0 + NDJSON 编解码、方法表、错误码；无事件 DTO | `serde`, `serde_json`, `agos-domain` |
-| `agos-tools` | L2 | Tool 注册/派发/幂等守卫/Job/wait/subagent、`ToolPolicy` 统一过滤；fake 仅 `test-support` feature | `agos-domain`, `agos-thread`, `agos-model`, `serde_json` |
+| `agos-tools` | L2 | Tool 注册/派发/参数校验/幂等守卫/只读 ledger 端口、Job/wait/subagent 引擎与通知、waitability/工具失效注记、`ContextHook`/`LifecycleObserver`/`ExtensionRuntime` 适配；fake 仅 `test-support` feature；不接触 storage 类型/SQL | `agos-domain`, `agos-thread`, `agos-model`, `serde_json` |
 | `agos-model-rig` | L2 | 唯一接触 rig-core/tokio/HTTP 的真实驱动适配（角色/缓存/推理内容渲染、错误映射、取消、共享 tokio runtime） | `agos-model`（后续允许 `rig-core`/`tokio`/`reqwest`） |
 | `agos-server` | L2 | 产品组合根：构造 driver/tools/memory/storage 适配器并注入 kernel；UDS、EventHub、`config.toml`、v0 RPC、Internal 过滤、`thread.get` 组合历史 | `agos-kernel`, `agos-bot`, `agos-protocol`, `agos-tools`, `agos-model-rig`, `agos-storage`, `agos-domain`, `agos-model`, `toml` |
 | `agos-cli` | L2 | lib=client（连接/请求/订阅/快照对账）、bin=CLI `agos` | `agos-protocol`, `agos-domain` |
@@ -105,7 +105,7 @@ L0: thread ─▶ domain, model            （不依赖 scheduler/storage/runtim
 
 - 根 `Cargo.toml`、`crates/*/Cargo.toml`、`crates/*/src/{lib,main}.rs`；`xtask/src/main.rs`（`Spec: docs/architecture/repository.md`）。
 - `scripts/check_deps.py`、`scripts/check_docs.py`、`scripts/check_docs_impact.py`；`.github/workflows/ci.yml`。
-- 骨架阶段 15 个 crate 仅占位（可编译、clippy 无警告），业务实现按 roadmap S1–S7 落地。
+- 骨架阶段 15 个 crate 仅占位（可编译、clippy 无警告），业务实现按 roadmap S1–S7 落地；`agos-tools` 已在 S6a 实现完整库面（kernel 接线留 S6b），`test-support` 仅编译 `fakes` 模块、不增加依赖。
 
 ## 待定问题
 
