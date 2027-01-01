@@ -203,12 +203,8 @@ struct NamedSource {
 }
 
 impl ToolSource for NamedSource {
-    fn specs(&self, ctx: &TaskContext) -> Vec<ToolSpec> {
-        if ctx.tool_policy.allows(&self.spec.name) {
-            vec![self.spec.clone()]
-        } else {
-            Vec::new()
-        }
+    fn specs(&self, _ctx: &TaskContext) -> Vec<ToolSpec> {
+        vec![self.spec.clone()]
     }
 
     fn start(&self, call: ToolCallRequest, ctx: &TaskContext) -> Result<ToolExecution, ToolError> {
@@ -224,7 +220,7 @@ impl ToolSource for NamedSource {
 }
 
 #[test]
-fn inv_ker_4_single_owner_mapping_first_wins_and_policy_filters_specs_and_dispatch() {
+fn inv_ker_4_single_owner_mapping_first_wins_and_policy_authorizes_dispatch() {
     let clock = manual_clock();
     let ids = deterministic_ids();
     let driver = RecordingDriver::new(vec![
@@ -287,7 +283,7 @@ fn inv_ker_4_single_owner_mapping_first_wins_and_policy_filters_specs_and_dispat
     assert!(second.calls.lock().unwrap().is_empty());
     assert_eq!(extra.calls.lock().unwrap().len(), 1);
 
-    // Per-thread ToolPolicy narrows both specs and dispatch on a fork.
+    // Per-thread ToolPolicy authorizes dispatch only; visible tools stay identical.
     let allowed = BTreeSet::from([ToolName::new("dup")]);
     let fork_id = kernel
         .fork_thread(
@@ -303,9 +299,17 @@ fn inv_ker_4_single_owner_mapping_first_wins_and_policy_filters_specs_and_dispat
     assert!(observer.wait_count(2, Duration::from_secs(5)));
     let inputs = driver.inputs();
     let fork_tools = inputs.last().unwrap().tools();
-    assert_eq!(fork_tools.len(), 1);
-    assert_eq!(fork_tools[0].name(), "dup");
+    assert_eq!(fork_tools.len(), 2);
+    let mut fork_tool_names: Vec<&str> = fork_tools.iter().map(|tool| tool.name()).collect();
+    fork_tool_names.sort();
+    assert_eq!(fork_tool_names, vec!["blocked", "dup"]);
     assert_eq!(extra.calls.lock().unwrap().len(), 1);
+    let last_input = inputs.last().unwrap();
+    assert!(last_input.tail_blocks().iter().any(|block| {
+        block.marker.as_str() == TOOL_PERMISSION_MARKER
+            && block.content.contains("allowed tools: dup")
+            && block.content.contains("forbidden tools: blocked")
+    }));
     let fork_history = kernel
         .thread_history(&bot_id, &fork_id, HistoryQuery::default())
         .unwrap();

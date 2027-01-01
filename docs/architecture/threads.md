@@ -8,7 +8,7 @@
 
 - Thread 生命周期、执行相位、lane 与锁纪律、inbox/消息/Turn/Step、恢复与终止语义。
 - 共享不可变历史段上的 `HistoryChain`、逻辑历史、提交封段与轻量 fork（捕获、init、零复制、删除）。
-- 预响应 gate、`TurnSettled` 富形状、`ForkOptions`/`TaskSpec`/`TaskWindow` 统一任务表面、内部任务表。
+- 预响应 gate、`TurnSettled` 富形状、`ForkOptions`/`TaskSpec` 统一任务表面、内部任务与 fork/非 fork 形态表。
 - hook 执行点与锁外约定（注册与组合根拼接序归 [`kernel.md`](kernel.md)）。
 
 不负责：
@@ -22,6 +22,8 @@
 
 - 生命周期（持久单调）：`Active → Terminated → Deleted`。执行相位（内存）：`Idle | GatePending | Working`。调度相位由 scheduler 派生（见 [`scheduler.md`](scheduler.md)），Thread 经 `ThreadHost` 发意图。
 - **ThreadOrigin（显式、创建后不可变）**：`User | Automated`（`agos_domain::ThreadOrigin`，`thread.created` payload 字段并持久化到 `threads.origin`）。用户入口创建默认 `User`：`Kernel::create_thread`/v0 `thread.create`、`Kernel::fork_thread`/v0 `thread.fork`（含 fork-of-fork，`ForkOptions.origin` 默认 `User`）；代码自动 fork/内部任务为 `Automated`：`HookHost::spawn_task_thread`/`TaskSpec`（ForkFrom/Fresh、recall/collector/tidy/subagent）与 `ForkFactory::fork_thread` 强制 `Automated`（`Kernel::fork_thread` 保留显式 `ForkOptions.origin`）。`ThreadConfig.origin`/`ThreadState.origin`/`TaskContext.origin`/`PreResponseCtx.origin`/`TurnSettled.origin` 携带同一值，恢复时由 `threads.origin` 还原，持久化 Automated 线程重启后仍为 Automated。可见性单一规则：仅 `origin == User` 且 durable 且 `task_tag == None` 为 `Public`；Ephemeral、task_tag 或 `Automated`（含 durable 代码 fork）均为 `Internal`（协议 `not_found`）。
+- **fork 缓存兼容契约（无例外类别）**：所有真正的 fork（普通 User fork/fork-of-fork、recall fork、collector fork）必须与源 Thread 共享相同 system prompt（含静态 system sections 与 memory usage，按注册序逐字节一致，不含 thread/root/时间/fork hint 内容）、相同可见 tools（名字/描述/schema/顺序/有效 ToolPolicy 继承源，`ToolSource::specs` 不因权限收窄）、相同完整共享 history 前缀（投影/序列化字节一致，无 ID/thread_id/时间戳）与同一 provider/model/options（`ForkOptions.driver=None` 默认继承源 driver/model；同模型独立 driver 实例也同前缀）。fork 自己的任务指令/hint/返回/权限提示/记忆 `TailBlock` 只追加在共享前缀之后；工具续接/模型重试/每 root turn 冻结快照不改变共享前缀。缓存命中固有前提是相同 provider/model/options（显式改模型即换模型）；计算口径见 [`models.md`](models.md) `ProviderCachePrefix`/`match_cache_prefix`（段级 LCP：system→tools→messages，identity 为 provider/model/options 门禁，首个差异之后不计命中）。
+- **非 fork 形态**：tidy 是 `TaskOrigin::Fresh` 独立后台整理任务（非 ForkFrom，不共享/不要求源前缀）；subagent 是 `TaskOrigin::Fresh` 独立 Automated Thread（自有上下文/system/tools，不继承源前缀）；二者不归入 fork 契约。`ThreadOrigin::Automated` 只抑制动态 memory hooks/gate/collector 递归，不得改变 fork 继承的静态 system prompt、完整 history 或可见 tools 前缀。
 - 每个 Thread 有 `ThreadLane`：FIFO 命令信箱 + 单飞（由共享执行池排空，不每 Thread 常驻线程）。同 Thread 串行、跨 Thread 并行、Step 内工具并行。
 - 锁纪律：`Mutex<ThreadState>` 只在 lane 内短临界；持锁不做 I/O、不调外部 hook、不等另一 lane。
 - 活跃状态（`pending_inbox`/`tool_calls`/`turns`/`step`/`terminal_error`/`resume_counts`/`interrupted_suspended`/`job_facts`）只从 own 段/own 事件派生；共享前缀不进入活跃 ledger。
@@ -63,9 +65,8 @@ pub struct ForkOptions {
     pub durability: Durability,            // Durable | Ephemeral
     pub ownership: Ownership,              // SourceSubthread | BotRootDetached
     pub priority: PriorityPolicy,          // EqualSource | LowFloor(u8) | Fixed(u8)
-    pub model_projection: ProjectionScope, // Full | TaskScoped(TaskWindow{recent, anchor})
-    pub driver: Option<Arc<dyn ModelDriver>>, // None = 内核默认/后台 driver
-    pub tool_policy: ToolPolicy,           // All | Allow(BTreeSet<ToolName>) | None
+    pub driver: Option<Arc<dyn ModelDriver>>, // None = ForkFrom 继承源 driver；Fresh 用后台 driver
+    pub tool_policy: ToolPolicy,           // dispatch 授权；不裁剪可见 tools
     pub task_tag: Option<TaskTag>,         // opaque；visibility/递归抑制/统计过滤
     pub budgets: TaskBudgets,              // {max_tool_steps, max_model_calls, deadline_ms}
     pub hint: Option<HintSpec>,            // 注入 init 段的合成任务指令
@@ -80,20 +81,21 @@ pub struct TaskSpec {                      // 内部任务线程的唯一申请�
 - 优先级数值方向见 [`glossary.md`](../glossary.md)（0 最高、255 最低，数值越大优先级越低）。解析：`EqualSource` = 源 base（subthread）或 bot base（detached/Fresh）；`LowFloor(f)` = `max(f, 源/bot base)`（detached 内部任务默认 `LowFloor(200)`）；`Fixed(v)` = 显式值（`u8` 范围内 clamp）。SourceSubthread 最终 base 一律 `max(source_base, 解析值)`，子线程不可高于源；detached 无源 base 下限（仅受 `LowFloor`/`Fixed`/Bot 缺省）。内部任务不建 WaitingChild 边（无优先级继承环）。
 - **Durability/Ownership**：`Ephemeral` 零 storage 行、不挂 storage 订阅、不进恢复、重启消失、`retire_thread` O(1) 幂等移除 registry/所有权/scheduler/订阅，busy 在清理完成后才清；`Durable` 正常持久化/恢复。`SourceSubthread` 随源删/终止级联，`BotRootDetached` 源删存活、Bot 删取消；**durable `BotRootDetached`（ForkFrom 与 Fresh）显式拒绝**（`ForkError::InvalidOptions`/`HostError::Invalid`），因 Task 元数据（kind/tag/policy/budgets/hint/driver）未持久化，禁止恢复成 Root 自动续跑（见 `Q-KER-2`）；detached 内部任务用 Ephemeral，ephemeral detached ForkFrom 合法（源仍注册时即使已 Terminated/Deleted 也可捕获前缀，Bot 已删仍拒绝）。
 - **Budgets**：`max_tool_steps`/`max_model_calls` 是 Thread 循环硬限，超限收敛为终态 `budget_exceeded` 失败并只 settle 一次；`deadline_ms` 在 root 激活时经 `HookHost::schedule_deadline`（token 为线程 id）安排，到点 `interrupt_thread` 协作取消，取消后迟到模型/工具结果丢弃，settle/close/interrupt 清理 deadline。
-- **driver**：`driver: Option<Arc<dyn ModelDriver>>` 为 `Some` 时覆盖该线程 driver；`None` 使用环境默认（普通 fork 为主 driver，TaskSpec 内部任务为 `background_driver`）；调度模型池按线程 driver 的 `(driver_name(), model_name())` 匹配。`tool_policy` 在 specs 暴露与 dispatch/未知工具/不可用扫描同一映射上收窄，仅可削减已注册工具，重名 owner 首者保留并记诊断；未知/被禁调用返回模型可见工具错误，不崩线程。
+- **driver**：`driver: Option<Arc<dyn ModelDriver>>` 为 `Some` 时覆盖；`None` 时 ForkFrom（含 recall/collector）继承源 driver/model，Fresh 使用 `background_driver`；调度模型池按线程 driver 的 `(driver_name(), model_name())` 匹配。**可见 tools 与权限分离**：`ToolSource::specs`/`ModelInput` 工具列表/顺序/schema 是 Bot/组合根单一注册表，不因线程/任务权限或 `ToolPolicy` 过滤，源与所有 fork 字节一致；`tool_policy` 只在派发层授权（`All|Allow|None`），受限线程在共享前缀之后的尾部（普通线程 `TailBlock`/内部任务指令或尾部块）追加 `<agos_tool_permissions>` 提示明确列出允许/禁止工具名；模型调用禁止工具时派发层在 owner 调用前直接返回 `is_error` canonical ToolResult（不执行工具、不产生副作用、不启 Job、不进幂等 guard），Thread 继续运行，允许工具正常执行；未知工具返回 `unknown_tool`，重名 owner 首者保留并记诊断。
 - **task_tag/Internal**：`task_tag` 为 opaque；visibility `Public|Internal` 由 durability/task_tag 派生（`TaskContext::is_internal()` / `Thread::is_internal()`），供 S6 过滤与 hooks 递归抑制判断（S4 提供通用标记，memory 具体递归抑制在 S5b）。
-- **TaskScoped 窗口**：`TaskWindow{recent, anchor}`，anchor ∈ `TriggerBatch`（recall：触发批次原文）| `RootTurn(RootTurnKey)`（collector：目标 root turn）| `Fresh`（tidy：无 anchor，指令即输入）。模型输入 = **anchor 之前窗口**（`recent` 相对 anchor 往前，默认 6 条，紧凑工具块，包含 anchor 边界消息本身）+ **本线程 own tail**（本线程 own 段的全部消息：init hint、触发输入、助手输出、工具结果等），按链序去重合并；**严格排除源线程 anchor 之后的消息**。`TriggerBatch` 取最近一个非 synthetic 的 `inbox.delivered` 批次并跳过当前 root 触发批次；`RootTurn` 边界取该 root 的 trigger/reply/tool result 最后一条；`Fresh` anchor 窗口为空但 own tail 仍包含任务输入/输出。own tail 只取链尾连续 own 段（从尾回扫至非 own 段即停，O(window + own tail)），其长度受任务 `budgets`（模型/工具步数）约束，不随源全链长度线性增长；TaskScoped 的 hint/任务指令仍以 `<agos_task_instruction>` Context TailBlock 提供。
+- **投影**：所有线程/任务统一 `Full` 投影（整条逻辑链 + 尾部 `TailBlock`）；无窗口投影/锚点/投影 scope 概念。任务指令/hint/纠错/权限提示/动态块只追加在共享前缀之后（canonical own tail 或 TailBlock），不改 system/tools/shared history。
 - `ForkPoint` 无 `terminal_error` 字段；错误注记每请求按当前状态重算。
-- 内部任务表：
+- 内部任务与非 fork 形态表：
 
-| 任务 | ownership | durability | priority | 投影 |
-|---|---|---|---|---|
-| recall | SourceSubthread | Ephemeral | EqualSource | TaskScoped（anchor=触发批次 + ≤6 条窗口） |
-| collector | BotRootDetached | Ephemeral | LowFloor(200) | TaskScoped（anchor=目标 root turn） |
-| tidy | BotRootDetached | Ephemeral | LowFloor(200) | TaskScoped（Fresh，unit 输入） |
+| 任务/形态 | 来源 | ownership | durability | priority | 说明 |
+|---|---|---|---|---|---|
+| recall | ForkFrom 源（首请求前捕获点） | SourceSubthread | Ephemeral | EqualSource | Full 缓存兼容 fork；继承源 system/tools/model/driver/options；dispatch 只允许 5 个 memory 只读工具 + tail 提示 |
+| collector | ForkFrom 源（root-turn 结束点捕获 `ForkPoint`，恢复 pending 回退普通 ForkFrom） | BotRootDetached | Ephemeral | LowFloor(200) | Full 缓存兼容 fork；继承源 system/tools/model/driver/options；dispatch 只允许 5 个 memory 只读工具 + tail 提示 |
+| tidy | Fresh（非 fork） | BotRootDetached | Ephemeral | LowFloor(200) | 独立后台整理任务；不共享/不要求源缓存前缀；dispatch 只允许 5 个 memory 只读工具 + tail 提示 |
+| subagent | Fresh（非 fork） | BotRootDetached | Ephemeral | EqualSource | 独立 Automated Thread，自有上下文/system/tools；非 ForkFrom |
 
 - ephemeral 不挂 storage 订阅、零持久行、不进恢复、重启即消失；visibility `Public|Internal` 由 durability/task_tag 派生（Internal 协议一律 `not_found`，见 [`protocol.md`](protocol.md)）。
-- `hint: Option<HintSpec>` 写入 init 段的 synthetic、`wake=false` 已交付消息（不复制源 inbox）；`TaskScoped` 额外以 `<agos_task_instruction>` Context TailBlock 提供任务指令，fork hint 消息同时属于本任务 own tail（可见于 canonical 任务输入）；因此同时使用 hint 与 wake 消息会重复任务文本，内部任务必须只选一条投递路径（记忆内部任务用 `hint=None` + 单条 wake synthetic 指令）。普通 fork 无 hint 时保持默认 `<agos_forked>` 语义（协议层映射，见 [`protocol.md`](protocol.md)）。
+- `hint: Option<HintSpec>` 写入 init 段的 synthetic、`wake=false` 已交付消息（不复制源 inbox）；记忆内部任务用 `hint=None` + 单条 wake synthetic 指令一次投递完整任务指令（无 `<agos_task_instruction>` 重复尾块）；权限说明在受限线程尾部注入（内部任务尾部块/指令）。普通 fork 无 hint 时保持默认 `<agos_forked>` 语义（协议层映射，见 [`protocol.md`](protocol.md)）。
 
 ## Gate 与 TurnSettled
 
@@ -115,7 +117,7 @@ pub struct TurnSettled {
 }
 ```
 
-- hook 执行点：context hooks 在 wake/投影前取只读快照产出 `TailBlock`；`ContextHook::system_sections(&WakeCtx) -> Vec<SystemSection>` 可额外贡献确定性静态 system 段，Thread 仅在用户聊天线程（`TaskContext::is_user_thread()`：`origin == User`、非 internal、无 task_tag）按 hook 注册序收集（注册序即执行序，Thread/ kernel 不重排）；internal/task_tag 与 Automated 线程不调用/不收集静态段。Thread 在模型 worker 中锁外依次调用每个 hook 的 `on_wake` 与（仅用户线程）`system_sections`，再组装 `ModelInput`（system_sections 只影响模型输入，不进 canonical 历史）。tool hooks 提供 specs 与派发；lifecycle hooks 接 `on_turn_settled`/`on_thread_closed`/`on_restore`；gate 在激活前调用；`ExtensionRuntime::restore_thread` 恢复扩展状态。hook 在 draft 封存后、锁外执行，拿只读快照（dispatch 提交结构：封存→快照→解锁→hook→组输入→调 driver→回锁应用结果）。
+- hook 执行点：context hooks 在 wake/投影前取只读快照产出 `TailBlock`；`ContextHook::system_sections(&WakeCtx) -> Vec<SystemSection>` 贡献 Bot/配置级确定性静态 system 段，Thread 按 hook 注册序为所有线程（含 Automated fork、tidy/subagent Fresh）收集（注册序即执行序，Thread/kernel 不重排；静态 usage 对所有线程字节相同），`on_wake` 的动态 memory 注入/gate/collector 递归仍仅 User 聊天线程生效。Thread 在模型 worker 中锁外依次调用每个 hook 的 `on_wake` 与 `system_sections`，再组装 `ModelInput`（system_sections 只影响模型输入，不进 canonical 历史）；受限 `ToolPolicy` 由投影在尾部追加 `<agos_tool_permissions>`。tool hooks 提供 specs 与派发；lifecycle hooks 接 `on_turn_settled`/`on_thread_closed`/`on_restore`；gate 在激活前调用；`ExtensionRuntime::restore_thread` 恢复扩展状态。hook 在 draft 封存后、锁外执行，拿只读快照（dispatch 提交结构：封存→快照→解锁→hook→组输入→调 driver→回锁应用结果）。
 
 ## 端口（thread 定义；kernel 实现）
 
@@ -135,6 +137,8 @@ pub trait ThreadHost: Send + Sync {
 }
 pub trait HookHost: Send + Sync {
     fn spawn_task_thread(&self, spec: TaskSpec) -> Result<ThreadId, HostError>;
+    fn capture_fork_point(&self, id: &ThreadId) -> Result<ForkPoint, HostError>;
+    fn spawn_task_thread_at(&self, point: ForkPoint, spec: TaskSpec) -> Result<ThreadId, HostError>;
     fn wake_thread(&self, id: &ThreadId, input: WakeInput) -> Result<(), HostError>;
     fn interrupt_thread(&self, id: &ThreadId) -> Result<bool, HostError>;
     fn retire_thread(&self, id: &ThreadId) -> Result<(), HostError>;
@@ -148,7 +152,7 @@ pub trait HookHost: Send + Sync {
 }
 ```
 
-- 其它端口 trait 与任务类型（`ContextHook`、`ToolSource`、`LifecycleObserver`、`PreResponseGate`、`ExtensionRuntime`、`ToolSpec`、`ToolPolicy`、`TaskSpec`、`ForkOptions`、`ForkPoint`、`TaskContext`、`PreResponseCtx`、`GateDecision`/`GateOutcome`、`IdleStatus`、`TimerKey`/`TimerGuard`、`DeadlineToken`、`TaskWindow`/`ProjectionScope`）都在 `agos-thread` 定义；`GateId` 复用 domain。
+- 其它端口 trait 与任务类型（`ContextHook`、`ToolSource`、`LifecycleObserver`、`PreResponseGate`、`ExtensionRuntime`、`ToolSpec`、`ToolPolicy`、`TaskSpec`、`ForkOptions`、`ForkPoint`、`TaskContext`、`PreResponseCtx`、`GateDecision`/`GateOutcome`、`IdleStatus`、`TimerKey`/`TimerGuard`、`DeadlineToken`、`TOOL_PERMISSION_MARKER`/`tool_permission_note`/`permission_denied_message`）都在 `agos-thread` 定义；`GateId` 复用 domain。
 - 具体形状（S1 定稿）：`ToolSource{specs(&TaskContext)->Vec<ToolSpec>; start(ToolCallRequest,&TaskContext)->Result<ToolExecution,ToolError>}`，`ToolSpec{name: ToolName, description, parameters: JsonValue, waitability: Waitability}`，`ToolPolicy{All, Allow(BTreeSet<ToolName>), None}`；`ContextHook::on_wake(&WakeCtx)->Vec<TailBlock>`（只读快照含 `LogicalHistory` 与已交付 id）；`PreResponseGate::prepare_turn(&PreResponseCtx,&dyn ThreadHost)->GateDecision`（`PreResponseCtx` 含 `trigger_messages` 选中触发批次只读消息快照）；`LifecycleObserver::{on_turn_settled,&on_thread_closed,&on_restore}`。`HookHost` 另有通用只读查询与回调定时方法（`list_bot_threads/full_history/settled_turns/schedule_callback/cancel_callback`）与独立 `HistorySource` 端口（`thread_history/bot_threads/settled_turns`），均不含业务术语。
 - `ExtensionRuntime` 全形：`startup(&[BotId])`、`restore_thread(&RestoreCtx)`（经 `LedgerSource::load_rows -> Vec<OpaqueRow>`）、`bot_created/deleted`、`busy_snapshot()->BusySnapshot`、`wait_idle(Duration)->IdleStatus`（`Idle|Busy(BusySnapshot)|ParkedRemain{count}|Timeout|ShuttingDown`）、`work_counts()->WorkCounts{running_jobs,backgrounded_jobs}`、`background_thread(&ThreadId)->Vec<ToolCallId>`、`cancel_thread_work(&ThreadId, reason, wake)->Vec<ToolCallId>`、`converge_closed_threads(&[ThreadId])`、`shutdown`；错误为 `ExtError`，未实现方法有默认 no-op。`HookHost` 另有通用 `publish_extension_event(ThreadId, EventPayload)`（目标活跃线程 lane 封 own 段并广播）；`LifecycleObserver` 增加 `on_inbox_delivered(bot, thread, inbox_id)`。`ThreadCommand` 增加 `ExtensionEvent{payload}`。
 - `ForkPoint{source,bot,head,open_tools:Vec<OpenToolSnapshot>,open_turns:Vec<OpenTurnSnapshot>,active_jobs,source_base_priority,bot_base_priority}`；`OpenTurnState=Requested|RespondedUncheckpointed{consumed_message_ids}`；`ForkError` 区分 SourceUnavailable/InvalidOptions/Internal。`ThreadCommand` 含 EnqueueInbox/Wake/Interrupt/Terminate/Delete/GateComplete/InboxCancel/InboxSetDelivery/RetryDue/CaptureForkPoint/SlotGranted/ExtensionEvent；`Thread::new` 空链/Active/Idle/空 inbox，`Thread::new_root` 封存 `thread.created` init 段，`Thread::from_fork(_titled)`/`init_from_fork` 纯内存构造（不落盘）。
@@ -175,9 +179,8 @@ pub trait HookHost: Send + Sync {
 - **INV-THR-4**：生命周期终止/删除幂等收敛；ephemeral `retire_thread` 为 O(1) 幂等、零存储，busy 在清理完成后才清。
 - **INV-THR-5**：gate pending 不占槽、不占 lane、无 turn 事件；完成带 fence 校验；interrupt/删除清 gate；gate pending 时 `thread.background` 返回 `conflict`。
 - **INV-THR-6**：`on_turn_settled` 对每个 `RootTurnKey` 完整执行只触发恰好一次。
-- **INV-THR-7**：TaskScoped 模型输入 = anchor 之前 `recent` 窗口 + 本线程 own tail 全部消息（链序去重），绝不包含源线程 anchor 之后的消息；窗口有界 O(window + own tail)，own tail 受任务 budgets 约束且不随源全链长度增长。
 - **INV-THR-8**：外部 fork 必须经源 lane 往返捕获 `ForkPoint` 后在 lane 外创建；在源 lane 内调用 `spawn_task_thread` 返回 `HostError::Reentrant`。
-- **INV-THR-9**：ThreadOrigin 创建后不可变并随 `thread.created`/`threads.origin` 持久化与恢复；用户入口（create_thread、用户 fork/fork-of-fork）默认 `User`，`spawn_task_thread`/`TaskSpec`、`ForkFactory` 及内部任务为 `Automated`；仅用户聊天线程收集静态 system sections，Automated 线程可见性恒为 `Internal`。
+- **INV-THR-9**：ThreadOrigin 创建后不可变并随 `thread.created`/`threads.origin` 持久化与恢复；用户入口（create_thread、用户 fork/fork-of-fork）默认 `User`，`spawn_task_thread`/`TaskSpec`、`ForkFactory` 及内部任务为 `Automated`；静态 system sections 按 Bot/配置为所有线程（含 Automated fork）收集且字节一致，Automated 只抑制动态 memory hooks/gate/collector 递归，不改变继承的静态 system/tools/shared history 前缀；Automated 可见性恒为 `Internal`。
 
 ## 实现入口
 

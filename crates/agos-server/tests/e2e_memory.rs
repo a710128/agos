@@ -21,8 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{
-    FnDriver, RecordingMock, TIMEOUT, create_bot, create_thread, response_text, send_user,
-    wait_thread_text,
+    FnDriver, TIMEOUT, create_bot, create_thread, response_text, send_user, wait_thread_text,
 };
 
 struct AcceptAll;
@@ -98,7 +97,7 @@ fn inv_mem_15_inv_mem_18_inv_ker_3_memory_coexists_with_tools_and_loop_survives_
     );
     let user_message: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let bg_message = Arc::clone(&user_message);
-    let bg = FnDriver::new("bg", move |input, _index| {
+    let main = FnDriver::new("main", move |input, _index| {
         let text = input_text(input);
         if text.contains("<agos_memory_collect>") {
             let evidence = bg_message
@@ -123,10 +122,9 @@ fn inv_mem_15_inv_mem_18_inv_ker_3_memory_coexists_with_tools_and_loop_survives_
                     .to_string(),
             ])
         } else {
-            response_text(&[&json!({"relevant":[],"missing":null}).to_string()])
+            response_text(&["answer-one"])
         }
     });
-    let main = RecordingMock::new(vec![response_text(&["answer-one"])]);
     let mut config = ServerConfig::for_home(home.path());
     config.memory = agos_server::config::MemorySettings {
         enabled: true,
@@ -134,7 +132,7 @@ fn inv_mem_15_inv_mem_18_inv_ker_3_memory_coexists_with_tools_and_loop_survives_
     };
     let server = ServerBuilder::new(config)
         .main_driver(main.clone() as Arc<dyn ModelDriver>)
-        .background_driver(bg.clone() as Arc<dyn ModelDriver>)
+        .background_driver(main.clone() as Arc<dyn ModelDriver>)
         .ids(ids.clone() as Arc<dyn IdGenerator>)
         .configure_tools(|runtime| {
             assert!(register_fake_echo(runtime));
@@ -172,9 +170,18 @@ fn inv_mem_15_inv_mem_18_inv_ker_3_memory_coexists_with_tools_and_loop_survives_
         agos_thread::IdleStatus::Idle
     );
 
-    // Main input got the memory context as the last TailBlock and can see both tools and memory tools.
-    let main_inputs = main.inputs();
+    // Source and forks share one driver (forks inherit source driver/model).
+    let all_inputs = main.inputs();
+    let main_inputs: Vec<_> = all_inputs
+        .iter()
+        .filter(|input| {
+            let text = input_text(input);
+            !text.contains("<agos_memory_recall>") && !text.contains("<agos_memory_collect>")
+        })
+        .cloned()
+        .collect();
     assert_eq!(main_inputs.len(), 1);
+    // Main input got the memory context as the last TailBlock and can see both tools and memory tools.
     let blocks = main_inputs[0].tail_blocks();
     let last = blocks.last().expect("memory context tail block");
     assert_eq!(last.marker.as_str(), MEMORY_CONTEXT_MARKER);
@@ -195,11 +202,21 @@ fn inv_mem_15_inv_mem_18_inv_ker_3_memory_coexists_with_tools_and_loop_survives_
         );
     }
 
-    // Internal recall/collector tasks only see the five read-only memory tools.
-    let bg_inputs = bg.inputs();
+    // Internal recall/collector forks inherit the exact same visible tool list
+    // as the source Thread; restriction is expressed in a tail note.
+    let bg_inputs: Vec<_> = all_inputs
+        .iter()
+        .filter(|input| {
+            let text = input_text(input);
+            text.contains("<agos_memory_recall>") || text.contains("<agos_memory_collect>")
+        })
+        .cloned()
+        .collect();
     assert!(bg_inputs.len() >= 2);
     let mut saw_recall = false;
     let mut saw_collect = false;
+    let mut main_tools_sorted = main_tools.clone();
+    main_tools_sorted.sort();
     for input in &bg_inputs {
         let text = input_text(input);
         saw_recall |= text.contains("<agos_memory_recall>");
@@ -207,17 +224,22 @@ fn inv_mem_15_inv_mem_18_inv_ker_3_memory_coexists_with_tools_and_loop_survives_
         let mut tools = input.tool_names();
         tools.sort();
         assert_eq!(
-            tools,
-            vec![
-                "memory_list".to_owned(),
-                "memory_read".to_owned(),
-                "memory_read_history".to_owned(),
-                "memory_search".to_owned(),
-                "memory_search_journal".to_owned(),
-            ],
-            "internal task tools must be memory-only"
+            tools, main_tools_sorted,
+            "internal forks inherit the source visible tool list"
         );
-        assert!(!tools.iter().any(|name| name == "fake_echo"));
+        let note = input
+            .tail_blocks()
+            .iter()
+            .find(|block| block.marker.as_str() == agos_thread::TOOL_PERMISSION_MARKER)
+            .expect("internal fork tail permission note");
+        assert!(note.content.contains("allowed tools: memory_list, memory_read, memory_read_history, memory_search, memory_search_journal"));
+        assert!(note.content.contains("forbidden tools: fake_echo"));
+        assert!(
+            input
+                .tail_blocks()
+                .iter()
+                .all(|block| block.marker.as_str() != MEMORY_CONTEXT_MARKER)
+        );
     }
     assert!(saw_recall && saw_collect);
     // Memory context marker is never written to canonical history.
@@ -242,22 +264,23 @@ fn inv_mem_15_inv_mem_18_inv_ker_3_memory_coexists_with_tools_and_loop_survives_
     drop(client);
 
     // Restart on the same home with real memory; recall reads the collector entry back.
-    let bg2 = FnDriver::new("bg2", move |input, _index| {
+    let main2 = FnDriver::new("main2", move |input, _index| {
         let text = input_text(input);
         if text.contains("<agos_memory_collect>") {
             response_text(&[&json!({"summary":"noop","writes":[],"layout":null}).to_string()])
-        } else {
+        } else if text.contains("<agos_memory_recall>") {
             response_text(&[
                 &json!({"relevant":[{"ref":"F-0002","why":"liked color memory"}],"missing":null})
                     .to_string(),
             ])
+        } else {
+            response_text(&["answer-two"])
         }
     });
-    let main2 = RecordingMock::new(vec![response_text(&["answer-two"])]);
     let config2 = ServerConfig::for_home(home.path());
     let server2 = ServerBuilder::new(config2)
         .main_driver(main2.clone() as Arc<dyn ModelDriver>)
-        .background_driver(bg2.clone() as Arc<dyn ModelDriver>)
+        .background_driver(main2.clone() as Arc<dyn ModelDriver>)
         .configure_tools(|runtime| {
             assert!(register_fake_echo(runtime));
         })
@@ -267,7 +290,14 @@ fn inv_mem_15_inv_mem_18_inv_ker_3_memory_coexists_with_tools_and_loop_survives_
     let thread2 = create_thread(&client2, &bot.bot_id, Some("memory-thread-2"));
     send_user(&client2, &thread2.thread_id, "what is my favorite color?");
     assert!(wait_thread_text(&client2, &thread2.thread_id, "answer-two"));
-    let inputs2 = main2.inputs();
+    let inputs2: Vec<_> = main2
+        .inputs()
+        .into_iter()
+        .filter(|input| {
+            let text = input_text(input);
+            !text.contains("<agos_memory_recall>") && !text.contains("<agos_memory_collect>")
+        })
+        .collect();
     assert_eq!(inputs2.len(), 1);
     let context2 = inputs2[0]
         .tail_blocks()

@@ -276,7 +276,6 @@ mod tests {
             durability: agos_thread::Durability::Durable,
             ownership: agos_thread::Ownership::BotRootDetached,
             tool_policy: policy,
-            model_projection: agos_thread::ProjectionScope::Full,
             task_tag: None,
             budgets: agos_thread::TaskBudgets::default(),
             origin: agos_domain::ThreadOrigin::User,
@@ -319,7 +318,7 @@ mod tests {
         assert_eq!(result.content, "hello");
         assert!(!result.is_error);
         let denied = context(ToolPolicy::None);
-        assert!(runtime.specs(&denied).is_empty());
+        assert_eq!(runtime.specs(&denied).len(), 1);
         assert!(
             runtime
                 .start(call("fake_echo", JsonValue::Null), &denied)

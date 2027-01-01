@@ -210,7 +210,6 @@ impl Thread {
             durability: config.durability,
             ownership: config.ownership,
             tool_policy: config.tool_policy,
-            model_projection: config.model_projection,
             task_tag: config.task_tag,
             budgets: config.budgets,
             max_model_retries: config.max_model_retries,
@@ -229,7 +228,6 @@ impl Thread {
             error_context: None,
             closed_notified: status != LifecycleState::Active,
             stop_fenced: false,
-            task_instruction: config.hint.as_ref().map(|hint| hint.text.clone()),
             attempt_counter: 0,
             recovery: Some(RecoveryInput {
                 fork: data.fork,

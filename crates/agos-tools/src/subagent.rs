@@ -75,13 +75,15 @@ impl ToolInvoker for SubagentToolInvoker {
         } else {
             format!("subagent: {}", prompt.chars().take(32).collect::<String>())
         };
+        // Subagents are non-fork Fresh background tasks with their own
+        // context/system/tools, not ForkFrom descendants of the source.
         let spec = TaskSpec {
             bot_id: ctx.task.bot_id.clone(),
             title,
-            origin: TaskOrigin::ForkFrom {
-                source: ctx.task.thread_id.clone(),
-            },
+            origin: TaskOrigin::Fresh,
             options: ForkOptions {
+                durability: agos_thread::Durability::Ephemeral,
+                ownership: agos_thread::Ownership::BotRootDetached,
                 tool_policy: ctx.task.tool_policy.clone(),
                 // Prompt is delivered exactly once by the wake synthetic
                 // message below; no init hint duplicate.

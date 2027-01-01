@@ -7,6 +7,7 @@ use agos_kernel::*;
 use agos_model::*;
 use agos_thread::*;
 use s5b1_common::*;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -173,10 +174,13 @@ fn inv_mem_20_turn_snapshot_freezes_across_tool_continuation_and_refreshes_next_
         metrics.overall.calls, 3,
         "three model requests carried context"
     );
-    assert_eq!(metrics.system_prompt.calls, 3);
+    assert_eq!(
+        metrics.system_prompt.calls, 7,
+        "three main requests plus four internal fork requests carry static usage"
+    );
     assert_eq!(
         metrics.system_prompt.total_chars as f64,
-        metrics.system_prompt.avg_chars() * 3.0
+        metrics.system_prompt.avg_chars() * 7.0
     );
 
     // Next root turn re-materializes a fresh snapshot that sees the new entry.
@@ -197,7 +201,10 @@ fn inv_mem_20_turn_snapshot_freezes_across_tool_continuation_and_refreshes_next_
     assert_eq!(metrics.turn_context.turns, 3);
     assert_eq!(metrics.turn_context.renders, 3);
     assert_eq!(metrics.overall.calls, 4);
-    assert_eq!(metrics.system_prompt.calls, 4);
+    assert_eq!(
+        metrics.system_prompt.calls, 10,
+        "next root turn requests plus internal forks also carry static usage"
+    );
 
     // No memory context ever enters canonical history.
     let snapshot = kernel
@@ -360,13 +367,24 @@ fn inv_mem_20_automated_forks_skip_main_memory_while_user_forks_keep_it() {
     assert_eq!(bg.call_count("collect"), 3);
     assert_eq!(journal_lines(&home, &bot_id).len(), 3);
     let inputs = main.inputs("main");
+    // Automated forks skip dynamic memory hooks but inherit the exact same
+    // static system prompt and visible tools registry as the User source.
     let auto_fork_input = find_input(&inputs, "auto-fork-question");
     assert!(memory_block(auto_fork_input).is_none());
-    assert!(auto_fork_input.system_sections().is_empty());
-    for tool in auto_fork_input.tool_names() {
+    assert_eq!(
+        auto_fork_input.system_sections(),
+        root_input.system_sections()
+    );
+    assert!(has_usage_system_section(auto_fork_input));
+    assert_eq!(
+        auto_fork_input.tool_names(),
+        root_input.tool_names(),
+        "automated fork must expose the same visible tools as the source"
+    );
+    for tool in MEMORY_TOOL_NAMES {
         assert!(
-            !MEMORY_TOOL_NAMES.contains(&tool.as_str()),
-            "automated fork must not see memory tool {tool}"
+            auto_fork_input.tool_names().iter().any(|name| name == tool),
+            "automated fork must inherit memory tool {tool}"
         );
     }
     assert_eq!(memory.active_turn_snapshot_count(), 0);
@@ -410,7 +428,11 @@ fn inv_mem_20_automated_forks_skip_main_memory_while_user_forks_keep_it() {
     let inputs = main.inputs("main");
     let auto_fresh_input = find_input(&inputs, "auto-fresh-question");
     assert!(memory_block(auto_fresh_input).is_none());
-    assert!(auto_fresh_input.system_sections().is_empty());
+    assert_eq!(
+        auto_fresh_input.system_sections(),
+        root_input.system_sections()
+    );
+    assert!(has_usage_system_section(auto_fresh_input));
     assert_eq!(memory.active_turn_snapshot_count(), 0);
 
     // Extension ForkFactory forks are code-created automatic forks.
@@ -437,7 +459,11 @@ fn inv_mem_20_automated_forks_skip_main_memory_while_user_forks_keep_it() {
     let inputs = main.inputs("main");
     let factory_input = find_input(&inputs, "factory-question");
     assert!(memory_block(factory_input).is_none());
-    assert!(factory_input.system_sections().is_empty());
+    assert_eq!(
+        factory_input.system_sections(),
+        root_input.system_sections()
+    );
+    assert!(has_usage_system_section(factory_input));
     assert_eq!(memory.active_turn_snapshot_count(), 0);
 
     // Durable Automated thread remains Automated after restart/restore and
@@ -483,17 +509,20 @@ fn inv_mem_20_automated_forks_skip_main_memory_while_user_forks_keep_it() {
     let restored_inputs = main2.inputs("main");
     let restored_input = find_input(&restored_inputs, "restored-auto-question");
     assert!(memory_block(restored_input).is_none());
-    assert!(restored_input.system_sections().is_empty());
+    assert_eq!(
+        restored_input.system_sections(),
+        root_input.system_sections()
+    );
+    assert!(has_usage_system_section(restored_input));
     assert_eq!(memory2.active_turn_snapshot_count(), 0);
     kernel2.shutdown().unwrap();
 }
 
 #[test]
 fn inv_mem_20_subagent_child_fork_is_automated_and_skips_main_memory() {
-    // INV-MEM-20 / INV-THR-9: a real subagent child spawned through
-    // HookHost::spawn_task_thread (ForkFrom, no task_tag) is Automated and
-    // receives no main memory context/system usage/tools/collector/journal
-    // while the parent User thread keeps full memory behavior.
+    // INV-MEM-20 / INV-THR-9: a real subagent child is a Fresh automated thread
+    // that receives no dynamic main memory context/collector/journal while
+    // inheriting the same Bot-level static system sections and visible tools.
     let home = TempHome::new();
     let clock = Arc::new(agos_runtime_host::ManualClock::new(START_MS));
     let ids = Arc::new(DeterministicIdGenerator::new(START_MS));
@@ -510,10 +539,10 @@ fn inv_mem_20_subagent_child_fork_is_automated_and_skips_main_memory() {
         "{\"prompt\":\"child work\",\"background\":false}".to_owned(),
     )]));
     main.push_main(TestReply::Text("parent-done".to_owned()));
-    bg.push_recall(TestReply::Text(
+    main.push_recall(TestReply::Text(
         r#"{"relevant":[{"ref":"F-0001","why":"tea"}],"missing":null}"#.to_owned(),
     ));
-    bg.push_collect(TestReply::Text(noop_collect_json("parent turn")));
+    main.push_collect(TestReply::Text(noop_collect_json("parent turn")));
     bg.push_main(TestReply::Text("child-done".to_owned()));
     let storage = agos_storage::Storage::open_with_options(
         home.db_path(),
@@ -582,8 +611,8 @@ fn inv_mem_20_subagent_child_fork_is_automated_and_skips_main_memory() {
         .unwrap();
     assert!(wait_final_text(&kernel, &bot_id, &root, "parent-done"));
     assert_eq!(wait_idle(&kernel), IdleStatus::Idle);
-    assert_eq!(bg.call_count("recall"), 1);
-    assert_eq!(bg.call_count("collect"), 1);
+    assert_eq!(main.call_count("recall"), 1);
+    assert_eq!(main.call_count("collect"), 1);
     assert_eq!(journal_lines(&home, &bot_id).len(), 1);
     let parent_inputs = main.inputs("main");
     assert_eq!(parent_inputs.len(), 2);
@@ -595,13 +624,15 @@ fn inv_mem_20_subagent_child_fork_is_automated_and_skips_main_memory() {
     assert_eq!(child_inputs.len(), 1, "subagent child model request");
     let child = &child_inputs[0];
     assert!(memory_block(child).is_none());
-    assert!(child.system_sections().is_empty());
-    for tool in child.tool_names() {
+    assert_eq!(child.system_sections(), parent_inputs[0].system_sections());
+    assert!(has_usage_system_section(child));
+    for tool in MEMORY_TOOL_NAMES {
         assert!(
-            !MEMORY_TOOL_NAMES.contains(&tool.as_str()),
-            "subagent child must not see memory tool {tool}"
+            child.tool_names().iter().any(|name| name == tool),
+            "fresh subagent shares the registered visible tools: missing {tool}"
         );
     }
+    assert_eq!(child.tool_names(), parent_inputs[0].tool_names());
     assert_eq!(
         input_full_text(child).matches("child work").count(),
         1,
@@ -691,6 +722,165 @@ fn inv_mem_12_inv_mem_14_duplicate_settled_same_root_does_not_start_second_colle
     }));
     assert_eq!(bg.call_count("collect"), 1);
     assert_eq!(journal_lines(&home, &bot_id).len(), 1);
+    kernel.shutdown().unwrap();
+}
+
+#[test]
+fn inv_mod_5_user_fork_inherits_source_driver_override_and_tool_policy() {
+    // INV-MOD-5: a default User fork-of-fork inherits the source thread's
+    // bound driver/model and effective ToolPolicy unless explicitly overridden.
+    let home = TempHome::new();
+    let clock = Arc::new(agos_runtime_host::ManualClock::new(START_MS));
+    let ids = Arc::new(DeterministicIdGenerator::new(START_MS));
+    let main = RoutingDriver::new("main");
+    let driver_b = RoutingDriver::new("driver-b");
+    let bg = RoutingDriver::new("bg");
+    main.push_main(TestReply::Text("root-done".to_owned()));
+    driver_b.push_main(TestReply::Text("fork1-done".to_owned()));
+    driver_b.push_main(TestReply::Text("fork2-done".to_owned()));
+    for _ in 0..2 {
+        driver_b.push_collect(TestReply::Text(noop_collect_json("fork turn")));
+    }
+    for _ in 0..3 {
+        bg.push_collect(TestReply::Text(noop_collect_json("turn")));
+    }
+    let (kernel, _memory) = assemble_memory(
+        &home,
+        Arc::clone(&main),
+        Arc::clone(&bg),
+        &clock,
+        &ids,
+        default_runtime(),
+        MemoryConfig::default(),
+        None,
+        None,
+    );
+    let bot_id = kernel.create_bot(None, None).unwrap();
+    let root = kernel
+        .create_thread(&bot_id, Some("driver-root".to_owned()), None)
+        .unwrap();
+    kernel
+        .send(&root, make_item(&*ids, &clock, "root"))
+        .unwrap();
+    assert!(wait_final_text(&kernel, &bot_id, &root, "root-done"));
+    assert_eq!(wait_idle(&kernel), IdleStatus::Idle);
+
+    let allowed: BTreeSet<ToolName> = BTreeSet::from([ToolName::from("memory_list")]);
+    let fork1 = kernel
+        .fork_thread(
+            root.clone(),
+            ForkOptions {
+                driver: Some(Arc::clone(&driver_b) as Arc<dyn ModelDriver>),
+                tool_policy: ToolPolicy::Allow(allowed.clone()),
+                ..ForkOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        kernel.get_thread(&fork1).unwrap().origin,
+        ThreadOrigin::User
+    );
+    kernel
+        .send(&fork1, make_item(&*ids, &clock, "fork1"))
+        .unwrap();
+    assert!(wait_final_text(&kernel, &bot_id, &fork1, "fork1-done"));
+    assert_eq!(wait_idle(&kernel), IdleStatus::Idle);
+
+    let fork2 = kernel
+        .fork_thread(fork1.clone(), ForkOptions::default())
+        .unwrap();
+    assert_eq!(
+        kernel.get_thread(&fork2).unwrap().origin,
+        ThreadOrigin::User
+    );
+    assert_eq!(
+        kernel
+            .thread_handle(&fork2)
+            .unwrap()
+            .task_context()
+            .tool_policy,
+        ToolPolicy::Allow(allowed)
+    );
+    kernel
+        .send(&fork2, make_item(&*ids, &clock, "fork2"))
+        .unwrap();
+    assert!(wait_final_text(&kernel, &bot_id, &fork2, "fork2-done"));
+    assert_eq!(wait_idle(&kernel), IdleStatus::Idle);
+    assert_eq!(main.call_count("main"), 1, "only root used main driver");
+    assert_eq!(
+        driver_b.call_count("main"),
+        2,
+        "fork1 override driver was inherited by default fork-of-fork"
+    );
+    kernel.shutdown().unwrap();
+}
+
+#[test]
+fn inv_mod_5_user_fork_inherits_source_tool_policy_for_cache_prefix() {
+    // INV-MOD-5: ordinary User forks (including fork-of-fork) inherit the
+    // source thread's effective ToolPolicy so the provider tools prefix stays
+    // byte-identical instead of being widened back to All.
+    let home = TempHome::new();
+    let clock = Arc::new(agos_runtime_host::ManualClock::new(START_MS));
+    let ids = Arc::new(DeterministicIdGenerator::new(START_MS));
+    let main = RoutingDriver::new("main");
+    let bg = RoutingDriver::new("bg");
+    let (kernel, _memory) = assemble_memory(
+        &home,
+        Arc::clone(&main),
+        Arc::clone(&bg),
+        &clock,
+        &ids,
+        default_runtime(),
+        MemoryConfig::default(),
+        None,
+        None,
+    );
+    let bot_id = kernel.create_bot(None, None).unwrap();
+    let root = kernel
+        .create_thread(&bot_id, Some("policy-root".to_owned()), None)
+        .unwrap();
+    assert_eq!(
+        kernel
+            .thread_handle(&root)
+            .unwrap()
+            .task_context()
+            .tool_policy,
+        ToolPolicy::All
+    );
+    let allowed: BTreeSet<ToolName> = BTreeSet::from([ToolName::from("memory_list")]);
+    let narrow = kernel
+        .fork_thread(
+            root.clone(),
+            ForkOptions {
+                tool_policy: ToolPolicy::Allow(allowed.clone()),
+                ..ForkOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        kernel
+            .thread_handle(&narrow)
+            .unwrap()
+            .task_context()
+            .tool_policy,
+        ToolPolicy::Allow(allowed.clone())
+    );
+    let inherited = kernel
+        .fork_thread(narrow.clone(), ForkOptions::default())
+        .unwrap();
+    assert_eq!(
+        kernel.get_thread(&inherited).unwrap().origin,
+        ThreadOrigin::User
+    );
+    assert_eq!(
+        kernel
+            .thread_handle(&inherited)
+            .unwrap()
+            .task_context()
+            .tool_policy,
+        ToolPolicy::Allow(allowed)
+    );
     kernel.shutdown().unwrap();
 }
 

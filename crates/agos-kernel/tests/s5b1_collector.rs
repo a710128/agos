@@ -86,6 +86,7 @@ fn inv_mem_12_13_16_collector_full_lifecycle_pending_first_atomic_commit_and_ret
     assert_eq!(
         tools,
         vec![
+            "fake_echo",
             "memory_list",
             "memory_read",
             "memory_read_history",
@@ -591,9 +592,9 @@ fn inv_mem_14_collector_task_failure_backs_off_with_injected_timer_then_succeeds
 }
 
 #[test]
-fn inv_thr_7_mem_16_collector_sees_readonly_tool_result_and_inputs_evolve() {
-    // INV-THR-7 / INV-MEM-19: TaskScoped own tail lets an internal collector
-    // task observe its own tool call/result and run a real multi-step loop.
+fn inv_mem_16_collector_fork_sees_readonly_tool_result_and_inputs_evolve() {
+    // INV-MEM-19 / INV-MOD-5: a full-history collector fork lets an internal
+    // collector task observe its own tool call/result and run a real multi-step loop.
     let home = TempHome::new();
     let clock = Arc::new(agos_runtime_host::ManualClock::new(START_MS));
     let ids = Arc::new(DeterministicIdGenerator::new(START_MS));

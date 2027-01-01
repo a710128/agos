@@ -293,15 +293,26 @@ impl ContextHook for MemoryContextHook {
     }
 
     fn system_sections(&self, ctx: &agos_thread::WakeCtx) -> Vec<SystemSection> {
-        if !Self::is_user_chat(ctx) {
-            return Vec::new();
+        // Static usage is a Bot/config-level static system section: every
+        // thread (including Automated forks such as recall/collector) must
+        // inherit the exact same system prefix for prompt cache reuse.
+        {
+            let state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.shutting_down {
+                return Vec::new();
+            }
+            match state.bots.get(&ctx.bot_id) {
+                Some(slot) if !slot.deleted => {}
+                _ => return Vec::new(),
+            }
         }
-        let Some(snapshot) = self.inner.ensure_turn_snapshot(&ctx.bot_id, &ctx.root) else {
-            return Vec::new();
-        };
-        if snapshot.content.is_none() {
-            return Vec::new();
-        }
+        // Static usage is identical for every Thread whenever memory is
+        // enabled (including empty-memory turns) so provider system prefix
+        // bytes stay cache-consistent across source threads and forks.
         let content = usage_system_content();
         let rendered = render_marked_block(USAGE_SYSTEM_MARKER, content);
         self.inner
@@ -336,12 +347,8 @@ impl MemoryToolHook {
 
 impl ToolSource for MemoryToolHook {
     fn specs(&self, ctx: &TaskContext) -> Vec<ToolSpec> {
-        // Main memory tools are only visible to user chat threads and to
-        // explicit internal memory tasks (recall/collector/tidy carry a task
-        // tag). Automated forks such as subagent children do not get them.
-        if ctx.origin != ThreadOrigin::User && ctx.task_tag.is_none() {
-            return Vec::new();
-        }
+        // Visible tools are the same Bot-level registry for every thread and
+        // fork; dispatch authorization (not spec filtering) enforces policy.
         match self.tools_for(&ctx.bot_id) {
             Some(tools) => tools.specs(ctx),
             None => Vec::new(),
@@ -349,9 +356,6 @@ impl ToolSource for MemoryToolHook {
     }
 
     fn start(&self, call: ToolCallRequest, ctx: &TaskContext) -> Result<ToolExecution, ToolError> {
-        if ctx.origin != ThreadOrigin::User && ctx.task_tag.is_none() {
-            return Err(ToolError::new("memory tool unavailable").with_code("unavailable"));
-        }
         match self.tools_for(&ctx.bot_id) {
             Some(tools) => tools.start(call, ctx),
             None => Err(ToolError::new("memory tool unavailable").with_code("unavailable")),

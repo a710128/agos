@@ -20,8 +20,6 @@ impl Thread {
             task_context: state.task_context(),
             history: state.chain.logical_history(),
             delivered_message_ids: delivered_ids,
-            scope: state.model_projection.clone(),
-            task_instruction: state.task_instruction.clone(),
             error_context: state.error_context.clone(),
             context_hooks: hooks.context_hooks.clone(),
         }
@@ -281,12 +279,9 @@ impl Thread {
                 let wake_ctx = snapshot.wake_ctx();
                 let mut hook_blocks = Vec::new();
                 let mut system_sections = Vec::new();
-                let collect_static = snapshot.task_context.is_user_thread();
                 for hook in &snapshot.context_hooks {
                     hook_blocks.extend(hook.on_wake(&wake_ctx));
-                    if collect_static {
-                        system_sections.extend(hook.system_sections(&wake_ctx));
-                    }
+                    system_sections.extend(hook.system_sections(&wake_ctx));
                 }
                 let owners = resolve_tool_sources(&sources, &snapshot.task_context);
                 let specs = tool_specs_list(&owners);
@@ -1020,11 +1015,25 @@ impl Thread {
         for call in dispatch {
             let tool_name = ToolName::new(call.name.clone());
             let allowed = task_context.tool_policy.allows(&tool_name);
-            let source = if allowed {
-                owners.get(&tool_name).map(|(source, _)| Arc::clone(source))
-            } else {
-                None
-            };
+            let call_id = call.call_id.clone();
+            if !allowed {
+                // Dispatch authorization: intercept before owner invocation so
+                // no side effect, Job start, or idempotency lookup/record runs.
+                let visible: Vec<&str> = owners.keys().map(|name| name.as_str()).collect();
+                let message = permission_denied_message(
+                    &task_context.tool_policy,
+                    &visible,
+                    tool_name.as_str(),
+                );
+                self.push_signal(Signal::ToolResult {
+                    call_id,
+                    turn_id: turn_id.clone(),
+                    result: Ok(ToolExecution::error(message)),
+                    duration_ms: 0,
+                });
+                continue;
+            }
+            let source = owners.get(&tool_name).map(|(source, _)| Arc::clone(source));
             let request = ToolCallRequest {
                 call_id: call.call_id.clone(),
                 turn_id: turn_id.clone(),
@@ -1035,16 +1044,13 @@ impl Thread {
                 idempotency_key: call.idempotency_key.clone(),
                 attempt: call.attempt,
             };
-            let call_id = call.call_id.clone();
             match source {
                 None => {
-                    let result = Err(if allowed {
-                        ToolError::new(format!("unknown tool {}", tool_name.as_str()))
-                            .with_code("unknown_tool")
-                    } else {
-                        ToolError::new(format!("tool {} is not allowed", tool_name.as_str()))
-                            .with_code("tool_not_allowed")
-                    });
+                    let result = Err(ToolError::new(format!(
+                        "unknown tool {}",
+                        tool_name.as_str()
+                    ))
+                    .with_code("unknown_tool"));
                     self.push_signal(Signal::ToolResult {
                         call_id,
                         turn_id: turn_id.clone(),

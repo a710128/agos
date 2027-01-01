@@ -266,14 +266,6 @@ pub enum ForkOwnership {
     SourceSubthread,
 }
 
-/// Model projection mapping fixed by `v0.thread.fork`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ForkProjectionScope {
-    /// Full logical history projection.
-    Full,
-}
-
 /// Tool policy mapping fixed by `v0.thread.fork`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -303,8 +295,6 @@ pub struct ForkMapping {
     pub durability: ForkDurability,
     /// Fixed ownership option.
     pub ownership: ForkOwnership,
-    /// Fixed model projection option.
-    pub model_projection: ForkProjectionScope,
     /// Fixed tool policy option.
     pub tool_policy: ForkToolPolicy,
     /// Fixed task tag option.
@@ -341,7 +331,6 @@ impl ThreadForkParams {
             priority,
             durability: ForkDurability::Durable,
             ownership: ForkOwnership::SourceSubthread,
-            model_projection: ForkProjectionScope::Full,
             tool_policy: ForkToolPolicy::All,
             task_tag: None,
         }

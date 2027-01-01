@@ -16,7 +16,9 @@ pub(crate) use restore::RecoveryInput;
 
 use crate::history::{HistoryChain, SubscriptionRegistry};
 use crate::json_parse::parse_tool_input;
-use crate::projection::{ProjectionSnapshot, build_projection_input, tool_definitions};
+use crate::projection::{
+    ProjectionSnapshot, build_projection_input, permission_denied_message, tool_definitions,
+};
 use crate::types::*;
 use agos_domain::{
     BotId, ContentBlock, Delivery, EventEnvelope, EventPayload, ExecutionInterruptedPayload,
@@ -127,14 +129,10 @@ pub struct ThreadConfig {
     pub ownership: Ownership,
     /// Tool policy.
     pub tool_policy: ToolPolicy,
-    /// Model projection scope.
-    pub model_projection: ProjectionScope,
     /// Optional task tag.
     pub task_tag: Option<TaskTag>,
     /// Execution budgets.
     pub budgets: TaskBudgets,
-    /// Optional synthetic instruction hint.
-    pub hint: Option<HintSpec>,
     /// Maximum retryable model error retries per turn (default 3).
     pub max_model_retries: u32,
     /// Environment services.
@@ -160,10 +158,8 @@ impl ThreadConfig {
             durability: Durability::Durable,
             ownership: Ownership::BotRootDetached,
             tool_policy: ToolPolicy::All,
-            model_projection: ProjectionScope::Full,
             task_tag: None,
             budgets: TaskBudgets::default(),
-            hint: None,
             max_model_retries: 3,
             env: ThreadEnv::new(host, driver),
         }
@@ -379,7 +375,6 @@ struct ThreadState {
     durability: Durability,
     ownership: Ownership,
     tool_policy: ToolPolicy,
-    model_projection: ProjectionScope,
     task_tag: Option<TaskTag>,
     budgets: TaskBudgets,
     max_model_retries: u32,
@@ -398,7 +393,6 @@ struct ThreadState {
     error_context: Option<(MessageId, agos_domain::TerminalErrorRef)>,
     closed_notified: bool,
     stop_fenced: bool,
-    task_instruction: Option<String>,
     attempt_counter: u64,
     recovery: Option<RecoveryInput>,
 }
@@ -413,7 +407,6 @@ impl ThreadState {
             durability: self.durability,
             ownership: self.ownership,
             tool_policy: self.tool_policy.clone(),
-            model_projection: self.model_projection.clone(),
             task_tag: self.task_tag.clone(),
             budgets: self.budgets.clone(),
         }
@@ -501,9 +494,6 @@ fn resolve_tool_sources(
     let mut owners: BTreeMap<ToolName, (Arc<dyn ToolSource>, ToolSpec)> = BTreeMap::new();
     for source in sources {
         for spec in source.specs(task_context) {
-            if !task_context.tool_policy.allows(&spec.name) {
-                continue;
-            }
             owners
                 .entry(spec.name.clone())
                 .or_insert_with(|| (Arc::clone(source), spec));
@@ -530,7 +520,6 @@ impl Thread {
             durability: config.durability,
             ownership: config.ownership,
             tool_policy: config.tool_policy,
-            model_projection: config.model_projection,
             task_tag: config.task_tag,
             budgets: config.budgets,
             max_model_retries: config.max_model_retries,
@@ -549,7 +538,6 @@ impl Thread {
             error_context: None,
             closed_notified: false,
             stop_fenced: false,
-            task_instruction: config.hint.as_ref().map(|hint| hint.text.clone()),
             attempt_counter: 0,
             recovery: None,
         };
@@ -693,6 +681,12 @@ impl Thread {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .origin
+    }
+
+    /// Model driver bound to this thread (source driver inherited by forks
+    /// unless `ForkOptions.driver` overrides it).
+    pub fn driver(&self) -> Arc<dyn ModelDriver> {
+        Arc::clone(&self.driver)
     }
 
     /// Pending inbox items in delivery order.

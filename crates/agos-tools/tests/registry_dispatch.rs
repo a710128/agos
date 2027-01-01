@@ -2,8 +2,8 @@
 
 use agos_domain::{BotId, JobStatus, JobType, JsonValue, MessageId, ThreadId, ToolCallId, TurnId};
 use agos_thread::{
-    Durability, Ownership, ProjectionScope, TaskBudgets, TaskContext, ToolCallRequest, ToolError,
-    ToolExecution, ToolName, ToolPolicy, ToolSource, ToolSpec, Waitability,
+    Durability, Ownership, TaskBudgets, TaskContext, ToolCallRequest, ToolError, ToolExecution,
+    ToolName, ToolPolicy, ToolSource, ToolSpec, Waitability,
 };
 use agos_tools::{DispatchEnv, DispatchOptions, ToolCallContext, ToolInvoker, ToolRuntime};
 use std::collections::BTreeMap;
@@ -18,7 +18,6 @@ fn context(policy: ToolPolicy) -> TaskContext {
         durability: Durability::Durable,
         ownership: Ownership::BotRootDetached,
         tool_policy: policy,
-        model_projection: ProjectionScope::Full,
         task_tag: None,
         budgets: TaskBudgets::default(),
         origin: agos_domain::ThreadOrigin::User,
@@ -231,7 +230,7 @@ fn inv_ker_4_policy_specs_and_dispatch_share_the_single_owner_map() {
     let allow_a = context(ToolPolicy::Allow(
         [ToolName::new("tool_a")].into_iter().collect(),
     ));
-    assert_eq!(runtime.specs(&allow_a).len(), 1);
+    assert_eq!(runtime.specs(&allow_a).len(), 2);
     assert!(
         runtime
             .dispatch(
@@ -249,7 +248,7 @@ fn inv_ker_4_policy_specs_and_dispatch_share_the_single_owner_map() {
             .as_deref()
             == Some("tool_not_allowed")
     );
-    assert!(runtime.specs(&context(ToolPolicy::None)).is_empty());
+    assert_eq!(runtime.specs(&context(ToolPolicy::None)).len(), 2);
 }
 
 struct PanicInvoker;

@@ -90,8 +90,8 @@ fn e2e_real_subagent_completes_child_and_returns_result_to_parent() {
     ts.server.kernel().flush_storage().unwrap();
     let counts = ts.server.kernel().storage_counts().unwrap();
     assert_eq!(
-        counts.threads, 2,
-        "parent and durable subagent child threads"
+        counts.threads, 1,
+        "parent is durable; subagent child is a Fresh ephemeral task with zero durable rows"
     );
     assert_eq!(counts.background_jobs, 1);
     assert!(wait_until(Duration::from_secs(5), || {
@@ -211,7 +211,10 @@ fn e2e_real_subagent_background_completion_notifies_parent_thread() {
     ts.server.kernel().flush_storage().unwrap();
     let counts = ts.server.kernel().storage_counts().unwrap();
     assert_eq!(counts.background_jobs, 1);
-    assert_eq!(counts.threads, 2);
+    assert_eq!(
+        counts.threads, 1,
+        "subagent child is an ephemeral Fresh task with zero durable rows"
+    );
 }
 
 #[test]

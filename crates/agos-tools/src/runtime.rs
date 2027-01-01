@@ -557,12 +557,12 @@ impl ToolRuntime {
         }
     }
 
-    /// Registered specs in registration order, filtered by `ctx.tool_policy`.
-    pub fn filtered_specs(&self, ctx: &TaskContext) -> Vec<ToolSpec> {
+    /// Registered specs in registration order. Visible tools are never
+    /// filtered by `ToolPolicy`; policy only authorizes dispatch.
+    pub fn filtered_specs(&self, _ctx: &TaskContext) -> Vec<ToolSpec> {
         self.order
             .iter()
             .filter_map(|name| self.entries.get(name))
-            .filter(|entry| ctx.tool_policy.allows(&entry.spec.name))
             .map(|entry| entry.spec.clone())
             .collect()
     }

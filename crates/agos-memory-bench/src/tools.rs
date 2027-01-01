@@ -7,8 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use agos_domain::JsonValue;
 use agos_thread::{
-    TaskContext, ToolCallRequest, ToolError, ToolExecution, ToolName, ToolSource, ToolSpec,
-    Waitability,
+    TaskContext, ToolCallRequest, ToolError, ToolExecution, ToolSource, ToolSpec, Waitability,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -365,13 +364,11 @@ impl WorldToolSource {
 }
 
 impl ToolSource for WorldToolSource {
-    fn specs(&self, ctx: &TaskContext) -> Vec<ToolSpec> {
-        if ctx.is_internal() {
-            return Vec::new();
-        }
+    fn specs(&self, _ctx: &TaskContext) -> Vec<ToolSpec> {
+        // Visible tools are the same case-world registry for source/fork
+        // threads; policy only authorizes dispatch.
         self.names
             .iter()
-            .filter(|name| ctx.tool_policy.allows(&ToolName::new((*name).clone())))
             .map(|name| {
                 let (schema, description) = tool_definition(name);
                 ToolSpec::new(name.clone(), json_to_domain(&schema))
@@ -382,7 +379,7 @@ impl ToolSource for WorldToolSource {
     }
 
     fn start(&self, call: ToolCallRequest, ctx: &TaskContext) -> Result<ToolExecution, ToolError> {
-        if ctx.is_internal() || !ctx.tool_policy.allows(&call.tool_name) {
+        if !ctx.tool_policy.allows(&call.tool_name) {
             return Err(
                 ToolError::new(format!("tool {} is not allowed", call.tool_name))
                     .with_code("tool_not_allowed"),
@@ -391,51 +388,6 @@ impl ToolSource for WorldToolSource {
         let input = domain_to_json(&call.input);
         self.state
             .invoke(call.tool_name.as_str(), &input, ctx.thread_id.as_str())
-    }
-}
-
-/// Tool source wrapper enforcing a case's declared `tools` whitelist on
-/// benchmark main threads while leaving internal memory task tools governed
-/// by their own `ToolPolicy` (INV-KER-4).
-pub(crate) struct CaseToolWhitelist {
-    inner: Arc<dyn ToolSource>,
-    allowed: BTreeSet<String>,
-}
-
-impl CaseToolWhitelist {
-    /// Wrap `inner` so non-internal threads only see `allowed` tools.
-    pub(crate) fn new(
-        inner: Arc<dyn ToolSource>,
-        allowed: impl IntoIterator<Item = String>,
-    ) -> Self {
-        Self {
-            inner,
-            allowed: allowed.into_iter().collect(),
-        }
-    }
-}
-
-impl ToolSource for CaseToolWhitelist {
-    fn specs(&self, ctx: &TaskContext) -> Vec<ToolSpec> {
-        let specs = self.inner.specs(ctx);
-        if ctx.is_internal() {
-            return specs;
-        }
-        specs
-            .into_iter()
-            .filter(|spec| self.allowed.contains(spec.name.as_str()))
-            .collect()
-    }
-
-    fn start(&self, call: ToolCallRequest, ctx: &TaskContext) -> Result<ToolExecution, ToolError> {
-        if !ctx.is_internal() && !self.allowed.contains(call.tool_name.as_str()) {
-            return Err(ToolError::new(format!(
-                "tool {} is not declared by case tools",
-                call.tool_name
-            ))
-            .with_code("tool_not_allowed"));
-        }
-        self.inner.start(call, ctx)
     }
 }
 
@@ -743,12 +695,10 @@ mod tests {
 
     #[test]
     fn internal_memory_tasks_cannot_see_or_call_world_tools() {
-        // INV-KER-4: specs and dispatch apply the same policy filtering so
-        // internal memory tasks cannot see or invoke world tools.
+        // INV-KER-4: visible tools are identical across threads; policy blocks
+        // dispatch of forbidden world tools without side effects.
         use agos_domain::{BotId, TaskTag, ThreadId};
-        use agos_thread::{
-            Durability, Ownership, ProjectionScope, TaskBudgets, TaskContext, ToolPolicy,
-        };
+        use agos_thread::{Durability, Ownership, TaskBudgets, TaskContext, ToolName, ToolPolicy};
         let state = Arc::new(ToolState::new(World::default()));
         let source = WorldToolSource::new(
             &["notes.read".to_owned(), "notes.write".to_owned()],
@@ -764,12 +714,11 @@ mod tests {
             durability: Durability::Ephemeral,
             ownership: Ownership::BotRootDetached,
             tool_policy: ToolPolicy::Allow(BTreeSet::from([ToolName::new("memory_list")])),
-            model_projection: ProjectionScope::Full,
             task_tag: Some(TaskTag::new("internal/collect")),
             budgets: TaskBudgets::default(),
             origin: agos_domain::ThreadOrigin::Automated,
         };
-        assert!(source.specs(&internal).is_empty());
+        assert_eq!(source.specs(&internal).len(), 2);
         let call = ToolCallRequest {
             call_id: agos_domain::ToolCallId::parse("call_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c")
                 .expect("call"),

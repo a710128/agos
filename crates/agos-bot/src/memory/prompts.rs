@@ -3,7 +3,7 @@
 //! Spec: docs/architecture/memory-retrieval.md
 
 /// Version token for the usage prompt asset.
-pub const USAGE_PROMPT_VERSION: &str = "usage@4";
+pub const USAGE_PROMPT_VERSION: &str = "usage@5";
 /// Version token for the recall prompt asset.
 pub const RECALL_PROMPT_VERSION: &str = "recall@2";
 /// Version token for the collector prompt asset.

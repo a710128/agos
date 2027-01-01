@@ -25,7 +25,7 @@
 | 文档 | 唯一负责（canonical for） |
 |---|---|
 | [`architecture/kernel.md`](architecture/kernel.md) | L0/L1/L2 分层与最小内核、两块 L1（薄 kernel 与 bot）、两阶段构造、端口与扩展装配、hook 注册与组合根顺序、统一 idle 与停机顺序、Bot 聚合与 Thread 所有权树/级联/重启收敛 |
-| [`architecture/threads.md`](architecture/threads.md) | Thread 状态机与生命周期、串行 lane、inbox 与 delivery、turn/step、共享不可变历史段与逻辑视图、轻量 fork 与初始化、预响应 gate、富 `TurnSettled`、`ForkOptions`/`TaskSpec`/`TaskWindow` 与内部任务表面、hook 执行点 |
+| [`architecture/threads.md`](architecture/threads.md) | Thread 状态机与生命周期、串行 lane、inbox 与 delivery、turn/step、共享不可变历史段与逻辑视图、轻量 fork 与初始化、预响应 gate、富 `TurnSettled`、`ForkOptions`/`TaskSpec` 与内部任务/非 fork 形态表面、hook 执行点 |
 | [`architecture/scheduler.md`](architecture/scheduler.md) | 纯策略调度核心、并发槽与模型池、优先级与有效优先级继承、等待边、队列与准入、重试等待、`DispatchSink`/`WakeSink`、runtime-host 驱动与全局定时线程、指标 |
 | [`architecture/persistence.md`](architecture/persistence.md) | 领域事件模型（信封/批次/payload/durable 与 volatile）、订阅契约、`event_log` 与共享段链存储 schema、同步入队与有界 FIFO writer、fail-stop degraded、投影重建、启动恢复、fork 存储 |
 | [`architecture/models.md`](architecture/models.md) | `ModelDriver` 边界、`agos-model`/`agos-model-rig` 划分、`ModelInput`/`ModelEvent`/`ModelError`/取消、Mock、投影与 `TailBlock`、归一化与指纹、真实驱动 |

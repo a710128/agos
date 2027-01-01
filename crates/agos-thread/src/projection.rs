@@ -1,21 +1,17 @@
-//! Model input projection helpers using anchor-bounded TaskScoped windows.
+//! Model input projection helpers (Full logical history plus tail blocks).
 //!
 //! Spec: docs/architecture/threads.md, docs/architecture/models.md
 
-use crate::types::{ProjectionScope, TaskAnchor, TaskContext, TaskWindow, ToolSpec};
-use agos_domain::{
-    ContentBlock, EventPayload, LogicalHistory, Message, MessageId, Provenance, RootTurnKey,
-    ThreadId, TurnId,
-};
+use crate::types::{TaskContext, ToolSpec};
+use agos_domain::{LogicalHistory, Message, MessageId, Provenance, RootTurnKey, ThreadId};
 use agos_model::{
     ERROR_CONTEXT_MARKER, ModelInput, ModelOptions, SystemSection, TailBlock, ToolDefinition,
-    assemble_full_input, assemble_task_scoped_input,
+    assemble_full_input,
 };
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
-/// Stable marker for fork/task instruction tail blocks.
-pub const TASK_INSTRUCTION_MARKER: &str = "<agos_task_instruction>";
+/// Stable marker for the tail-only tool permission note.
+pub const TOOL_PERMISSION_MARKER: &str = "<agos_tool_permissions>";
 
 /// Read-only snapshot collected after draft sealing and before hook execution.
 pub(crate) struct ProjectionSnapshot {
@@ -27,8 +23,6 @@ pub(crate) struct ProjectionSnapshot {
     pub(crate) task_context: TaskContext,
     pub(crate) history: LogicalHistory,
     pub(crate) delivered_message_ids: Vec<MessageId>,
-    pub(crate) scope: ProjectionScope,
-    pub(crate) task_instruction: Option<String>,
     pub(crate) error_context: Option<(MessageId, agos_domain::TerminalErrorRef)>,
     pub(crate) context_hooks: Vec<Arc<dyn crate::types::ContextHook>>,
 }
@@ -69,7 +63,9 @@ pub(crate) fn tool_definitions(specs: &[ToolSpec]) -> Vec<ToolDefinition> {
 }
 
 /// Build one model input from a sealed snapshot, static system sections, and
-/// hook-produced tail blocks.
+/// hook-produced tail blocks. Visible tools are never filtered by policy; a
+/// restricted permission policy only contributes a tail permission note and dispatch
+/// authorization.
 pub(crate) fn build_projection_input(
     snapshot: &ProjectionSnapshot,
     hook_blocks: Vec<TailBlock>,
@@ -78,38 +74,83 @@ pub(crate) fn build_projection_input(
     options: ModelOptions,
 ) -> ModelInput {
     let viewer = snapshot.thread_id.clone();
-    match &snapshot.scope {
-        ProjectionScope::Full => {
-            let messages: Vec<Message> = snapshot
-                .history
-                .iter_messages()
-                .map(|message| message.with_thread_id(viewer.clone()))
-                .collect();
-            let tail_blocks = compose_tail_blocks(snapshot, &messages, hook_blocks);
-            assemble_full_input(messages, tools, options, tail_blocks)
-                .with_system_sections(system_sections)
-        }
-        ProjectionScope::TaskScoped(window) => {
-            let messages = task_scoped_messages(
-                &snapshot.history,
-                window,
-                &viewer,
-                &snapshot.trigger_message_id,
-            );
-            let tail_blocks = compose_tail_blocks(snapshot, &messages, hook_blocks);
-            // The anchor window and own tail are already bounded by the thread
-            // layer; pass the full composed length so the model helper does not
-            // drop the anchor prefix when the own tail grows.
-            let composed_len = messages.len();
-            assemble_task_scoped_input(&messages, composed_len, tail_blocks, tools, options)
-                .with_system_sections(system_sections)
+    let messages: Vec<Message> = snapshot
+        .history
+        .iter_messages()
+        .map(|message| message.with_thread_id(viewer.clone()))
+        .collect();
+    let tail_blocks = compose_tail_blocks(snapshot, &messages, &tools, hook_blocks);
+    assemble_full_input(messages, tools, options, tail_blocks).with_system_sections(system_sections)
+}
+
+/// Render the tail-only permission note for a restricted ToolPolicy. Returns
+/// `None` when the policy is `All` (no restriction to describe).
+pub fn tool_permission_note(
+    policy: &crate::types::ToolPolicy,
+    visible_tools: &[&str],
+) -> Option<String> {
+    if matches!(policy, crate::types::ToolPolicy::All) {
+        return None;
+    }
+    let mut allowed = Vec::new();
+    let mut forbidden = Vec::new();
+    for name in visible_tools {
+        let tool = crate::types::ToolName::new((*name).to_owned());
+        if policy.allows(&tool) {
+            allowed.push(*name);
+        } else {
+            forbidden.push(*name);
         }
     }
+    let list = |names: &[&str]| {
+        if names.is_empty() {
+            "none".to_owned()
+        } else {
+            names.join(", ")
+        }
+    };
+    Some(format!(
+        "Current tool permissions: allowed tools: {}; forbidden tools: {}. Calling a forbidden tool returns an error without executing it; do not retry it, use an allowed tool instead.",
+        list(&allowed),
+        list(&forbidden)
+    ))
+}
+
+/// Render the dispatch-layer denial text for a forbidden tool call. Lists the
+/// exact allowed and forbidden visible tool names.
+pub fn permission_denied_message(
+    policy: &crate::types::ToolPolicy,
+    visible_tools: &[&str],
+    denied: &str,
+) -> String {
+    let mut allowed = Vec::new();
+    let mut forbidden = Vec::new();
+    for name in visible_tools {
+        let tool = crate::types::ToolName::new((*name).to_owned());
+        if policy.allows(&tool) {
+            allowed.push(*name);
+        } else {
+            forbidden.push(*name);
+        }
+    }
+    let list = |names: &[&str]| {
+        if names.is_empty() {
+            "none".to_owned()
+        } else {
+            names.join(", ")
+        }
+    };
+    format!(
+        "Tool {denied} is forbidden in the current state and was not executed. Current tool permissions: allowed tools: {}; forbidden tools: {}. Do not retry this tool; use an allowed tool.",
+        list(&allowed),
+        list(&forbidden)
+    )
 }
 
 fn compose_tail_blocks(
     snapshot: &ProjectionSnapshot,
     messages: &[Message],
+    tools: &[ToolDefinition],
     hook_blocks: Vec<TailBlock>,
 ) -> Vec<TailBlock> {
     let mut blocks = Vec::new();
@@ -122,195 +163,16 @@ fn compose_tail_blocks(
             error_context_content(error),
         ));
     }
-    if matches!(snapshot.scope, ProjectionScope::TaskScoped(_))
-        && let Some(instruction) = &snapshot.task_instruction
-    {
+    let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
+    if let Some(note) = tool_permission_note(&snapshot.task_context.tool_policy, &names) {
         blocks.push(TailBlock::context(
             Provenance::System,
-            TASK_INSTRUCTION_MARKER,
-            instruction.clone(),
+            TOOL_PERMISSION_MARKER,
+            note,
         ));
     }
     blocks.extend(hook_blocks);
     blocks
-}
-
-/// Select the bounded TaskScoped input: anchor window plus this task's own tail.
-///
-/// The anchor window is bounded to `recent` messages ending at the anchor
-/// boundary. The own tail is every message in the task thread's own trailing
-/// segments (init hint, task input, assistant replies, tool results). Source
-/// thread messages after the anchor are never included.
-pub(crate) fn task_scoped_messages(
-    history: &LogicalHistory,
-    window: &TaskWindow,
-    viewer: &ThreadId,
-    current_trigger_id: &MessageId,
-) -> Vec<Message> {
-    let segments = history.segments();
-    let mut selected: std::collections::BTreeMap<(usize, usize), Message> =
-        std::collections::BTreeMap::new();
-    if window.recent > 0 {
-        let boundary = match &window.anchor {
-            TaskAnchor::Fresh => None,
-            TaskAnchor::TriggerBatch => find_trigger_batch_boundary(segments, current_trigger_id),
-            TaskAnchor::RootTurn(key) => find_root_turn_boundary(segments, key),
-        };
-        if let Some((end_segment, end_message)) = boundary {
-            let mut remaining = window.recent;
-            'outer: for segment_index in (0..=end_segment).rev() {
-                let segment = &segments[segment_index];
-                let message_end = if segment_index == end_segment {
-                    (end_message + 1).min(segment.messages.len())
-                } else {
-                    segment.messages.len()
-                };
-                for message_index in (0..message_end).rev() {
-                    selected.insert(
-                        (segment_index, message_index),
-                        segment.messages[message_index].with_thread_id(viewer.clone()),
-                    );
-                    remaining -= 1;
-                    if remaining == 0 {
-                        break 'outer;
-                    }
-                }
-            }
-        }
-    }
-    // Own tail: own segments are the contiguous suffix produced by this task.
-    let own_start = segments
-        .iter()
-        .rposition(|segment| &segment.owner_thread_id != viewer)
-        .map(|index| index + 1)
-        .unwrap_or(0);
-    for (segment_index, segment) in segments.iter().enumerate().skip(own_start) {
-        for (message_index, message) in segment.messages.iter().enumerate() {
-            selected.insert(
-                (segment_index, message_index),
-                message.with_thread_id(viewer.clone()),
-            );
-        }
-    }
-    selected.into_values().collect()
-}
-
-fn find_trigger_batch_boundary(
-    segments: &[Arc<agos_domain::HistorySegment>],
-    current_trigger_id: &MessageId,
-) -> Option<(usize, usize)> {
-    for segment_index in (0..segments.len()).rev() {
-        let segment = &segments[segment_index];
-        let mut delivered = BTreeSet::new();
-        let mut contains_current_trigger = false;
-        for event in segment.events.iter() {
-            if let EventPayload::InboxDelivered(payload) = &event.payload {
-                if payload.message.id == *current_trigger_id {
-                    contains_current_trigger = true;
-                    break;
-                }
-                if payload.item_type != agos_domain::ItemType::Synthetic {
-                    delivered.insert(payload.message.id.clone());
-                }
-            }
-        }
-        if contains_current_trigger || delivered.is_empty() {
-            continue;
-        }
-        for message_index in (0..segment.messages.len()).rev() {
-            if delivered.contains(&segment.messages[message_index].id) {
-                return Some((segment_index, message_index));
-            }
-        }
-        if !segment.messages.is_empty() {
-            return Some((segment_index, segment.messages.len() - 1));
-        }
-    }
-    None
-}
-
-fn find_root_turn_boundary(
-    segments: &[Arc<agos_domain::HistorySegment>],
-    key: &RootTurnKey,
-) -> Option<(usize, usize)> {
-    let trigger_position = find_message_position(segments, &key.trigger_message_id)?;
-    let mut root_ids = BTreeSet::new();
-    root_ids.insert(key.trigger_message_id.clone());
-    let mut call_ids = BTreeSet::new();
-    let mut turn_ids: BTreeSet<TurnId> = BTreeSet::new();
-    let mut seen_request = false;
-    let mut stop_segment = segments.len();
-    'segments: for (segment_index, segment) in segments.iter().enumerate().skip(trigger_position.0)
-    {
-        for event in segment.events.iter() {
-            match &event.payload {
-                EventPayload::ModelRequested(payload) => {
-                    if payload.trigger_message_id == key.trigger_message_id {
-                        seen_request = true;
-                        turn_ids.insert(payload.turn_id.clone());
-                        root_ids.insert(payload.reply_message_id.clone());
-                        root_ids.insert(payload.trigger_message_id.clone());
-                    } else if seen_request {
-                        stop_segment = segment_index;
-                        break 'segments;
-                    }
-                }
-                EventPayload::ModelResponded(payload) if turn_ids.contains(&payload.turn_id) => {
-                    root_ids.insert(payload.reply_message_id.clone());
-                }
-                EventPayload::ModelFailed(payload) if turn_ids.contains(&payload.turn_id) => {
-                    root_ids.insert(payload.reply_message_id.clone());
-                }
-                EventPayload::StepCheckpointed(payload) if turn_ids.contains(&payload.turn_id) => {
-                    root_ids.insert(payload.reply_message_id.clone());
-                }
-                EventPayload::ToolCallStarted(payload) if turn_ids.contains(&payload.turn_id) => {
-                    call_ids.insert(payload.call_id.clone());
-                }
-                EventPayload::JobStarted(payload) if turn_ids.contains(&payload.turn_id) => {
-                    call_ids.insert(payload.call_id.clone());
-                }
-                _ => {}
-            }
-        }
-    }
-    let mut boundary = trigger_position;
-    for (segment_index, segment) in segments
-        .iter()
-        .enumerate()
-        .take(stop_segment)
-        .skip(trigger_position.0)
-    {
-        for (message_index, message) in segment.messages.iter().enumerate() {
-            let matches_call = message.content.iter().any(|block| match block {
-                ContentBlock::ToolCall { call_id, .. }
-                | ContentBlock::ToolResult { call_id, .. } => call_ids.contains(call_id),
-                ContentBlock::Text { .. } => false,
-            }) || call_ids
-                .iter()
-                .any(|call_id| message.dedup_key == call_id.as_str());
-            if (root_ids.contains(&message.id) || matches_call)
-                && (segment_index, message_index) > boundary
-            {
-                boundary = (segment_index, message_index);
-            }
-        }
-    }
-    Some(boundary)
-}
-
-fn find_message_position(
-    segments: &[Arc<agos_domain::HistorySegment>],
-    message_id: &MessageId,
-) -> Option<(usize, usize)> {
-    for (segment_index, segment) in segments.iter().enumerate().rev() {
-        for (message_index, message) in segment.messages.iter().enumerate().rev() {
-            if &message.id == message_id {
-                return Some((segment_index, message_index));
-            }
-        }
-    }
-    None
 }
 
 /// Build a deterministic notice content for an error context tail block.

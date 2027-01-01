@@ -12,8 +12,7 @@ use agos_domain::{
 };
 use agos_thread::{
     Durability, ForkOptions, GateDecision, GateOutcome, Ownership, PreResponseCtx, PriorityPolicy,
-    ProjectionScope, TaskAnchor, TaskBudgets, TaskOrigin, TaskSpec, TaskWindow, ThreadHost,
-    ToolPolicy,
+    TaskBudgets, TaskOrigin, TaskSpec, ThreadHost, ToolPolicy,
 };
 use std::sync::Arc;
 
@@ -182,10 +181,6 @@ impl Inner {
                 durability: Durability::Ephemeral,
                 ownership: Ownership::SourceSubthread,
                 priority: PriorityPolicy::EqualSource,
-                model_projection: ProjectionScope::TaskScoped(TaskWindow::new(
-                    self.config.recall_recent,
-                    TaskAnchor::TriggerBatch,
-                )),
                 driver: None,
                 tool_policy: ToolPolicy::Allow(MemoryTools::read_only_tool_names()),
                 task_tag: Some(TaskTag::new(RECALL_TASK_TAG)),

@@ -26,12 +26,14 @@ const MEMORY_TOOLS: [&str; 5] = [
 
 struct MemoryToolLoopDriver {
     tool_names: Mutex<Vec<Vec<String>>>,
+    calls: Mutex<usize>,
 }
 
 impl MemoryToolLoopDriver {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             tool_names: Mutex::new(Vec::new()),
+            calls: Mutex::new(0),
         })
     }
 
@@ -55,7 +57,12 @@ impl ModelDriver for MemoryToolLoopDriver {
             .lock()
             .expect("tool names lock")
             .push(names.clone());
-        let events = if names.iter().any(|name| name == "memory_search") {
+        let call_index = {
+            let mut calls = self.calls.lock().expect("calls lock");
+            *calls += 1;
+            *calls
+        };
+        let events = if call_index == 1 && names.iter().any(|name| name == "memory_search") {
             VecDeque::from([
                 ModelEvent::ToolCallDelta(
                     ToolCallDelta::new(0, r#"{"query":"code"}"#.to_owned())
@@ -85,11 +92,19 @@ impl ModelDriver for MemoryToolLoopDriver {
 #[derive(Default)]
 struct RecordingBackgroundDriver {
     tool_names: Mutex<Vec<Vec<String>>>,
+    permission_notes: Mutex<Vec<Option<String>>>,
 }
 
 impl RecordingBackgroundDriver {
     fn tool_names(&self) -> Vec<Vec<String>> {
         self.tool_names.lock().expect("tool names lock").clone()
+    }
+
+    fn permission_notes(&self) -> Vec<Option<String>> {
+        self.permission_notes
+            .lock()
+            .expect("permission notes lock")
+            .clone()
     }
 }
 
@@ -107,6 +122,16 @@ impl ModelDriver for RecordingBackgroundDriver {
             .lock()
             .expect("tool names lock")
             .push(input.tool_names());
+        self.permission_notes
+            .lock()
+            .expect("permission notes lock")
+            .push(
+                input
+                    .tail_blocks()
+                    .iter()
+                    .find(|block| block.marker.as_str() == agos_thread::TOOL_PERMISSION_MARKER)
+                    .map(|block| block.content.clone()),
+            );
         let rendered = serde_json::to_string(&input.normalized_json()).unwrap_or_default();
         let reply = if rendered.contains("<agos_memory_recall>") {
             r#"{"relevant":[],"missing":null}"#
@@ -306,9 +331,10 @@ fn real_memory_control_compact_stays_unsupported() {
 }
 
 #[test]
-fn real_eval_exposes_only_case_declared_tools() {
-    // INV-KER-4: benchmark main/eval Threads only see case.tools world tools;
-    // the real memory subsystem's five read-only tools stay on internal tasks.
+fn real_eval_source_and_forks_share_case_and_memory_visible_tools() {
+    // INV-KER-4 / INV-MOD-5: source Thread visible tools are the case world
+    // tools plus the Bot's five memory tools; internal forks inherit the exact
+    // same visible list.
     let mut case = parse_case(&simple_case("", "null"));
     case.tools = vec!["notes.read".to_owned()];
     let probe = ProbeDriver::new(false);
@@ -319,29 +345,28 @@ fn real_eval_exposes_only_case_declared_tools() {
     assert!(result.model_error.is_none(), "{result:?}");
     let tool_names = probe.tool_names();
     assert_eq!(tool_names.len(), 1, "one eval input expected");
+    let mut expected = MEMORY_TOOLS.to_vec();
+    expected.push("notes_read");
+    expected.sort_unstable();
+    let mut actual = tool_names[0].clone();
+    actual.sort_unstable();
     assert_eq!(
-        tool_names[0],
-        vec!["notes_read".to_owned()],
-        "eval Thread must only see case.tools world tools"
+        actual, expected,
+        "source eval Thread sees case tools plus the five memory tools"
     );
-    for memory_tool in MEMORY_TOOLS {
-        assert!(
-            !tool_names[0].iter().any(|name| name == memory_tool),
-            "eval Thread must not see {memory_tool}"
-        );
-    }
 }
 
 #[test]
-fn real_eval_memory_tool_loop_does_not_consume_max_tool_steps() {
-    // INV-KER-4: a model that would loop on memory_search when it is exposed
-    // must not consume eval tool steps in real mode.
+fn real_eval_memory_tool_call_consumes_tool_step_and_completes() {
+    // INV-KER-4: visible memory tools are real dispatchable tools on the
+    // source Thread; a memory_search call consumes a tool step like any other
+    // tool and the turn completes within the configured budget.
     let mut case = parse_case(&simple_case("", "null"));
     case.traces[1]
         .eval_turn
         .as_mut()
         .expect("eval turn")
-        .max_tool_steps = 1;
+        .max_tool_steps = 2;
     let driver = MemoryToolLoopDriver::new();
     let result = run_case(
         &case,
@@ -355,14 +380,21 @@ fn real_eval_memory_tool_loop_does_not_consume_max_tool_steps() {
     assert_eq!(result.final_output, "9911");
     assert!(result.model_error.is_none());
     let tool_names = driver.tool_names();
-    assert_eq!(tool_names.len(), 1, "eval must finish in one request");
-    assert_eq!(tool_names[0], vec!["notes_read".to_owned()]);
+    assert_eq!(tool_names.len(), 2, "tool call plus final answer");
+    let mut expected = MEMORY_TOOLS.to_vec();
+    expected.push("notes_read");
+    expected.sort_unstable();
+    let mut actual = tool_names[0].clone();
+    actual.sort_unstable();
+    assert_eq!(actual, expected);
 }
 
 #[test]
-fn real_internal_memory_tasks_keep_five_read_only_tools() {
-    // INV-KER-4 / INV-MEM-19: recall/collector/tidy internal tasks keep the
-    // five read-only memory tools even though main Threads hide them.
+fn real_internal_memory_tasks_inherit_visible_tools_with_tail_permission_note() {
+    // INV-KER-4 / INV-MEM-19 / INV-MOD-5: recall/collector forks inherit the
+    // same visible tool list as the source Thread; dispatch restriction is
+    // expressed only by a tail permission note listing allowed and forbidden
+    // tool names.
     let case = parse_case(&simple_case("", "null"));
     let probe = ProbeDriver::new(false);
     let background = Arc::new(RecordingBackgroundDriver::default());
@@ -380,16 +412,33 @@ fn real_internal_memory_tasks_keep_five_read_only_tools() {
     let inputs = background.tool_names();
     assert!(!inputs.is_empty(), "internal memory tasks must run");
     let mut expected = MEMORY_TOOLS.to_vec();
+    expected.push("notes_read");
     expected.sort_unstable();
-    for tools in inputs {
-        let mut sorted = tools;
+    for tools in &inputs {
+        let mut sorted = tools.clone();
         sorted.sort();
         assert_eq!(
             sorted, expected,
-            "internal memory tasks must only see the five memory tools"
+            "internal memory tasks keep the source visible tool list"
+        );
+    }
+    let notes = background.permission_notes();
+    assert_eq!(notes.len(), inputs.len());
+    for note in notes {
+        let note = note.expect("internal task tail permission note");
+        assert!(note.contains("allowed tools: memory_list, memory_read, memory_read_history, memory_search, memory_search_journal"));
+        assert!(
+            note.contains("forbidden tools: notes.read")
+                || note.contains("forbidden tools: notes_read"),
+            "{note}"
         );
     }
     let main_tools = probe.tool_names();
     assert_eq!(main_tools.len(), 1);
-    assert_eq!(main_tools[0], vec!["notes_read".to_owned()]);
+    let mut main_sorted = main_tools[0].clone();
+    main_sorted.sort();
+    assert_eq!(main_sorted, expected);
+    // Main Thread policy All has no permission note.
+    let rendered = &probe.inputs()[0];
+    assert!(!rendered.contains("agos_tool_permissions"));
 }

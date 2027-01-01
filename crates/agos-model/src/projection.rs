@@ -19,9 +19,6 @@ pub fn tool_schema_from_domain(parameters: &JsonValue) -> Value {
     }
 }
 
-/// Default bounded window size for TaskScoped projections.
-pub const DEFAULT_TASK_RECENT: usize = 6;
-
 /// Opening tag marker for the memory context TailBlock.
 pub const MEMORY_CONTEXT_MARKER: &str = "<agos_memory_context>";
 /// Opening tag marker for the error context TailBlock.
@@ -232,34 +229,6 @@ pub fn assemble_full_input(
         .with_tools(tools)
         .with_options(options)
         .with_tail_blocks(tail_blocks)
-}
-
-/// Return at most the last `recent` messages of an already anchored window.
-///
-/// This helper never scans a full chain; callers pass the bounded anchor-clipped
-/// window supplied by the thread layer.
-pub fn bounded_recent(messages: &[Message], recent: usize) -> &[Message] {
-    let start = messages.len().saturating_sub(recent);
-    &messages[start..]
-}
-
-/// Assemble a TaskScoped input from an already anchor-clipped window and task instruction blocks.
-///
-/// At most the last `recent` messages of `window` are included; messages after
-/// the anchor are excluded by the caller-provided window boundary. Tail blocks
-/// carry the task instruction and any context/notices.
-pub fn assemble_task_scoped_input(
-    window: &[Message],
-    recent: usize,
-    task_blocks: Vec<TailBlock>,
-    tools: Vec<ToolDefinition>,
-    options: ModelOptions,
-) -> ModelInput {
-    let messages = bounded_recent(window, recent).to_vec();
-    ModelInput::new(messages)
-        .with_tools(tools)
-        .with_options(options)
-        .with_tail_blocks(task_blocks)
 }
 
 impl ModelInput {

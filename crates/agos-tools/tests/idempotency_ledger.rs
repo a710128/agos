@@ -2,8 +2,8 @@
 
 use agos_domain::{BotId, JsonValue, MessageId, ThreadId, ToolCallId, TurnId};
 use agos_thread::{
-    Durability, Ownership, ProjectionScope, TaskBudgets, TaskContext, ToolCallRequest, ToolError,
-    ToolExecution, ToolName, ToolPolicy, ToolSpec,
+    Durability, Ownership, TaskBudgets, TaskContext, ToolCallRequest, ToolError, ToolExecution,
+    ToolName, ToolPolicy, ToolSpec,
 };
 use agos_tools::{
     DispatchEnv, DispatchOptions, HookLedgerSource, MemoryHookLedger, MemoryIdempotencyGuard,
@@ -21,7 +21,6 @@ fn context(bot_id: &str, policy: ToolPolicy) -> TaskContext {
         durability: Durability::Durable,
         ownership: Ownership::BotRootDetached,
         tool_policy: policy,
-        model_projection: ProjectionScope::Full,
         task_tag: None,
         budgets: TaskBudgets::default(),
         origin: agos_domain::ThreadOrigin::User,

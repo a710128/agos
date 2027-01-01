@@ -90,9 +90,10 @@ fn ports_with_drivers(
 
 #[test]
 fn inv_ker_5_task_options_driver_policy_tag_hint_override() {
-    // INV-KER-5 / INV-KER-4 / INV-THR-7: internal tasks use background or override
-    // drivers, honor ToolPolicy for specs and dispatch, expose task tags/hints, and
-    // unknown or forbidden tool calls return model-visible errors.
+    // INV-KER-5 / INV-KER-4 / INV-THR-9: internal tasks use background or override
+    // drivers, keep visible tools unfiltered by ToolPolicy with tail permission
+    // notes and dispatch authorization, expose task tags, and unknown/forbidden
+    // tool calls return model-visible errors.
     let clock = manual_clock();
     let ids = deterministic_ids();
     let main = NamedDriver::new("main", "main-model", vec![script_response(&["main-ok"])]);
@@ -180,12 +181,8 @@ fn inv_ker_5_task_options_driver_policy_tag_hint_override() {
             options: ForkOptions {
                 durability: Durability::Ephemeral,
                 ownership: Ownership::BotRootDetached,
-                model_projection: ProjectionScope::TaskScoped(TaskWindow::with_default_recent(
-                    TaskAnchor::Fresh,
-                )),
                 tool_policy: ToolPolicy::Allow(allow),
                 task_tag: Some(TaskTag::new("internal-tag")),
-                hint: Some(HintSpec::new("task-hint")),
                 ..ForkOptions::default()
             },
         })
@@ -216,9 +213,11 @@ fn inv_ker_5_task_options_driver_policy_tag_hint_override() {
         .iter()
         .map(|tool| tool.name())
         .collect();
-    assert_eq!(tool_names, vec!["fake_echo"]);
+    assert_eq!(tool_names, vec!["fake_echo", "hidden"]);
     assert!(bg_inputs[0].tail_blocks().iter().any(|block| {
-        block.marker.as_str() == TASK_INSTRUCTION_MARKER && block.content == "task-hint"
+        block.marker.as_str() == TOOL_PERMISSION_MARKER
+            && block.content.contains("allowed tools: fake_echo")
+            && block.content.contains("forbidden tools: hidden")
     }));
     assert_eq!(main.inputs().len(), 1);
     assert_eq!(hidden_calls.load(Ordering::SeqCst), 0);
@@ -247,12 +246,12 @@ fn inv_ker_5_task_options_driver_policy_tag_hint_override() {
     assert!(
         results
             .iter()
-            .any(|(text, is_error)| text.contains("not allowed") && *is_error)
+            .any(|(text, is_error)| text.contains("forbidden") && *is_error)
     );
     assert!(
         results
             .iter()
-            .any(|(text, is_error)| text.contains("not allowed") && *is_error)
+            .any(|(text, is_error)| text.contains("forbidden") && *is_error)
     );
 
     // Explicit driver override wins over the background driver.
@@ -322,7 +321,7 @@ fn inv_ker_5_task_options_driver_policy_tag_hint_override() {
         )
         .unwrap();
     assert!(observer.wait_count(4, Duration::from_secs(5)));
-    assert!(bg_none.inputs()[0].tools().is_empty());
+    assert_eq!(bg_none.inputs()[0].tools().len(), 2);
     let none_history = kernel
         .thread_history(&bot_id, &none_task, HistoryQuery::default())
         .unwrap();
@@ -334,7 +333,7 @@ fn inv_ker_5_task_options_driver_policy_tag_hint_override() {
                     content,
                     is_error: true,
                     ..
-                } if content.contains("not allowed")
+                } if content.contains("forbidden")
             )
         })
     }));

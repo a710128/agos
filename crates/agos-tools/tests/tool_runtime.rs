@@ -2,8 +2,8 @@
 
 use agos_domain::{BotId, MessageId, ThreadId, ToolCallId, TurnId};
 use agos_thread::{
-    Durability, Ownership, ProjectionScope, TaskBudgets, TaskContext, ToolCallRequest, ToolError,
-    ToolExecution, ToolName, ToolPolicy, ToolSource, ToolSpec,
+    Durability, Ownership, TaskBudgets, TaskContext, ToolCallRequest, ToolError, ToolExecution,
+    ToolName, ToolPolicy, ToolSource, ToolSpec,
 };
 use agos_tools::{ToolRuntime, runtime::ToolHandler};
 use std::sync::Arc;
@@ -16,7 +16,6 @@ fn context(policy: ToolPolicy) -> TaskContext {
         durability: Durability::Durable,
         ownership: Ownership::BotRootDetached,
         tool_policy: policy,
-        model_projection: ProjectionScope::Full,
         task_tag: None,
         budgets: TaskBudgets::default(),
         origin: agos_domain::ThreadOrigin::User,
@@ -79,13 +78,13 @@ fn inv_ker_4_single_owner_first_wins_and_specs_dispatch_share_policy() {
         .into_iter()
         .map(|spec| spec.name.to_string())
         .collect();
-    assert_eq!(allowed_specs, vec!["echo".to_owned()]);
+    assert_eq!(allowed_specs, vec!["echo".to_owned(), "other".to_owned()]);
     assert!(source.start(call("echo"), &allow).is_ok());
     let err = source.start(call("other"), &allow).unwrap_err();
     assert_eq!(err.agos_code.as_deref(), Some("tool_not_allowed"));
 
     let none = context(ToolPolicy::None);
-    assert!(source.specs(&none).is_empty());
+    assert_eq!(source.specs(&none).len(), 2);
     assert!(source.start(call("echo"), &none).is_err());
     let err = source.start(call("missing"), &all).unwrap_err();
     assert_eq!(err.agos_code.as_deref(), Some("unknown_tool"));

@@ -16,7 +16,6 @@ fn context(bot_id: BotId, ids: &DeterministicIdGenerator, policy: ToolPolicy) ->
         durability: agos_thread::Durability::Durable,
         ownership: Ownership::SourceSubthread,
         tool_policy: policy,
-        model_projection: ProjectionScope::Full,
         task_tag: None,
         budgets: TaskBudgets::default(),
         origin: agos_domain::ThreadOrigin::User,
@@ -37,10 +36,10 @@ fn call(ids: &DeterministicIdGenerator, name: &str) -> ToolCallRequest {
 }
 
 #[test]
-fn inv_ker_4_mem_19_specs_and_dispatch_share_one_mapping_and_policy_filter() {
-    // INV-KER-4 / INV-MEM-19: any listed memory tool is dispatchable, filtered
-    // tools are neither listed nor dispatchable, and missing/deleted bots expose
-    // no tools and reject dispatch.
+fn inv_ker_4_mem_19_specs_are_policy_independent_and_dispatch_is_authorized() {
+    // INV-KER-4 / INV-MEM-19: every listed memory tool is visible regardless of
+    // dispatch policy, forbidden calls are rejected, and missing/deleted bots
+    // expose no tools and reject dispatch.
     let home = TempHome::new();
     let clock = Arc::new(agos_runtime_host::ManualClock::new(START_MS));
     let ids = Arc::new(DeterministicIdGenerator::new(START_MS));
@@ -91,16 +90,19 @@ fn inv_ker_4_mem_19_specs_and_dispatch_share_one_mapping_and_policy_filter() {
 
     let allow = ToolPolicy::Allow(BTreeSet::from([ToolName::new("memory_list")]));
     let allow_ctx = context(bot_id.clone(), &ids, allow);
-    let filtered_specs = hook.specs(&allow_ctx);
-    assert_eq!(filtered_specs.len(), 1);
-    assert_eq!(filtered_specs[0].name.as_str(), "memory_list");
+    let visible_specs = hook.specs(&allow_ctx);
+    assert_eq!(
+        visible_specs.len(),
+        5,
+        "visible tools are never filtered by dispatch policy"
+    );
     assert!(hook.start(call(&ids, "memory_list"), &allow_ctx).is_ok());
     assert!(
         hook.start(call(&ids, "memory_read"), &allow_ctx).is_err(),
-        "filtered tool must not be dispatchable"
+        "forbidden dispatch is rejected without executing"
     );
     let none_ctx = context(bot_id.clone(), &ids, ToolPolicy::None);
-    assert!(hook.specs(&none_ctx).is_empty());
+    assert_eq!(hook.specs(&none_ctx).len(), 5);
     assert!(hook.start(call(&ids, "memory_list"), &none_ctx).is_err());
 
     // Missing bot slot: no specs and dispatch fails.

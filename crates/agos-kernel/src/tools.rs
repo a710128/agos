@@ -38,9 +38,6 @@ impl CompositeToolSource {
         let mut owners: BTreeMap<ToolName, (Arc<dyn ToolSource>, ToolSpec)> = BTreeMap::new();
         for (index, source) in self.sources.iter().enumerate() {
             for spec in source.specs(ctx) {
-                if !ctx.tool_policy.allows(&spec.name) {
-                    continue;
-                }
                 if owners.contains_key(&spec.name) {
                     self.record_diagnostic(format!(
                         "duplicate tool name {:?} from source {} ignored; first owner kept",

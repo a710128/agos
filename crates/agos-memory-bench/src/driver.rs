@@ -529,7 +529,7 @@ fn retry_exhausted_error(error: &ModelError, attempts: u32) -> ModelError {
         .with_diagnostic(diagnostic)
 }
 
-fn provider_tool_name(name: &str) -> String {
+pub(crate) fn provider_tool_name(name: &str) -> String {
     name.chars()
         .map(|ch| {
             if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
@@ -541,7 +541,10 @@ fn provider_tool_name(name: &str) -> String {
         .collect()
 }
 
-fn map_tool_call_event(event: ModelEvent, aliases: &HashMap<String, String>) -> ModelEvent {
+pub(crate) fn map_tool_call_event(
+    event: ModelEvent,
+    aliases: &HashMap<String, String>,
+) -> ModelEvent {
     match event {
         ModelEvent::ToolCallDelta(delta) => {
             let mut mapped = ToolCallDelta::new(delta.index, delta.arguments_delta);

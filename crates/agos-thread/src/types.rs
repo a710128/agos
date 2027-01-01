@@ -8,7 +8,7 @@ use agos_domain::{
     MessageId, RootTurnKey, SegmentId, TaskTag, ThreadId, ThreadOrigin, Timestamp, ToolCallId,
     TurnId, TurnSettled,
 };
-use agos_model::{DEFAULT_TASK_RECENT, ModelDriver, SystemSection, TailBlock};
+use agos_model::{ModelDriver, SystemSection, TailBlock};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
@@ -100,17 +100,17 @@ impl ToolSpec {
 /// Tool visibility and dispatch policy.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum ToolPolicy {
-    /// All registered tools are visible and dispatchable.
+    /// All registered tools are dispatchable.
     #[default]
     All,
-    /// Only explicitly allowed names are visible and dispatchable.
+    /// Only explicitly allowed names are dispatchable.
     Allow(BTreeSet<ToolName>),
-    /// No tools are visible or dispatchable.
+    /// No tools are dispatchable.
     None,
 }
 
 impl ToolPolicy {
-    /// Whether `name` is visible and dispatchable under this policy.
+    /// Whether `name` is dispatchable under this policy.
     pub fn allows(&self, name: &ToolName) -> bool {
         match self {
             Self::All => true,
@@ -272,51 +272,6 @@ pub enum PriorityPolicy {
     Fixed(u8),
 }
 
-/// Anchor boundary used by TaskScoped model projection.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TaskAnchor {
-    /// The last delivered input batch in the chain.
-    TriggerBatch,
-    /// A specific root turn identified by its key.
-    RootTurn(RootTurnKey),
-    /// No anchor; task instruction is the only input.
-    Fresh,
-}
-
-/// Bounded TaskScoped projection window relative to an anchor.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TaskWindow {
-    /// Number of messages included ending at the anchor boundary.
-    pub recent: usize,
-    /// Anchor locating the window end.
-    pub anchor: TaskAnchor,
-}
-
-impl TaskWindow {
-    /// Construct a task window with an explicit recent count and anchor.
-    pub fn new(recent: usize, anchor: TaskAnchor) -> Self {
-        Self { recent, anchor }
-    }
-
-    /// Construct a task window with the default recent count and an anchor.
-    pub fn with_default_recent(anchor: TaskAnchor) -> Self {
-        Self {
-            recent: DEFAULT_TASK_RECENT,
-            anchor,
-        }
-    }
-}
-
-/// Model projection scope for one thread/task.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum ProjectionScope {
-    /// Entire logical history plus tail blocks.
-    #[default]
-    Full,
-    /// Anchor-located bounded window plus task instruction blocks.
-    TaskScoped(TaskWindow),
-}
-
 /// Execution budgets for one thread/task.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TaskBudgets {
@@ -343,6 +298,12 @@ impl HintSpec {
 }
 
 /// Unified options for fork-created task threads.
+///
+/// All forks (User fork or fork-of-fork) are cache-compatible with their
+/// source thread: static system sections, visible tools/effective tool
+/// policy, complete shared prefix, and driver/model/options are inherited
+/// unchanged. `ThreadOrigin::Automated` only suppresses extension callbacks
+/// for automated threads and never alters the inherited prefix.
 pub struct ForkOptions {
     /// Immutable thread origin; defaults to `User` for user-facing forks.
     pub origin: ThreadOrigin,
@@ -352,11 +313,9 @@ pub struct ForkOptions {
     pub ownership: Ownership,
     /// Priority resolution rule.
     pub priority: PriorityPolicy,
-    /// Model projection scope.
-    pub model_projection: ProjectionScope,
     /// Optional driver override; `None` uses the environment default driver.
     pub driver: Option<Arc<dyn ModelDriver>>,
-    /// Tool policy filtering specs and dispatch.
+    /// Dispatch authorization policy; never filters the model-visible tools.
     pub tool_policy: ToolPolicy,
     /// Optional opaque task tag.
     pub task_tag: Option<TaskTag>,
@@ -373,7 +332,6 @@ impl Default for ForkOptions {
             durability: Durability::Durable,
             ownership: Ownership::SourceSubthread,
             priority: PriorityPolicy::EqualSource,
-            model_projection: ProjectionScope::Full,
             driver: None,
             tool_policy: ToolPolicy::All,
             task_tag: None,
@@ -625,6 +583,28 @@ pub enum WaitOutcome {
 pub trait HookHost: Send + Sync {
     /// Request creation of a task/fork thread; reentrant from a source lane.
     fn spawn_task_thread(&self, spec: TaskSpec) -> Result<ThreadId, HostError>;
+    /// Capture the source thread's current immutable fork point. Mounted on
+    /// the source lane settlement path so an automatic fork can start from the
+    /// exact root-turn-end head. Hosts without capture support return an error
+    /// and callers fall back to normal `spawn_task_thread`.
+    fn capture_fork_point(&self, id: &ThreadId) -> Result<ForkPoint, HostError> {
+        let _ = id;
+        Err(HostError::Invalid(
+            "fork point capture is not supported by this host".to_owned(),
+        ))
+    }
+    /// Spawn a task thread from a previously captured fork point (generic
+    /// spawn-at-point used for root-turn-end head capture).
+    fn spawn_task_thread_at(
+        &self,
+        point: ForkPoint,
+        spec: TaskSpec,
+    ) -> Result<ThreadId, HostError> {
+        let _ = (point, spec);
+        Err(HostError::Invalid(
+            "spawn at captured fork point is not supported by this host".to_owned(),
+        ))
+    }
     /// Wake or enqueue input to a thread.
     fn wake_thread(&self, id: &ThreadId, input: WakeInput) -> Result<(), HostError>;
     /// Interrupt a thread cooperatively.
@@ -1195,8 +1175,6 @@ pub struct TaskContext {
     pub ownership: Ownership,
     /// Tool policy filter.
     pub tool_policy: ToolPolicy,
-    /// Model projection scope.
-    pub model_projection: ProjectionScope,
     /// Optional task tag.
     pub task_tag: Option<TaskTag>,
     /// Execution budgets.

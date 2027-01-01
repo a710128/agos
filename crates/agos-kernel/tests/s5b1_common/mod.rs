@@ -218,6 +218,34 @@ impl RoutingDriver {
     }
 }
 
+/// Test-only routing wrapper: main driver handles main-role requests while
+/// background roles use the separate bg driver. Forks inherit the source
+/// thread's driver (this wrapper), preserving the same model identity while
+/// still routing recall/collector/tidy roles to the scripted bg queues.
+pub struct CombinedRoutingDriver {
+    main: Arc<RoutingDriver>,
+    bg: Arc<RoutingDriver>,
+}
+
+impl ModelDriver for CombinedRoutingDriver {
+    fn driver_name(&self) -> &str {
+        &self.main.name
+    }
+
+    fn model_name(&self) -> &str {
+        &self.main.model
+    }
+
+    fn stream(&self, input: ModelInput) -> Result<Box<dyn ModelStream>, ModelError> {
+        let role = RoutingDriver::classify(&input);
+        if role == "main" {
+            self.main.stream(input)
+        } else {
+            self.bg.stream(input)
+        }
+    }
+}
+
 impl ModelDriver for RoutingDriver {
     fn driver_name(&self) -> &str {
         &self.name
@@ -442,14 +470,18 @@ pub fn assemble_memory_paths(
     .expect("open storage");
     let clock_trait: Arc<dyn HostClock> = Arc::clone(clock) as Arc<dyn HostClock>;
     let ids_trait: Arc<dyn IdGenerator> = Arc::clone(ids) as Arc<dyn IdGenerator>;
+    let combined: Arc<dyn ModelDriver> = Arc::new(CombinedRoutingDriver {
+        main: Arc::clone(&main),
+        bg: Arc::clone(&bg),
+    });
     let ports = KernelPorts::new(
         storage,
-        Arc::clone(&main) as Arc<dyn ModelDriver>,
+        Arc::clone(&combined),
         clock_trait,
         ids_trait,
         runtime_config,
     )
-    .with_background_driver(Some(Arc::clone(&bg) as Arc<dyn ModelDriver>))
+    .with_background_driver(Some(Arc::clone(&combined)))
     .expect("background driver");
     let hook_host = ports.hook_host();
     let history: Arc<dyn HistorySource> = history_override

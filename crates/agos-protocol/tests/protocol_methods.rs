@@ -255,7 +255,6 @@ fn thread_fork_mapping_covers_title_priority_and_fixed_options() {
     assert_eq!(mapping.hint, None);
     assert_eq!(mapping.durability, ForkDurability::Durable);
     assert_eq!(mapping.ownership, ForkOwnership::SourceSubthread);
-    assert_eq!(mapping.model_projection, ForkProjectionScope::Full);
     assert_eq!(mapping.tool_policy, ForkToolPolicy::All);
     assert_eq!(mapping.task_tag, None);
 

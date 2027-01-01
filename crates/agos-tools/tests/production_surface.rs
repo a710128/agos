@@ -4,8 +4,8 @@
 
 use agos_domain::{BotId, JsonValue, MessageId, ThreadId, ToolCallId, TurnId};
 use agos_thread::{
-    Durability, Ownership, ProjectionScope, TaskBudgets, TaskContext, ToolCallRequest,
-    ToolExecution, ToolName, ToolPolicy, ToolSource, ToolSpec,
+    Durability, Ownership, TaskBudgets, TaskContext, ToolCallRequest, ToolExecution, ToolName,
+    ToolPolicy, ToolSource, ToolSpec,
 };
 use agos_tools::ToolRuntime;
 use std::sync::Arc;
@@ -18,7 +18,6 @@ fn context() -> TaskContext {
         durability: Durability::Durable,
         ownership: Ownership::BotRootDetached,
         tool_policy: ToolPolicy::All,
-        model_projection: ProjectionScope::Full,
         task_tag: None,
         budgets: TaskBudgets::default(),
         origin: agos_domain::ThreadOrigin::User,

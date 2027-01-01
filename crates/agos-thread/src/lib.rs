@@ -12,7 +12,7 @@ pub mod history;
 pub mod types;
 
 pub use history::{HistoryChain, OwnHistory, SegmentDraft};
-pub use projection::TASK_INSTRUCTION_MARKER;
+pub use projection::{TOOL_PERMISSION_MARKER, permission_denied_message, tool_permission_note};
 pub use thread::{
     ExecutionPhase, LifecycleState, RestoredCheckpoint, RestoredJob, RestoredToolCall,
     RestoredTurn, Thread, ThreadConfig, ThreadEnv, ThreadError, ThreadHooks, ThreadRestoreData,

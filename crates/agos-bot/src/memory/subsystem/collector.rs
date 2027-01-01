@@ -14,8 +14,8 @@ use agos_domain::{
     ThreadId, ThreadOrigin, Timestamp, TurnOutcome, TurnSettled,
 };
 use agos_thread::{
-    Durability, ForkOptions, Ownership, PriorityPolicy, ProjectionScope, TaskAnchor, TaskBudgets,
-    TaskOrigin, TaskSpec, TaskWindow, ToolPolicy,
+    Durability, ForkOptions, Ownership, PriorityPolicy, TaskBudgets, TaskOrigin, TaskSpec,
+    ToolPolicy,
 };
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
@@ -277,9 +277,6 @@ impl Inner {
                 durability: Durability::Ephemeral,
                 ownership: Ownership::BotRootDetached,
                 priority: PriorityPolicy::LowFloor(200),
-                model_projection: ProjectionScope::TaskScoped(TaskWindow::with_default_recent(
-                    TaskAnchor::RootTurn(job.root.clone()),
-                )),
                 driver: None,
                 tool_policy: ToolPolicy::Allow(MemoryTools::read_only_tool_names()),
                 task_tag: Some(TaskTag::new(COLLECT_TASK_TAG)),
@@ -293,7 +290,12 @@ impl Inner {
                 hint: None,
             },
         };
-        let task_result = self.host.spawn_task_thread(spec);
+        // Fork at the root-turn-end head captured on source settlement when
+        // available; restored/resume jobs fall back to a normal ForkFrom.
+        let task_result = match job.fork_point.clone() {
+            Some(point) => self.host.spawn_task_thread_at(point, spec),
+            None => self.host.spawn_task_thread(spec),
+        };
         let task_thread = match task_result {
             Ok(task_thread) => task_thread,
             Err(error) => {
@@ -882,6 +884,7 @@ impl Inner {
                 thread_id: settled.thread_id.clone(),
                 root: settled.root.clone(),
                 settled: Some(settled.clone()),
+                fork_point: self.host.capture_fork_point(&settled.thread_id).ok(),
                 manifest: None,
                 outcome: Some(settled.outcome),
                 date,

@@ -239,6 +239,21 @@ impl HookHost for Core {
             .map_err(map_host_error)
     }
 
+    fn capture_fork_point(&self, id: &ThreadId) -> Result<agos_thread::ForkPoint, HostError> {
+        let thread = self.registry_get(id).ok_or(HostError::NotFound)?;
+        Ok(thread.capture_fork_point())
+    }
+
+    fn spawn_task_thread_at(
+        &self,
+        point: agos_thread::ForkPoint,
+        spec: agos_thread::TaskSpec,
+    ) -> Result<ThreadId, HostError> {
+        self.arc()
+            .spawn_task_thread_at_internal(point, spec)
+            .map_err(map_host_error)
+    }
+
     fn wake_thread(&self, id: &ThreadId, input: WakeInput) -> Result<(), HostError> {
         let Some(meta) = self.thread_meta(id) else {
             return Err(HostError::NotFound);

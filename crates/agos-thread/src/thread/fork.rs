@@ -212,7 +212,6 @@ impl Thread {
                 messages,
             )),
         };
-        let task_instruction = opts.hint.as_ref().map(|hint| hint.text.clone());
         let state = ThreadState {
             id: thread_id.clone(),
             bot_id: point.bot.clone(),
@@ -224,7 +223,6 @@ impl Thread {
             durability: opts.durability,
             ownership: opts.ownership,
             tool_policy: opts.tool_policy,
-            model_projection: opts.model_projection,
             task_tag: opts.task_tag,
             budgets: opts.budgets,
             max_model_retries,
@@ -243,7 +241,6 @@ impl Thread {
             error_context: None,
             closed_notified: false,
             stop_fenced: false,
-            task_instruction,
             attempt_counter: 0,
             recovery: None,
         };

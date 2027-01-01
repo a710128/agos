@@ -20,8 +20,7 @@ use agos_domain::{
     ThreadId, ThreadOrigin, Timestamp, TurnOutcome, TurnSettled,
 };
 use agos_thread::{
-    Durability, ForkOptions, Ownership, PriorityPolicy, ProjectionScope, TaskAnchor, TaskOrigin,
-    TaskSpec, TaskWindow, ToolPolicy, WakeInput,
+    Durability, ForkOptions, Ownership, PriorityPolicy, TaskOrigin, TaskSpec, ToolPolicy, WakeInput,
 };
 use std::sync::{Arc, Mutex};
 
@@ -564,10 +563,6 @@ impl Inner {
                 durability: Durability::Ephemeral,
                 ownership: Ownership::BotRootDetached,
                 priority: PriorityPolicy::LowFloor(200),
-                model_projection: ProjectionScope::TaskScoped(TaskWindow::new(
-                    0,
-                    TaskAnchor::Fresh,
-                )),
                 driver: None,
                 tool_policy: ToolPolicy::Allow(
                     crate::memory::tools::MemoryTools::read_only_tool_names(),

@@ -775,11 +775,8 @@ impl MemoryTools {
 }
 
 impl ToolSource for MemoryTools {
-    fn specs(&self, ctx: &TaskContext) -> Vec<ToolSpec> {
+    fn specs(&self, _ctx: &TaskContext) -> Vec<ToolSpec> {
         Self::specs_all()
-            .into_iter()
-            .filter(|spec| ctx.tool_policy.allows(&spec.name))
-            .collect()
     }
 
     fn start(&self, call: ToolCallRequest, ctx: &TaskContext) -> Result<ToolExecution, ToolError> {

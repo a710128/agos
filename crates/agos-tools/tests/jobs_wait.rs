@@ -8,8 +8,8 @@ use agos_domain::{
     SegmentId, ThreadId, Timestamp, ToolCallId, TurnId,
 };
 use agos_thread::{
-    ContextHook, Durability, HookHost, Ownership, ProjectionScope, TaskBudgets, TaskContext,
-    ThreadHost, ToolCallRequest, ToolName, ToolPolicy, ToolSource, Waitability, WakeCtx,
+    ContextHook, Durability, HookHost, Ownership, TaskBudgets, TaskContext, ThreadHost,
+    ToolCallRequest, ToolName, ToolPolicy, ToolSource, Waitability, WakeCtx,
 };
 use agos_tools::fakes::{FakeHost, register_fake_shell, register_fake_subagent};
 use agos_tools::{
@@ -40,7 +40,6 @@ fn task(thread: &ThreadId) -> TaskContext {
         durability: Durability::Durable,
         ownership: Ownership::BotRootDetached,
         tool_policy: ToolPolicy::All,
-        model_projection: ProjectionScope::Full,
         task_tag: None,
         budgets: TaskBudgets::default(),
         origin: agos_domain::ThreadOrigin::User,
@@ -932,7 +931,10 @@ fn real_subagent_spawns_child_through_hook_host() {
     assert_eq!(result_status(&running), Some("running"));
     let spawned = host.spawned_tasks();
     assert_eq!(spawned.len(), 1);
-    assert_eq!(spawned[0].source_thread_id.as_ref(), Some(&parent));
+    assert!(
+        spawned[0].source_thread_id.is_none(),
+        "subagent must be a Fresh independent task, not ForkFrom"
+    );
     let child = spawned[0].child_thread_id.clone();
     let job = engine.job(&call_id(70)).unwrap();
     assert_eq!(job.child_thread_id.as_ref(), Some(&child));

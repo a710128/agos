@@ -902,7 +902,7 @@ fn inv_thr_1_step_tools_run_in_parallel_and_failures_do_not_crash() {
 }
 
 #[test]
-fn tool_policy_filters_specs_and_dispatch_from_same_source_map() {
+fn tool_policy_authorizes_dispatch_without_hiding_visible_specs() {
     let called_blocked = Arc::new(AtomicUsize::new(0));
     let called_echo = Arc::new(AtomicUsize::new(0));
     let blocked_counter = Arc::clone(&called_blocked);
@@ -956,13 +956,26 @@ fn tool_policy_filters_specs_and_dispatch_from_same_source_map() {
     assert_eq!(called_echo.load(Ordering::SeqCst), 1);
     let inputs = driver.inputs();
     let tool_names: Vec<String> = inputs[0].tool_names();
-    assert_eq!(tool_names, vec!["echo".to_owned()]);
-    assert!(all_events(&thread)
+    assert_eq!(tool_names, vec!["blocked".to_owned(), "echo".to_owned()]);
+    assert!(inputs[0].tail_blocks().iter().any(|block| {
+        block.marker.as_str() == TOOL_PERMISSION_MARKER
+            && block.content.contains("allowed tools: echo")
+            && block.content.contains("forbidden tools: blocked")
+    }));
+    let result_text = thread
+        .logical_messages()
         .iter()
-        .any(|event| matches!(
-            &event.payload,
-            EventPayload::ToolCallFailed(payload) if payload.error.agos_code.as_deref() == Some("tool_not_allowed")
-        )));
+        .flat_map(|message| message.content.iter())
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult {
+                content, is_error, ..
+            } if *is_error => Some(content.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(result_text.contains("forbidden"), "{result_text}");
+    assert!(result_text.contains("allowed tools: echo"));
 }
 
 #[test]

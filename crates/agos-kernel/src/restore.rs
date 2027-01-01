@@ -15,9 +15,8 @@ use agos_scheduler::SchedulerCommand;
 use agos_storage::{BotStatus as StoredBotStatus, HistoryGraph, NotificationState, ThreadStatus};
 use agos_thread::{
     ContextHook, ExtError, ExtensionRuntime, LedgerSource, LifecycleObserver, OpaqueRow, Ownership,
-    PreResponseGate, ProjectionScope, RestoreCtx, RestoredCheckpoint, RestoredJob,
-    RestoredToolCall, RestoredTurn, Thread, ThreadConfig, ThreadError, ThreadRestoreData,
-    ToolPolicy,
+    PreResponseGate, RestoreCtx, RestoredCheckpoint, RestoredJob, RestoredToolCall, RestoredTurn,
+    Thread, ThreadConfig, ThreadError, ThreadRestoreData, ToolPolicy,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -350,7 +349,6 @@ fn restore_threads(
             Ownership::BotRootDetached
         };
         config.tool_policy = ToolPolicy::All;
-        config.model_projection = ProjectionScope::Full;
         config.task_tag = None;
         config.max_model_retries = core.runtime_config.max_model_retries;
         config.env = env;

@@ -40,7 +40,6 @@ fn context(bot_id: BotId, ids: &DeterministicIdGenerator) -> TaskContext {
         durability: agos_thread::Durability::Durable,
         ownership: Ownership::SourceSubthread,
         tool_policy: ToolPolicy::All,
-        model_projection: agos_thread::ProjectionScope::Full,
         task_tag: None,
         budgets: agos_thread::TaskBudgets::default(),
         origin: agos_domain::ThreadOrigin::User,
@@ -323,7 +322,7 @@ impl IdGeneratorBox {
 }
 
 #[test]
-fn tool_surface_is_read_only_and_policy_filtered_inv_mem_19() {
+fn tool_surface_is_read_only_and_policy_authorizes_dispatch_inv_mem_19() {
     // INV-MEM-19: exactly five read-only NonWaitable tools, no write tools.
     // INV-KER-4: specs and dispatch use the same policy filter.
     let fixture = Fixture::new("tools-surface");
@@ -349,13 +348,12 @@ fn tool_surface_is_read_only_and_policy_filtered_inv_mem_19() {
     // Unknown/write tool names are rejected at dispatch.
     assert!(invoke(&tools, &ctx, &ids.next(), "memory_write", json!({})).is_err());
 
-    // Policy Allow limits specs and dispatch (same-source filter).
+    // Visible specs are never filtered by ToolPolicy; policy only blocks
+    // dispatch authorization.
     let mut allowed = BTreeSet::new();
     allowed.insert(ToolName::from(TOOL_MEMORY_LIST));
     ctx.tool_policy = ToolPolicy::Allow(allowed);
-    let filtered = tools.specs(&ctx);
-    assert_eq!(filtered.len(), 1);
-    assert_eq!(filtered[0].name.as_str(), TOOL_MEMORY_LIST);
+    assert_eq!(tools.specs(&ctx).len(), 5);
     assert!(
         invoke(
             &tools,
@@ -368,7 +366,7 @@ fn tool_surface_is_read_only_and_policy_filtered_inv_mem_19() {
     );
     assert!(invoke(&tools, &ctx, &ids.next(), TOOL_MEMORY_LIST, json!({})).is_ok());
     ctx.tool_policy = ToolPolicy::None;
-    assert!(tools.specs(&ctx).is_empty());
+    assert_eq!(tools.specs(&ctx).len(), 5);
     assert!(invoke(&tools, &ctx, &ids.next(), TOOL_MEMORY_LIST, json!({})).is_err());
 }
 
@@ -1238,7 +1236,7 @@ fn render_sharded_sections_include_full_entry_bodies_inv_mem_18() {
 
 #[test]
 fn prompt_versions_are_recorded_tokens() {
-    assert_eq!(USAGE_PROMPT_VERSION, "usage@4");
+    assert_eq!(USAGE_PROMPT_VERSION, "usage@5");
     assert_eq!(RECALL_PROMPT_VERSION, "recall@2");
     assert_eq!(COLLECT_PROMPT_VERSION, "collect@2");
     assert_eq!(TIDY_PROMPT_VERSION, "tidy@2");

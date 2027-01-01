@@ -7,8 +7,8 @@ use agos_domain::{
 };
 use agos_model::{TOOL_UNAVAILABLE_MARKER, TailBlockKind};
 use agos_thread::{
-    ContextHook, Durability, Ownership, ProjectionScope, TaskBudgets, TaskContext, ToolError,
-    ToolExecution, ToolName, ToolPolicy, ToolSpec, WakeCtx,
+    ContextHook, Durability, Ownership, TaskBudgets, TaskContext, ToolError, ToolExecution,
+    ToolName, ToolPolicy, ToolSpec, WakeCtx,
 };
 use agos_tools::{
     ToolCallContext, ToolInvoker, ToolReference, ToolRuntime, collect_tool_references,
@@ -265,7 +265,6 @@ fn inv_dom_4_context_hook_recomputes_notice_from_current_registry_only() {
             durability: Durability::Durable,
             ownership: Ownership::BotRootDetached,
             tool_policy: ToolPolicy::All,
-            model_projection: ProjectionScope::Full,
             task_tag: None,
             budgets: TaskBudgets::default(),
 

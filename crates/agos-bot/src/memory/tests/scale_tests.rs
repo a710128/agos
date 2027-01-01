@@ -136,7 +136,6 @@ fn synthetic_365_day_journal_pages_and_bounded_search_inv_mem_10_18() {
         durability: agos_thread::Durability::Durable,
         ownership: Ownership::SourceSubthread,
         tool_policy: ToolPolicy::All,
-        model_projection: agos_thread::ProjectionScope::Full,
         task_tag: None,
         budgets: agos_thread::TaskBudgets::default(),
 

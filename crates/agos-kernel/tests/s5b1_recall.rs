@@ -92,7 +92,7 @@ fn inv_mem_15_recall_success_injects_authoritative_context_and_internal_tasks_st
     assert_eq!(observed.turn_context.turns, 1);
     assert_eq!(observed.turn_context.renders, 1);
     assert_eq!(observed.turn_context.total_chars, block_size.chars);
-    assert_eq!(observed.system_prompt.calls, 1);
+    assert_eq!(observed.system_prompt.calls, 3);
     assert!(observed.system_prompt.total_chars > 0);
     assert!(observed.per_bot.contains_key(&bot_id));
     assert!(!content.contains("<memory_usage>"));
@@ -134,12 +134,24 @@ fn inv_mem_15_recall_success_injects_authoritative_context_and_internal_tasks_st
     assert!(recall_text.contains("User prefers teal"));
     assert!(!recall_text.contains(MEMORY_CONTEXT_MARKER));
     assert!(!recall_text.contains("<memory_usage>"));
-    assert!(recall.system_sections().is_empty());
+    assert_eq!(recall.system_sections().len(), 1);
+    assert_eq!(
+        recall.system_sections()[0].marker.as_str(),
+        agos_bot::memory::render::USAGE_SYSTEM_MARKER
+    );
+    let recall_perm = recall
+        .tail_blocks()
+        .iter()
+        .find(|block| block.marker.as_str() == TOOL_PERMISSION_MARKER)
+        .expect("recall tail permission note");
+    assert!(recall_perm.content.contains("allowed tools: memory_list, memory_read, memory_read_history, memory_search, memory_search_journal"));
+    assert!(recall_perm.content.contains("forbidden tools: fake_echo"));
     let mut tools = recall.tool_names();
     tools.sort();
     assert_eq!(
         tools,
         vec![
+            "fake_echo",
             "memory_list",
             "memory_read",
             "memory_read_history",
@@ -158,7 +170,7 @@ fn inv_mem_15_recall_success_injects_authoritative_context_and_internal_tasks_st
             .iter()
             .all(|block| block.marker.as_str() != MEMORY_CONTEXT_MARKER)
     );
-    assert!(collect.system_sections().is_empty());
+    assert_eq!(collect.system_sections().len(), 1);
     let collect_text = input_full_text(collect);
     assert_eq!(
         marker_count(collect, "<agos_memory_collect>"),
@@ -167,11 +179,18 @@ fn inv_mem_15_recall_success_injects_authoritative_context_and_internal_tasks_st
     );
     assert!(collect_text.contains("collect@2"));
     assert!(!collect_text.contains("<agos_memory_recall>"));
+    let collect_perm = collect
+        .tail_blocks()
+        .iter()
+        .find(|block| block.marker.as_str() == TOOL_PERMISSION_MARKER)
+        .expect("collector tail permission note");
+    assert!(collect_perm.content.contains("forbidden tools: fake_echo"));
     let mut tools = collect.tool_names();
     tools.sort();
     assert_eq!(
         tools,
         vec![
+            "fake_echo",
             "memory_list",
             "memory_read",
             "memory_read_history",
@@ -239,12 +258,16 @@ fn inv_mem_15_empty_memory_short_circuits_without_recall_thread() {
             .iter()
             .all(|block| block.marker.as_str() != MEMORY_CONTEXT_MARKER)
     );
-    assert!(main_inputs[0].system_sections().is_empty());
+    assert_eq!(main_inputs[0].system_sections().len(), 1);
+    assert_eq!(
+        main_inputs[0].system_sections()[0].marker.as_str(),
+        agos_bot::memory::render::USAGE_SYSTEM_MARKER
+    );
     let observed = memory.context_metrics().snapshot();
     assert_eq!(observed.turn_context.turns, 1);
     assert_eq!(observed.turn_context.renders, 0);
     assert_eq!(observed.overall.calls, 0);
-    assert_eq!(observed.system_prompt.calls, 0);
+    assert_eq!(observed.system_prompt.calls, 2);
     assert_eq!(memory.active_turn_snapshot_count(), 0);
     let snapshot = kernel
         .thread_history(&bot_id, &thread, HistoryQuery::default())

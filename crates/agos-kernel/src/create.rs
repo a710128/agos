@@ -13,7 +13,7 @@ use agos_model::ModelDriver;
 use agos_scheduler::SchedulerCommand;
 use agos_thread::{
     Durability, ForkError, ForkOptions, ForkPoint, HookHost, Ownership, PriorityPolicy, TaskOrigin,
-    TaskSpec, Thread, ThreadConfig, ThreadEnv, ThreadHost,
+    TaskSpec, Thread, ThreadConfig, ThreadEnv, ThreadHost, ToolPolicy,
 };
 use std::sync::Arc;
 
@@ -112,9 +112,18 @@ impl Core {
         if agos_thread::in_lane_of(&source) {
             return Err(KernelError::Reentrant);
         }
+        let mut options = options;
         let source_thread = self
             .registry_get(&source)
             .ok_or(KernelError::Fork(ForkError::SourceUnavailable))?;
+        // Every fork defaults to inheriting the source's effective tool policy;
+        // visible tools stay identical and only dispatch authorization narrows.
+        if options.tool_policy == ToolPolicy::All {
+            let source_policy = source_thread.task_context().tool_policy;
+            if source_policy != ToolPolicy::All {
+                options.tool_policy = source_policy;
+            }
+        }
         let meta = self
             .thread_meta(&source)
             .ok_or(KernelError::Fork(ForkError::SourceUnavailable))?;
@@ -131,15 +140,9 @@ impl Core {
         {
             return Err(KernelError::Fork(ForkError::SourceUnavailable));
         }
+        let source_driver = source_thread.driver();
         let point = source_thread.capture_fork_point_via_lane();
-        self.create_fork_from_point(
-            point,
-            options,
-            None,
-            Arc::clone(&self.main_driver) as Arc<dyn ModelDriver>,
-            false,
-            false,
-        )
+        self.create_fork_from_point(point, options, None, source_driver, false, false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -263,17 +266,53 @@ impl Core {
                 let point = source_thread.capture_fork_point_via_lane();
                 let mut options = spec.options;
                 options.origin = ThreadOrigin::Automated;
-                self.create_fork_from_point(
-                    point,
-                    options,
-                    Some(spec.title),
-                    self.background_driver(),
-                    true,
-                    true,
-                )
+                if options.tool_policy == ToolPolicy::All {
+                    let source_policy = source_thread.task_context().tool_policy;
+                    if source_policy != ToolPolicy::All {
+                        options.tool_policy = source_policy;
+                    }
+                }
+                // True forks inherit the source driver so provider/model/options
+                // stay identical for prompt cache reuse unless explicitly overridden.
+                let driver = options
+                    .driver
+                    .clone()
+                    .unwrap_or_else(|| source_thread.driver());
+                self.create_fork_from_point(point, options, Some(spec.title), driver, true, true)
             }
             TaskOrigin::Fresh => self.create_fresh_task(&spec, bot.priority),
         }
+    }
+
+    pub(crate) fn spawn_task_thread_at_internal(
+        self: &Arc<Self>,
+        point: ForkPoint,
+        spec: TaskSpec,
+    ) -> Result<ThreadId, KernelError> {
+        self.ensure_recovering_or_running()?;
+        let bot = self.bot_record(&spec.bot_id).ok_or(KernelError::NotFound)?;
+        if bot.is_deleted() {
+            return Err(KernelError::Conflict(format!(
+                "bot {} is deleted",
+                spec.bot_id
+            )));
+        }
+        let source_meta = self
+            .thread_meta(&point.source)
+            .ok_or(KernelError::Fork(ForkError::SourceUnavailable))?;
+        if source_meta.bot_id != spec.bot_id {
+            return Err(KernelError::Conflict(
+                "task bot does not own the fork source".to_owned(),
+            ));
+        }
+        let mut options = spec.options;
+        options.origin = ThreadOrigin::Automated;
+        let driver = options.driver.clone().unwrap_or_else(|| {
+            self.registry_get(&point.source)
+                .map(|thread| thread.driver())
+                .unwrap_or_else(|| self.background_driver())
+        });
+        self.create_fork_from_point(point, options, Some(spec.title), driver, true, true)
     }
 
     fn create_fresh_task(
@@ -311,10 +350,8 @@ impl Core {
         config.durability = options.durability;
         config.ownership = Ownership::BotRootDetached;
         config.tool_policy = options.tool_policy.clone();
-        config.model_projection = options.model_projection.clone();
         config.task_tag = options.task_tag.clone();
         config.budgets = options.budgets.clone();
-        config.hint = options.hint.clone();
         let thread = Thread::new_root(config);
         let meta = ThreadMeta::task(
             spec.bot_id.clone(),

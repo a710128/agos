@@ -174,7 +174,7 @@ fn inv_mem_17_2_tidy_full_run_units_commit_layout_and_watermark() {
                 .iter()
                 .all(|block| block.marker.as_str() != MEMORY_CONTEXT_MARKER)
         );
-        assert!(input.system_sections().is_empty());
+        assert_eq!(input.system_sections().len(), 1);
     }
     // Unit 1 is rules.md only; it must not include unrelated fact entry bodies.
     let first = &inputs[0];
@@ -809,9 +809,9 @@ fn inv_mem_17_multi_bot_tidy_state_is_independent() {
 }
 
 #[test]
-fn inv_thr_7_mem_17_tidy_task_uses_readonly_tool_and_own_tail() {
-    // INV-THR-7 / INV-MEM-17 / INV-MEM-16: a tidy unit runs as a real
-    // internal ephemeral task with only the five read-only memory tools; its
+fn inv_mem_17_tidy_fresh_task_uses_readonly_tool_and_own_tail() {
+    // INV-MEM-17 / INV-MEM-16 / INV-MOD-5: a tidy unit runs as a real non-fork
+    // Fresh ephemeral task sharing visible tools with tail permission note; its
     // own tail exposes tool results without leaking the main memory context.
     let home = TempHome::new();
     let clock = Arc::new(ManualClock::new(TIDY_MS));
@@ -859,7 +859,7 @@ fn inv_thr_7_mem_17_tidy_task_uses_readonly_tool_and_own_tail() {
             .iter()
             .all(|block| block.marker.as_str() != MEMORY_CONTEXT_MARKER)
     );
-    assert!(inputs[1].system_sections().is_empty());
+    assert_eq!(inputs[1].system_sections().len(), 1);
     let tail_text: String = inputs[1]
         .messages()
         .iter()

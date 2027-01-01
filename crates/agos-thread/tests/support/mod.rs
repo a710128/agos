@@ -428,12 +428,8 @@ impl FnToolSource {
 }
 
 impl ToolSource for FnToolSource {
-    fn specs(&self, ctx: &TaskContext) -> Vec<ToolSpec> {
-        self.specs
-            .iter()
-            .filter(|spec| ctx.tool_policy.allows(&spec.name))
-            .cloned()
-            .collect()
+    fn specs(&self, _ctx: &TaskContext) -> Vec<ToolSpec> {
+        self.specs.clone()
     }
 
     fn start(&self, call: ToolCallRequest, ctx: &TaskContext) -> Result<ToolExecution, ToolError> {

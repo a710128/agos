@@ -3,7 +3,7 @@
 //! Spec: docs/architecture/testing.md, docs/architecture/threads.md,
 //! docs/architecture/kernel.md, docs/architecture/models.md
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -20,7 +20,7 @@ use agos_domain::{
     TurnSettled,
 };
 use agos_kernel::{Kernel, KernelHooks, KernelPorts, RuntimeHostConfig};
-use agos_model::{CancellationToken, ModelDriver};
+use agos_model::{CancellationToken, ModelDriver, ModelError, ModelInput, ModelStream};
 use agos_runtime_host::{HostClock, SystemClock};
 use agos_storage::Storage;
 use agos_thread::{
@@ -29,7 +29,7 @@ use agos_thread::{
 };
 
 use crate::case::{Case, Trace, TraceRole};
-use crate::driver::{BenchDriver, ScriptedResponse};
+use crate::driver::{BenchDriver, ScriptedResponse, map_tool_call_event, provider_tool_name};
 use crate::grade::{EmptyGradingPolicy, Status, grade_output};
 use crate::judge::{JudgeClient, LlmJudgeResult, build_judge_prompt, run_llm_judge};
 use crate::memory::{
@@ -37,7 +37,7 @@ use crate::memory::{
 };
 use crate::report::{CaseResult, MemoryContextStats, TurnMemoryContextStats};
 use crate::retry::RetryPolicy;
-use crate::tools::{CaseToolWhitelist, CountingToolSource, ToolPhase, ToolState, WorldToolSource};
+use crate::tools::{CountingToolSource, ToolPhase, ToolState, WorldToolSource};
 
 /// Multiplier deriving the default total eval tool-call cap from the effective
 /// `max_tool_steps` round cap.
@@ -383,6 +383,93 @@ fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Routes real-mode fork requests carrying internal memory task markers to the
+/// configured internal/background driver while main requests stay on the
+/// bench driver. Forks inherit this same driver from their source Thread so
+/// provider/model/options identity remains stable.
+struct ForkAwareDriver {
+    main: Arc<dyn ModelDriver>,
+    internal: Option<Arc<dyn ModelDriver>>,
+}
+
+impl ModelDriver for ForkAwareDriver {
+    fn driver_name(&self) -> &str {
+        self.main.driver_name()
+    }
+
+    fn model_name(&self) -> &str {
+        self.main.model_name()
+    }
+
+    fn stream(&self, input: ModelInput) -> Result<Box<dyn ModelStream>, ModelError> {
+        if let Some(internal) = &self.internal
+            && input_is_internal_memory_task(&input)
+        {
+            // Apply the same provider-safe tool-name adaptation as the main
+            // live boundary so provider-visible tools bytes stay identical.
+            let mut aliases = std::collections::HashMap::new();
+            let tools: Vec<agos_model::ToolDefinition> = input
+                .tools()
+                .iter()
+                .map(|tool| {
+                    let alias = provider_tool_name(tool.name());
+                    if alias != tool.name() {
+                        aliases.insert(alias.clone(), tool.name().to_owned());
+                    }
+                    let mut definition =
+                        agos_model::ToolDefinition::new(alias, tool.parameters().clone());
+                    if let Some(description) = tool.description() {
+                        definition = definition.with_description(description);
+                    }
+                    definition
+                })
+                .collect();
+            let adapted = ModelInput::new(input.messages().to_vec())
+                .with_tail_blocks(input.tail_blocks().to_vec())
+                .with_tools(tools)
+                .with_options(input.options().clone())
+                .with_cancellation(input.cancellation().clone());
+            struct AliasStream {
+                inner: Box<dyn ModelStream>,
+                aliases: std::collections::HashMap<String, String>,
+            }
+            impl ModelStream for AliasStream {
+                fn next_event(&mut self) -> Option<agos_model::ModelEvent> {
+                    self.inner
+                        .next_event()
+                        .map(|event| map_tool_call_event(event, &self.aliases))
+                }
+            }
+            return internal.stream(adapted).map(|stream| {
+                Box::new(AliasStream {
+                    inner: stream,
+                    aliases,
+                }) as Box<dyn ModelStream>
+            });
+        }
+        self.main.stream(input)
+    }
+}
+
+fn input_is_internal_memory_task(input: &ModelInput) -> bool {
+    let mut text = String::new();
+    for block in input.tail_blocks() {
+        text.push_str(&block.content);
+        text.push('\n');
+    }
+    for message in input.messages() {
+        for block in &message.content {
+            if let agos_domain::ContentBlock::Text { text: content, .. } = block {
+                text.push_str(content);
+                text.push('\n');
+            }
+        }
+    }
+    text.contains("<agos_memory_recall>")
+        || text.contains("<agos_memory_collect>")
+        || text.contains("<agos_memory_tidy>")
+}
+
 struct RunState {
     kernel: Option<Kernel>,
     _memory: Option<MemorySubsystem>,
@@ -393,7 +480,6 @@ struct RunState {
     world_tools: Arc<WorldToolSource>,
     baseline: Option<Arc<MemoryBackend>>,
     real_background: Option<Arc<dyn ModelDriver>>,
-    case_tools: BTreeSet<String>,
     memory_backend_label: Option<String>,
     memory_metrics: Option<ContextMetrics>,
     memory_metrics_accumulated: ContextMetricsSnapshot,
@@ -458,7 +544,6 @@ impl RunState {
             world_tools,
             baseline,
             real_background,
-            case_tools: case.tools.iter().cloned().collect(),
             memory_backend_label,
             memory_metrics: None,
             memory_metrics_accumulated: ContextMetricsSnapshot::default(),
@@ -489,11 +574,17 @@ impl RunState {
         let clock: Arc<dyn HostClock> = Arc::new(SystemClock);
         let base_ms = 1_700_000_000_000_u64.saturating_add(self.generation * 1_000_000_000);
         let ids: Arc<dyn IdGenerator> = Arc::new(DeterministicIdGenerator::new(base_ms));
-        let main_driver: Arc<dyn ModelDriver> =
-            Arc::clone(&self.main_driver) as Arc<dyn ModelDriver>;
+        let kernel_main_driver: Arc<dyn ModelDriver> = if self.mode == MemoryMode::Real {
+            Arc::new(ForkAwareDriver {
+                main: Arc::clone(&self.main_driver) as Arc<dyn ModelDriver>,
+                internal: self.real_background.clone(),
+            })
+        } else {
+            Arc::clone(&self.main_driver) as Arc<dyn ModelDriver>
+        };
         let ports = KernelPorts::new(
             storage,
-            main_driver,
+            kernel_main_driver,
             clock,
             ids,
             RuntimeHostConfig::default(),
@@ -531,12 +622,10 @@ impl RunState {
                 context_hooks.push(hook);
             }
             for hook in subsystem.tool_hooks() {
-                let scoped = Arc::new(CaseToolWhitelist::new(
-                    hook,
-                    self.case_tools.iter().cloned(),
-                )) as Arc<dyn ToolSource>;
+                // Visible tools stay identical to the source thread registry;
+                // internal memory tasks are restricted at dispatch only.
                 tool_hooks.push(Arc::new(CountingToolSource::new(
-                    scoped,
+                    hook,
                     Arc::clone(&self.internal_tool_calls),
                 )) as Arc<dyn ToolSource>);
             }

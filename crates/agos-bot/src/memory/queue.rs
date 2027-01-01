@@ -93,6 +93,9 @@ pub(crate) struct CollectorJob {
     pub root: RootTurnKey,
     /// Original settled turn, when created from a live lifecycle event.
     pub settled: Option<TurnSettled>,
+    /// Immutable fork point captured at source root-turn end (live ingress
+    /// only; restored/resume jobs fall back to normal ForkFrom capture).
+    pub fork_point: Option<agos_thread::ForkPoint>,
     /// Full pending manifest once history roles are resolved.
     pub manifest: Option<PendingManifest>,
     /// Derived/persisted terminal outcome.

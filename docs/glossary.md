@@ -55,8 +55,7 @@
 | DispatchSink / WakeSink | `agos-scheduler` 定义的调度决策出口 trait，参数只含 domain `ThreadId`；kernel 注入 lane 路由闭包。 |
 | ModelDriver | 中性模型驱动边界；`agos-model` 定义类型与 Mock，`agos-model-rig` 是唯一真实适配（rig/tokio/HTTP）。 |
 | TailBlock | 模型输入尾部块 `{kind: Context|Notice, provenance, marker: StableMarker, content}`；按请求重算，不改 canonical。 |
-| TaskWindow / Anchor | TaskScoped 投影窗口 `{recent, anchor}`；anchor 为 `TriggerBatch`/`RootTurn`/`Fresh`，`recent` 相对 anchor 向前计算，默认 6 条，不含 anchor 之后消息。 |
-| TaskSpec / ForkOptions | 内部任务线程唯一申请面：`TaskSpec{bot_id,title,origin,options}` 与 `ForkOptions{durability,ownership,priority,model_projection,driver,tool_policy,task_tag,budgets,hint}`。 |
+| TaskSpec / ForkOptions | 内部任务线程唯一申请面：`TaskSpec{bot_id,title,origin,options}` 与 `ForkOptions{durability,ownership,priority,driver,tool_policy,task_tag,budgets,hint}`；`tool_policy` 仅派发授权，可见 tools 不裁剪。 |
 | Internal / Public 线程 | visibility 由 durability/task_tag 派生；Internal 对协议一律 `not_found`，不挂 EventHub、不进协议流。 |
 | Waitability | 工具 `Waitable`/`NonWaitable` 抽象；不持久化，按当前注册表分类。 |
 | Job | 后台任务，身份复用起源 `call_id`；通知只归所属线程；wait 跨线程拒绝。 |
