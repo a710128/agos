@@ -38,7 +38,7 @@
 | `agos-testkit` | L2 测试 | dev-only 夹具：临时 home、mock 脚本、fake server、wait helper | `agos-protocol`, `serde_json`；仅可出现在 `[dev-dependencies]` |
 | `agos-memory-bench` | L2 测试 | test-only、`publish = false`：80 例 runner、scripted/live driver、no/naive/oracle/real、LLM judge | `agos-kernel`, `agos-model`, `agos-model-rig`, `agos-tools`, `agos-storage`, `agos-thread`, `agos-domain`, `agos-bot` |
 
-- 骨架阶段各 crate 只声明实际需要的允许子集（`agos-memory-bench` 显式 `publish = false`；`agos-model-rig` 仅 `agos-model`；不引入 rig/tokio 等重依赖）；后续切片按矩阵补依赖，绝不超出允许集合。
+- 骨架阶段各 crate 只声明实际需要的允许子集（`agos-memory-bench` 显式 `publish = false`；`agos-model-rig` 仅 `agos-model`；不引入 rig/tokio 等重依赖）；后续切片按矩阵补依赖，绝不超出允许集合。`agos-domain` 的 `[dev-dependencies]` 仅额外允许 `serde_json`（tests/ wire 形状断言），其余 crate 的 dev 依赖仅允许 `agos-testkit`。
 - 每个 crate `src/lib.rs`/`src/main.rs` 顶部：`#![forbid(unsafe_code)]` + `//! Spec: docs/architecture/<归属>.md` + 简短模块占位；bin crate 仅占位；`agos-bot` 保留 `memory/` 目录与子模块占位。
 - prompt 资产位于 `crates/agos-bot/src/memory/prompts/`；`bench/memory/**` 是冻结的测试资产（80 例/schema/coverage/README/SUMMARY 同步规则见 [`testing.md`](testing.md)），不属于构建或产品运行路径。
 
@@ -83,7 +83,7 @@ L0: thread ─▶ domain, model            （不依赖 scheduler/storage/runtim
 - **工具链**：`rust-version = "1.97.1"`（MSRV）；`rust-toolchain.toml` 与主 CI pin Rust 1.101.0；CI 另有 MSRV job 运行 `cargo +1.97.1 check --workspace --locked`；`cargo-deny` 非阻塞；每个 crate 保留 `#![forbid(unsafe_code)]`（CI 检查）。
 - **`scripts/check_deps.py`**（`--self-test` 负例自测）：
   - 顶部声明式 LAYERS/依赖矩阵；用 `cargo metadata --no-deps` 解析真实 manifest，normal/dev/build 分开比对；反向检查 model-rig/testkit/bench 使用方与 `publish = false`。
-  - 分 crate 源码禁词：`agos-thread` 禁 memory 术语/具体工具名；`agos-scheduler` 禁 IO/sleep/线程等；`agos-kernel` 禁 `agos_tools`/`agos_model_rig`/protocol import 与 memory 术语；`agos-bot` 仅 `memory/fs.rs` 允许 `std::fs`。
+  - 分 crate 源码禁词（`src/` 与 `tests/` 同规则）：`agos-thread` 禁 memory 术语/具体工具名；`agos-scheduler` 禁 IO/sleep/线程等；`agos-kernel` 禁 `agos_tools`/`agos_model_rig`/protocol import 与 memory 术语；`agos-bot` 仅 `memory/fs.rs` 允许 `std::fs`。
   - 防作弊 grep 覆盖产品源码与 prompt/非 `.rs` 资产；常驻旧概念禁词全仓（docs + crates + README/AGENTS）零残留；允许清单登记理由。
   - `--self-test` 构造违规依赖/禁词/防作弊/允许清单样例，违规必须报 error、合法样例必须通过。
 - **`scripts/check_docs.py`**：检查地图/链接/状态行/必填章节/INV 定义唯一与引用/Q 存在/行数（>200 warning、>240 error）；不做决策记录校验；`--strict` 额外报告未引用 INV（warning；v0 验收清零）。

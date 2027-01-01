@@ -29,7 +29,7 @@
 
 ## Inbox、消息、Turn 与 Step
 
-- 所有可工作输入统一为持久 `InboxItem`：`type` 为 `user | synthetic`，`delivery` 为 `steer | queue`（默认 `steer`），`wake` 只控制是否唤醒。
+- 所有可工作输入统一为持久 `InboxItem{id, type, delivery, wake, source, content, dedup_key, metadata, created_at}`：`type` 为 `user | synthetic`，`delivery` 为 `steer | queue`（默认 `steer`），`wake` 只控制是否唤醒，`metadata` 交付时原样带到 Message。
 - 入队幂等：同 `id + thread_id + type` 已存在待交付或已交付消息返回既有项，不追加事件；同 id 但字段不匹配返回 conflict。`v0.thread.send` 另以 `(thread_id, dedup_key)` 去重。
 - 交付：在安全 Step 边界把待交付项原子提升为 canonical Message（`inbox.delivered`），不合并多条用户消息正文。`steer` 在边界前已入队者按入队序合并一批交付；`queue` 在内部续接全部结束后按 FIFO 每次一条，每次先交付已到达的 steers。
 - `inbox.cancelled` 只取消待交付项；`inbox.delivery.changed` 只改待交付项 delivery；对已交付/不存在项 conflict。

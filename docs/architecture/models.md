@@ -47,6 +47,14 @@
   - `Notice` 给确定性系统注记：错误上下文附着于终态错误后的下一条 `user` 消息投影尾部；工具失效注记位于全部 canonical 之后，按当前注册表每请求重算（见 [`tools.md`](tools.md)）。
 - 每个请求确定性重算 `TailBlock`；不写历史、不改旧前缀、不伪装用户原文。`Full` 下 canonical 前缀保持稳定，注记只影响尾部。
 
+### 投影 helper、Mock 与指纹形状
+
+- `projected_role(source, item_type)`：`Model → assistant`；`System` 且 `item_type=None → system`；其余（含 synthetic 与工具结果）→ `user`；不修改 provenance 或 canonical Message。
+- `TailBlock{kind: context|notice, provenance, marker: StableMarker, content}`：`StableMarker` 为透明字符串 newtype（`<agos_memory_context>`/`<agos_error_context>`/`<agos_tool_unavailable>` 等常量）；JSON 字段同名且 kind 为 snake_case；组装顺序为 canonical 消息后按组合方给定序追加 TailBlock，Context 末尾约定由组合方负责。
+- `assemble_full_input(messages, tools, options, tail_blocks)` 直接生成 Full `ModelInput`；`assemble_task_scoped_input(window, recent, task_blocks, tools, options)` 只取调用方已按 anchor 裁剪窗口的最后 `recent` 条（默认 `DEFAULT_TASK_RECENT=6`），不访问全链；`bounded_recent(window, recent)` 返回末尾切片；模型层不认识 TaskWindow/anchor。
+- `normalized_json` 形状 `{messages:[{source, item_type, role, content}], tail_blocks:[{kind, provenance, marker, content}], tools:[{name, description?, parameters}], options:{...}}`；content block 保留 type/text/name/input/content/is_error/provenance 并去掉 `call_id`，source/provenance 去掉 Subthread 的 `thread_id`；不含 Message/Thread ID、时间戳、wake、dedup_key、metadata；对象键按字典序稳定输出。`fingerprint` 对固定前缀 `agos-model-input-v1\0` 加 `serde_json::to_string(normalized_json)` 计算 64 位 FNV-1a，输出 16 位小写十六进制。
+- Mock 脚本 JSON：`{name?, steps:[{expect?:{fingerprint}|{subset}, delay_ms?, text_chunks?, reasoning_deltas?, tool_call_deltas?, finish_reason?, usage?, error?:{message, retryable?, kind?, agos_code?, retry_after_ms?, http_status?, provider_code?, timeout?}}]}`；`expect.subset` 递归匹配 `normalized_json`；响应步骤要求 `text_chunks` 与 `finish_reason`，错误步骤不得与响应字段并存；`delay_ms` 在每个事件前等待并按小块检查取消令牌，取消后立刻产出 `ModelError{kind: cancelled}` 并清除剩余事件（迟到事件不再产出）。Mock `driver_name` 恒为 `mock`，`model_name` 为脚本 `name` 或缺省 `mock`。
+
 ## 约束
 
 - **INV-MOD-1**：模型投影确定性：相同 canonical 历史 + 当前注册表 + 选项产生逐字节一致的 `ModelInput` 投影与指纹。

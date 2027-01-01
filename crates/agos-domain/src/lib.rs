@@ -1,9 +1,49 @@
-//! Pure domain types, events and shared immutable history views for Agos.
+//! Pure domain types, events, and shared immutable history views for Agos.
 //!
 //! Spec: docs/architecture/persistence.md
 
 #![forbid(unsafe_code)]
 
-// Declared architecture dependencies; replaced by real usage in later slices.
-#[allow(unused_imports)]
-use serde as _;
+pub mod error;
+pub mod events;
+pub mod finish;
+pub mod history;
+pub mod id;
+pub mod inbox;
+pub mod job;
+pub mod json;
+pub mod message;
+pub mod timestamp;
+pub mod turn;
+
+pub use error::TerminalErrorRef;
+pub use events::{
+    BatchError, BotCreatedPayload, BotDeletedPayload, BotEventBatch, DURABLE_EVENT_KINDS,
+    Durability, EventEnvelope, EventKind, EventKindParseError, EventPayload,
+    ExecutionInterruptedPayload, InboxCancelReason, InboxCancelledPayload, InboxDeliveredPayload,
+    InboxDeliveryChangedPayload, InboxEnqueuedPayload, JobBackgroundedPayload, JobCompletedPayload,
+    JobStartedPayload, JobWaitConsumedPayload, ModelFailedPayload, ModelRequestedPayload,
+    ModelRespondedPayload, SegmentMeta, StepCheckpointedPayload, ThreadCreatedPayload,
+    ThreadDeletedPayload, ThreadEventBatch, ThreadEventDelivery, ThreadForkedPayload,
+    ThreadSubscriber, ThreadTerminatedPayload, ToolCallCompletedPayload, ToolCallFailedPayload,
+    ToolCallStartedPayload, ToolCompletedStatus, ToolProgressPayload, TurnBlockStartedPayload,
+    TurnCompletedPayload, TurnFailedPayload, TurnResumedPayload, TurnStartedPayload,
+    TurnTextDeltaPayload, VOLATILE_EVENT_KINDS,
+};
+pub use finish::{FinishReason, FinishReasonParseError};
+pub use history::{
+    ForkRestore, HistoryPage, HistoryQuery, HistorySegment, HistorySegmentDto, HistorySnapshot,
+    LogicalHistory, ThreadRestoreInput, filter_history,
+};
+pub use id::{
+    BOT_ID_PREFIX, BotId, DeterministicIdGenerator, GATE_ID_PREFIX, GateId, IdError, IdGenerator,
+    MESSAGE_ID_PREFIX, MessageId, SEGMENT_ID_PREFIX, SUBAGENT_ID_PREFIX, SUBSCRIPTION_ID_PREFIX,
+    SegmentId, SubagentId, SubscriptionId, THREAD_ID_PREFIX, TOOL_CALL_ID_PREFIX, TURN_ID_PREFIX,
+    ThreadId, ToolCallId, TurnId,
+};
+pub use inbox::{Delivery, InboxItem, ItemType};
+pub use job::{JobSnapshot, JobStatus, JobType};
+pub use json::JsonValue;
+pub use message::{ContentBlock, Message, MessageSource, Provenance};
+pub use timestamp::Timestamp;
+pub use turn::{RootTurnKey, TaskTag, TurnOutcome, TurnSettled};

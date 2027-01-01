@@ -34,6 +34,24 @@
 - 订阅契约：`ThreadSubscriber{on_batch_published(&ThreadEventBatch)（同步 O(1) 入队，禁止 IO）; on_delivery(...)（异步单飞）}`。storage 的入队在 publish 同步点完成，写库仍异步。
 - 领域类型定义在 `agos-domain`；storage 产出 DTO（`HistorySegmentDto`/`ThreadRestoreInput` 等），kernel 将 DTO 转为 `Arc` 段。
 
+### 事件与共享类型 wire 形状
+
+- ID 为带前缀小写 UUIDv7 字符串；`Timestamp` 为 Unix 毫秒整数；metadata/input/usage/result/data 等任意 JSON 值为普通 JSON。
+- `EventEnvelope` JSON 为 `{kind, bot_id, thread_id, created_at, payload}`；`payload` 是具体事件 payload 对象且不重复 `kind`；bot 事件 `thread_id=null`。`EventPayload` 独立 serde 形状为 `{kind: "<事件名>", payload: {...}}`；`EventKind` 为封闭点分字符串集合；结构默认忽略未知字段（加性演进），Option 序列化为 null，缺失 Option/数组字段按 None/空数组容忍。
+- `Message{id, thread_id, source, item_type, content, wake, dedup_key, metadata, created_at}`：`item_type` 为 `user|synthetic|null`；`MessageSource`/`Provenance` 为内部 tag `kind` 的 snake_case 枚举（provenance 的 `model` 携带 `driver`/`model`）；`ContentBlock` 为内部 tag `type` 的 `text`/`tool_call`/`tool_result`（tool call `input` 为 JSON）。`Message::with_thread_id(viewer)` 返回副本，原消息与共享段不变。
+- `InboxItem{id, type: user|synthetic, delivery: steer|queue, wake, source, content, dedup_key, metadata, created_at}`；`metadata` 交付时带到 Message。
+- 事件 payload 字段（结构体名 `<Event>Payload`；`message.appended` payload 直接为 Message）：
+  - `bot.created{name?, priority}`、`bot.deleted{reason?}`；`thread.created{title?, parent_thread_id?, priority}`、`thread.forked{source_thread_id, prefix_head_segment_id?, referenced_active_jobs: [JobSnapshot]}`、`thread.terminated{reason?, cancelled_open_turns}`、`thread.deleted{reason?}`。
+  - `inbox.enqueued{item}`、`inbox.delivered{inbox_id, item_type, message}`、`inbox.cancelled{inbox_id, reason: user|wait_consumed}`、`inbox.delivery.changed{inbox_id, delivery}`。
+  - `model.requested{turn_id, trigger_message_id, reply_message_id, message_ids}`、`model.responded{turn_id, reply_message_id, content, finish_reason, usage?}`、`model.failed{turn_id, trigger_message_id, reply_message_id, error: TerminalErrorRef}`、`step.checkpointed{turn_id, reply_message_id, consumed_message_ids}`、`execution.interrupted{reason}`、`turn.resumed{trigger_message_id, attempt}`。
+  - `tool.call.started{call_id, turn_id, reply_message_id, provider_call_id?, tool_name, input, idempotency_key, attempt}`、`tool.call.completed{call_id, status: ok|error, result?, error?, duration_ms}`、`tool.call.failed{call_id, error}`（均无 waitability）。
+  - `job.started{job_id, call_id, turn_id, reply_message_id, tool_name, job_type, input, background, notification_id?, child_thread_id?}`、`job.backgrounded{job_id, notification_id}`、`job.completed{job_id, status, result?, output?, error?, timeout?, notification_suppressed_by_wait?}`、`job.wait_consumed{job_id, wait_call_ids, notification_id?}`。
+  - volatile：`turn.started{turn_id, trigger_message_id, reply_message_id}`、`turn.block.started{turn_id, reply_message_id, block_index, block_type}`、`turn.text.delta{turn_id, reply_message_id, block_index, delta}`、`turn.completed{turn_id, reply_message_id, message, finish_reason, usage?}`、`turn.failed{turn_id, error}`、`tool.progress{call_id, message, data?}`。
+- `TerminalErrorRef{agos_code?, message, retryable}`（持久化终态错误 `retryable=false`）；`JobSnapshot{job_id, call_id, tool_name, job_type, status, child_thread_id?}`（无 output）；`RootTurnKey{thread_id, trigger_message_id}`；`TaskTag` 为透明不透明字符串；`TurnOutcome = completed|failed|cancelled`；`TurnSettled` 为 `threads.md` 字段的引用型 JSON。
+- 批次 helper：`ThreadEventBatch::new_durable(thread_id, SegmentMeta, events)` 要求至少一个 durable 事件且携带 `SegmentMeta`；`new_volatile` 要求纯 volatile 且 `segment=None`；`validate` 与反序列化执行同一校验（segment 与 durable/volatile 匹配、envelope kind 与 payload 一致、线程事件 thread_id 与批次一致、bot 事件不得进入线程批次）。`BotEventBatch::new/validate` 要求信封 `thread_id=None`、kind 为 `bot.created/deleted` 且 `bot_id` 与批次一致。订阅契约 `ThreadSubscriber{on_batch_published(&ThreadEventBatch), on_delivery(&ThreadEventDelivery)}`；`ThreadEventDelivery{subscription_id, batch}`。
+- 共享历史与恢复 DTO：`HistorySegment::append_child(&parent, id, owner, events, messages)` 只分配新段并以 Arc 共享 parent/前缀；`LogicalHistory::from_head` 沿 parent 链收集段引用后老→新迭代，不复制前缀。`HistoryQuery{after_message_id?, message_id?, turn_id?, char_offset=0, max_chars?, limit?}`；`HistoryPage{messages, has_more, next_after_message_id?, char_offset, total_chars, next_char_offset?, text}`；`HistorySnapshot{thread_id, page}`；`HistorySegmentDto{segment_id, owner_thread_id, parent_segment_id?, events, messages}`；`ThreadRestoreInput{bot_id, thread_id, head_segment_id?, fork?: ForkRestore{source_thread_id, prefix_head_segment_id?, init_segment_id}}`。
+- `filter_history(&LogicalHistory, &HistoryQuery)` 是唯一过滤纯函数：先按 `turn_id`（turn 作用域事件关联的消息：`model.requested/responded/failed`、`step.checkpointed`、`tool.call.started`、`job.started` 及对应 tool call 块）与 `message_id` 过滤，再按 `after_message_id` 跳过至该消息（含）之后，再按 `limit` 截页；`text` 为页内消息 Text 块按顺序以换行连接的字符窗口；不做 Bot/权限校验。
+
 ## 存储 schema（v0 一步到位）
 
 ```sql

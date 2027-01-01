@@ -16,6 +16,7 @@ import json
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -45,6 +46,7 @@ NORMAL_ALLOWED = {
     "xtask": set(),
 }
 ALLOWED_DEV = {name: {"agos-testkit"} for name in NORMAL_ALLOWED}
+ALLOWED_DEV["agos-domain"].add("serde_json")  # wire-shape tests in crates/agos-domain/tests
 ALLOWED_BUILD = {name: set() for name in NORMAL_ALLOWED}
 
 # Allowlist entries: path glob -> (terms, reason). "*" matches any term.
@@ -153,16 +155,25 @@ def load_metadata() -> dict[str, dict]:
         records[pkg["name"]] = record
     return records
 
+def check_crate_source_dirs(crate_dir: Path, rel_root: Path = ROOT) -> list[str]:
+    """Scan a crate's src/ and tests/ with the same source and obsolete rules."""
+    errors: list[str] = []
+    for subdir in ("src", "tests"):
+        for path in _text_files(crate_dir / subdir):
+            rel = str(path.relative_to(rel_root))
+            text = path.read_text(encoding="utf-8", errors="ignore")
+            errors.extend(check_source_text(crate_dir.name, rel, text))
+            errors.extend(check_obsolete_text(rel, text))
+    return errors
+
+
 def check_repo() -> list[str]:
     errors = check_dependency_graph(load_metadata())
     crates_dir = ROOT / "crates"
     for crate_dir in sorted(crates_dir.iterdir()) if crates_dir.exists() else []:
         if not crate_dir.is_dir():
             continue
-        for path in _text_files(crate_dir / "src"):
-            rel, text = str(path.relative_to(ROOT)), path.read_text(encoding="utf-8", errors="ignore")
-            errors.extend(check_source_text(crate_dir.name, rel, text))
-            errors.extend(check_obsolete_text(rel, text))
+        errors.extend(check_crate_source_dirs(crate_dir))
     scan_files: list[Path] = []
     for item in ("docs", "crates", "xtask", "examples", ".github"):
         scan_files.extend(_text_files(ROOT / item))
@@ -172,7 +183,7 @@ def check_repo() -> list[str]:
             scan_files.append(path)
     for path in scan_files:
         rel = str(path.relative_to(ROOT))
-        if rel.startswith("crates/") and "/src/" in rel:
+        if rel.startswith("crates/") and ("/src/" in rel or "/tests/" in rel):
             continue  # already scanned with crate source rules above
         errors.extend(check_obsolete_text(rel, path.read_text(encoding="utf-8", errors="ignore")))
     return errors
@@ -209,6 +220,10 @@ def self_test() -> int:
     records["agos-cli"]["dev"].add("agos-testkit")
     if check_dependency_graph(records):
         failures.append("self-test: dev-only agos-testkit must be allowed")
+    records = base_records()
+    records["agos-domain"]["dev"].add("serde_json")
+    if check_dependency_graph(records):
+        failures.append("self-test: agos-domain test-only serde_json dev-dependency must be allowed")
     for label, crate, rel, text in [
         ("thread-memory", "agos-thread", "crates/agos-thread/src/lib.rs", "fn f() { /* memory_read */ }"),
         ("scheduler-sleep", "agos-scheduler", "crates/agos-scheduler/src/lib.rs", "fn f() { sleep(1); }"),
@@ -224,6 +239,19 @@ def self_test() -> int:
     expect_error("obsolete term", check_obsolete_text("docs/x.md", "contains thread_seq field", {}))
     if check_obsolete_text("docs/x.md", "uses epoch", {"docs/x.md": ({"epoch"}, "documented exception")}):
         failures.append("self-test: allowlisted term must pass")
+    with tempfile.TemporaryDirectory() as tmp:
+        rel_root = Path(tmp)
+        crate_dir = rel_root / "crates" / "agos-thread"
+        tests_dir = crate_dir / "tests"
+        tests_dir.mkdir(parents=True)
+        bad_test = tests_dir / "forbidden.rs"
+        bad_test.write_text("fn f() { let _ = \"memory_read\"; }\n", encoding="utf-8")
+        expect_error("tests source scan memory term", check_crate_source_dirs(crate_dir, rel_root))
+        bad_test.write_text("fn f() { let _ = \"bench/memory\"; }\n", encoding="utf-8")
+        expect_error("tests source scan anti-cheat", check_crate_source_dirs(crate_dir, rel_root))
+        bad_test.write_text("fn f() {}\n", encoding="utf-8")
+        if check_crate_source_dirs(crate_dir, rel_root):
+            failures.append("self-test: clean tests source must pass")
     for failure in failures:
         print(f"FAIL {failure}")
     if failures:
