@@ -3,7 +3,7 @@
 //! Spec: docs/architecture/testing.md, docs/architecture/threads.md,
 //! docs/architecture/kernel.md, docs/architecture/models.md
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -36,7 +36,7 @@ use crate::memory::{
 };
 use crate::report::CaseResult;
 use crate::retry::RetryPolicy;
-use crate::tools::{CountingToolSource, ToolPhase, ToolState, WorldToolSource};
+use crate::tools::{CaseToolWhitelist, CountingToolSource, ToolPhase, ToolState, WorldToolSource};
 
 /// Multiplier deriving the default total eval tool-call cap from the effective
 /// `max_tool_steps` round cap.
@@ -392,6 +392,7 @@ struct RunState {
     world_tools: Arc<WorldToolSource>,
     baseline: Option<Arc<MemoryBackend>>,
     real_background: Option<Arc<dyn ModelDriver>>,
+    case_tools: BTreeSet<String>,
     memory_backend_label: Option<String>,
     db_path: PathBuf,
     home_path: PathBuf,
@@ -454,6 +455,7 @@ impl RunState {
             world_tools,
             baseline,
             real_background,
+            case_tools: case.tools.iter().cloned().collect(),
             memory_backend_label,
             db_path: temp.db_path(),
             home_path: temp.path.clone(),
@@ -520,8 +522,12 @@ impl RunState {
                 context_hooks.push(hook);
             }
             for hook in subsystem.tool_hooks() {
-                tool_hooks.push(Arc::new(CountingToolSource::new(
+                let scoped = Arc::new(CaseToolWhitelist::new(
                     hook,
+                    self.case_tools.iter().cloned(),
+                )) as Arc<dyn ToolSource>;
+                tool_hooks.push(Arc::new(CountingToolSource::new(
+                    scoped,
                     Arc::clone(&self.internal_tool_calls),
                 )) as Arc<dyn ToolSource>);
             }

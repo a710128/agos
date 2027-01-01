@@ -94,6 +94,7 @@ impl ModelStream for TestStream {
 
 pub struct ProbeDriver {
     pub inputs: Mutex<Vec<String>>,
+    pub tool_names: Mutex<Vec<Vec<String>>>,
     pub answer_if_memory: bool,
 }
 
@@ -101,12 +102,17 @@ impl ProbeDriver {
     pub fn new(answer_if_memory: bool) -> Arc<Self> {
         Arc::new(Self {
             inputs: Mutex::new(Vec::new()),
+            tool_names: Mutex::new(Vec::new()),
             answer_if_memory,
         })
     }
 
     pub fn inputs(&self) -> Vec<String> {
         self.inputs.lock().expect("inputs lock").clone()
+    }
+
+    pub fn tool_names(&self) -> Vec<Vec<String>> {
+        self.tool_names.lock().expect("tool names lock").clone()
     }
 }
 
@@ -125,6 +131,10 @@ impl ModelDriver for ProbeDriver {
             .lock()
             .expect("inputs lock")
             .push(rendered.clone());
+        self.tool_names
+            .lock()
+            .expect("tool names lock")
+            .push(input.tool_names());
         let output = if self.answer_if_memory && rendered.contains("9911") {
             "the code is 9911"
         } else {

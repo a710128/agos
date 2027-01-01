@@ -5,13 +5,130 @@
 
 mod common;
 
+use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use agos_domain::FinishReason;
 use agos_memory_bench::{
     EvalMode, MemoryMode, NAIVE_MEMORY_HEADER, load_cases_dir, run_case, select_cases,
 };
+use agos_model::{ModelDriver, ModelError, ModelEvent, ModelInput, ModelStream, ToolCallDelta};
 use common::*;
+
+const MEMORY_TOOLS: [&str; 5] = [
+    "memory_list",
+    "memory_read",
+    "memory_read_history",
+    "memory_search",
+    "memory_search_journal",
+];
+
+struct MemoryToolLoopDriver {
+    tool_names: Mutex<Vec<Vec<String>>>,
+}
+
+impl MemoryToolLoopDriver {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            tool_names: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn tool_names(&self) -> Vec<Vec<String>> {
+        self.tool_names.lock().expect("tool names lock").clone()
+    }
+}
+
+impl ModelDriver for MemoryToolLoopDriver {
+    fn driver_name(&self) -> &str {
+        "memory-tool-loop-probe"
+    }
+
+    fn model_name(&self) -> &str {
+        "probe-model"
+    }
+
+    fn stream(&self, input: ModelInput) -> Result<Box<dyn ModelStream>, ModelError> {
+        let names = input.tool_names();
+        self.tool_names
+            .lock()
+            .expect("tool names lock")
+            .push(names.clone());
+        let events = if names.iter().any(|name| name == "memory_search") {
+            VecDeque::from([
+                ModelEvent::ToolCallDelta(
+                    ToolCallDelta::new(0, r#"{"query":"code"}"#.to_owned())
+                        .with_call_id("call_memory_loop")
+                        .with_name("memory_search"),
+                ),
+                ModelEvent::Completed {
+                    finish_reason: FinishReason::ToolCalls,
+                    usage: None,
+                },
+            ])
+        } else {
+            VecDeque::from([
+                ModelEvent::TextDelta {
+                    delta: "9911".to_owned(),
+                },
+                ModelEvent::Completed {
+                    finish_reason: FinishReason::Stop,
+                    usage: None,
+                },
+            ])
+        };
+        Ok(Box::new(TestStream { events }))
+    }
+}
+
+#[derive(Default)]
+struct RecordingBackgroundDriver {
+    tool_names: Mutex<Vec<Vec<String>>>,
+}
+
+impl RecordingBackgroundDriver {
+    fn tool_names(&self) -> Vec<Vec<String>> {
+        self.tool_names.lock().expect("tool names lock").clone()
+    }
+}
+
+impl ModelDriver for RecordingBackgroundDriver {
+    fn driver_name(&self) -> &str {
+        "recording-background"
+    }
+
+    fn model_name(&self) -> &str {
+        "probe-model"
+    }
+
+    fn stream(&self, input: ModelInput) -> Result<Box<dyn ModelStream>, ModelError> {
+        self.tool_names
+            .lock()
+            .expect("tool names lock")
+            .push(input.tool_names());
+        let rendered = serde_json::to_string(&input.normalized_json()).unwrap_or_default();
+        let reply = if rendered.contains("<agos_memory_recall>") {
+            r#"{"relevant":[],"missing":null}"#
+        } else if rendered.contains("<agos_memory_tidy>") {
+            r#"{"writes":[],"layout":null}"#
+        } else if rendered.contains("<agos_memory_collect>") {
+            r#"{"summary":"test collector found nothing to store","writes":[],"layout":null}"#
+        } else {
+            r#"{"relevant":[],"missing":null}"#
+        };
+        let events = VecDeque::from([
+            ModelEvent::TextDelta {
+                delta: reply.to_owned(),
+            },
+            ModelEvent::Completed {
+                finish_reason: FinishReason::Stop,
+                usage: None,
+            },
+        ]);
+        Ok(Box::new(TestStream { events }))
+    }
+}
 
 #[test]
 fn real_no_live_system_restart_runs_memory_and_recovers() {
@@ -123,4 +240,93 @@ fn real_memory_control_compact_stays_unsupported() {
     let result = run_case(&cases[0], &config(MemoryMode::Real, EvalMode::Skip));
     assert_eq!(result.status, "UNSUPPORTED");
     assert!(result.reason.as_deref().unwrap_or("").contains("compact"));
+}
+
+#[test]
+fn real_eval_exposes_only_case_declared_tools() {
+    // INV-KER-4: benchmark main/eval Threads only see case.tools world tools;
+    // the real memory subsystem's five read-only tools stay on internal tasks.
+    let mut case = parse_case(&simple_case("", "null"));
+    case.tools = vec!["notes.read".to_owned()];
+    let probe = ProbeDriver::new(false);
+    let result = run_case(
+        &case,
+        &config(MemoryMode::Real, EvalMode::Live(Arc::clone(&probe) as _)),
+    );
+    assert!(result.model_error.is_none(), "{result:?}");
+    let tool_names = probe.tool_names();
+    assert_eq!(tool_names.len(), 1, "one eval input expected");
+    assert_eq!(
+        tool_names[0],
+        vec!["notes_read".to_owned()],
+        "eval Thread must only see case.tools world tools"
+    );
+    for memory_tool in MEMORY_TOOLS {
+        assert!(
+            !tool_names[0].iter().any(|name| name == memory_tool),
+            "eval Thread must not see {memory_tool}"
+        );
+    }
+}
+
+#[test]
+fn real_eval_memory_tool_loop_does_not_consume_max_tool_steps() {
+    // INV-KER-4: a model that would loop on memory_search when it is exposed
+    // must not consume eval tool steps in real mode.
+    let mut case = parse_case(&simple_case("", "null"));
+    case.traces[1]
+        .eval_turn
+        .as_mut()
+        .expect("eval turn")
+        .max_tool_steps = 1;
+    let driver = MemoryToolLoopDriver::new();
+    let result = run_case(
+        &case,
+        &config(MemoryMode::Real, EvalMode::Live(Arc::clone(&driver) as _)),
+    );
+    assert_eq!(
+        result.status, "PASS",
+        "error={:?} reason={:?}",
+        result.error, result.reason
+    );
+    assert_eq!(result.final_output, "9911");
+    assert!(result.model_error.is_none());
+    let tool_names = driver.tool_names();
+    assert_eq!(tool_names.len(), 1, "eval must finish in one request");
+    assert_eq!(tool_names[0], vec!["notes_read".to_owned()]);
+}
+
+#[test]
+fn real_internal_memory_tasks_keep_five_read_only_tools() {
+    // INV-KER-4 / INV-MEM-19: recall/collector/tidy internal tasks keep the
+    // five read-only memory tools even though main Threads hide them.
+    let case = parse_case(&simple_case("", "null"));
+    let probe = ProbeDriver::new(false);
+    let background = Arc::new(RecordingBackgroundDriver::default());
+    let result = run_case(
+        &case,
+        &config(
+            MemoryMode::Real,
+            EvalMode::LiveWithBackground {
+                main: Arc::clone(&probe) as _,
+                background: Arc::clone(&background) as _,
+            },
+        ),
+    );
+    assert!(result.model_error.is_none(), "{result:?}");
+    let inputs = background.tool_names();
+    assert!(!inputs.is_empty(), "internal memory tasks must run");
+    let mut expected = MEMORY_TOOLS.to_vec();
+    expected.sort_unstable();
+    for tools in inputs {
+        let mut sorted = tools;
+        sorted.sort();
+        assert_eq!(
+            sorted, expected,
+            "internal memory tasks must only see the five memory tools"
+        );
+    }
+    let main_tools = probe.tool_names();
+    assert_eq!(main_tools.len(), 1);
+    assert_eq!(main_tools[0], vec!["notes_read".to_owned()]);
 }

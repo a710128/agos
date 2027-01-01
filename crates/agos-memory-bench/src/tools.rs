@@ -394,6 +394,51 @@ impl ToolSource for WorldToolSource {
     }
 }
 
+/// Tool source wrapper enforcing a case's declared `tools` whitelist on
+/// benchmark main threads while leaving internal memory task tools governed
+/// by their own `ToolPolicy` (INV-KER-4).
+pub(crate) struct CaseToolWhitelist {
+    inner: Arc<dyn ToolSource>,
+    allowed: BTreeSet<String>,
+}
+
+impl CaseToolWhitelist {
+    /// Wrap `inner` so non-internal threads only see `allowed` tools.
+    pub(crate) fn new(
+        inner: Arc<dyn ToolSource>,
+        allowed: impl IntoIterator<Item = String>,
+    ) -> Self {
+        Self {
+            inner,
+            allowed: allowed.into_iter().collect(),
+        }
+    }
+}
+
+impl ToolSource for CaseToolWhitelist {
+    fn specs(&self, ctx: &TaskContext) -> Vec<ToolSpec> {
+        let specs = self.inner.specs(ctx);
+        if ctx.is_internal() {
+            return specs;
+        }
+        specs
+            .into_iter()
+            .filter(|spec| self.allowed.contains(spec.name.as_str()))
+            .collect()
+    }
+
+    fn start(&self, call: ToolCallRequest, ctx: &TaskContext) -> Result<ToolExecution, ToolError> {
+        if !ctx.is_internal() && !self.allowed.contains(call.tool_name.as_str()) {
+            return Err(ToolError::new(format!(
+                "tool {} is not declared by case tools",
+                call.tool_name
+            ))
+            .with_code("tool_not_allowed"));
+        }
+        self.inner.start(call, ctx)
+    }
+}
+
 /// Counting proxy for internal memory tools so their usage stays separate
 /// from the eval tool-call budget and report list.
 pub struct CountingToolSource {
