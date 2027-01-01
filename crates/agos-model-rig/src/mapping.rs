@@ -1,0 +1,857 @@
+//! Neutral `ModelInput` to rig request conversion and output metadata helpers.
+//!
+//! Spec: docs/architecture/models.md
+
+use crate::error::driver_error;
+use agos_model::{
+    ContentBlock, FinishReason, Message, MessageSource, ModelError, ModelInput, ModelOptions,
+    ProjectedRole, Provenance, TailBlock, ToolDefinition, projected_role,
+};
+use rig_core::completion::{
+    CompletionRequest, FinishReason as RigFinishReason, Message as RigMessage,
+    ToolDefinition as RigToolDefinition, Usage,
+};
+use rig_core::message::{
+    AssistantContent, AssistantMessage, CallId, Text, ToolCall, ToolFunction, ToolName, ToolResult,
+    ToolResultContent, UserContent,
+};
+use serde_json::{Map, Value};
+
+/// Convert neutral canonical [`ModelInput`] into a rig [`CompletionRequest`].
+///
+/// Canonical messages map one-to-one via [`projected_role`]; tail blocks are
+/// rendered after all canonical messages as one trailing user-role overlay in
+/// composer order. The input is never mutated. Validation failures are hard
+/// non-retryable driver errors.
+pub(crate) fn input_to_rig_request(input: &ModelInput) -> Result<CompletionRequest, ModelError> {
+    if input.messages().is_empty() {
+        return Err(driver_error(
+            "model input has no messages to send to the provider",
+        ));
+    }
+
+    let mut rig_messages = Vec::with_capacity(input.messages().len() + 1);
+    for message in input.messages() {
+        rig_messages.push(message_to_rig(message)?);
+    }
+    append_tail_blocks(&mut rig_messages, input.tail_blocks());
+
+    let Some(prompt) = rig_messages.pop() else {
+        return Err(driver_error(
+            "model input has no messages to send to the provider",
+        ));
+    };
+    let mut request = CompletionRequest::new(prompt).messages(rig_messages);
+
+    if !input.tools().is_empty() {
+        let mut tools = Vec::with_capacity(input.tools().len());
+        for tool in input.tools() {
+            tools.push(tool_to_rig(tool)?);
+        }
+        request = request.tools(tools);
+    }
+
+    request = apply_options(request, input.options())?;
+    Ok(request)
+}
+
+fn append_tail_blocks(messages: &mut Vec<RigMessage>, blocks: &[TailBlock]) {
+    let mut content = Vec::new();
+    for block in blocks {
+        let rendered = render_tail_block(block);
+        if !rendered.is_empty() {
+            content.push(UserContent::text(rendered));
+        }
+    }
+    if !content.is_empty() {
+        messages.push(RigMessage::User { content });
+    }
+}
+
+/// Render one tail block deterministically, preserving its marker and content.
+///
+/// Content that already contains its marker is used unchanged. A marker of the
+/// form `<name>` wraps content that does not yet carry it with a matching
+/// closing tag; any other non-empty marker is prefixed on its own line.
+fn render_tail_block(block: &TailBlock) -> String {
+    let marker = block.marker.as_str();
+    let content = block.content.as_str();
+    if marker.is_empty() {
+        return content.to_owned();
+    }
+    if !content.is_empty() && content.contains(marker) {
+        return content.to_owned();
+    }
+    if let Some(inner) = marker
+        .strip_prefix('<')
+        .and_then(|rest| rest.strip_suffix('>'))
+        .filter(|inner| !inner.is_empty() && !inner.chars().any(char::is_whitespace))
+    {
+        if content.is_empty() {
+            return format!("{marker}\n</{inner}>");
+        }
+        return format!("{marker}\n{content}\n</{inner}>");
+    }
+    if content.is_empty() {
+        marker.to_owned()
+    } else {
+        format!("{marker}\n{content}")
+    }
+}
+
+fn message_to_rig(message: &Message) -> Result<RigMessage, ModelError> {
+    match projected_role(&message.source, message.item_type) {
+        ProjectedRole::Assistant => assistant_message_to_rig(message),
+        ProjectedRole::System => system_message_to_rig(message),
+        ProjectedRole::User => user_message_to_rig(message),
+    }
+}
+
+fn system_message_to_rig(message: &Message) -> Result<RigMessage, ModelError> {
+    let mut content = String::new();
+    for block in &message.content {
+        match block {
+            ContentBlock::Text { text, .. } => content.push_str(text),
+            ContentBlock::ToolCall { .. } | ContentBlock::ToolResult { .. } => {
+                return Err(driver_error(
+                    "system message projection contains non-text content",
+                ));
+            }
+        }
+    }
+    Ok(RigMessage::System { content })
+}
+
+fn user_message_to_rig(message: &Message) -> Result<RigMessage, ModelError> {
+    let mut content = Vec::new();
+    for block in &message.content {
+        match block {
+            ContentBlock::Text { text, .. } => content.push(UserContent::text(text.clone())),
+            ContentBlock::ToolResult {
+                call_id,
+                content: result_content,
+                is_error,
+                provenance,
+            } => {
+                let tool_name =
+                    tool_result_tool_name(&message.source, provenance).ok_or_else(|| {
+                        driver_error(
+                            "tool result requires a tool name in message source or provenance",
+                        )
+                    })?;
+                let name = tool_name_from(tool_name, "tool result name must not be empty")?;
+                content.push(UserContent::ToolResult(ToolResult {
+                    call: CallId::from_wire(call_id.as_str()),
+                    name,
+                    content: vec![ToolResultContent::text(result_content.clone())],
+                    is_error: *is_error,
+                }));
+            }
+            ContentBlock::ToolCall {
+                call_id,
+                name,
+                input,
+                ..
+            } => {
+                let arguments = serde_json::to_value(input)
+                    .map_err(|_| driver_error("tool call input is not valid JSON"))?;
+                let arguments_text = serde_json::to_string(&arguments)
+                    .map_err(|_| driver_error("tool call input is not valid JSON"))?;
+                content.push(UserContent::text(format!(
+                    "<agos_tool_call call_id=\"{}\" name=\"{}\">{}</agos_tool_call>",
+                    call_id.as_str(),
+                    name,
+                    arguments_text
+                )));
+            }
+        }
+    }
+    if content.is_empty() {
+        return Err(driver_error(
+            "user/tool message projection has no supported content",
+        ));
+    }
+    Ok(RigMessage::User { content })
+}
+
+fn assistant_message_to_rig(message: &Message) -> Result<RigMessage, ModelError> {
+    let mut content = Vec::with_capacity(message.content.len());
+    for block in &message.content {
+        match block {
+            ContentBlock::Text { text, .. } => {
+                content.push(AssistantContent::Text(Text::new(text.clone())));
+            }
+            ContentBlock::ToolCall {
+                call_id,
+                name,
+                input,
+                ..
+            } => {
+                let tool_name = tool_name_from(name, "tool call name must not be empty")?;
+                let arguments = serde_json::to_value(input)
+                    .map_err(|_| driver_error("tool call input is not valid JSON"))?;
+                content.push(AssistantContent::ToolCall(ToolCall::new(
+                    CallId::from_wire(call_id.as_str()),
+                    ToolFunction::new(tool_name, arguments),
+                )));
+            }
+            ContentBlock::ToolResult { .. } => {
+                return Err(driver_error(
+                    "assistant message projection cannot contain tool result blocks",
+                ));
+            }
+        }
+    }
+    if content.is_empty() {
+        return Err(driver_error(
+            "assistant message projection has no supported content",
+        ));
+    }
+    Ok(RigMessage::Assistant(AssistantMessage::new(content)))
+}
+
+fn tool_result_tool_name<'a>(
+    source: &'a MessageSource,
+    provenance: &'a Provenance,
+) -> Option<&'a str> {
+    if let MessageSource::Tool { name } = source
+        && !name.is_empty()
+    {
+        return Some(name);
+    }
+    if let Provenance::Tool { name } = provenance
+        && !name.is_empty()
+    {
+        return Some(name);
+    }
+    None
+}
+
+fn tool_name_from(name: &str, error_message: &str) -> Result<ToolName, ModelError> {
+    ToolName::new(name).map_err(|_| driver_error(error_message))
+}
+
+fn tool_to_rig(tool: &ToolDefinition) -> Result<RigToolDefinition, ModelError> {
+    let name = tool_name_from(&tool.name, "tool definition name must not be empty")?;
+    let description = tool.description.clone().unwrap_or_default();
+    let parameters = match &tool.parameters {
+        Value::Null => serde_json::json!({"type": "object", "properties": {}}),
+        Value::Object(_) => tool.parameters.clone(),
+        _ => {
+            return Err(driver_error(
+                "tool definition parameters must be a JSON object or null",
+            ));
+        }
+    };
+    Ok(RigToolDefinition::new(name, description, parameters))
+}
+
+fn apply_options(
+    mut request: CompletionRequest,
+    options: &ModelOptions,
+) -> Result<CompletionRequest, ModelError> {
+    let mut additional = Map::new();
+    for (key, value) in options.iter() {
+        match key {
+            "temperature" => {
+                let temperature = value
+                    .as_f64()
+                    .ok_or_else(|| driver_error("option temperature must be a JSON number"))?;
+                request = request.temperature(temperature);
+            }
+            "max_tokens" => {
+                let max_tokens = value.as_u64().ok_or_else(|| {
+                    driver_error("option max_tokens must be a non-negative integer")
+                })?;
+                request = request.max_tokens(max_tokens);
+            }
+            other => {
+                additional.insert(other.to_owned(), value.clone());
+            }
+        }
+    }
+    if !additional.is_empty() {
+        request = request.additional_params(Some(Value::Object(additional)));
+    }
+    Ok(request)
+}
+
+/// Normalize a rig finish reason into the shared closed Agos enum.
+///
+/// Values outside the closed vocabulary map to [`FinishReason::Unknown`]; raw
+/// provider strings never leak as wire strings.
+pub(crate) fn normalize_finish_reason(reason: Option<&RigFinishReason>) -> FinishReason {
+    match reason {
+        Some(RigFinishReason::Stop) => FinishReason::Stop,
+        Some(RigFinishReason::Length) => FinishReason::Length,
+        Some(RigFinishReason::ToolCalls) => FinishReason::ToolCalls,
+        Some(RigFinishReason::ContentFilter) => FinishReason::ContentFilter,
+        Some(RigFinishReason::Other(raw)) if raw.eq_ignore_ascii_case("error") => {
+            FinishReason::Error
+        }
+        Some(RigFinishReason::Other(_)) => FinishReason::Unknown,
+        Some(_) | None => FinishReason::Unknown,
+    }
+}
+
+/// Resolve the terminal finish reason, inferring from response output when absent.
+pub(crate) fn finish_reason_for_response(
+    reason: Option<&RigFinishReason>,
+    has_tool_calls: bool,
+    has_error: bool,
+) -> FinishReason {
+    if reason.is_some() {
+        return normalize_finish_reason(reason);
+    }
+    if has_tool_calls {
+        FinishReason::ToolCalls
+    } else if has_error {
+        FinishReason::Error
+    } else {
+        FinishReason::Unknown
+    }
+}
+
+/// Convert rig usage counters into opaque JSON; absent counters are omitted.
+pub(crate) fn usage_to_json(usage: &Usage) -> Option<Value> {
+    let mut object = Map::new();
+    for (key, value) in [
+        ("input_tokens", usage.input_tokens),
+        ("output_tokens", usage.output_tokens),
+        ("total_tokens", usage.total_tokens),
+        ("cached_input_tokens", usage.cached_input_tokens),
+        (
+            "cache_creation_input_tokens",
+            usage.cache_creation_input_tokens,
+        ),
+        ("tool_use_prompt_tokens", usage.tool_use_prompt_tokens),
+        ("reasoning_tokens", usage.reasoning_tokens),
+    ] {
+        if let Some(value) = value {
+            object.insert(key.to_owned(), Value::from(value));
+        }
+    }
+    (!object.is_empty()).then_some(Value::Object(object))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agos_model::{
+        ERROR_CONTEXT_MARKER, ItemType, MEMORY_CONTEXT_MARKER, MessageId, ModelOptions, ThreadId,
+        Timestamp, ToolCallId, fingerprint,
+    };
+    use rig_core::completion::FinishReason as RigFinishReason;
+    use serde_json::json;
+
+    fn message_id(value: &str) -> MessageId {
+        MessageId::parse(format!("msg_{value}")).expect("message id")
+    }
+
+    fn thread_id() -> ThreadId {
+        ThreadId::parse("thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b").expect("thread id")
+    }
+
+    fn call_id(value: &str) -> ToolCallId {
+        ToolCallId::parse(format!("call_{value}")).expect("tool call id")
+    }
+
+    fn message(
+        id: &str,
+        source: MessageSource,
+        item_type: Option<ItemType>,
+        content: Vec<ContentBlock>,
+    ) -> Message {
+        Message::from_parts(
+            message_id(id),
+            thread_id(),
+            source,
+            item_type,
+            content,
+            true,
+            format!("dedup-{id}"),
+            None,
+            Timestamp::from_unix_millis(1),
+        )
+    }
+
+    fn sample_input() -> ModelInput {
+        ModelInput::new(vec![
+            message(
+                "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a01",
+                MessageSource::System,
+                None,
+                vec![
+                    ContentBlock::text("sys-a", Provenance::System),
+                    ContentBlock::text("sys-b", Provenance::System),
+                ],
+            ),
+            message(
+                "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a02",
+                MessageSource::User,
+                Some(ItemType::User),
+                vec![ContentBlock::text("hello", Provenance::User)],
+            ),
+            message(
+                "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a03",
+                MessageSource::Model,
+                None,
+                vec![
+                    ContentBlock::text(
+                        "answer",
+                        Provenance::Model {
+                            driver: "rig".to_owned(),
+                            model: "test-model".to_owned(),
+                        },
+                    ),
+                    ContentBlock::tool_call(
+                        call_id("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4b01"),
+                        "lookup",
+                        serde_json::from_value(json!({"q": "x"})).expect("json"),
+                        Provenance::Model {
+                            driver: "rig".to_owned(),
+                            model: "test-model".to_owned(),
+                        },
+                    ),
+                    ContentBlock::tool_call(
+                        call_id("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4b02"),
+                        "echo",
+                        serde_json::from_value(json!({"n": 2})).expect("json"),
+                        Provenance::Model {
+                            driver: "rig".to_owned(),
+                            model: "test-model".to_owned(),
+                        },
+                    ),
+                ],
+            ),
+            message(
+                "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a04",
+                MessageSource::Tool {
+                    name: "lookup".to_owned(),
+                },
+                None,
+                vec![ContentBlock::tool_result(
+                    call_id("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4b01"),
+                    "result",
+                    false,
+                    Provenance::Tool {
+                        name: "lookup".to_owned(),
+                    },
+                )],
+            ),
+            message(
+                "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a05",
+                MessageSource::System,
+                Some(ItemType::Synthetic),
+                vec![ContentBlock::text("synthetic-note", Provenance::System)],
+            ),
+            message(
+                "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a06",
+                MessageSource::User,
+                Some(ItemType::User),
+                vec![ContentBlock::tool_call(
+                    call_id("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4b03"),
+                    "legacy",
+                    serde_json::from_value(json!({"a": 1})).expect("json"),
+                    Provenance::User,
+                )],
+            ),
+        ])
+        .with_tools(vec![
+            ToolDefinition::new("lookup", json!({"type": "object"}))
+                .with_description("Look up a value"),
+            ToolDefinition::new("echo", Value::Null),
+        ])
+        .with_options(
+            ModelOptions::new()
+                .with("temperature", 0.25)
+                .with("max_tokens", 128)
+                .with("top_p", 0.9),
+        )
+        .with_tail_blocks(vec![
+            TailBlock::notice(Provenance::System, ERROR_CONTEXT_MARKER, "boom"),
+            TailBlock::context(
+                Provenance::Memory,
+                MEMORY_CONTEXT_MARKER,
+                "<agos_memory_context>ctx</agos_memory_context>",
+            ),
+            TailBlock::context(Provenance::System, "task-instruction", "do the task"),
+        ])
+    }
+
+    #[test]
+    fn inv_mod_1_inv_mod_3_input_conversion_maps_roles_blocks_tools_options_and_tail_blocks() {
+        // INV-MOD-1, INV-MOD-3: conversion is deterministic, keyed only on
+        // model-visible fields, and never mutates the canonical input.
+        let input = sample_input();
+        let normalized_before = input.normalized_json();
+        let fingerprint_before = fingerprint(&input);
+
+        let request = input_to_rig_request(&input).expect("conversion succeeds");
+        assert_eq!(request.chat_history.len(), 7);
+
+        match &*request.chat_history[0] {
+            RigMessage::System { content } => assert_eq!(content, "sys-asys-b"),
+            other => panic!("expected system message, got {other:?}"),
+        }
+        match &*request.chat_history[1] {
+            RigMessage::User { content } => {
+                assert_eq!(content.len(), 1);
+                assert_eq!(content[0].as_text(), Some("hello"));
+            }
+            other => panic!("expected user message, got {other:?}"),
+        }
+        match &*request.chat_history[2] {
+            RigMessage::Assistant(AssistantMessage { content, .. }) => {
+                assert_eq!(content.len(), 3);
+                assert!(
+                    matches!(&content[0], AssistantContent::Text(text) if text.text == "answer")
+                );
+                let first = content[1].as_tool_call().expect("first tool call");
+                assert_eq!(
+                    first.id.to_string(),
+                    "call_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4b01"
+                );
+                assert_eq!(first.function.name.as_str(), "lookup");
+                assert_eq!(first.function.arguments_value(), json!({"q": "x"}));
+                let second = content[2].as_tool_call().expect("second tool call");
+                assert_eq!(second.function.name.as_str(), "echo");
+                assert_eq!(second.function.arguments_value(), json!({"n": 2}));
+            }
+            other => panic!("expected assistant message, got {other:?}"),
+        }
+        match &*request.chat_history[3] {
+            RigMessage::User { content } => {
+                let result = content[0].as_tool_result().expect("tool result");
+                assert_eq!(
+                    result.call.to_string(),
+                    "call_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4b01"
+                );
+                assert_eq!(result.name.as_str(), "lookup");
+                assert!(!result.is_error);
+                assert!(
+                    matches!(&result.content[0], ToolResultContent::Text(text) if text.text == "result")
+                );
+            }
+            other => panic!("expected tool result user message, got {other:?}"),
+        }
+        match &*request.chat_history[4] {
+            RigMessage::User { content } => {
+                assert_eq!(content[0].as_text(), Some("synthetic-note"));
+            }
+            other => panic!("expected synthetic user message, got {other:?}"),
+        }
+        match &*request.chat_history[5] {
+            RigMessage::User { content } => {
+                assert_eq!(
+                    content[0].as_text(),
+                    Some(
+                        "<agos_tool_call call_id=\"call_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4b03\" name=\"legacy\">{\"a\":1}</agos_tool_call>"
+                    )
+                );
+            }
+            other => panic!("expected user message with rendered tool call, got {other:?}"),
+        }
+        match &*request.chat_history[6] {
+            RigMessage::User { content } => {
+                assert_eq!(content.len(), 3);
+                assert_eq!(
+                    content[0].as_text(),
+                    Some("<agos_error_context>\nboom\n</agos_error_context>")
+                );
+                assert_eq!(
+                    content[1].as_text(),
+                    Some("<agos_memory_context>ctx</agos_memory_context>")
+                );
+                assert_eq!(content[2].as_text(), Some("task-instruction\ndo the task"));
+            }
+            other => panic!("expected trailing tail-block message, got {other:?}"),
+        }
+
+        assert_eq!(request.temperature, Some(0.25));
+        assert_eq!(request.max_tokens, Some(128));
+        let additional = request
+            .additional_params
+            .as_ref()
+            .expect("additional params");
+        assert_eq!(additional, &json!({"top_p": 0.9}));
+        assert_eq!(request.tools.len(), 2);
+        assert_eq!(request.tools[0].name.as_str(), "lookup");
+        assert_eq!(request.tools[0].description, "Look up a value");
+        assert_eq!(request.tools[0].parameters, json!({"type": "object"}));
+        assert_eq!(request.tools[1].name.as_str(), "echo");
+        assert_eq!(request.tools[1].description, "");
+        assert_eq!(
+            request.tools[1].parameters,
+            json!({"type": "object", "properties": {}})
+        );
+
+        assert_eq!(input.normalized_json(), normalized_before);
+        assert_eq!(fingerprint(&input), fingerprint_before);
+        let again = input_to_rig_request(&input).expect("conversion repeats");
+        assert_eq!(request, again);
+    }
+
+    #[test]
+    fn inv_mod_1_inv_mod_3_conversion_is_independent_of_message_ids_and_thread_ids() {
+        // INV-MOD-1, INV-MOD-3: changing IDs or timestamps does not alter the
+        // converted rig request.
+        let first = ModelInput::new(vec![message(
+            "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4c01",
+            MessageSource::User,
+            Some(ItemType::User),
+            vec![ContentBlock::text("same text", Provenance::User)],
+        )]);
+        let other_thread =
+            ThreadId::parse("thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4cff").expect("thread id");
+        let other_message = Message::from_parts(
+            message_id("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4c02"),
+            other_thread,
+            MessageSource::User,
+            Some(ItemType::User),
+            vec![ContentBlock::text("same text", Provenance::User)],
+            false,
+            "other",
+            Some(serde_json::from_value(json!({"ignored": true})).expect("json")),
+            Timestamp::from_unix_millis(999),
+        );
+        let second = ModelInput::new(vec![other_message]);
+        assert_eq!(first.fingerprint(), second.fingerprint());
+        assert_eq!(
+            input_to_rig_request(&first).expect("first"),
+            input_to_rig_request(&second).expect("second")
+        );
+    }
+
+    #[test]
+    fn inv_mod_1_inv_mod_3_long_text_and_multiple_tool_calls_are_preserved() {
+        // INV-MOD-1, INV-MOD-3: long text is not truncated and multiple tool
+        // calls survive in order with their identities.
+        let long = "x".repeat(12_000);
+        let calls: Vec<ContentBlock> = (0..4)
+            .map(|index| {
+                ContentBlock::tool_call(
+                    call_id(&format!(
+                        "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4b{:02}",
+                        50 + index
+                    )),
+                    format!("tool_{index}"),
+                    serde_json::from_value(json!({"index": index})).expect("json"),
+                    Provenance::Model {
+                        driver: "rig".to_owned(),
+                        model: "test-model".to_owned(),
+                    },
+                )
+            })
+            .collect();
+        let input = ModelInput::new(vec![
+            message(
+                "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4d01",
+                MessageSource::User,
+                Some(ItemType::User),
+                vec![ContentBlock::text(long.clone(), Provenance::User)],
+            ),
+            message(
+                "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4d02",
+                MessageSource::Model,
+                None,
+                calls,
+            ),
+        ]);
+        let request = input_to_rig_request(&input).expect("conversion");
+        match &*request.chat_history[0] {
+            RigMessage::User { content } => assert_eq!(content[0].as_text(), Some(long.as_str())),
+            other => panic!("expected user message, got {other:?}"),
+        }
+        match &*request.chat_history[1] {
+            RigMessage::Assistant(AssistantMessage { content, .. }) => {
+                assert_eq!(content.len(), 4);
+                for (index, block) in content.iter().enumerate() {
+                    let call = block.as_tool_call().expect("tool call");
+                    assert_eq!(call.function.name.as_str(), format!("tool_{index}"));
+                    assert_eq!(call.function.arguments_value(), json!({"index": index}));
+                }
+            }
+            other => panic!("expected assistant message, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn conversion_rejects_invalid_inputs_as_driver_errors() {
+        let empty = input_to_rig_request(&ModelInput::new(Vec::new())).expect_err("empty");
+        assert_eq!(empty.kind(), agos_model::ModelErrorKind::Driver);
+        assert!(!empty.retryable());
+        assert_eq!(empty.agos_code(), Some("invalid_input"));
+
+        let empty_tool = ModelInput::new(vec![message(
+            "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4e01",
+            MessageSource::User,
+            Some(ItemType::User),
+            vec![ContentBlock::text("hi", Provenance::User)],
+        )])
+        .with_tools(vec![ToolDefinition::new("", json!({}))]);
+        assert_eq!(
+            input_to_rig_request(&empty_tool)
+                .expect_err("empty tool name")
+                .kind(),
+            agos_model::ModelErrorKind::Driver
+        );
+
+        let system_tool_call = ModelInput::new(vec![message(
+            "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4e02",
+            MessageSource::System,
+            None,
+            vec![ContentBlock::tool_call(
+                call_id("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4e99"),
+                "lookup",
+                serde_json::from_value(json!({})).expect("json"),
+                Provenance::System,
+            )],
+        )]);
+        assert!(input_to_rig_request(&system_tool_call).is_err());
+
+        let assistant_tool_result = ModelInput::new(vec![message(
+            "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4e03",
+            MessageSource::Model,
+            None,
+            vec![ContentBlock::tool_result(
+                call_id("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4e99"),
+                "result",
+                false,
+                Provenance::Model {
+                    driver: "rig".to_owned(),
+                    model: "test-model".to_owned(),
+                },
+            )],
+        )]);
+        assert!(input_to_rig_request(&assistant_tool_result).is_err());
+
+        let empty_user = ModelInput::new(vec![message(
+            "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4e04",
+            MessageSource::User,
+            Some(ItemType::User),
+            Vec::new(),
+        )]);
+        assert!(input_to_rig_request(&empty_user).is_err());
+
+        let missing_tool_name = ModelInput::new(vec![message(
+            "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4e05",
+            MessageSource::User,
+            Some(ItemType::User),
+            vec![ContentBlock::tool_result(
+                call_id("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4e99"),
+                "result",
+                false,
+                Provenance::System,
+            )],
+        )]);
+        assert!(input_to_rig_request(&missing_tool_name).is_err());
+
+        let bad_schema = ModelInput::new(vec![message(
+            "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4e06",
+            MessageSource::User,
+            Some(ItemType::User),
+            vec![ContentBlock::text("hi", Provenance::User)],
+        )])
+        .with_tools(vec![ToolDefinition::new("t", json!("not-a-schema"))]);
+        assert!(input_to_rig_request(&bad_schema).is_err());
+    }
+
+    #[test]
+    fn conversion_validates_supported_model_options() {
+        let base = || {
+            ModelInput::new(vec![message(
+                "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4f01",
+                MessageSource::User,
+                Some(ItemType::User),
+                vec![ContentBlock::text("hi", Provenance::User)],
+            )])
+        };
+
+        let bad_temperature = base().with_options(ModelOptions::new().with("temperature", "hot"));
+        let error = input_to_rig_request(&bad_temperature).expect_err("bad temperature");
+        assert_eq!(error.kind(), agos_model::ModelErrorKind::Driver);
+        assert_eq!(error.agos_code(), Some("invalid_input"));
+
+        let negative_tokens = base().with_options(ModelOptions::new().with("max_tokens", -1));
+        assert!(input_to_rig_request(&negative_tokens).is_err());
+
+        let fractional_tokens = base().with_options(ModelOptions::new().with("max_tokens", 1.5));
+        assert!(input_to_rig_request(&fractional_tokens).is_err());
+    }
+
+    #[test]
+    fn finish_reason_mapping_is_closed_and_unknown_is_fallback() {
+        assert_eq!(
+            normalize_finish_reason(Some(&RigFinishReason::Stop)),
+            FinishReason::Stop
+        );
+        assert_eq!(
+            normalize_finish_reason(Some(&RigFinishReason::Length)),
+            FinishReason::Length
+        );
+        assert_eq!(
+            normalize_finish_reason(Some(&RigFinishReason::ToolCalls)),
+            FinishReason::ToolCalls
+        );
+        assert_eq!(
+            normalize_finish_reason(Some(&RigFinishReason::ContentFilter)),
+            FinishReason::ContentFilter
+        );
+        assert_eq!(
+            normalize_finish_reason(Some(&RigFinishReason::Other("error".to_owned()))),
+            FinishReason::Error
+        );
+        assert_eq!(
+            normalize_finish_reason(Some(&RigFinishReason::Other("ERROR".to_owned()))),
+            FinishReason::Error
+        );
+        assert_eq!(
+            normalize_finish_reason(Some(&RigFinishReason::Other("vendor_custom".to_owned()))),
+            FinishReason::Unknown
+        );
+        assert_eq!(normalize_finish_reason(None), FinishReason::Unknown);
+
+        assert_eq!(
+            finish_reason_for_response(None, true, false),
+            FinishReason::ToolCalls
+        );
+        assert_eq!(
+            finish_reason_for_response(None, false, true),
+            FinishReason::Error
+        );
+        assert_eq!(
+            finish_reason_for_response(None, false, false),
+            FinishReason::Unknown
+        );
+        assert_eq!(
+            finish_reason_for_response(Some(&RigFinishReason::Stop), true, false),
+            FinishReason::Stop
+        );
+    }
+
+    #[test]
+    fn usage_json_includes_reported_counters_only() {
+        let usage = Usage::new()
+            .input_tokens(3)
+            .output_tokens(2)
+            .total_tokens(5)
+            .cached_input_tokens(1)
+            .cache_creation_input_tokens(0)
+            .tool_use_prompt_tokens(0)
+            .reasoning_tokens(1);
+        assert_eq!(
+            usage_to_json(&usage),
+            Some(json!({
+                "input_tokens": 3,
+                "output_tokens": 2,
+                "total_tokens": 5,
+                "cached_input_tokens": 1,
+                "cache_creation_input_tokens": 0,
+                "tool_use_prompt_tokens": 0,
+                "reasoning_tokens": 1,
+            }))
+        );
+        assert_eq!(usage_to_json(&Usage::default()), None);
+    }
+}

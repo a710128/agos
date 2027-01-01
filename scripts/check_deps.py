@@ -38,7 +38,8 @@ NORMAL_ALLOWED = {
     "agos-bot": {"agos-domain", "agos-thread", "agos-model", "serde_json"},
     "agos-protocol": {"serde", "serde_json", "agos-domain"},
     "agos-tools": {"agos-domain", "agos-thread", "agos-model", "serde_json"},
-    "agos-model-rig": {"agos-model", "rig-core", "tokio", "reqwest"},
+    # agos-model-rig is the only crate allowed rig-core/tokio/reqwest/futures; normal deps only.
+    "agos-model-rig": {"agos-model", "rig-core", "tokio", "reqwest", "futures", "serde_json"},
     "agos-server": {"agos-kernel", "agos-bot", "agos-protocol", "agos-tools", "agos-model-rig", "agos-storage", "agos-domain", "agos-model", "toml"},
     "agos-cli": {"agos-protocol", "agos-domain"},
     "agos-testkit": {"agos-protocol", "serde_json"},
@@ -159,6 +160,8 @@ def check_dependency_graph(records: dict[str, dict]) -> list[str]:
         for dep in sorted(dev | build):
             if dep == "agos-memory-bench":
                 errors.append(f"{name}: no crate may depend on test-only agos-memory-bench")
+            if dep == "agos-model-rig" and name not in {"agos-server", "agos-memory-bench"}:
+                errors.append(f"{name}: only server (product) and memory-bench (test) may depend on agos-model-rig")
         if "agos-testkit" in build:
             errors.append(f"{name}: agos-testkit may only appear in dev-dependencies")
         if name == "agos-memory-bench" and record.get("publish", True):
@@ -236,6 +239,13 @@ def self_test() -> int:
         ("product-bench", "agos-tools", "normal", "agos-memory-bench"),
         ("domain-build-serde", "agos-domain", "build", "serde"),
         ("testkit-kernel-normal", "agos-testkit", "normal", "agos-kernel"),
+        ("tools-model-rig-normal", "agos-tools", "normal", "agos-model-rig"),
+        ("cli-model-rig-dev", "agos-cli", "dev", "agos-model-rig"),
+        ("model-rig-dev-rig-core", "agos-model-rig", "dev", "rig-core"),
+        ("model-rig-build-tokio", "agos-model-rig", "build", "tokio"),
+        ("model-normal-tokio", "agos-model", "normal", "tokio"),
+        ("model-normal-futures", "agos-model", "normal", "futures"),
+        ("thread-normal-reqwest", "agos-thread", "normal", "reqwest"),
     ]:
         records = base_records()
         records[name][kind].add(dep)
@@ -255,6 +265,21 @@ def self_test() -> int:
     records["agos-kernel"]["dev"].add("agos-tools")
     if check_dependency_graph(records):
         failures.append("self-test: agos-kernel test-only agos-tools dev-dependency must be allowed")
+    records = base_records()
+    records["agos-model-rig"]["normal"].update(
+        {"agos-model", "rig-core", "tokio", "reqwest", "futures", "serde_json"}
+    )
+    if check_dependency_graph(records):
+        failures.append(
+            "self-test: agos-model-rig normal external dependency whitelist must be allowed"
+        )
+    records = base_records()
+    records["agos-server"]["normal"].add("agos-model-rig")
+    records["agos-memory-bench"]["normal"].add("agos-model-rig")
+    if check_dependency_graph(records):
+        failures.append(
+            "self-test: server and memory-bench model-rig dependencies must be allowed"
+        )
     for label, crate, rel, text in [
         ("thread-memory", "agos-thread", "crates/agos-thread/src/lib.rs", "fn f() { /* memory_read */ }"),
         ("scheduler-sleep", "agos-scheduler", "crates/agos-scheduler/src/lib.rs", "fn f() { sleep(1); }"),

@@ -21,7 +21,7 @@
 ## 分层与边界
 
 - **`agos-model`（L0）**：只依赖 `agos-domain`、`serde`、`serde_json`；定义中性 `ModelInput`、`ModelEvent`、`ModelError`、`CancellationToken`、`ModelDriver` trait、确定性 Mock 与纯投影 helper；不含 HTTP/SDK/tokio/存储/协议。
-- **`agos-model-rig`（L2）**：workspace 内只依赖 `agos-model`；实现 `ModelDriver`，负责内部类型 ↔ rig 类型转换、流归一化、错误映射与协作取消。产品 crate 中只有 `agos-server` 组合根可依赖它；测试 crate `agos-memory-bench` 作为例外可直接依赖。
+- **`agos-model-rig`（L2）**：workspace 内只依赖 `agos-model`，外部依赖限于白名单 `rig-core`/`tokio`/`reqwest`（由 rig-core `reqwest` feature 启用共享客户端）/`futures`/`serde_json`；实现 `ModelDriver`，负责内部类型 ↔ rig 类型转换、流归一化、错误映射与协作取消。产品 crate 中只有 `agos-server` 组合根可依赖它；测试 crate `agos-memory-bench` 作为例外可直接依赖。
 - kernel/thread/storage/scheduler/bot/tools 均不依赖 `agos-model-rig`、`rig-core`、`tokio` 或 HTTP crate。
 - 注入路径：`agos-server` 构造 `Arc<dyn ModelDriver>`（Mock 由 `agos-model` 构造，真实驱动由 `agos-model-rig` 构造）经 `KernelPorts`/`Kernel::assemble` 注入；kernel 只认识中性 trait。内部任务默认使用 `HookHost::background_driver()`（后台 driver）；`ForkOptions.driver` 可覆盖。
 - 唯一真实适配必须使用进程级、生命周期覆盖全部在途调用的共享 multi-thread tokio runtime 承载 rig/reqwest I/O 与连接任务；禁止为单次调用创建并销毁承载共享连接任务的 runtime。单个流的完成/失败/取消/drop 只释放自身流，不 shutdown 共享 runtime。
@@ -31,10 +31,10 @@
 - `ModelDriver` 暴露 `driver_name()` 与 `model_name()`（默认同 `driver_name`，Mock 可覆盖）；内核用两者写模型产出块 provenance 并按 `(driver, model)` 匹配调度模型池。
 - `ModelInput` 含 canonical 消息投影、中性 `ToolDefinition`、选项与取消令牌；`ModelEvent` 归一化流式事件：文本增量、推理内容（如有）、工具调用参数增量、用量统计（可选 JSON，内核不解释）、封闭 `FinishReason`、错误。
 - `ModelError` 中性字段：`kind`（`cancelled`/`failed`/`driver`）、`message`、最终分类 `retryable: bool`、机器可读 `agos_code`（可选）、`retry_after_ms`、`http_status`、`provider_code`、`timeout` 等；不泄漏 SDK 类型。持久化终态错误的 `retryable` 恒为 `false`。
-- `agos-model-rig` 错误映射：未知错误默认不可重试；HTTP 可重试分类按驱动实现；取消为协作式，取消后驱动尽快返回取消结果或 `ModelError{kind:"cancelled"}`，不得继续产出有效响应。
+- `agos-model-rig` 错误映射：未知错误默认不可重试；HTTP 408/429/5xx、超时与临时网络错误可重试，其它 4xx 与未知类别不可重试；取消为协作式，取消后驱动尽快返回不可重试 `ModelError{kind:"cancelled"}`，不得继续产出有效响应。
 - **驱动不做重试、不持久化、不写 Thread**；重试是线程/调度内存态（见 [`scheduler.md`](scheduler.md)），可重试失败零事件；取消后迟到的流事件/文本增量/工具调用/结果/错误一律丢弃，不写状态/消息/事件。槽位只在驱动/工作线程实际返回后幂等释放。
 - Mock：确定性脚本驱动，按脚本回放固定事件/工具调用/错误；脚本可含可选 `name`，缺失 `model_name` 返回 `mock`。真实模型调用只在显式配置/测试门控下发生，默认测试用 Mock。
-- 兼容基线：MSRV 1.97.1（根 `rust-version`）；真实驱动依赖 rig-core 等重依赖在后续切片按需加入，骨架阶段 `agos-model-rig` 仅依赖 `agos-model`。
+- 兼容基线：MSRV 1.97.1（根 `rust-version`）；`agos-model-rig` 使用 `rig-core = 0.47.2`（`reqwest` feature）、`tokio`、`futures`、`serde_json` 与 `agos-model`，不引入其他重依赖；其它 crate 禁止依赖 rig-core/tokio/HTTP/futures。
 
 ## 投影与归一化
 
@@ -44,8 +44,8 @@
 - 归一化与指纹只含 `source`/`item_type`/`role`/`content`/`tools`/`options`，不含任何 ID、`thread_id` 或时间戳；`normalized_json` 为确定性规范化 JSON，`fingerprint` 基于它计算。
 - `TailBlock{kind: Context|Notice, provenance, marker: StableMarker, content}`：
   - `Context` 给扩展使用（例如记忆上下文块 `<agos_memory_context>` 恒在 TailBlock 末尾、紧邻最新输入；见 [`memory-retrieval.md`](memory-retrieval.md)）。
-  - `Notice` 给确定性系统注记：错误上下文附着于终态错误后的下一条 `user` 消息投影尾部；工具失效注记位于全部 canonical 之后，按当前注册表每请求重算（见 [`tools.md`](tools.md)）。
-- 每个请求确定性重算 `TailBlock`；不写历史、不改旧前缀、不伪装用户原文。`Full` 下 canonical 前缀保持稳定，注记只影响尾部。
+  - `Notice` 给确定性系统注记：错误上下文仅在终态错误后的下一条 `user` 输入存在时由组合方生成；工具失效注记位于全部 canonical 之后，按当前注册表每请求重算（见 [`tools.md`](tools.md)）。
+- 每个请求确定性重算 `TailBlock`；不写历史、不改旧前缀、不伪装用户原文。`Full` 下 canonical 前缀保持稳定，注记只影响尾部；真实驱动把全部 TailBlock 按序渲染为 canonical 之后的尾部 user 角色覆盖文本（见下节）。
 
 ### 投影 helper、Mock 与指纹形状
 
@@ -55,6 +55,17 @@
 - ToolDefinition schema 转换归属：`agos-thread` 只依赖 domain/model，`ToolSpec.parameters`（domain `JsonValue`）在 S1 投影中以 null schema 传给 `ToolDefinition`；JsonValue→模型 JSON schema 的转换由 S6 在模型层/组合根补齐，S6 前不得用真实驱动宣称完整工具参数 schema 支持。
 - `normalized_json` 形状 `{messages:[{source, item_type, role, content}], tail_blocks:[{kind, provenance, marker, content}], tools:[{name, description?, parameters}], options:{...}}`；content block 保留 type/text/name/input/content/is_error/provenance 并去掉 `call_id`，source/provenance 去掉 Subthread 的 `thread_id`；不含 Message/Thread ID、时间戳、wake、dedup_key、metadata；对象键按字典序稳定输出。`fingerprint` 对固定前缀 `agos-model-input-v1\0` 加 `serde_json::to_string(normalized_json)` 计算 64 位 FNV-1a，输出 16 位小写十六进制。
 - Mock 脚本 JSON：`{name?, steps:[{expect?:{fingerprint}|{subset}, delay_ms?, text_chunks?, reasoning_deltas?, tool_call_deltas?, finish_reason?, usage?, error?:{message, retryable?, kind?, agos_code?, retry_after_ms?, http_status?, provider_code?, timeout?}}]}`；`expect.subset` 递归匹配 `normalized_json`；响应步骤要求 `text_chunks` 与 `finish_reason`，错误步骤不得与响应字段并存；`delay_ms` 在每个事件前等待并按小块检查取消令牌，取消后立刻产出 `ModelError{kind: cancelled}` 并清除剩余事件（迟到事件不再产出）。Mock `driver_name` 恒为 `mock`，`model_name` 为脚本 `name` 或缺省 `mock`。
+
+### `agos-model-rig` 真实驱动
+
+- **API 与配置**：公开 `RigProvider{OpenAi, OpenAiCompatible, Anthropic, Gemini}`（`as_str`/`parse`/`Display` 稳定小写名）、`ModelRigConfig{provider, model, api_key, base_url, timeout, stream}` 及其 builder（`with_base_url`/`with_timeout`/`with_stream` 默认 `stream=true`）、`RigModelDriver::new(config) -> Result<Self, RigBuildError>`、`build_rig_driver(config) -> Result<Arc<dyn ModelDriver>, RigBuildError>`。`driver_name()` 恒为 `"rig"`，`model_name()` 为配置 model；driver 可 `Clone + Send + Sync`；配置与 driver 的 `Debug` 将 `api_key` 显示为 `[redacted]`，构造/校验错误与中性错误均不包含 key。校验：model/api_key 去空白后非空；`OpenAiCompatible` 必须有 `base_url`，显式 `base_url` 必须是非空 `http(s)` URL；`timeout` 若存在必须大于 0；构造不发起网络请求。
+- **共享 runtime 与模式**：进程级唯一 multi-thread tokio runtime（`LazyLock`）承载全部在途 rig/reqwest I/O 与共享连接任务；driver 构造与每次调用均在该 runtime 上下文内建连接/启动流，每个流只持 `Handle` 克隆并在 `Handle::block_on` 中驱动自身流；完成/失败/取消/drop 只释放自身流与来源，绝不 shutdown runtime。`stream=true` 走 rig 流式模式；`stream=false` 走 unary 调用并按内容顺序归一为增量事件再产 `Completed`。
+- **输入转换**：按 `projected_role(source, item_type)` 将 canonical 消息一对一映射为 rig System/User/Assistant；不修改 canonical。System 仅允许文本块并按块序拼接；Assistant 映射文本与 `ToolCall`（canonical `call_id`→rig `CallId`、name 非空、`JsonValue`→JSON arguments，支持并行多调用），禁止 `ToolResult`；User 映射文本、`ToolResult`（工具名取 `MessageSource::Tool` 或 `Provenance::Tool`，均缺失报错）与其余投影内容，User 角色中的 `ToolCall` 稳定渲染为 `<agos_tool_call call_id="..." name="...">arguments-json</agos_tool_call>` 文本。canonical 不含推理内容块，推理内容只在输出流归一化。空消息列表、空内容、空工具名或非法块组合返回 `kind=driver`、`agos_code="invalid_input"`、不可重试错误。
+- **TailBlock**：不改 canonical；在全部 canonical rig 消息之后追加一条 user 角色尾覆盖消息，按 composer 顺序每个非空 TailBlock 一个 text：content 已包含 marker 时原样输出，否则 `<name>` 形式 marker 包装为 `marker\ncontent\n</name>`，其它 marker 前置一行 `marker\ncontent`；Context 末尾约定由组合方保证。
+- **工具与选项**：工具名（含 provider 安全别名）由调用方/评测 runner 负责，driver 只校验非空并按原名传递；description 缺失用空串；parameters 为 `null` 时归一为 `{"type":"object","properties":{}}`，JSON 对象原样传递，其它类型报 `invalid_input`。`temperature`（JSON number）与 `max_tokens`（非负整数）映射为 rig typed 字段；其余选项键原样放入 `additional_params` 透传 provider（不静默丢弃）；类型不合法报 `invalid_input`。
+- **流归一化**：rig `StreamEvent` 归一为 `TextDelta`/`ReasoningDelta`/`ToolCallDelta`/`Completed`/`Error`；tool ordinal 按 `PartKind::ToolCall` 首次出现零基分配；name 首次一次、arguments 按增量输出、End 补全缺失的 name、完整 arguments 与 provider `call_id`（rig 本地生成 id 不输出），无新增信息时不产空事件；空文本/推理增量、未知 payload 及不支持的 Image/Opaque part 丢弃。流结束以 rig finish 的 `CompletionResponse` 元数据产 `Completed{finish_reason, usage}`；`FinishReason` 映射为封闭 Agos 枚举：Stop/Length/ToolCalls/ContentFilter 同名，rig `Other("error")`（忽略大小写）→Error，其余 `Other`/缺失→Unknown（缺失时按 tool calls→ToolCalls、response error→Error、否则 Unknown）；usage 输出已报告的 `input_tokens`/`output_tokens`/`total_tokens`/`cached_input_tokens`/`cache_creation_input_tokens`/`tool_use_prompt_tokens`/`reasoning_tokens` JSON，均缺失为 `None`。
+- **错误映射**：未知/未分类错误默认不可重试；消息为固定中性英文文案，不包含原始响应体或 key，`provider_code` 对 key 脱敏并截断，不填原始诊断。映射：取消→`kind=cancelled`、`agos_code=cancelled`、不可重试；HTTP 408/超时→`failed/timeout`、可重试、`timeout=true`；HTTP 429→`failed/rate_limited`、可重试、解析 `Retry-After`/`retry-after-ms`/响应体提示为 `retry_after_ms`（不钳制，由调用方/runner 处理）；HTTP 401/403→`auth_failed` 不可重试；HTTP 400/422/其它 4xx→`invalid_request` 不可重试；HTTP 413 或 context overflow→`context_overflow` 不可重试；HTTP 5xx→`provider_unavailable` 可重试（响应体含超时提示时 `timeout=true`）；2xx 错误信封→`provider_error` 不可重试；无状态临时网络错误→`network_error` 可重试（rig transient 判定），其它网络/响应/JSON/URL/request 错误不可重试或按 `stream_truncated`/`response_error` 分类；流内错误与 finish 错误走同一映射。配置 `timeout` 到期映射 `failed/timeout` 可重试且 `timeout=true`。
+- **取消与边界**：输入已取消时直接返回只产一个取消错误的流且不触达网络；在途流通过 `CancellationToken` 一次性回调唤醒 `tokio::select!`（取消优先），取消或 drop 立即丢弃底层请求/流，丢弃缓冲与迟到事件，只产一次不可重试取消错误；已产出 terminal `Completed` 的流不被后续取消改写。driver 不做重试、不持久化、不写 Thread/存储/协议状态；重试、退避与 `retry_after_ms` 钳制由线程/调度/runner 负责。
 
 ## 约束
 
@@ -66,8 +77,7 @@
 ## 实现入口
 
 - `agos-model`（`Spec: docs/architecture/models.md`）：中性类型/trait/取消/Mock/投影 helper/归一化与指纹。
-- `agos-model-rig`（`Spec: docs/architecture/models.md`）：真实驱动适配（后续切片加入 rig/tokio/HTTP 依赖）。
-- 骨架阶段仅模块占位；实现按 roadmap S1/S5 落地。
+- `agos-model-rig`（`Spec: docs/architecture/models.md`）：真实驱动适配已实现离线的转换/流归一化/错误映射/取消/共享 runtime（`src/{config,error,mapping,runtime,stream}.rs`）；S6b 组合根接线与 S7 live 验证待后续切片。
 
 ## 待定问题
 

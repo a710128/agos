@@ -32,13 +32,13 @@
 | `agos-bot` | L1 | Bot 聚合/生命周期事件、`BotDirectory` 所有权树、确定性级联与重启收敛计划、memory 模块（store/journal/render/queue/recall/collect/tidy/只读工具/prompts/fs）与 `MemorySubsystem` | `agos-domain`, `agos-thread`, `agos-model`, `serde_json` |
 | `agos-protocol` | L2 | JSON-RPC 2.0 + NDJSON 编解码、方法表、错误码；无事件 DTO | `serde`, `serde_json`, `agos-domain` |
 | `agos-tools` | L2 | Tool 注册/派发/参数校验/幂等守卫/只读 ledger 端口、Job/wait/subagent 引擎与通知、waitability/工具失效注记、`ContextHook`/`LifecycleObserver`/`ExtensionRuntime` 适配；fake 仅 `test-support` feature；不接触 storage 类型/SQL | `agos-domain`, `agos-thread`, `agos-model`, `serde_json` |
-| `agos-model-rig` | L2 | 唯一接触 rig-core/tokio/HTTP 的真实驱动适配（角色/缓存/推理内容渲染、错误映射、取消、共享 tokio runtime） | `agos-model`（后续允许 `rig-core`/`tokio`/`reqwest`） |
+| `agos-model-rig` | L2 | 唯一接触 rig-core/tokio/HTTP 的真实驱动适配（角色/缓存/推理内容渲染、错误映射、取消、共享 tokio runtime） | `agos-model`, `rig-core`, `tokio`, `reqwest`, `futures`, `serde_json`（`reqwest` 为白名单内外部依赖，当前经 rig-core `reqwest` feature 启用共享客户端） |
 | `agos-server` | L2 | 产品组合根：构造 driver/tools/memory/storage 适配器并注入 kernel；UDS、EventHub、`config.toml`、v0 RPC、Internal 过滤、`thread.get` 组合历史 | `agos-kernel`, `agos-bot`, `agos-protocol`, `agos-tools`, `agos-model-rig`, `agos-storage`, `agos-domain`, `agos-model`, `toml` |
 | `agos-cli` | L2 | lib=client（连接/请求/订阅/快照对账）、bin=CLI `agos` | `agos-protocol`, `agos-domain` |
 | `agos-testkit` | L2 测试 | dev-only 夹具：临时 home、mock 脚本、fake server、wait helper | `agos-protocol`, `serde_json`；仅可出现在 `[dev-dependencies]` |
 | `agos-memory-bench` | L2 测试 | test-only、`publish = false`：80 例 runner、scripted/live driver、no/naive/oracle/real、LLM judge | `agos-kernel`, `agos-model`, `agos-model-rig`, `agos-tools`, `agos-storage`, `agos-thread`, `agos-domain`, `agos-bot` |
 
-- 骨架阶段各 crate 只声明实际需要的允许子集（`agos-memory-bench` 显式 `publish = false`；`agos-model-rig` 仅 `agos-model`；不引入 rig/tokio 等重依赖）；后续切片按矩阵补依赖，绝不超出允许集合。`agos-domain` 的 `[dev-dependencies]` 仅额外允许 `serde_json`（tests/ wire 形状断言）；`agos-kernel` 的 dev 依赖额外允许 `agos-tools`（启用 `test-support` feature，仅集成测试经 ports 注入 fake 工具与并发夹具，L1 normal 仍不依赖 L2）；其余 crate 的 dev 依赖仅允许 `agos-testkit`。`agos-tools` 的 `test-support` feature 不增加依赖，仅编译测试 fake。
+- 各 crate 只声明实际需要的允许子集（`agos-memory-bench` 显式 `publish = false`；`agos-model-rig` 正常依赖仅 `agos-model` + 白名单内 `rig-core`/`tokio`/`futures`/`serde_json`，`reqwest` 由 rig-core `reqwest` feature 启用并保留为白名单外部依赖；其他 crate 禁止 rig-core/tokio/reqwest/futures）；后续切片按矩阵补依赖，绝不超出允许集合。`agos-domain` 的 `[dev-dependencies]` 仅额外允许 `serde_json`（tests/ wire 形状断言）；`agos-kernel` 的 dev 依赖额外允许 `agos-tools`（启用 `test-support` feature，仅集成测试经 ports 注入 fake 工具与并发夹具，L1 normal 仍不依赖 L2）；其余 crate 的 dev 依赖仅允许 `agos-testkit`，`agos-model-rig` 的 dev/build 依赖不额外放行外部重依赖。`agos-tools` 的 `test-support` feature 不增加依赖，仅编译测试 fake。
 - 每个 crate `src/lib.rs`/`src/main.rs` 顶部：`#![forbid(unsafe_code)]` + `//! Spec: docs/architecture/<归属>.md` + 简短模块占位；bin crate 仅占位；`agos-bot` 保留 `memory/` 目录与子模块占位。
 - prompt 资产位于 `crates/agos-bot/src/memory/prompts/`；`bench/memory/**` 是冻结的测试资产（80 例/schema/coverage/README/SUMMARY 同步规则见 [`testing.md`](testing.md)），不属于构建或产品运行路径。
 
@@ -83,7 +83,7 @@ L0: thread ─▶ domain, model            （不依赖 scheduler/storage/runtim
 - **工具链**：`rust-version = "1.97.1"`（MSRV）；`rust-toolchain.toml` 与主 CI pin Rust 1.101.0；CI 另有 MSRV job 运行 `cargo +1.97.1 check --workspace --locked`；`cargo-deny` 非阻塞；每个 crate 保留 `#![forbid(unsafe_code)]`（CI 检查）。
 - **单文件行数上限**：任何源码/测试/脚本文件（`crates/**`、`xtask/**` 的 `.rs` 与 `scripts/**` 的 `.py`，含 tests/生成代码；排除 `target/` 与 `bench/` 资产）硬上限 **2000 行**；`scripts/check_deps.py` 扫描任一文件超限即 error，`--self-test` 覆盖 2000 行边界正例与 2001 行负例，允许清单默认空且不得放行超限文件。
 - **`scripts/check_deps.py`**（`--self-test` 负例自测）：
-  - 顶部声明式 LAYERS/依赖矩阵；用 `cargo metadata --no-deps` 解析真实 manifest，normal/dev/build 分开比对；反向检查 model-rig/testkit/bench 使用方与 `publish = false`。
+  - 顶部声明式 LAYERS/依赖矩阵；用 `cargo metadata --no-deps` 解析真实 manifest，normal/dev/build 分开比对；`agos-model-rig` 外部依赖白名单仅作用于该 crate 的 normal 依赖（dev/build 仍仅允许 `agos-testkit`）；反向检查 model-rig/testkit/bench 使用方（仅 `agos-server` 与 `agos-memory-bench` 可依赖 model-rig）与 `publish = false`。
   - 单文件行数门禁按上述 2000 行上限扫描 crates/xtask/scripts（与源码禁词/防作弊检查同一次运行）。
   - 分 crate 源码禁词（`src/` 与 `tests/` 同规则）：`agos-thread` 禁 memory 术语/具体工具名；`agos-scheduler` 禁 IO/sleep/线程等；`agos-kernel` 禁 `agos_tools`/`agos_model_rig`/protocol import 与 memory 术语；`agos-bot` 仅 `memory/fs.rs` 允许 `std::fs`。
   - 防作弊 grep 覆盖产品源码与 prompt/非 `.rs` 资产；常驻旧概念禁词全仓（docs + crates + README/AGENTS）零残留；允许清单登记理由。
@@ -105,7 +105,7 @@ L0: thread ─▶ domain, model            （不依赖 scheduler/storage/runtim
 
 - 根 `Cargo.toml`、`crates/*/Cargo.toml`、`crates/*/src/{lib,main}.rs`；`xtask/src/main.rs`（`Spec: docs/architecture/repository.md`）。
 - `scripts/check_deps.py`、`scripts/check_docs.py`、`scripts/check_docs_impact.py`；`.github/workflows/ci.yml`。
-- 骨架阶段 15 个 crate 仅占位（可编译、clippy 无警告），业务实现按 roadmap S1–S7 落地；`agos-tools` 已在 S6a 实现完整库面（kernel 接线留 S6b），`test-support` 仅编译 `fakes` 模块、不增加依赖。
+- 业务实现按 roadmap S1–S7 落地：`agos-tools` 已在 S6a 实现完整库面（kernel 接线留 S6b），`test-support` 仅编译 `fakes` 模块、不增加依赖；`agos-model-rig` 已在 S5b2 实现离线真实驱动适配（S6b 组合根接线与 S7 live 验证留后续切片）。
 
 ## 待定问题
 

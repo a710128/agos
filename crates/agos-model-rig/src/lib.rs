@@ -1,9 +1,16 @@
-//! Real model driver adapter over rig-core and tokio.
+//! L2 `rig-core` ModelDriver adapter: request projection, stream normalization,
+//! neutral error mapping, cooperative cancellation, and shared runtime.
 //!
 //! Spec: docs/architecture/models.md
 
 #![forbid(unsafe_code)]
 
-// Declared architecture dependencies; replaced by real usage in later slices.
-#[allow(unused_imports)]
-use agos_model as _;
+mod config;
+mod error;
+mod mapping;
+mod runtime;
+mod stream;
+
+pub use config::{
+    ModelRigConfig, RIG_DRIVER_NAME, RigBuildError, RigModelDriver, RigProvider, build_rig_driver,
+};
