@@ -16,7 +16,8 @@
 6. **`AGENTS.md` 修改限制。** 未经用户明确许可不得修改 `AGENTS.md`；需要时先征得同意。
 7. **用户主要语言是中文。** 与用户沟通用中文，简洁、结构化；术语与 `docs/glossary.md` 保持一致。
 8. **遇到重大设计问题及时与用户讨论**；不要默默绕过，也不要把小问题包装成已定结论。
-9. **重视用户反复强调的设计约束**（完整语义见相应规范/ADR）：内核最小化与 CS 架构、Bot 是记忆边界与逻辑隔离、Thread 是长期并发单元、统一消息与 `wake` 语义、内部 canonical thread 金标准格式、ModelDriver 隔离供应商协议、并发槽按进行中的模型调用统计、KV cache 前缀稳定（Thread 历史 append-only，不回溯修改旧内容，只有显式压缩例外）、记忆变更按 `last_memory_revision` 在 wake 时且事前检索前现场 diff 追加 block、Thread 归属权与级联删除、所有阶段决策以文档/ADR 为准。
+9. **重视用户反复强调的设计约束**（完整语义见相应规范/ADR）：内核最小化与 CS 架构、Bot 是记忆边界与逻辑隔离、Thread 是长期并发单元、统一消息与 `wake` 语义、内部 canonical thread 金标准格式、ModelDriver 隔离供应商协议、并发槽按进行中的模型调用统计、KV cache 前缀稳定（Thread 历史 append-only，不回溯修改旧内容，只有显式压缩例外）、记忆由 AI 以 prompt 驱动（只采信用户或用户确认信息并保留证据引用；四类存储 rules/knowledge/facts/journal；平文件 → tidy 动态索引/分片/分层；journal 按日 append-only 长期保存且不在 tidy 范围；模块单写者 + 短生命周期总结/tidy Thread，无常驻维护 Thread；唤醒注入 rules 入口 + facts/knowledge 索引 + 只读工具按需读取/回查原 Thread；v1 无关键路径检索子线程）、Thread 归属权与级联删除、所有阶段决策以文档/ADR 为准。
+10. **评测与 prompt 迭代纪律（M3a）**：`bench/memory` 80 条用例/评分/rubric/world 不得修改；不得作弊/按用例硬编码/读取 oracle 或评测文件；`real` 必须真实走 `agos-bot` memory 模块/文件/hook/工具；`manual_rubric` 是判定金标准，自动字段与 LLM judge 仅辅助；必须安排独立评测 reviewer 监督防作弊/防过拟合/抽查输出与答案泄漏/变体泛化/长期累积；`compact` 在 M3b 前保持 `UNSUPPORTED`，不得伪装通过。
 
 ## 开始工作前读什么
 
@@ -43,10 +44,10 @@
 
 截至当前（日期与提交以 git 为准）：
 
-- 文档体系、ADR-0001..0012（含 ADR-0012 test-only testkit 依赖边界）、治理脚本与 M1 实现已合入 main；M1 P0-P5 已完成（`agos-domain`、`agos-protocol`、`agos-storage`、`agos-model`、`agos-kernel`、`agos-server`、`agos-client`、`agos-cli`、`agos-testkit`），主线包含对应的 Rust workspace。
-- M1 P6（E2E 测试、INV 测试补齐与文档收尾）正在进行中；完成后进入 M2（调度与恢复）。
+- 文档体系、ADR-0001..0027（含 ADR-0026 分层与 ADR-0027 prompt 驱动动态文件记忆/tidy）与治理脚本已合入 main；M1、M2（含 WP-S7 收口）已完成并冻结，主线包含完整 Rust workspace 与 M2 行为基线。
+- 正在进行/后续：M3a 记忆闭环（P0 文档/ADR 对齐已完成于本包文档改动；P1 文件存储与只读/隔离；P2 及时写入与唤醒注入/检索含 bench real 首次接线；P3 每日 tidy 与无限累积治理；P4 prompt/评测迭代）与 M3b 上下文压缩（P5，M3 最后独立子包）；M4 真实工具/MCP/真实 provider 配置联调/录制回放。
 - 待定问题在各归属文档的 `Q-*`；当前阶段未实现行为的 `INV` 在默认 docs 检查中是 warning，阶段完成报告需列出本阶段已实现 INV 并确保有测试；v0 完成时 `--strict` 必须通过。
-- 历史讨论中已确认、但需以 docs 当前正文为准的主要决策：见 `docs/architecture/` 与 `docs/decisions/`（尤其 ADR-0006..0012）。
+- 历史讨论中已确认、但需以 docs 当前正文为准的主要决策：见 `docs/architecture/` 与 `docs/decisions/`（尤其 ADR-0026、ADR-0027）。
 
 ## 汇报风格
 

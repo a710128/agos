@@ -17,7 +17,7 @@
   - `wait/`：计算型 `wait` 工具（非 waitable 但属工具扩展）的校验/所有权/结果/超时语义；`subagent/`：通用 subagent 工具契约与子线程运行时（经 `HookHost::create_child_thread/fork_thread` 创建/继续/fork 子线程；父子等待引用；结果通知；重启不恢复；生产默认不注册工具）；`jobs/` 提供通用 shell/subagent Job、ledger/通知/超时/后台转换运行时（生产默认 registry 为空、不注册具体工具）；`fake/`：仅在 `test-support` feature 编译，注册 `fake_echo`/`lookup`/`gate`/`shell`/`subagent` 与 `wait` 工具定义、可控 gate/Job 与 `FakeToolController`（生产默认不编译/不暴露 fake 与 controller）；`mcp/`：M4 通过 `agos-mcp` 实现工具来源/执行器（wire 类型只在 `agos-mcp`）。
   - 依赖只允许 L0 crate `agos-domain`/`agos-thread`/`agos-scheduler`/`agos-model` 与纯 `serde_json`；不依赖 storage/kernel/bot/server/protocol/rig/tokio 或任何 L1/其他 L2 具体 crate；异步执行经 `TaskExecutor`/`HookHost` 端口，不创建 OS 线程/真实时钟/sleep。
 - **kernel 不承载工具逻辑**：`agos-kernel`（L1）只实现通用 `HookHost`（线程路由/命令目标、共享执行池、定时器、子线程工厂、只读 ledger 查询端口 `extension_ledger`、clock/ids）与 `ExtensionRuntime` 委托，不 import/依赖 `agos-tools`、不含工具/Job 语义或 `tools_host` 工具存储适配；L2 组合根 `agos-server` 构造 `agos-tools` hooks/runtime、storage 只读 `ToolIdempotencyGuard` 与 `HookLedgerSource`（Job ledger 序列化）并经 kernel 公开注入 API 传入；tools 不接触 storage，storage 只做事件校验/投影与只读查询（见 [`persistence.md`](persistence.md)）。`agos-tools` 的 fake 仅在 `test-support` feature 编译；kernel 集成测试用 `[dev-dependencies]` 的 `agos-tools/test-support` 在夹具构造并注入，`agos-server` 生产默认空 registry 且不编译/暴露 fake。
-- **记忆工具归属**：记忆读写/检索工具归 `agos-bot` memory 模块（M3）作为 `ToolHook`/工具定义注入，按 Bot 身份强制隔离（`INV-TOOL-2`）；Thread 只按通用工具调用处理。
+- **记忆工具归属**：记忆只读工具集合（条目/索引读取与列出、记忆搜索、journal 检索、按引用回查原 Thread 历史）归 `agos-bot` memory 模块（M3a）作为 `ToolHook`/工具定义注入，按调用方 Bot 身份强制隔离且只读（`INV-TOOL-2`）；普通 Thread 不提供记忆写入/编辑/删除工具，写入只由 memory 模块后台任务（每 turn 总结/提取与每日 tidy）完成；Thread 只按通用工具调用处理，工具结果返回逻辑引用/ID/出处，不暴露真实路径。
 
 ## 工具执行模型与 opencode 最新实现对齐
 
@@ -28,7 +28,7 @@
 - 工具执行不持有模型并发槽（`INV-SCHED-2`）；`RunningTools`/WaitingChild/后台 Job 不占槽，期间其他模型请求可使用槽位；同一 Thread 同一时刻只跑一个 turn/命令，不同 Thread 并行，Step 内工具调用并行（见 [`threads.md`](threads.md) 的并发模型）。
 - 工具失败语义对齐 opencode 最新实现：工具级失败（ToolFailure）、未知工具、参数/输入校验错误、执行异常/执行缺陷都作为**模型可见的工具失败结果**给模型，模型继续、不杀 Thread（opencode 最新实现的 permission decline 中断整个 Step/drain 属权限模型，M4 引入；M2 无权限拒绝）。每个 `call_id` 至多一个终态事件；迟到的取消/租约结果丢弃。
 - **Agos 扩展（与 opencode 最新实现差异）**：保留独立工具调用事件命名/wire 事件、`call_<uuidv7>` 规范 ID + 可选 `provider_call_id`、`idempotency_key` 与 `(bot_id, idempotency_key)` 唯一 ledger/结果缓存、`tool.call.completed(status="error")` 与 `tool.call.failed` 区分、独立 `tool` 来源工具结果 Message、Job 状态经事件日志/派生 ledger（opencode 最新实现使用独立持久键值标记）以及递归 `thread.interrupt`。opencode 最新实现的 Tool 结果内嵌 assistant content、Tool 事件身份为 `(assistantMessageID, id)`、无独立 ledger/idempotency_key。
-- **阶段边界**：M2（含 WP-S7 收口）已在 L2 `agos-tools` 提供 fake 工具、Job/wait/subagent 运行时、通用工具事件/ledger/幂等守卫/协议事件（配合 L0 `agos-thread` 通用抽象与 `agos-storage` 纯持久化），并由 L2 `agos-server` 组合根注入 kernel；M2 不创建真实工具执行/MCP，M4 实现真实执行器、MCP client（`agos-mcp` 接入 `tools::ToolInvoker` 端口）与完整工具循环，复用本节冻结的契约与 opencode 最新实现参考限制。`agos-bot`（L1）最小包与 Thread 所有权/级联编排已落地（`memory` 模块仍为 M3 占位边界，M3 hooks 在 bot 内实现并经 kernel 注入）；协议/client/CLI M2 路由已落地；L2 `agos-model-rig` 适配器与组合根注入已落地；剩余 M3 为文件式记忆/hooks/maintainer 与压缩、M4 为真实工具/MCP 与真实 provider 配置联调/录制回放。
+- **阶段边界**：M2（含 WP-S7 收口）已在 L2 `agos-tools` 提供 fake 工具、Job/wait/subagent 运行时、通用工具事件/ledger/幂等守卫/协议事件（配合 L0 `agos-thread` 通用抽象与 `agos-storage` 纯持久化），并由 L2 `agos-server` 组合根注入 kernel；M2 不创建真实工具执行/MCP，M4 实现真实执行器、MCP client（`agos-mcp` 接入 `tools::ToolInvoker` 端口）与完整工具循环，复用本节冻结的契约与 opencode 最新实现参考限制。`agos-bot`（L1）最小包与 Thread 所有权/级联编排已落地（`memory` 模块仍为 M3a 占位边界，M3a 记忆只读工具/hooks 在 bot 内实现并经 kernel 注入）；协议/client/CLI M2 路由已落地；L2 `agos-model-rig` 适配器与组合根注入已落地；剩余 M3a 为 prompt 驱动文件式记忆/hooks/只读工具/tidy 与 bench real，M3b 为上下文压缩，M4 为真实工具/MCP 与真实 provider 配置联调/录制回放。
 
 ## Waitability 不持久化与当前注册表匹配
 
@@ -43,7 +43,7 @@
   - **只读语义**：不改写 canonical history/旧前缀、不追加或修改事件/消息、不给已终态调用补事件/终态、不重跑、不迁移/取消已有 Job；历史与 Job 事实原样保留。未终态工具恢复仍按上一节一律取消不重跑。
   - **投影形态**：只在模型投影尾部输出一次确定性系统注记（位于所有 canonical 消息投影之后），不写入 canonical history/事件/已提交前缀（不新增持久化事件/字段），不是 synthetic inbox 输入、不伪装用户原文、不改写任何用户消息。`INV-THREAD-8` 的前缀稳定性约束针对 canonical 历史/已提交历史前缀；投影尾部注记每请求按当前注册表与已持久历史重新计算，可随新消息/工具注册表变化在尾部出现、移动或消失，但绝不改写 canonical 历史前缀。稳定标记与确定性紧凑 JSON（固定键顺序、确定转义，同 `<agos_error_context>` 规则）：`<agos_tool_unavailable>{"message":"Some tools referenced in conversation history are unavailable in the current tool registry and cannot be called.","tools":["old_a","old_b"]}</agos_tool_unavailable>`。`tools` 为当前注册表缺失工具名去重后按 UTF-8 字典序升序数组；`message` 为上述固定文本；无缺失工具时不输出。注记 `source/provenance=system`，置于 ModelInput 尾部系统说明（所有 canonical 消息投影之后，不注入系统提示顶部、不附着或改写用户消息原文）；`<agos_error_context>` 仍按 [`threads.md`](threads.md) 规则仅附着于对应下一条 user 消息投影尾部，两者独立、可同时存在；与错误上下文区别：失效注记由已持久工具引用 + 当前注册表派生、每次模型请求重算、不依赖终态错误或新用户输入。
   - **排序/去重/幂等**：从完整已持久历史重算，不依赖上次投影或内存遗留；同一（历史, 注册表）结果逐字节确定；每个缺失工具名只列一次、每次模型请求至多一个注记；重复 restart/fork/compact/检测不追加历史或事件、不累积/重复注记；工具后来重新注册后后续请求不再输出该注记（尾部注记在投影中移动/消失），但不追溯改写 canonical 历史或已提交前缀；已持久历史扫描幂等，重启恢复不依赖崩溃前内存。
-  - **fork 与 compact**：fork 只扫描自己的复制历史（含 fork-of-fork 复制历史），不把自身追加的取消收尾/fork 提示当作扫描来源；注记仅追加在已复制历史前缀之后的模型投影尾部，不写源 Thread、不破坏源与 fork 公共前缀投影一致；缺失/改名工具不进 `<agos_forked>` 活跃任务快照但 Job 事实保留，同名分类变化按当前注册表决定快照分类且不迁移 Job。compact（M3 实现）是视图操作、不删除原始记录，压缩/视图边界必须保留确定性扫描所需已持久工具引用事实或固化缺失工具名集合，并在压缩视图尾部按同一规则输出注记，不把缺失工具混入活跃任务快照、不破坏前缀保持；未实现前不伪造测试。
+  - **fork 与 compact**：fork 只扫描自己的复制历史（含 fork-of-fork 复制历史），不把自身追加的取消收尾/fork 提示当作扫描来源；注记仅追加在已复制历史前缀之后的模型投影尾部，不写源 Thread、不破坏源与 fork 公共前缀投影一致；缺失/改名工具不进 `<agos_forked>` 活跃任务快照但 Job 事实保留，同名分类变化按当前注册表决定快照分类且不迁移 Job。compact（M3b/P5 实现）是视图操作、不删除原始记录，压缩/视图边界必须保留确定性扫描所需已持久工具引用事实或固化缺失工具名集合，并在压缩视图尾部按同一规则输出注记，不把缺失工具混入活跃任务快照、不破坏前缀保持；未实现前不伪造测试。
 - **测试要求（由 `agos-tools` 集成测试与 `agos-thread`/`agos-kernel` 测试共同覆盖；新增行为必须引用 `INV-TOOL-1/3`）**：断言无 waitability 字段持久化、未终态工具恢复一律 `cancelled` 不重跑、已终态历史不改写、当前注册表按名匹配命中使用当前 `waitability`；缺失/改名触发扫描（覆盖已终态历史与活跃调用、fork/fork-of-fork 复制历史、compact 视图边界、重启持久记录）并注入确定性 `<agos_tool_unavailable>` 尾部注记；同名分类变化不注入且后续快照/注入按当前分类；canonical 历史/已提交前缀稳定（尾部注记可随历史/注册表变化移动/消失但不改历史前缀）/不改 canonical 历史/不追加事件/不重跑/不迁移或取消 Job/重复检测幂等/注记排序去重与多次恢复不重复（`INV-TOOL-3`）。
 
 ## M2 测试用 fake 工具契约（`agos-tools` test-support）
@@ -99,7 +99,7 @@ fake 工具是测试支持（`test-support` feature，仅 `agos-tools` 自身测
 
 ## 工具来源与 v0 权限边界
 
-- **内核原生工具**：记忆读写/检索工具归 `agos-bot` memory 模块（受 Bot 身份约束，写权限仅 maintainer）、Thread/Subthread 管理工具等，见 [`threads.md`](threads.md)、[`memory-store.md`](memory-store.md)（M3/M4 实现）。
+- **内核原生工具**：记忆只读工具集合（条目/索引读取与列出、记忆搜索、journal 检索、按引用回查原 Thread 历史）归 `agos-bot` memory 模块（受调用方 Bot 身份约束且只读；写入只由 memory 模块后台任务完成）、Thread/Subthread 管理工具等，见 [`threads.md`](threads.md)、[`memory-store.md`](memory-store.md)、[`memory-retrieval.md`](memory-retrieval.md)（M3a 实现）。
 - **MCP 工具**：内核作为 MCP client 连接外部 MCP server，将其工具暴露给 Thread；MCP server 生命周期管理、传输方式（stdio/HTTP）属实现细节（M4）。
 - v0 不限制 MCP 等工具权限，不提供沙箱；假设工具可信。唯一硬隔离是记忆的 Bot 间逻辑隔离（`INV-TOOL-2`）。M2 fake 工具无 workspace/权限强制。
 
@@ -110,7 +110,7 @@ fake 工具是测试支持（`test-support` feature，仅 `agos-tools` 自身测
 ## 约束
 
 - **INV-TOOL-1**：工具调用与结果必须可持久化、可重放，且工具执行不占用模型并发槽；M2 覆盖事件/ledger/幂等守卫/协议事件/Job ledger 与 fake 工具路径（在 `agos-tools` 扩展包），真实工具执行与 MCP 覆盖由 M4 补齐；Thread 只保留通用工具调用/等待抽象与 hooks，具体工具/Job/wait/subagent/fake 不进入 `agos-thread`。
-- **INV-TOOL-2**：内核原生记忆工具必须按调用方 Bot 强制隔离，不能跨 Bot 访问。
+- **INV-TOOL-2**：内核原生记忆工具必须按调用方 Bot 强制隔离且只读（不能跨 Bot 访问、不能修改记忆/journal 或其他 Thread 历史；写入只由 `agos-bot::memory` 模块后台任务完成），返回逻辑引用而非真实磁盘路径。
 - **INV-TOOL-3**：工具 waitability 不持久化（`tool.call.started`/`tool_calls` 无 waitability 字段）；工具能否等待只看当前注册的工具并按工具名匹配；恢复/fork/compact 时未终态工具一律取消不重跑，已终态历史不改写、不补事件/终态；已持久历史（含 fork-of-fork 复制历史与 Job 事实）引用但当前注册表缺失/改名的工具必须在模型投影尾部注入确定性 `<agos_tool_unavailable>` 系统注记（`source/provenance=system`，固定标记+确定性 JSON，仅投影不写历史/事件，排序去重幂等，fork 仅追加复制前缀之后、不写源 Thread，compact 视图边界保留，重启按已持久记录检测）；同名分类变化（Waitable↔NonWaitable）不触发注记，后续快照/注入使用当前注册表分类，已有 Job 不迁移/不取消，历史与 Job 事实保留；仅缺失/改名触发失效注记，不重跑、不改写旧历史/旧前缀、不迁移/取消已有 Job。
 
 ## 实现入口

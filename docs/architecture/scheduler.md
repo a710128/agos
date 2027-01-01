@@ -48,7 +48,7 @@ Thread 生命周期状态为 `Active` / `Terminated` / `Deleted`（见 [`threads
 - `WaitingChild`：父 Thread 前台阻塞等待子线程或显式 waitable 工具等待关联子线程的后台任务（目标必须是当前 Thread 自己拥有的后台 Job，且子线程 `parent_thread_id == 当前 thread_id`；只有创建者父线程可以等待自己的子线程），建立/增加按 `(parent_thread_id, child_thread_id)` 唯一键共享的等待边并在边内记录活跃 `wait_call_ids` 引用集合，触发优先级继承，不持有槽位；任一等待结束只移除自己的 call ID 引用，只有该边最后一个等待结束（完成/失败/取消/超时/中断/终止）才移除等待边并还原优先级；多个并发等待同一子线程共享该边与引用计数。
 - `RetryWait`：模型可重试失败后的内部派生等待阶段，等待 `next_attempt_at` 到期，不持有槽位。
 
-**同 Step 多工具阶段规则（确定且互斥）**：派生阶段按优先级取单一值用于调度/指标：存在前台子线程等待边（`waiting_on` 非空）时阶段为 `WaitingChild`（即使同一 Step 内其他工具仍在执行，等待边与优先级继承生效）；否则若存在任何工具执行或前台可后台工具阻塞，阶段为 `RunningTools`；两者都不存在时回到 `Ready`/`QueuedForSlot`/`Blocked`。`WaitingChild` 与 `RunningTools` 都不持有模型槽。`Terminated` / `Deleted` Thread 不进入可运行集。`interrupt` 只停止当前执行与清除排队/重试/在途工作，Thread 保持 `Active` 并回到 `Blocked`（除非 `resume=true` 且存在可提升的 `steer` 输入）。唤醒后、申请槽位前的记忆变更同步与事前检索步骤见 [`threads.md`](threads.md)（M2 为阶段占位）。
+**同 Step 多工具阶段规则（确定且互斥）**：派生阶段按优先级取单一值用于调度/指标：存在前台子线程等待边（`waiting_on` 非空）时阶段为 `WaitingChild`（即使同一 Step 内其他工具仍在执行，等待边与优先级继承生效）；否则若存在任何工具执行或前台可后台工具阻塞，阶段为 `RunningTools`；两者都不存在时回到 `Ready`/`QueuedForSlot`/`Blocked`。`WaitingChild` 与 `RunningTools` 都不持有模型槽。`Terminated` / `Deleted` Thread 不进入可运行集。`interrupt` 只停止当前执行与清除排队/重试/在途工作，Thread 保持 `Active` 并回到 `Blocked`（除非 `resume=true` 且存在可提升的 `steer` 输入）。唤醒后、申请槽位前的记忆注入步骤见 [`threads.md`](threads.md) 与 [`memory-retrieval.md`](memory-retrieval.md)（M2 为占位，M3a 实现；不占用模型槽）。
 
 ## 优先级与继承
 
@@ -131,4 +131,4 @@ effective_priority(t) = min(
 
 ## 待定问题
 
-- **Q-SCHED-5**：记忆维护/后台整理任务（M3）如何映射到数字优先级及空闲条件。
+暂无。
