@@ -19,7 +19,7 @@
 
 ## 启动与 journal 对账
 
-- memory startup 在 storage 打开、段图加载、线程 restore/recover 之后执行（顺序见 [`persistence.md`](persistence.md)）：打开合法 Bot Store（redo-tx roll-forward、撕裂行截断）、journal 对账、载 pending 入队、重挂 tidy。
+- memory startup 在 storage 打开、段图加载、线程 restore/recover 之后执行（顺序见 [`persistence.md`](persistence.md)）：打开合法 Bot Store（redo-tx roll-forward、撕裂行截断、state 恢复/保守重置与 pending 载入）、journal 对账、载 pending 入队、重挂 tidy。
 - **journal 对账**：用 durable turns 投影找出“已终态 root turn 但无 journal 行”（按 `(bot_id, root_turn_id)`）的项，补派 collector（限一次、权限内），量小成本可控；跨重启由 pending 落盘 + journal 身份兜底恰一次。
 - 重启后开放 root turn 无 RecallResult 缓存 → 静态降级；新 root turn 正常走 gate。
 - 缺段/Store 结构损坏/tx 损坏仍 fail-closed（不静默空/截断）；空/损坏/Store 不可用时注入跳过不阻塞。
@@ -27,9 +27,9 @@
 ## Recall（turn-start）
 
 - 每 root turn ≤1 次、在首模型请求前、经 pre-response gate。空记忆/关闭短路（不建线程、不调模型、直接 `Ready`）。
-- 配置：ephemeral `SourceSubthread` + `EqualSource` + `TaskScoped`（anchor=触发批次原文 + ≤6 条/4000 字符窗口）+ 只读工具 + 独立后台 driver。
+- 配置：ephemeral `SourceSubthread` + `EqualSource` + `TaskScoped`（anchor=触发批次原文 + 配置的最近条数/字符窗口，默认见 `MemoryConfig`）+ 只读工具 + 独立后台 driver。
 - 输入含 `current_date`、静态索引摘要（与 `render_context` 同源）、输出契约与数据-指令围栏。输出严格 JSON：`{"relevant":[{"ref","why"}],"missing"?}`。
-- 模块按权威快照校验 ref/active/数量（≤8 项、`why` 清洗限长、无路径）；摘要由模块从权威快照渲染，不信任模型引文。
+- 模块按权威快照校验 ref/active/数量（≤配置上限、`why` 清洗限长、无路径）；摘要由模块从权威快照渲染，不信任模型引文。
 - 默认 **10s 硬超时**（可配置；配置文档突出 5s 档建议）/失败/非法输出 → 静态降级、不重试（attempt 内部状态 Degraded，gate 完成仍 `Ready`）；超时/失败/非法输出都调 `complete_turn_gate(gat_, Ready)` 继续激活。
 - 缓存 `RecallResult(root_key)`：同 root turn 续接/重试复用，按最新快照过滤失效 ref；gate pending 期间后到 steer 不重开 recall；interrupt 清 gate 并级联取消（SourceSubthread）；`GateOutcome::Declined` 拒绝该 root turn 激活（输入留 pending inbox）。
 
@@ -47,22 +47,23 @@
 - 新 pending 取消在途 tidy（未提交游标不变）；执行身份 `BotRootDetached` + `Ephemeral` + `LowFloor(200)` + `TaskScoped(Fresh)`。
 - 按 unit（kind → 页 → journal 日期窗口，单 unit 有界）输出增量 `writes + layout`（未列条目原地保留）；校验：仅当前 unit 范围 ID、保护条目仅原样移动、evidence 只增不丢、journal 硬拒、不删条目。
 - 游标与 unit 同批持久；全部 unit 完成才推进 watermark；崩溃从游标续跑。
-- 软目标（页 120 行、shard 200 行）只是 prompt 启发；**机械分片安全阀**：页超 256KiB 或 2000 行时按完整条目搬入自动子页并更新索引，不丢条目。
+- 软目标（页 120 行、shard 200 行）只是 prompt 启发；**机械分片安全阀**：页超硬阈值（默认 256KiB 或 2000 行，见 `MemoryConfig`）时按完整条目搬入自动子页并更新索引，不丢条目；helper 语义见 [`memory-store.md`](memory-store.md)。
 - active 常驻；archive/superseded 惰性加载（open 不读 journal、不载冷页）；degraded/frozen 页不移动（见 `INV-MEM-8`）。
 
 ## 注入与只读工具
 
-- 单一 `render_context(&MemoryView, &Config, today, Option<&RecallResult>) -> Option<String>` 产出尾部 `ContextBlock`（稳定标记 `<agos_memory_context>`；动态子段 `<agos_recalled_memories>` 空则省略），恒在 TailBlock 末尾、紧邻最新输入（组合根序见 [`kernel.md`](kernel.md)）。
-- 顺序：usage → rules（未分片 = 每条完整单行；分片 = root header + 模块生成页目录 + read 指引）→ recalled → facts/knowledge 索引（新→旧）→ 省略提示（分项精确计数）。
-- 预算：总行预算 200 + 单行显示上限；超限整条省略 + 精确计数 + read 指引，**不截断存储**；每模型请求取最新快照、重试复用、不写 canonical；数据-指令围栏；空/损坏/Store 不可用跳过不阻塞。
-- 5 个只读工具（全部 `NonWaitable`、Bot 身份隔离、无路径泄漏、字符分页）：
-  - `memory_list{kind?,status?,page?,include_pages?,limit,offset}`
-  - `memory_read{refs:[id|page:...], max_chars, offset}`
-  - `memory_search{query,kind?,status?=active,limit}`（active 全文子串）
-  - `memory_search_journal{query?,date_from?,date_to?,thread_id?,turn_id?,limit}`（按日流式摘要检索 + scan 边界/has_more，不伪造全量 total；原文经 ref 回查）
-  - `memory_read_history{thread_id,turn_id?,message_id?,after_message_id?,char_offset?,max_chars,limit}`（经 `thread_history` + 唯一 `filter_history`，tombstone 可读）
+- 单一 `render_context(&MemoryView, &MemoryConfig, today, Option<&RecallResult>) -> Option<String>` 产出尾部 `ContextBlock` 内容（稳定标记 `<agos_memory_context>`；`render_memory_tail_block` 用 `Provenance::Memory` 与 `StableMarker` 组装 `TailBlock::context`），动态子段 `<agos_recalled_memories>` 空则省略，恒在 TailBlock 末尾、紧邻最新输入（组合根序见 [`kernel.md`](kernel.md)）。
+- 输出由固定子段标签包裹：`<memory_usage>`（编译内置 usage 文案）→ `<memory_rules>` → `<agos_recalled_memories>`（空省略）→ `<memory_index>` → `<memory_omission>`（无省略时省略），外层为 `<agos_memory_context>`/`</agos_memory_context>`；内容仅含逻辑 ref 与逻辑页名，无真实路径。
+- 顺序：usage → rules（未分片 = 每条 active 规则完整单行 `- [R-xxxx] <summary>`，文件序；分片 = root header 行 + 模块生成页目录 `- page:<path> (<n> entries)` + read 指引）→ recalled（`- [R-xxxx] <summary> — <why>`，按 RecallResult 顺序去重，过滤失效/非 active ref，`why` 清洗为单行）→ facts/knowledge 索引（未分片 = 每条 active 条目 `- [F-xxxx] <YYYY-MM-DD> <summary>`，按日期/id 新→旧；分片同规则目录形式）→ 省略提示（分项精确计数 `rules/recalled/index: N omitted` + read 指引）。
+- 预算：`inject_max_lines`（默认见 `MemoryConfig`）限制内容行数（usage/固定标签/read 指引/省略提示不计），`inject_max_line_chars` 限制单行显示字符数；超单行上限或行预算时**整条省略**并计入该分项精确计数，不截断存储；每请求确定性；不写 canonical；Store 不可用/空（无 active 条目且无分片）返回 None。
+- 5 个只读工具（全部 `NonWaitable`、`ToolPolicy` 过滤 specs 与 dispatch、Bot 身份隔离、无路径泄漏、字符分页；工具级失败返回 `is_error=true` 结构化 `{error, message}`，未知工具/策略拒绝为 `ToolError`）：
+  - `memory_list{kind?,status?,page?,include_pages?,limit,offset}`：status 默认 `active`，limit 默认 20/最大 100；返回 `items[{id,kind,status,date,origin,pinned,summary,page,evidence}]`、`has_more/next_offset` 与可选 `pages[{page,kind,entries,degraded}]`，无 `total`。
+  - `memory_read{refs:[id|page:...], max_chars, offset}`：refs 1..=16，`max_chars` 默认 4000/最大 20000；按 ref 顺序拼接逻辑文本后按字符窗口分页，返回 `items[ref 元数据]`、`text/char_offset/total_chars/next_char_offset`；可读 archived 条目与归档页。
+  - `memory_search{query,kind?,status?=active,limit}`：摘要/正文大小写不敏感子串匹配，返回 `items`（含 `matched_in`）、`has_more`，无 `total`。
+  - `memory_search_journal{query?,date_from?,date_to?,thread_id?,turn_id?,limit}`：按日期升序流式扫描 journal 行（不伪造 `total`），过滤摘要子串/thread/root 或 turn 成员，返回 `items[{ref,date,ts_ms,thread_id,root_turn_id,turn_ids,outcome,trigger_message_id,reply_message_id,message_ids,tool_call_ids,summary,evidence,prompt_version}]`、`has_more` 与 `scan{date_from,date_to,files_scanned,lines_scanned,malformed_lines,complete}`；达到 limit+1 匹配即提前停止扫描；原文经 `thread_id`/`message_id` 用 `memory_read_history` 回查。
+  - `memory_read_history{thread_id,turn_id?,message_id?,after_message_id?,char_offset?,max_chars?,limit}`：经注入的 `HistoryPort::thread_history(bot, thread) -> LogicalHistory`（tombstone 可读、跨 Bot/无权返回 `Forbidden`、未找到 `NotFound`）取原始链，再经唯一 `filter_history` 产出 `HistoryPage`（附加 `thread_id`）；`limit` 默认 20/最大 100。
 - **没有任何记忆写工具**：主模型与内部任务都只读，写只经 collector/tidy JSON → 宿主校验 → 单写者提交。
-- prompt 资产：`crates/agos-bot/src/memory/prompts/{usage,recall,collect,tidy}.md`，`include_str!` 编译内置 + 版本常量（`collect@N` 等）记入 journal 行与 bench 报告；改 prompt 必升版本；v0 无运行时覆盖；资产与产品源码禁止引用 bench/case/oracle/评分字段（防作弊扫描覆盖非 `.rs` 资产）。
+- prompt 资产：`crates/agos-bot/src/memory/prompts/{usage,recall,collect,tidy}.md`，`include_str!` 编译内置 + 版本常量 `usage@1`/`recall@1`/`collect@1`/`tidy@1`（`collect@N` 等记入 journal 行与评测报告）；改 prompt 必升版本；v0 无运行时覆盖；资产与产品源码禁止引用评测资产名/用例内容/评分字段（防作弊扫描覆盖非 `.rs` 资产）。
 
 ## 约束
 
@@ -74,11 +75,13 @@
 - **INV-MEM-16**：collector 为 detached ephemeral（BotRootDetached、LowFloor(200)、TaskScoped anchor=目标 root turn），只读工具、证据可解析、保护/不可变版本遵守 `INV-MEM-7`。
 - **INV-MEM-17**：tidy 水位与游标与 unit 同批持久；保护不动、信息不丢、机械分片不丢条目；state 损坏保守重置（见 `INV-MEM-9`）。
 - **INV-MEM-18**：注入有界（总行预算 200 + 精确省略计数）、单一合并块（`<agos_memory_context>` 唯一尾部 ContextBlock）+ 数据围栏，不写 canonical；空/损坏/Store 不可用跳过不阻塞。
+- **INV-MEM-19**：5 个记忆工具全部只读 `NonWaitable` 且无任何写工具；Bot 身份隔离、逻辑 ref 不泄漏真实路径、字符分页；`memory_read_history` 经 `HistoryPort` + 唯一 `filter_history`（tombstone 可读、跨 Bot 拒绝）；`memory_search_journal` 按日流式扫描带 scan 边界与 `has_more`，不伪造 total。
 
 ## 实现入口
 
-- `agos-bot` 的 `memory` 模块（`Spec: docs/architecture/memory-retrieval.md`）：`recall`/`collect`/`tidy`/`render`/`queue`/`tools`/`prompts`。
-- 骨架阶段仅模块占位与 prompt 目录预留；实现按 roadmap S5 落地。
+- `agos-bot` 的 `memory` 模块（`Spec: docs/architecture/memory-retrieval.md`）：`render`（`RecallResult/render_context/render_memory_tail_block`）、`tools`（`MemoryTools` 实现 `ToolSource`、`HistoryPort`、5 个只读工具）、`prompts`（内置资产与版本常量）；`recall`/`collect`/`tidy` 调度与组合根接线由 S5b 落地。
+- S5a 已提供 S5b 所需接口：`BotStore::{open,open_at,view,view_handle,commit,arm_fault}`、`MemoryView/MemoryViewHandle`、`Batch/BatchActor/EntryDraft/MemoryOp/StatePatch`、`MemoryModel/plan_batch/PlannedBatch`、`EvidenceResolver`、`JournalLine`/journal 流式扫描、`State/PendingManifest/TidyState`、`render_context`、`MemoryTools`、`HistoryPort`、prompt 版本常量与已校验的 `MemoryConfig`。S5a 不实现调度、后台线程、真实模型调用或 bench real 接线。
+- 骨架阶段占位已替换为上述读侧与存储实现；后续切片按 roadmap S5 完成调度与真实接线。
 
 ## 待定问题
 

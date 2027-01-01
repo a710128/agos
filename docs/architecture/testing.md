@@ -66,7 +66,7 @@ cargo xtask check
 - thread 并发/lane 与 hook 顺序：`INV-THR-1`、`INV-THR-2`；生命周期/retire：`INV-THR-4`、`INV-BOT-1/3`。
 - 共享段/前缀/fork：`INV-HIST-1..6`；持久化/恢复：`INV-PERS-1..10`。
 - 模型投影/取消：`INV-MOD-1..4`；kernel 构造/顺序/idle：`INV-KER-1..6`。
-- memory 单写者/原子批/保护/degraded/recall/collector/tidy/注入：`INV-MEM-1..18`；协议对账/Internal/透传：`INV-PROTO-1..4`。
+- memory 单写者/原子批/保护/degraded/recall/collector/tidy/注入：`INV-MEM-1..19`；协议对账/Internal/透传：`INV-PROTO-1..4`。
 
 ## 实现入口
 
