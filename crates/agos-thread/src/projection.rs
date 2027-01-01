@@ -87,14 +87,18 @@ pub(crate) fn build_projection_input(
             assemble_full_input(messages, tools, options, tail_blocks)
         }
         ProjectionScope::TaskScoped(window) => {
-            let window_messages = task_scoped_messages(
+            let messages = task_scoped_messages(
                 &snapshot.history,
                 window,
                 &viewer,
                 &snapshot.trigger_message_id,
             );
-            let tail_blocks = compose_tail_blocks(snapshot, &window_messages, hook_blocks);
-            assemble_task_scoped_input(&window_messages, window.recent, tail_blocks, tools, options)
+            let tail_blocks = compose_tail_blocks(snapshot, &messages, hook_blocks);
+            // The anchor window and own tail are already bounded by the thread
+            // layer; pass the full composed length so the model helper does not
+            // drop the anchor prefix when the own tail grows.
+            let composed_len = messages.len();
+            assemble_task_scoped_input(&messages, composed_len, tail_blocks, tools, options)
         }
     }
 }
@@ -127,42 +131,64 @@ fn compose_tail_blocks(
     blocks
 }
 
-/// Select the bounded message window ending at the TaskWindow anchor boundary.
+/// Select the bounded TaskScoped input: anchor window plus this task's own tail.
+///
+/// The anchor window is bounded to `recent` messages ending at the anchor
+/// boundary. The own tail is every message in the task thread's own trailing
+/// segments (init hint, task input, assistant replies, tool results). Source
+/// thread messages after the anchor are never included.
 pub(crate) fn task_scoped_messages(
     history: &LogicalHistory,
     window: &TaskWindow,
     viewer: &ThreadId,
     current_trigger_id: &MessageId,
 ) -> Vec<Message> {
-    if window.recent == 0 {
-        return Vec::new();
-    }
     let segments = history.segments();
-    let boundary = match &window.anchor {
-        TaskAnchor::Fresh => None,
-        TaskAnchor::TriggerBatch => find_trigger_batch_boundary(segments, current_trigger_id),
-        TaskAnchor::RootTurn(key) => find_root_turn_boundary(segments, key),
-    };
-    let Some((end_segment, end_message)) = boundary else {
-        return Vec::new();
-    };
-    let mut collected = Vec::with_capacity(window.recent.min(16));
-    'outer: for segment_index in (0..=end_segment).rev() {
-        let segment = &segments[segment_index];
-        let message_end = if segment_index == end_segment {
-            (end_message + 1).min(segment.messages.len())
-        } else {
-            segment.messages.len()
+    let mut selected: std::collections::BTreeMap<(usize, usize), Message> =
+        std::collections::BTreeMap::new();
+    if window.recent > 0 {
+        let boundary = match &window.anchor {
+            TaskAnchor::Fresh => None,
+            TaskAnchor::TriggerBatch => find_trigger_batch_boundary(segments, current_trigger_id),
+            TaskAnchor::RootTurn(key) => find_root_turn_boundary(segments, key),
         };
-        for message_index in (0..message_end).rev() {
-            collected.push(segment.messages[message_index].with_thread_id(viewer.clone()));
-            if collected.len() == window.recent {
-                break 'outer;
+        if let Some((end_segment, end_message)) = boundary {
+            let mut remaining = window.recent;
+            'outer: for segment_index in (0..=end_segment).rev() {
+                let segment = &segments[segment_index];
+                let message_end = if segment_index == end_segment {
+                    (end_message + 1).min(segment.messages.len())
+                } else {
+                    segment.messages.len()
+                };
+                for message_index in (0..message_end).rev() {
+                    selected.insert(
+                        (segment_index, message_index),
+                        segment.messages[message_index].with_thread_id(viewer.clone()),
+                    );
+                    remaining -= 1;
+                    if remaining == 0 {
+                        break 'outer;
+                    }
+                }
             }
         }
     }
-    collected.reverse();
-    collected
+    // Own tail: own segments are the contiguous suffix produced by this task.
+    let own_start = segments
+        .iter()
+        .rposition(|segment| &segment.owner_thread_id != viewer)
+        .map(|index| index + 1)
+        .unwrap_or(0);
+    for (segment_index, segment) in segments.iter().enumerate().skip(own_start) {
+        for (message_index, message) in segment.messages.iter().enumerate() {
+            selected.insert(
+                (segment_index, message_index),
+                message.with_thread_id(viewer.clone()),
+            );
+        }
+    }
+    selected.into_values().collect()
 }
 
 fn find_trigger_batch_boundary(

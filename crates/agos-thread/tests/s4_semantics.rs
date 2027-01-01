@@ -400,13 +400,25 @@ fn inv_thr_7_inv_mod_2_task_scoped_window_bounded_over_long_chain() {
     assert_eq!(settled.outcome, TurnOutcome::Completed);
     let inputs = driver.inputs();
     assert_eq!(inputs.len(), 1);
-    assert_eq!(inputs[0].messages().len(), 4);
+    // Bounded anchor window (4) + bounded own tail (init hint + task input).
+    assert_eq!(inputs[0].messages().len(), 6);
     let keys: Vec<&str> = inputs[0]
         .messages()
         .iter()
         .map(|message| message.dedup_key.as_str())
         .collect();
-    assert_eq!(keys, vec!["pre-6", "pre-7", "trigger", "reply"]);
+    assert_eq!(&keys[..4], &["pre-6", "pre-7", "trigger", "reply"]);
+    let own_texts: Vec<String> = inputs[0].messages()[4..]
+        .iter()
+        .map(|message| {
+            message
+                .content
+                .iter()
+                .filter_map(|block| block.text_content())
+                .collect::<String>()
+        })
+        .collect();
+    assert_eq!(own_texts, vec!["bounded-task".to_owned(), "go".to_owned()]);
     assert!(
         inputs[0]
             .messages()

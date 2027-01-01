@@ -403,12 +403,6 @@ fn journal_ref_summary_for(view: &MemoryView, date: &str, turn: &TurnId) -> Opti
     found
 }
 
-/// Authoritative summary for a journal reference using the view root.
-pub fn journal_ref_summary(view: &MemoryView, ref_id: &str) -> Option<String> {
-    let (date, turn) = parse_journal_ref(ref_id)?;
-    journal_ref_summary_for(view, date, &turn)
-}
-
 /// Validate one recall reference against the current authoritative snapshot.
 pub fn recall_ref_is_valid(view: &MemoryView, ref_id: &str) -> bool {
     if let Some(id) = EntryId::parse(ref_id) {

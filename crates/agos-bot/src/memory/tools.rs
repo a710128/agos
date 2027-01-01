@@ -225,14 +225,6 @@ impl MemoryTools {
         ]
     }
 
-    /// Return the read-only memory tool specs visible under `ctx` policy.
-    pub fn specs_for_context(ctx: &TaskContext) -> Vec<ToolSpec> {
-        Self::specs_all()
-            .into_iter()
-            .filter(|spec| ctx.tool_policy.allows(&spec.name))
-            .collect()
-    }
-
     /// All five read-only tool names as a policy allow set.
     pub fn read_only_tool_names() -> std::collections::BTreeSet<ToolName> {
         MEMORY_TOOL_NAMES

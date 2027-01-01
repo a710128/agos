@@ -97,7 +97,7 @@ pub(super) struct CoreState {
 }
 
 impl CoreState {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             bots: BTreeMap::new(),
             recall: BTreeMap::new(),
@@ -262,35 +262,33 @@ struct MemoryToolHook {
     inner: Arc<Inner>,
 }
 
-impl ToolSource for MemoryToolHook {
-    fn specs(&self, ctx: &TaskContext) -> Vec<ToolSpec> {
+impl MemoryToolHook {
+    fn tools_for(&self, bot_id: &BotId) -> Option<Arc<MemoryTools>> {
         let state = self
             .inner
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match state.bots.get(&ctx.bot_id) {
-            Some(slot) if !slot.deleted => slot.tools.specs(ctx),
-            Some(_) => Vec::new(),
-            None => MemoryTools::specs_for_context(ctx),
+        state
+            .bots
+            .get(bot_id)
+            .filter(|slot| !slot.deleted)
+            .map(|slot| Arc::clone(&slot.tools))
+    }
+}
+
+impl ToolSource for MemoryToolHook {
+    fn specs(&self, ctx: &TaskContext) -> Vec<ToolSpec> {
+        match self.tools_for(&ctx.bot_id) {
+            Some(tools) => tools.specs(ctx),
+            None => Vec::new(),
         }
     }
 
     fn start(&self, call: ToolCallRequest, ctx: &TaskContext) -> Result<ToolExecution, ToolError> {
-        let tools = {
-            let state = self
-                .inner
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match state.bots.get(&ctx.bot_id) {
-                Some(slot) if !slot.deleted => Some(Arc::clone(&slot.tools)),
-                _ => None,
-            }
-        };
-        match tools {
+        match self.tools_for(&ctx.bot_id) {
             Some(tools) => tools.start(call, ctx),
-            None => Err(ToolError::new("memory store unavailable").with_code("unavailable")),
+            None => Err(ToolError::new("memory tool unavailable").with_code("unavailable")),
         }
     }
 }
@@ -444,9 +442,8 @@ impl Inner {
                 return Ok(());
             }
         }
-        let resolver: Arc<dyn EvidenceResolver> = Arc::new(HistoryEvidenceResolver {
-            history: Arc::clone(&self.history),
-        });
+        let resolver: Arc<dyn EvidenceResolver> =
+            Arc::new(HistoryEvidenceResolver::new(Arc::clone(&self.history)));
         let store = BotStore::open(&self.home, bot_id, resolver)
             .map_err(|error| ExtError::new(format!("failed to open memory store: {error}")))?;
         let view = store.view_handle();
@@ -744,8 +741,7 @@ impl Inner {
                 }
                 state.dec_busy(job.busy);
             }
-            state.collect_by_task.retain(|_, (bot, _)| bot != bot_id);
-            state.corrections.clear();
+            clear_bot_collect_tracking(&mut state, bot_id, &to_interrupt);
             self.cv.notify_all();
         }
         // Best-effort persist queued manifests so pending state is not lost.
@@ -1868,6 +1864,24 @@ struct RawShutdownJob {
     store: Arc<Mutex<Option<BotStore>>>,
     settled: TurnSettled,
     date: String,
+}
+
+pub(super) fn clear_bot_collect_tracking(
+    state: &mut CoreState,
+    bot_id: &BotId,
+    extra_tasks: &[ThreadId],
+) {
+    let mut task_ids: BTreeSet<ThreadId> = state
+        .collect_by_task
+        .iter()
+        .filter(|(_, (bot, _))| bot == bot_id)
+        .map(|(task, _)| task.clone())
+        .collect();
+    task_ids.extend(extra_tasks.iter().cloned());
+    state.collect_by_task.retain(|_, (bot, _)| bot != bot_id);
+    for task_id in task_ids {
+        state.corrections.remove(&task_id);
+    }
 }
 
 struct PendingJobPersist {

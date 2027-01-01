@@ -50,8 +50,6 @@ pub(crate) struct RecallAttempt {
     pub timer: Option<TimerKey>,
     /// Whether timeout already fired.
     pub timed_out: bool,
-    /// Whether the source turn/gate cancelled this attempt.
-    pub cancelled: bool,
 }
 
 /// Stage of one collector job in the per-Bot serial queue.

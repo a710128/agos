@@ -74,7 +74,6 @@ impl Inner {
                 busy: BusySlot::Pending,
                 timer: None,
                 timed_out: false,
-                cancelled: false,
             };
             state.recall.insert(ctx.root.clone(), attempt);
             state.busy_pending += 1;
@@ -144,7 +143,7 @@ impl Inner {
             let Some(attempt) = state.recall.get(&root) else {
                 return;
             };
-            if attempt.cancelled || attempt.timed_out || attempt.gate_id != gate_id {
+            if attempt.timed_out || attempt.gate_id != gate_id {
                 return;
             }
             let Some(slot) = state.bots.get(&bot_id) else {
@@ -209,7 +208,7 @@ impl Inner {
             if state.shutting_down {
                 false
             } else if let Some(attempt) = state.recall.get_mut(&root) {
-                if attempt.cancelled || attempt.timed_out || attempt.gate_id != gate_id {
+                if attempt.timed_out || attempt.gate_id != gate_id {
                     false
                 } else {
                     let old = attempt.busy;
@@ -387,7 +386,7 @@ impl Inner {
         let (bot_id, gate_id) = {
             let state = self.lock_state();
             let attempt = state.recall.get(root)?;
-            if attempt.cancelled || attempt.timed_out {
+            if attempt.timed_out {
                 return None;
             }
             match &attempt.stage {
@@ -422,10 +421,10 @@ impl Inner {
                 }
             }
         }
-        // Re-check the attempt was not cancelled or timed out while parsing.
+        // Re-check the attempt was not timed out or replaced while parsing.
         let mut state = self.lock_state();
         let attempt = state.recall.get(root)?;
-        if attempt.cancelled || attempt.timed_out {
+        if attempt.timed_out {
             return None;
         }
         match &attempt.stage {

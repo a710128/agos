@@ -387,13 +387,8 @@ fn inv_mem_16_collector_denies_non_readonly_tools_and_completes_after_source_del
     assert!(gate.wait_entered(Duration::from_secs(5)));
     let calls = bg.inputs("collect");
     assert_eq!(calls.len(), 2);
-    let task_thread = calls[0].messages()[0].thread_id.clone();
-    let task_snapshot = kernel
-        .thread_history(&bot_id, &task_thread, HistoryQuery::default())
-        .expect("collector task history");
-    let tool_result_text: String = task_snapshot
-        .page
-        .messages
+    let tool_result_text: String = calls[1]
+        .messages()
         .iter()
         .flat_map(|message| message.content.iter())
         .filter_map(|block| match block {
@@ -404,9 +399,10 @@ fn inv_mem_16_collector_denies_non_readonly_tools_and_completes_after_source_del
         .join("\n");
     assert!(
         tool_result_text.contains("not allowed") || tool_result_text.contains("fake_echo"),
-        "missing denied tool result: {tool_result_text}"
+        "missing denied tool result in own tail input: {tool_result_text}"
     );
     assert!(!tool_result_text.contains("should-not-run"));
+    assert!(calls[1].messages().len() > calls[0].messages().len());
     // Delete the source thread while the detached collector task is still running.
     kernel
         .delete_thread(&thread, Some("source deleted".to_owned()))
@@ -555,4 +551,87 @@ fn inv_mem_14_collector_task_failure_backs_off_with_injected_timer_then_succeeds
     kernel.shutdown().unwrap();
     let store = open_inspect(&home, &bot_id).expect("store");
     assert!(store.state().pending.is_empty());
+}
+
+#[test]
+fn inv_thr_7_mem_16_collector_sees_readonly_tool_result_and_inputs_evolve() {
+    // INV-THR-7 / INV-MEM-19: TaskScoped own tail lets an internal collector
+    // task observe its own tool call/result and run a real multi-step loop.
+    let home = TempHome::new();
+    let clock = Arc::new(agos_runtime_host::ManualClock::new(START_MS));
+    let ids = Arc::new(DeterministicIdGenerator::new(START_MS));
+    let main = RoutingDriver::new("main");
+    let bg = RoutingDriver::new("bg");
+    main.push_main(TestReply::Text("assistant reply".to_owned()));
+    let item = make_item(&*ids, &clock, "verify memory before writing");
+    let trigger_id = item.id.clone();
+    let bot_id = {
+        let clone = ids.as_ref().clone();
+        clone.next_bot_id()
+    };
+    seed_memory_plain(
+        &home.dir,
+        &bot_id,
+        &[("facts.md", "Existing fact summary\nExisting body.")],
+    );
+    bg.push_recall(TestReply::Text(
+        r#"{"relevant":[],"missing":null}"#.to_owned(),
+    ));
+    bg.push_collect(TestReply::ToolCalls(vec![(
+        "memory_list".to_owned(),
+        "{}".to_owned(),
+    )]));
+    bg.push_collect(TestReply::Text(add_fact_json(
+        &trigger_id,
+        "collector verified existing fact",
+        "Uses memory_list result.",
+    )));
+    let (kernel, _memory) = assemble_memory(
+        &home,
+        Arc::clone(&main),
+        Arc::clone(&bg),
+        &clock,
+        &ids,
+        default_runtime(),
+        MemoryConfig::default(),
+        None,
+        None,
+    );
+    kernel.create_bot(None, None).unwrap();
+    let thread = kernel.create_thread(&bot_id, None, None).unwrap();
+    kernel.send(&thread, item).unwrap();
+    assert!(wait_final_text(
+        &kernel,
+        &bot_id,
+        &thread,
+        "assistant reply"
+    ));
+    assert!(wait_until(Duration::from_secs(5), || {
+        !journal_lines(&home, &bot_id).is_empty()
+    }));
+    assert!(wait_until(Duration::from_secs(5), || {
+        kernel.wait_for_extension_idle(Duration::from_millis(20)) == IdleStatus::Idle
+    }));
+    assert_eq!(bg.call_count("collect"), 2);
+    let calls = bg.inputs("collect");
+    assert!(calls[1].messages().len() > calls[0].messages().len());
+    let tool_result_text: String = calls[1]
+        .messages()
+        .iter()
+        .flat_map(|message| message.content.iter())
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult { content, .. } => Some(content.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        tool_result_text.contains("Existing fact summary"),
+        "memory_list result should be visible in own tail: {tool_result_text}"
+    );
+    let lines = journal_lines(&home, &bot_id);
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].summary, "collector verified existing fact");
+    assert_ne!(calls[0].fingerprint(), calls[1].fingerprint());
+    kernel.shutdown().unwrap();
 }

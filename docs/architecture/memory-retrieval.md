@@ -38,6 +38,7 @@
 
 - 触发：`on_turn_settled`（每 `RootTurnKey` 恰一次，见 `INV-THR-6`）→ 锁内 O(1) busy ingress（busy++，先于异步派发）→ **pending 先落 `state.json` 再调模型** → 每 Bot 串行队列取出（每 Bot 并发 1）→ retire 前保持 busy。
 - 执行：`BotRootDetached` + `Ephemeral` + `LowFloor(200)` + `TaskScoped`（anchor=目标 root turn）+ 只读工具（核实/去重）+ 独立后台 driver；任务 tag `internal/collect`、稳定标记 `<agos_memory_collect>`；严格 JSON `{summary, writes[], layout?}` → 宿主校验 → 单批提交（journal 行 + 条目 ops + 清 pending）→ retire（幂等、ephemeral 零持久行、busy 在 retire 后清理）。`writes` 操作 schema 与 `layout`（仅列变更页 header 的逻辑页列表）由 strict 解析器与 `plan_batch` 双重校验；evidence 必须解析到源 user/client 消息或既有证据链，模型引用/路径一律不信任。
+- 内部任务（recall/collector）经 TaskScoped own tail 看到自身 init hint、助手输出与工具结果，支持真实多步只读工具循环；源线程 anchor 之后消息不泄漏（见 [`threads.md`](threads.md) `INV-THR-7`）。
 - pending manifest 在每次 dispatch 前先以 pending-only 批更新 `state.json`（`attempts` = 已用派发次数），再 spawn 模型任务；`next_retry_at`/纠错计数/定时器为进程内状态，不新增持久字段（崩溃后按 pending `attempts` + 历史重派生 outcome 继续或 park）。pending 落盘前崩溃窗口由启动 journal 对账兜底。
 - 无操作（`writes: []`）是成功（journal 行照写）；校验/解析失败同线程发纠错并注入 `<agos_collect_correction>` 尾部 ContextBlock（含 `previous_error` 摘要），≤ `collector_max_corrections`（默认 2）后 park 并诊断；任务失败/提交失败按注入时钟退避 `collector_backoff_base_ms × 2^(failures-1)` 封顶 `collector_backoff_max_ms`（默认 1s→60s）重派 ≤ `collector_max_dispatch`（默认 3），不阻塞后续；park 计入 `ParkedRemain` 不阻塞 Idle；同 Thread 严格按 root turn 顺序，每 Bot 并发 1。
 - 源已删/历史尾部未持久：detached ephemeral ForkFrom 允许从仍注册的 Terminated/Deleted 源捕获前缀；只读历史端口（tombstone 可读）仍可完成；历史不可读 → park + 诊断，不伪造。最终回复经 `HistorySource::thread_history` 按 `final_reply_message_id` 回查；内部任务不注入主 `memory_context`，工具策略只允许 5 个只读记忆工具。
@@ -83,6 +84,7 @@
 ## 实现入口
 
 - `agos-bot` 的 `memory` 模块（`Spec: docs/architecture/memory-retrieval.md`）：`render`（`RecallResult/render_context/render_memory_tail_block/render_static_index`）、`tools`（`MemoryTools` 实现 `ToolSource`、`HistoryPort`、5 个只读工具）、`prompts`（内置资产与版本常量）、`recall`/`recall_runtime`（recall 指令、校验、gate/任务/超时状态机）、`collect`（collector 指令、manifest、strict 输出解析与批构建）、`evidence`（`HistorySource` 适配与真实 `EvidenceResolver`）、`queue`/`tidy`（任务记录、时间与 tidy 资格接口）和 `subsystem`（`MemorySubsystem`、hooks、collector 串行队列、启动对账、busy/shutdown）。
+- 真实证据解析器按 Bot 缓存历史索引（首次构建、未命中重扫一次、Unavailable fail-closed）；memory tool hook 的 specs 与 dispatch 使用同一 Bot/策略过滤映射（未打开/已删 Bot 不列工具也不派发）；删除 Bot 只清理该 Bot 的纠错上下文块。
 - S5b1 构造面：`MemorySubsystem::new(MemoryConfig, home, Arc<dyn HookHost>, Arc<dyn HistorySource>) -> Result<MemorySubsystem, MemorySubsystemError>`，配置在构造时校验；产出 `context_hooks()`、`tool_hooks()`、`lifecycle_hooks()`、`pre_response_gate()`、`runtime()` 与 `diagnostics()`。组合根按 [`kernel.md`](kernel.md) 的 tools → memory 顺序注册，只依赖 ports 不依赖 Kernel facade；`HistorySource` 为 `agos-thread` 通用只读历史端口（`thread_history`/`bot_threads`/`settled_turns`），kernel 的 `HistoryPort` 实现它，bot 不含 kernel 依赖。
 - S5b1 已实现 recall/collector 调度、真实 `HookHost::spawn_task_thread` 内部任务、启动 pending/journal 对账、`bot_created/bot_deleted/converge_closed_threads/busy/wait_idle/shutdown` 与完整 prompt；S5b2 继续 tidy 执行、`model-rig` 真实驱动接线与 bench real/model-rig 接线（本片不修改 tools/server/protocol/bench）。
 

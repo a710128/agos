@@ -81,7 +81,7 @@ pub struct TaskSpec {                      // 内部任务线程的唯一申请�
 - **Budgets**：`max_tool_steps`/`max_model_calls` 是 Thread 循环硬限，超限收敛为终态 `budget_exceeded` 失败并只 settle 一次；`deadline_ms` 在 root 激活时经 `HookHost::schedule_deadline`（token 为线程 id）安排，到点 `interrupt_thread` 协作取消，取消后迟到模型/工具结果丢弃，settle/close/interrupt 清理 deadline。
 - **driver**：`driver: Option<Arc<dyn ModelDriver>>` 为 `Some` 时覆盖该线程 driver；`None` 使用环境默认（普通 fork 为主 driver，TaskSpec 内部任务为 `background_driver`）；调度模型池按线程 driver 的 `(driver_name(), model_name())` 匹配。`tool_policy` 在 specs 暴露与 dispatch/未知工具/不可用扫描同一映射上收窄，仅可削减已注册工具，重名 owner 首者保留并记诊断；未知/被禁调用返回模型可见工具错误，不崩线程。
 - **task_tag/Internal**：`task_tag` 为 opaque；visibility `Public|Internal` 由 durability/task_tag 派生（`TaskContext::is_internal()` / `Thread::is_internal()`），供 S6 过滤与 hooks 递归抑制判断（S4 提供通用标记，memory 具体递归抑制在 S5b）。
-- **TaskScoped 窗口**：`TaskWindow{recent, anchor}`，anchor ∈ `TriggerBatch`（recall：触发批次原文）| `RootTurn(RootTurnKey)`（collector：目标 root turn）| `Fresh`（tidy：无 anchor，指令即输入）。`recent` 相对 anchor 往前计算（默认 6 条，紧凑工具块），模型输入不含 anchor 之后的任何消息；即使 fork 时前缀已包含后续对话，投影按 anchor 在链上定位——从 head 回扫至触发/边界消息即停，O(目标 turn + 其后 tail)，非全链扫描。实现口径：窗口包含 anchor 边界消息本身、最多 `recent` 条；`TriggerBatch` 取最近一个非 synthetic 的 `inbox.delivered` 批次并跳过当前 root 触发批次（使 fork 任务锚定源前缀触发批次），`RootTurn` 边界取该 root 的 trigger/reply/tool result 最后一条，`Fresh` 消息窗为空；TaskScoped 的 hint/任务指令以 `<agos_task_instruction>` Context TailBlock 提供，不进入 canonical 消息窗。
+- **TaskScoped 窗口**：`TaskWindow{recent, anchor}`，anchor ∈ `TriggerBatch`（recall：触发批次原文）| `RootTurn(RootTurnKey)`（collector：目标 root turn）| `Fresh`（tidy：无 anchor，指令即输入）。模型输入 = **anchor 之前窗口**（`recent` 相对 anchor 往前，默认 6 条，紧凑工具块，包含 anchor 边界消息本身）+ **本线程 own tail**（本线程 own 段的全部消息：init hint、触发输入、助手输出、工具结果等），按链序去重合并；**严格排除源线程 anchor 之后的消息**。`TriggerBatch` 取最近一个非 synthetic 的 `inbox.delivered` 批次并跳过当前 root 触发批次；`RootTurn` 边界取该 root 的 trigger/reply/tool result 最后一条；`Fresh` anchor 窗口为空但 own tail 仍包含任务输入/输出。own tail 只取链尾连续 own 段（从尾回扫至非 own 段即停，O(window + own tail)），其长度受任务 `budgets`（模型/工具步数）约束，不随源全链长度线性增长；TaskScoped 的 hint/任务指令仍以 `<agos_task_instruction>` Context TailBlock 提供。
 - `ForkPoint` 无 `terminal_error` 字段；错误注记每请求按当前状态重算。
 - 内部任务表：
 
@@ -92,7 +92,7 @@ pub struct TaskSpec {                      // 内部任务线程的唯一申请�
 | tidy | BotRootDetached | Ephemeral | LowFloor(200) | TaskScoped（Fresh，unit 输入） |
 
 - ephemeral 不挂 storage 订阅、零持久行、不进恢复、重启即消失；visibility `Public|Internal` 由 durability/task_tag 派生（Internal 协议一律 `not_found`，见 [`protocol.md`](protocol.md)）。
-- `hint: Option<HintSpec>` 写入 init 段的 synthetic、`wake=false` 已交付消息（不复制源 inbox）；`TaskScoped` 额外以 `<agos_task_instruction>` Context TailBlock 提供任务指令；普通 fork 无 hint 时保持默认 `<agos_forked>` 语义（协议层映射，见 [`protocol.md`](protocol.md)）。
+- `hint: Option<HintSpec>` 写入 init 段的 synthetic、`wake=false` 已交付消息（不复制源 inbox）；`TaskScoped` 额外以 `<agos_task_instruction>` Context TailBlock 提供任务指令，fork hint 消息同时属于本任务 own tail（可见于 canonical 任务输入）；普通 fork 无 hint 时保持默认 `<agos_forked>` 语义（协议层映射，见 [`protocol.md`](protocol.md)）。
 
 ## Gate 与 TurnSettled
 
@@ -174,7 +174,7 @@ pub trait HookHost: Send + Sync {
 - **INV-THR-4**：生命周期终止/删除幂等收敛；ephemeral `retire_thread` 为 O(1) 幂等、零存储，busy 在清理完成后才清。
 - **INV-THR-5**：gate pending 不占槽、不占 lane、无 turn 事件；完成带 fence 校验；interrupt/删除清 gate；gate pending 时 `thread.background` 返回 `conflict`。
 - **INV-THR-6**：`on_turn_settled` 对每个 `RootTurnKey` 完整执行只触发恰好一次。
-- **INV-THR-7**：TaskScoped 模型输入绝不包含 anchor 之后的消息；`recent` 相对 anchor 向前计算，有界 O(window)。
+- **INV-THR-7**：TaskScoped 模型输入 = anchor 之前 `recent` 窗口 + 本线程 own tail 全部消息（链序去重），绝不包含源线程 anchor 之后的消息；窗口有界 O(window + own tail)，own tail 受任务 budgets 约束且不随源全链长度增长。
 - **INV-THR-8**：外部 fork 必须经源 lane 往返捕获 `ForkPoint` 后在 lane 外创建；在源 lane 内调用 `spawn_task_thread` 返回 `HostError::Reentrant`。
 
 ## 实现入口

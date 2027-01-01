@@ -39,7 +39,7 @@
 ## 投影与归一化
 
 - `Full`：整条逻辑链消息（段链顺序老→新）+ `projected_role(source, item_type)` + 尾部 `TailBlock`；共享前缀与源 fork 时点 fingerprint 逐字节一致。
-- `TaskScoped(TaskWindow{recent, anchor})`：按 anchor 在链上定位，取 anchor 前 `recent`（默认 6 条，紧凑工具块）条消息与任务指令；模型输入**不含 anchor 之后的任何消息**；O(window) 与全链长度 T 无关；更早信息经只读工具按 ref 回查；不改 canonical。anchor 语义见 [`threads.md`](threads.md)。
+- `TaskScoped(TaskWindow{recent, anchor})`：按 [`threads.md`](threads.md) 的 anchor/own-tail 语义先由 Thread 层合成消息序列（anchor 前 `recent` 窗口 + 本任务 own tail，按链序去重；源线程 anchor 之后消息绝不进入），模型层组装并追加任务指令 TailBlock；有界 O(window + own tail)，更早信息经只读工具按 ref 回查；不改 canonical。
 - `projected_role(source, item_type)` 把 synthetic/系统注记按显式规则投影到模型角色，但保留 provenance，不修改持久化用户原文或更早轮次。
 - 归一化与指纹只含 `source`/`item_type`/`role`/`content`/`tools`/`options`，不含任何 ID、`thread_id` 或时间戳；`normalized_json` 为确定性规范化 JSON，`fingerprint` 基于它计算。
 - `TailBlock{kind: Context|Notice, provenance, marker: StableMarker, content}`：
@@ -59,7 +59,7 @@
 ## 约束
 
 - **INV-MOD-1**：模型投影确定性：相同 canonical 历史 + 当前注册表 + 选项产生逐字节一致的 `ModelInput` 投影与指纹。
-- **INV-MOD-2**：TaskScoped 投影有界 O(window)：只取 anchor 前 `recent` 条，不随全链长度线性扫描；不包含 anchor 之后消息。
+- **INV-MOD-2**：TaskScoped 投影有界 O(window + own tail)：只组装 Thread 层提供的 anchor 前 `recent` 窗口与任务 own tail，不随源全链长度线性增长；不包含源线程 anchor 之后消息。
 - **INV-MOD-3**：归一化与指纹与 ID/thread_id/时间戳无关；共享前缀投影不因 fork 生成新 ID 或时间变化而改变。
 - **INV-MOD-4**：取消后迟到的模型结果/事件必须丢弃，不写 Thread 状态、消息或事件；槽位在驱动实际返回后幂等释放。
 

@@ -825,15 +825,30 @@ fn inv_thr_7_inv_mod_2_task_scoped_root_turn_anchor_excludes_later_messages() {
     let inputs = driver.inputs();
     assert_eq!(inputs.len(), 1);
     let input = &inputs[0];
-    assert_eq!(input.messages().len(), 3);
+    // Anchor window (bounded recent) plus this task's own tail (init hint + task input).
+    assert_eq!(input.messages().len(), 5);
     let ids_in_input: Vec<MessageId> = input
         .messages()
         .iter()
         .map(|message| message.id.clone())
         .collect();
     assert_eq!(
-        ids_in_input,
-        vec![pre[3].id.clone(), trigger.id.clone(), reply.id.clone()]
+        ids_in_input[..3],
+        [pre[3].id.clone(), trigger.id.clone(), reply.id.clone()]
+    );
+    let own_texts: Vec<String> = input.messages()[3..]
+        .iter()
+        .map(|message| {
+            message
+                .content
+                .iter()
+                .filter_map(|block| block.text_content())
+                .collect::<String>()
+        })
+        .collect();
+    assert_eq!(
+        own_texts,
+        vec!["collect-target".to_owned(), "fork-trigger".to_owned()]
     );
     assert!(input.messages().iter().all(|message| {
         message
@@ -911,6 +926,7 @@ fn inv_thr_7_inv_mod_2_task_scoped_trigger_batch_and_fresh_anchors() {
         Arc::clone(&driver),
     );
     let item = make_item(&host, "trigger-batch-task", Delivery::Steer, true);
+    let item_id = item.id.clone();
     fork.enqueue_inbox_sync(item).expect("enqueue");
     let settled = recv_timeout(&settled_rx, 5000).expect("settled");
     assert_eq!(settled.outcome, TurnOutcome::Completed);
@@ -922,13 +938,13 @@ fn inv_thr_7_inv_mod_2_task_scoped_trigger_batch_and_fresh_anchors() {
             .iter()
             .map(|message| message.id.clone())
             .collect::<Vec<_>>(),
-        vec![batch1.id.clone(), batch2.id.clone()]
+        vec![batch1.id.clone(), batch2.id.clone(), item_id]
     );
     assert!(
-        !input
+        input
             .messages()
             .iter()
-            .any(|message| message.id == later.id)
+            .all(|message| message.id != later.id)
     );
 
     // Fresh anchor: no messages at all, task instruction is the input.
@@ -949,7 +965,32 @@ fn inv_thr_7_inv_mod_2_task_scoped_trigger_batch_and_fresh_anchors() {
     assert_eq!(settled2.outcome, TurnOutcome::Completed);
     let inputs2 = driver2.inputs();
     let input2 = &inputs2[0];
-    assert!(input2.messages().is_empty());
+    // Fresh anchor has no source window; the own tail still carries the init hint
+    // and the task input.
+    assert_eq!(input2.messages().len(), 2);
+    let fresh_texts: Vec<String> = input2
+        .messages()
+        .iter()
+        .map(|message| {
+            message
+                .content
+                .iter()
+                .filter_map(|block| block.text_content())
+                .collect::<String>()
+        })
+        .collect();
+    assert_eq!(
+        fresh_texts,
+        vec!["unit-instruction".to_owned(), "fresh-task".to_owned()]
+    );
+    for excluded in [&old.id, &batch1.id, &batch2.id, &later.id] {
+        assert!(
+            input2
+                .messages()
+                .iter()
+                .all(|message| &message.id != excluded)
+        );
+    }
     assert!(
         input2
             .tail_blocks()
@@ -957,7 +998,6 @@ fn inv_thr_7_inv_mod_2_task_scoped_trigger_batch_and_fresh_anchors() {
             .any(|block| block.marker.as_str() == TASK_INSTRUCTION_MARKER
                 && block.content == "unit-instruction")
     );
-    // Fork init hint message is part of canonical history but excluded from window.
     assert!(fork2.logical_messages().iter().any(|message| {
         message
             .content
@@ -1153,4 +1193,166 @@ fn init_batches_publish_exactly_once_for_s3_attach() {
         fork_segments_before
     );
     let _ = &host;
+}
+
+fn tool_call_step(name: &str, text: &str) -> MockStep {
+    let delta = ToolCallDelta::new(0, format!("{{\"text\":\"{text}\"}}"))
+        .with_call_id("provider-tool-0")
+        .with_name(name);
+    MockStep::new(
+        MockOutcome::response(Vec::<String>::new(), FinishReason::ToolCalls)
+            .with_tool_call_deltas(vec![delta]),
+    )
+}
+
+#[test]
+fn inv_thr_7_inv_mod_2_task_scoped_own_tail_sees_tool_results_and_excludes_source_later() {
+    // INV-THR-7 / INV-MOD-2: TaskScoped = bounded anchor window + own tail, so an
+    // internal task sees its own assistant output and tool results across steps,
+    // while source messages after the anchor never leak into the input.
+    let host =
+        TestHost::new(Arc::new(MockDriver::new(MockScript::new(vec![]))) as Arc<dyn ModelDriver>);
+    let ids = DeterministicIdGenerator::new(1_600_000_000_000);
+    let bot = ids.next_bot_id();
+    let source = ids.next_thread_id();
+    let now = Timestamp::from_unix_millis(1_700_000_000_000);
+    let pre: Vec<Message> = (1..=3)
+        .map(|index| {
+            synth_message(
+                &ids,
+                &source,
+                &format!("pre{index}"),
+                MessageSource::User,
+                now,
+            )
+        })
+        .collect();
+    let trigger = synth_message(&ids, &source, "trigger", MessageSource::User, now);
+    let reply = synth_message(&ids, &source, "reply", MessageSource::Model, now);
+    let turn_id = ids.next_turn_id();
+    let events = vec![
+        EventEnvelope::for_thread(
+            bot.clone(),
+            source.clone(),
+            now,
+            EventPayload::ModelRequested(ModelRequestedPayload {
+                turn_id: turn_id.clone(),
+                trigger_message_id: trigger.id.clone(),
+                reply_message_id: reply.id.clone(),
+                message_ids: Vec::new(),
+            }),
+        ),
+        EventEnvelope::for_thread(
+            bot.clone(),
+            source.clone(),
+            now,
+            EventPayload::ModelResponded(ModelRespondedPayload {
+                turn_id,
+                reply_message_id: reply.id.clone(),
+                content: Vec::new(),
+                finish_reason: FinishReason::Stop,
+                usage: None,
+            }),
+        ),
+    ];
+    let mut messages = pre.clone();
+    messages.push(trigger.clone());
+    messages.push(reply.clone());
+    let mut head = append_segment(None, &ids, &source, events, messages);
+    for index in 0..40 {
+        let later = synth_message(
+            &ids,
+            &source,
+            &format!("later-{index}"),
+            MessageSource::Model,
+            now,
+        );
+        head = append_segment(Some(head), &ids, &source, Vec::new(), vec![later]);
+    }
+    let driver = RecordingDriver::new(MockScript::new(vec![
+        tool_call_step("echo", "tool-ping"),
+        response_step("tool-final"),
+    ]));
+    let tool = FnToolSource::new(
+        vec![ToolSpec::new("echo", json_object(""))],
+        Arc::new(|call: ToolCallRequest, _ctx: &TaskContext| {
+            Ok(ToolExecution::ok(input_text(&call.input)))
+        }),
+    );
+    let (observer, settled_rx) = settled_observer();
+    let point = synth_point(source.clone(), bot.clone(), Some(head));
+    let opts = ForkOptions {
+        model_projection: ProjectionScope::TaskScoped(TaskWindow::new(
+            2,
+            TaskAnchor::RootTurn(RootTurnKey {
+                thread_id: source.clone(),
+                trigger_message_id: trigger.id.clone(),
+            }),
+        )),
+        driver: Some(Arc::clone(&driver) as Arc<dyn ModelDriver>),
+        hint: Some(HintSpec::new("tool-task-hint")),
+        ..ForkOptions::default()
+    };
+    let mut env = ThreadEnv::new(host.clone(), Arc::clone(&driver) as Arc<dyn ModelDriver>);
+    env.hooks.lifecycle_observers = vec![Arc::clone(&observer) as Arc<dyn LifecycleObserver>];
+    env.hooks.tool_sources = vec![tool as Arc<dyn ToolSource>];
+    let fork = Thread::from_fork(point, opts, env).expect("fork");
+    host.register(fork.clone());
+    let item = make_item(&host, "run-tool-task", Delivery::Steer, true);
+    fork.enqueue_inbox_sync(item).expect("enqueue");
+    let settled = recv_timeout(&settled_rx, 5000).expect("settled");
+    assert_eq!(settled.outcome, TurnOutcome::Completed);
+    let inputs = driver.inputs();
+    assert_eq!(inputs.len(), 2);
+    let first_ids: Vec<MessageId> = inputs[0]
+        .messages()
+        .iter()
+        .map(|message| message.id.clone())
+        .collect();
+    // Anchor window [trigger, reply] + own tail [hint, task input].
+    assert_eq!(first_ids.len(), 4);
+    assert!(!inputs[0].messages().iter().any(|message| {
+        message
+            .content
+            .iter()
+            .filter_map(|block| block.text_content())
+            .any(|text| text.starts_with("later-"))
+    }));
+    // Second step keeps the same prefix and adds own assistant tool-call + tool result.
+    assert_eq!(inputs[1].messages().len(), 6);
+    let second_ids: Vec<MessageId> = inputs[1]
+        .messages()
+        .iter()
+        .map(|message| message.id.clone())
+        .collect();
+    assert_eq!(&second_ids[..4], first_ids.as_slice());
+    assert!(
+        inputs[1].messages()[4]
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::ToolCall { name, .. } if name == "echo"))
+    );
+    let tool_result = inputs[1].messages()[5]
+        .content
+        .iter()
+        .find_map(|block| match block {
+            ContentBlock::ToolResult { content, .. } => Some(content.clone()),
+            _ => None,
+        })
+        .expect("tool result visible in own tail");
+    assert_eq!(tool_result, "tool-ping");
+    let first_text = inputs[0].messages()[3]
+        .content
+        .iter()
+        .filter_map(|block| block.text_content())
+        .collect::<String>();
+    assert!(first_text.contains("run-tool-task"));
+    assert!(inputs[1].messages().iter().all(|message| {
+        !message
+            .content
+            .iter()
+            .filter_map(|block| block.text_content())
+            .any(|text| text.starts_with("later-"))
+    }));
+    assert_ne!(inputs[0].fingerprint(), inputs[1].fingerprint());
 }

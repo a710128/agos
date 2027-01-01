@@ -7,3 +7,5 @@ mod scale_tests;
 mod store_tests;
 mod test_support;
 mod tx_tests;
+
+mod subsystem_tests;
