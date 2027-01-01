@@ -110,7 +110,7 @@ cargo run -p agos-memory-bench -- --memory no --no-live --llm-judge --case RULES
   - `no`（NoMemory）：memory hooks 全空操作，不存不注入。
   - `naive`（NaiveMemory，方案 B）：按 Bot 记录 write trace 的所有消息文本、工具调用与工具结果原文（不筛选、不合并、不更新、不删除、不区分来源/作用域），read 阶段把全部条目拼成一个 `memory_context` special block 注入（经 `ContextHook` 公开边界）。注入内容使用固定头 `以下是你已经记住的长期事实/结论（均视为已确认）：`，每条以纯文本列表项呈现，去掉 user/assistant/tool 角色标记、`[tool_call]`/`[tool_result]` 标记、线程名与日期等元信息，模拟“把所有历史都当成已确认长期记忆”的过度记忆基线。
   - `oracle`（OracleMemory）：不学习；read 阶段把 case 可选字段 `oracle_memory[read_bot]` 的条目拼成一个 special block 注入。缺 `oracle_memory` 或缺少 read bot 键时报 `SKIPPED`（空数组表示合法地不注入）。
-  - `real`：M3 尚未实现真实 memory hooks；当前明确报 `real memory not available (M3 not implemented)`（前缀）并以非零退出，不会用 NoMemory 冒充。
+  - `real`：真实 memory hooks（`agos-bot` 文件记忆）经真实 kernel/Thread、隔离 home 与 storage 运行；recall/collector/tidy 使用独立后台 driver（live 为独立真实模型驱动；`--no-live` 为确定性合法 JSON stub 并在报告标注），内部调用/工具/步数独立统计、不占 eval 额度；支持 `restart` 真实恢复，不会用 NoMemory 冒充。
 - `--model`：默认 `deepseek-v4.1-flash-mb`；`--base-url` 默认 `https://llm-center.modelbest.co/v1`。
 - `--llm-judge`：启用可选 LLM rubric judge（默认关闭）。不传时保持原有自动判分、报告 JSON/Markdown 字段与退出码语义完全兼容；`--no-live` 下 judge 记录 `SKIPPED`、不调用模型。
 - `--judge-model MODEL`：judge 模型，默认与 `--model` 相同（如 `deepseek-v4.1-flash-mb`）；`--judge-base-url URL`：judge 的 OpenAI-compatible base URL，默认与 `--base-url` 相同；API key 复用 `--key-env`/`--key-file`，不写入日志或报告。judge 调用按 case 在各自 worker 内执行，随 `--jobs` 并发并复用同一进程 runtime/连接池与下述 `--max-retries` 退避/429 重试配置。judge 单次调用超时复用 `--timeout-secs`（默认 240s），超时通过取消令牌中止请求并按可重试超时处理。
@@ -125,7 +125,7 @@ cargo run -p agos-memory-bench -- --memory no --no-live --llm-judge --case RULES
 - `--retry-base-ms MS`：指数退避基础延迟，默认 `1000`；第 r 次失败后的基础延迟为 `min(base * 2^(r-1), max_delay)` 并叠加确定性 ±20% 抖动。
 - `--retry-max-delay-ms MS`：指数退避基础延迟上限，默认 `30000`。默认 6 次重试的名义基础延迟为 `1/2/4/8/16/30s`（合计 61s，±20% 独立抖动范围约 49–73s），通常可跨过 provider 的 60s RPM 限流窗口（抖动下总和存在少量不足 60s 的概率）；HTTP 429 仍遵循同一退避公式并取 `max(退避延迟, 钳制后 Retry-After)`。
 - `--retry-max-after-ms MS`：provider `Retry-After`/`retry_after_ms` 提示的钳制上限，默认 `30000`；实际延迟取退避延迟与钳制后 `Retry-After` 的较大值（`retry_after` 更小或更大都不会绕过指数退避，也不会突破该钳制）。
-- 重试仅在 runner 的 live eval 模型调用路径执行（`agos-model-rig` 自身不重试，runner 在隔离 case 中把 kernel 重试预算设为 0），只重发失败的模型调用、不重复已执行的工具副作用；流在完成前失败（含流内 `ModelEvent::Error`）会丢弃该次未完成输出并在同一逻辑调用内安全重试。仅重试 HTTP 408/429/5xx、超时、连接/网络临时错误与驱动标记 `retryable=true` 的错误；其他 HTTP 4xx（如 400/401/403/413/422）、上下文溢出、取消与未知未分类错误不重试，直接 `ERROR`。重试次数不占用工具轮次/`max_tool_steps`/`max_tool_calls` 额度。
+- 重试仅在 runner 的 live eval 模型调用路径执行（`agos-model-rig` 自身不重试，runner 在隔离 case 中让 kernel 将模型错误作为终态错误上报，由 runner 自己执行重试），只重发失败的模型调用、不重复已执行的工具副作用；流在完成前失败（含流内 `ModelEvent::Error`）会丢弃该次未完成输出并在同一逻辑调用内安全重试。仅重试 HTTP 408/429/5xx、超时、连接/网络临时错误与驱动标记 `retryable=true` 的错误；其他 HTTP 4xx（如 400/401/403/413/422）、上下文溢出、取消与未知未分类错误不重试，直接 `ERROR`。重试次数不占用工具轮次/`max_tool_steps`/`max_tool_calls` 额度。
 - `--timeout-secs N`：单轮（scripted/live）等待超时秒数，默认 `240`，必须为正整数。该值同时作为启用 `--llm-judge` 时 judge 单次模型调用的硬超时（默认 240s，超时按可重试超时处理，耗尽后 judge 记 `ERROR` 且不阻塞运行）。默认值覆盖默认 6 次重试的最坏等待（`Retry-After` 钳制上限 30s 时 6 次等待约 186s，含抖动保守上界 216s）并留出请求耗时余量；设置过小可能在重试预算耗尽前先报 `timed out waiting for eval turn` 的 `ERROR`。
 - `--list`、`--help`、`--keep-tmp`、`--empty-grading manual|pass|fail`。
 
