@@ -3,7 +3,7 @@
 本目录是 Agos 设计的唯一规范来源。代码、测试、提交说明与后续文档都必须与本目录一致。
 本文档是写给未来维护者（包括 AI Agent）的操作手册，不只是目录索引。
 
-当前实现基线：**M2（含 WP-S7 收口清理、回归补齐与验收）已完成并冻结**；M3a 记忆闭环（prompt 驱动动态文件记忆、journal、只读检索注入、tidy、hooks，P0–P4）、M3b 上下文压缩（P5）与 M4（真实工具、MCP、真实 provider 配置联调、录制回放）为后续里程碑，范围与边界见 [`roadmap.md`](roadmap.md)。
+当前实现基线：**M2（含 WP-S7 收口清理、回归补齐与验收）已完成并冻结**；M3（文件式记忆、hooks、maintainer、检索、上下文压缩）与 M4（真实工具、MCP、真实 provider 配置联调、录制回放）为后续里程碑，范围与边界见 [`roadmap.md`](roadmap.md)。
 
 ## 文档模型与权威顺序
 
@@ -23,16 +23,16 @@
 
 | 文档 | 唯一负责（canonical for） |
 |---|---|
-| `architecture/kernel.md` | 内核与用户态边界、L1 运行时外壳职责与公开注入 API、CS 架构、Server 运行模型与启动生命周期、通用扩展后台任务接缝（turn-finished 转发/只读 Thread 历史/定时/低优先级线程/静默等待/可注入 driver）、运行目录与配置、CLI 表面、MCP 在内核中的位置 |
-| `architecture/threads.md` | Bot / Thread / Subthread 生命周期与所有权级联、Thread 类职责与执行模型（per-thread 串行 lane、Thread 间并行、Step 内工具并行、统一 subscribe、hooks、通用 turn-finished 边界、waitability 抽象、无错幂等终止/由 agos-bot 经 kernel 端口编排）、中断/后台与 inbox 语义、消息与唤醒顺序、内部 thread 金标准格式与内容块、fork 前缀语义、上下文装配与压缩 |
-| `architecture/memory-store.md` | 记忆在 agos-bot 的归属与单写者文件直接读写模型、命名空间与隔离、三类记忆（RULES/HOWTO/FACTS）与读写阈值、四类存储（rules/knowledge/facts/journal）与条目 schema、初始平文件与 tidy 动态索引/分片/分层演进、prompt 驱动的每 turn 及时写入与每日 tidy、journal schema 与长期保存、prompt 资产/迭代契约、无限累积、记忆配置与默认 |
-| `architecture/memory-retrieval.md` | 唤醒注入 `memory_context`（rules 入口/检查说明 + facts/knowledge 索引/摘要 + 使用说明 + 省略提示）、主 Thread 按顺序读取与只读记忆工具（条目/索引/搜索、journal 检索、按引用回查原 Thread 历史）、预算/省略/降级、派生全文/日期/thread 索引、跨 Thread 共享语义、agos-bot hook 接入 |
+| `architecture/kernel.md` | 内核与用户态边界、L1 运行时外壳职责与公开注入 API、CS 架构、Server 运行模型与启动生命周期、运行目录与配置、CLI 表面、MCP 在内核中的位置 |
+| `architecture/threads.md` | Bot / Thread / Subthread 生命周期与所有权级联、Thread 类职责与执行模型（per-thread 串行 lane、Thread 间并行、Step 内工具并行、统一 subscribe、hooks、waitability 抽象、无错幂等终止/由 agos-bot 经 kernel 端口编排）、中断/后台与 inbox 语义、消息与唤醒顺序、内部 thread 金标准格式与内容块、fork 前缀语义、上下文装配与压缩 |
+| `architecture/memory-store.md` | 记忆在 agos-bot 的归属与文件式 Markdown 直接读写模型、记忆命名空间与隔离、记忆工具权限、唯一 maintainer、写入与修订号、记忆变更同步（level-triggered） |
+| `architecture/memory-retrieval.md` | 记忆全文索引、检索工具、事前检索流程、记忆上下文块内容与预算、agos-bot hook 接入 |
 | `architecture/scheduler.md` | 全局与模型池并发槽、线程派生运行状态、数字优先级与等待关系继承、排队顺序与准入、全局重试等待队列、SchedulerApi 与纯策略边界、宿主/定时器位置、终止/取消与调度指标 |
 | `architecture/persistence.md` | 事件类型/信封/订阅契约归属分层、最佳努力异步持久化（统一 subscribe）、事件 payload schema、inbox/工具/Job 派生 ledger、持久化节点与恢复收敛、幂等性与后台任务重启矩阵、无事务 tombstone 级联收敛 |
 | `architecture/models.md` | ModelDriver 适配器边界与投影、L0 agos-model/L2 agos-model-rig 划分与组合根注入、中性错误/取消、真实驱动与 Mock 驱动、MSRV |
 | `architecture/tools.md` | Thread 通用工具抽象与 hooks、L2 agos-tools 扩展（工具/Job/wait/subagent/fake）与组合根注入、waitability 不持久化与当前注册表匹配、工具失效注记（`<agos_tool_unavailable>` 投影尾部系统注记）、工具执行模型、MCP client、v0 权限边界 |
 | `architecture/protocol.md` | 客户端-服务端传输、RPC 表面、原始 volatile Thread 实时订阅流（推送顺序/事件语义、注册、权威快照对账）、流式事件、对外 MCP 适配器 |
-| `architecture/repository.md` | 仓库目录与 Cargo workspace 结构、L0/L1/L2 分层、crate 划分与依赖方向（含 manifest 守卫要求）、WP-S1..S7 拆分阶段、M3a/M3b 子包与清理入口、测试与源码布局约定 |
+| `architecture/repository.md` | 仓库目录与 Cargo workspace 结构、L0/L1/L2 分层、crate 划分与依赖方向（含 manifest 守卫要求）、WP-S1..S7 拆分阶段、测试与源码布局约定 |
 | `roadmap.md` | v0 范围、里程碑、明确推迟的内容 |
 
 ## 维护规则
@@ -82,7 +82,7 @@
 
 - 第一次接触项目：`product.md` → `glossary.md` → `architecture/kernel.md` → `architecture/repository.md` → `roadmap.md`
 - 改调度：`architecture/scheduler.md` + `architecture/persistence.md` + `architecture/threads.md`
-- 改记忆：`architecture/memory-store.md` + `architecture/memory-retrieval.md` + `architecture/kernel.md` + `architecture/threads.md` + `architecture/scheduler.md`
+- 改记忆：`architecture/memory-store.md` + `architecture/memory-retrieval.md` + `architecture/scheduler.md`
 - 接模型或工具：`architecture/models.md` + `architecture/tools.md` + `architecture/threads.md`
 - 改对外接口：`architecture/protocol.md` + `architecture/kernel.md`；改持久化/恢复：`architecture/persistence.md` + `architecture/threads.md`
 - 改仓库结构、crate 划分或新增 crate：`architecture/repository.md` + `AGENTS.md`

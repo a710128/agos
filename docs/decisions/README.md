@@ -58,11 +58,10 @@ ADR 记录关键架构决策的背景、理由与被考虑过的替代方案。�
 | [ADR-0017](ADR-0017-unified-subscribe-best-effort-persistence.md) | 统一 subscribe、最佳努力持久化与客户端原始 Thread 流 | superseded by ADR-0022（部分取代：仅客户端原始 Thread 订阅流的 cursor/after_seq/重放部分） |
 | [ADR-0018](ADR-0018-tool-hooks-waitability-and-agos-tools.md) | Thread Hook、工具 waitability 与 agos-tools 扩展包 | superseded by ADR-0023（部分取代：仅关闭 Q-TOOL-5 并补充缺失/改名工具失效注记） |
 | [ADR-0019](ADR-0019-infallible-idempotent-termination-and-convergence.md) | 终止/删除操作无错幂等与无事务级联收敛 | accepted |
-| [ADR-0020](ADR-0020-bot-owned-file-memory-model.md) | Bot 内文件式记忆模型与取消 agos-memory | superseded by ADR-0027（部分取代） |
+| [ADR-0020](ADR-0020-bot-owned-file-memory-model.md) | Bot 内文件式记忆模型与取消 agos-memory | accepted |
 | [ADR-0021](ADR-0021-model-rig-adapter-and-msrv.md) | ModelDriver rig 适配器、中性错误/取消与 MSRV | accepted |
 | [ADR-0022](ADR-0022-volatile-thread-subscription-stream-and-snapshot-reconciliation.md) | Thread 订阅采用 volatile 实时流与权威快照对账 | superseded by ADR-0024（部分取代：仅 `thread_seq` 重启续接与 storage 持久化/校验部分；其 `thread_seq` 条款进一步由 ADR-0025 取代） |
 | [ADR-0023](ADR-0023-tool-unavailable-notice.md) | 缺失或改名工具的确定性失效注记 | accepted |
 | [ADR-0024](ADR-0024-process-local-thread-seq-and-storage-global-seq.md) | Thread 事件序号进程内定序与 storage 内部全局序号隔离 | superseded by ADR-0025 |
 | [ADR-0025](ADR-0025-remove-thread-seq-and-fork-source-seq.md) | 彻底删除 thread_seq 与 fork source_seq | accepted |
 | [ADR-0026](ADR-0026-l0-l1-l2-layering-kernel-shell-and-composition-root.md) | L0/L1/L2 分层、kernel 作为 L1 运行时外壳与 L2 组合根注入 | accepted |
-| [ADR-0027](ADR-0027-prompt-driven-dynamic-file-memory-and-tidy.md) | prompt 驱动的动态文件记忆、tidy 与取消长期唯一常驻维护者 | accepted |

@@ -1,6 +1,6 @@
 # ADR-0020: Bot 内文件式记忆模型与取消 agos-memory
 
-- 状态：superseded by ADR-0027（部分取代：仅维护方式、写入/同步、检索流程与清理旧变更块设计；agos-bot 归属/文件直接读写/不依赖 storage/隔离继续有效）
+- 状态：accepted（2026-12-29）
 - Supersedes：ADR-0009
 - 规范位置：[`../architecture/memory-store.md`](../architecture/memory-store.md)、[`../architecture/memory-retrieval.md`](../architecture/memory-retrieval.md)、[`../architecture/repository.md`](../architecture/repository.md)
 - 相关旧决策：ADR-0002（已被 ADR-0009 取代）；本 ADR **部分取代/细化 ADR-0009 的归属与持久化部分**（内核独立记忆子系统/独立 crate/记忆与 storage 事件事务绑定 -> `agos-bot` 内文件式直接读写记忆），ADR-0009 的其他语义（Bot 逻辑隔离、唯一 maintainer 单写者、append-only 前缀稳定性、level-triggered 记忆变更同步与三档降级）继续有效；ADR-0009 仅更新状态行，正文保持不变。

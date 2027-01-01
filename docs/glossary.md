@@ -1,6 +1,6 @@
 # 术语表
 
-本表定义正文中保留的领域术语与关键英文/缩写术语；标准技术名称（如 JSON、RPC、SQLite、UTF-8 等）按业界通用含义使用。机制细节见各术语指向的规范文档；首次出现处以中文说明为准。当前实现基线为 M2（含 WP-S7 收口完成）；M3a 记忆闭环（P0–P4）、M3b 上下文压缩（P5）与 M4 真实工具/MCP/真实 provider 配置联调/录制回放为后续里程碑（见 [`roadmap.md`](roadmap.md)）。
+本表定义正文中保留的领域术语与关键英文/缩写术语；标准技术名称（如 JSON、RPC、SQLite、UTF-8 等）按业界通用含义使用。机制细节见各术语指向的规范文档；首次出现处以中文说明为准。当前实现基线为 M2（含 WP-S7 收口完成）；M3 记忆闭环与 M4 真实工具/MCP/真实 provider 配置联调/录制回放为后续里程碑（见 [`roadmap.md`](roadmap.md)）。
 
 | 术语 | 定义 |
 |---|---|
@@ -11,7 +11,7 @@
 | Userland（用户态） | 内核之外的功能，以客户端或独立进程形式运行。 |
 | Server（服务端） | 长期运行、持有全部持久状态的 Agos 内核进程；所有外部交互经客户端连接它完成。 |
 | Client（客户端） | 连接 Server 的外部程序，例如 CLI、渠道适配器、MCP 适配器。 |
-| Bot | Agent 进程：拥有独立身份、Bot 级记忆边界、Thread 树与数字优先级的执行主体；v0 无 Bot 并发配额。Bot 聚合/生命周期与 Thread 所有权/级联编排归 L1 `agos-bot`（仅 kernel 依赖；M3a memory 模块/hooks 同包）。 |
+| Bot | Agent 进程：拥有独立身份、Bot 级记忆边界、Thread 树与数字优先级的执行主体；v0 无 Bot 并发配额。Bot 聚合/生命周期与 Thread 所有权/级联编排归 L1 `agos-bot`（仅 kernel 依赖；M3 memory hooks 同包）。 |
 | Thread（线程） | Bot 内的长期并发执行单元，拥有私有工作上下文、持久 inbox 与 base priority；生命周期状态为 active/terminated/deleted（见 ADR-0019）。 |
 | Subthread（子线程） | 由某个 Thread 通过 `parent_thread_id` 创建并归其管理的 Thread。 |
 | Fork（派生线程） | 以源 Thread 在同一提交点的完整已确定历史快照创建 Subthread（不含待交付 inbox/未交付通知）；运行中工具在末尾补取消结果，不复制源后台 Job 与子线程，Bot 记忆不受影响。fork 出的 Thread 是完整普通 Thread（无专门 fork-of-fork 规则）；当前完整复制较重，后续迭代可优化为更轻量 fork。 |
@@ -24,18 +24,14 @@
 | 入队 / 准入（admit / admission） | 将输入写入持久 inbox 并执行幂等核对/容量准入控制；同 id/thread/type 重复入队返回既有项；`max_queued_turns` 仅限制调度就绪队列，不计重试等待。 |
 | Message（消息） | 内核统一投递给 Thread 的内容信封；交付后的 canonical 消息保留 `item_type`、`source`、`provenance`、可选 `metadata`。 |
 | Wake（唤醒） | 控制 inbox 输入是否立即唤醒执行的标志（对应 opencode `resume` 语义），不影响持久性；唤醒序号是调度器确定性分配的先到先服务序号。 |
-| Memory（记忆） | Bot 级长期共享的文本存储，由 `agos-bot` 包内 memory 模块以普通文本文件直接读写管理（prompt 驱动），按 Bot 逻辑隔离；四类存储 `rules`/`knowledge`/`facts`/`journal` 的文件本身是事实来源（不是事件日志派生视图），不依赖 storage/SQLite。M2 仅保留该模块边界占位，M3a P1–P4 实现。 |
-| Memory namespace（记忆命名空间） | 每个 Bot 独占的逻辑记忆命名空间；真实磁盘位置不是公开接口。 |
-| Memory entry（记忆条目） | active 记忆中的可寻址条目（稳定 ID 如 `R-0001`/`K-0001`/`F-0001`），含类型、日期、状态、scope、来源 thread/turn、确认依据、provenance、更新/取代关系；见 [`architecture/memory-store.md`](architecture/memory-store.md)。 |
-| RULES / HOWTO / FACTS | 三类 active 记忆：RULES 为必须遵守的规则/偏好/流程/边界；HOWTO（`knowledge` 存储）为经高投入探索/失败弯路且最终获用户确认的可复用经验；FACTS 为用户直接告知或确认的长期事实/偏好/最新值。记忆必须来自用户或用户确认的信息，确认由 prompt 让模型结合上下文判断并带可审计证据引用。 |
-| Journal（记忆流水） | `journal/YYYY-MM-DD.jsonl`：每天一个 append-only JSONL 文件，记录每 turn 摘要与原始 `thread_id`/`turn_id`/消息/事件引用；长期保存不清理、不进入 tidy 整理范围；AI 可只读检索并按引用回查原 Thread。 |
-| Tidy（每日整理） | Bot 空闲窗口运行的低优先级短生命周期 tidy Thread/任务：读取前一天 journal 与新增/当前记忆做重整优化（合并去重、纠正组织、更新/取代过时、动态拆分/合并/索引/分层、改进可读与检索），保留/归档旧内容与 provenance，不丢追溯；不是主要写入路径；见 [`architecture/memory-store.md`](architecture/memory-store.md)。 |
-| Memory writer（记忆单写者） | 每 Bot 只有 `agos-bot::memory` 模块一个串行写入口（模块锁/队列）；普通 Thread 只读，写入只由 memory 模块后台任务（每 turn 摘要/提取与每日 tidy 短生命周期 Thread）完成；没有长期常驻 Thread。 |
-| Memory state（`state.json`） | memory 目录内部文本状态文件：保存 schema 版本、tidy 水位、待处理 turn/任务、prompt/tidy 版本、幂等键等，用于重启补偿；不是记忆内容事实来源，也不在 storage 派生视图中。 |
-| Prompt asset（prompt 资产） | memory 模块版本化文本资产（turn 总结/提取 prompt、tidy prompt、使用说明等），版本记录进 journal/`state.json` 与评测报告可审计；P4 专项迭代，见 [`architecture/memory-store.md`](architecture/memory-store.md)。 |
-| Index / shard（索引 / 分片） | 记忆组织形态：初始为平文件 `rules.md`/`facts.md`/`knowledge.md`；变大或组织变差时由 tidy 依据 prompt 启发式 + 模型判断动态拆为 `rules/<topic>.md`、`facts/<topic>.md`、`knowledge/<topic>.md` 及索引/摘要，可继续分层；无固定单文件硬上限，不硬截断/丢弃。 |
-| Derived index（派生索引） | 从记忆文件（rules/knowledge/facts/journal）派生的全文/日期/thread 检索索引，可删除重建，不是事实来源；v0 全文检索为主，不依赖 embedding。 |
-| Memory context block（`memory_context`） | 注入到 Thread 尾部、标明来源为记忆子系统的唤醒记忆块：rules 入口/检查说明 + facts/knowledge 索引/摘要 + 记忆使用说明 + 省略提示，不含完整正文/真实磁盘路径，不是用户消息；见 [`architecture/memory-retrieval.md`](architecture/memory-retrieval.md)。 |
+| Memory（记忆） | Bot 级长期共享的文本存储，由 `agos-bot` 包内 memory 模块以普通 Markdown 文件直接读写管理，按 Bot 逻辑隔离；文件本身是记忆内容的事实来源（不是事件日志派生视图），不依赖 storage/SQLite。M2 仅保留该模块的边界占位（无实际记忆行为），实现属 M3。 |
+| Memory namespace | 每个 Bot 独占的逻辑记忆命名空间；真实磁盘位置不是公开接口。 |
+| Memory maintainer | 每个 Bot 有且只有一个的记忆维护线程，是记忆的唯一写者。 |
+| Memory revision | Bot 级单调递增的记忆修订号；每次记忆文件写入完成/校验通过时由 `agos-bot` memory 模块原子推进（与修订历史一并维护，不依赖 storage/SQLite 事务）。 |
+| `last_memory_revision` | 每个 Thread 持久化的唯一记忆同步游标，唤醒时据此判断是否需要追加变更块。 |
+| MemoryChangeBlock（记忆变更块） | Thread 唤醒时因记忆修订号落后而追加到 Thread 尾部的不可变内容块，按变更规模三档降级，见 [`architecture/memory-store.md`](architecture/memory-store.md)。 |
+| Pre-retrieval（事前检索） | 用户消息批次唤醒后、主 Thread 推理前，由 fork 出的临时检索子线程以只读方式查找并注入相关记忆索引的流程。 |
+| Memory context block（`memory_context`） | 注入到 Thread 尾部、标明来源为记忆子系统的记忆空间索引内容块，不是用户消息。 |
 | Error context（错误上下文注记） | 投影到 ModelDriver 时以确定性 `<agos_error_context>` 标记仅追加到对应用户消息模型投影尾部的系统注记；只取最近一条持久终态错误、不改写更早历史或持久化原文，与工具失效注记独立并存，见 [`architecture/threads.md`](architecture/threads.md)。 |
 | Tool unavailable notice（工具失效注记） | 模型投影尾部确定性系统注记：当前注册表按名匹配不到已持久历史引用的工具（缺失/改名）时输出稳定标记 `<agos_tool_unavailable>` 与确定性 JSON（`source/provenance=system`），仅投影不写历史/事件；同名分类变化不触发、已有 Job 不迁移/取消、不重跑/不改旧历史/不补终态；fork 仅追加复制前缀之后，见 [`architecture/tools.md`](architecture/tools.md) 与 `INV-TOOL-3`。 |
 | Volatile 订阅流 / 权威快照对账 | Thread 原始实时事件流只保证同一订阅/连接内按推送顺序（FIFO 单飞 + NDJSON 保序）与事件语义推送，无事件级/线程级序号；断连/慢消费者/队列满断开订阅/连接、断线期间事件可能丢失，不提供 cursor/after_seq/replay_complete/epoch/历史重放。客户端先 subscribe 并缓冲实时事件，再拉权威快照（`thread.get`/历史/`inbox`）作为基线对账并应用缓冲事件，之后应用实时增量；断线/重启重新 subscribe+重新拉快照（不携带旧 cursor/after_seq），见 [`architecture/protocol.md`](architecture/protocol.md) 与 `INV-PROTO-4`。 |
@@ -73,7 +69,7 @@
 | Tool call idempotency key | 工具调用幂等键，默认等于 `call_<uuidv7>`，按 `(bot_id, idempotency_key)` 唯一并用于缓存复用与冲突检测。 |
 | Tool call ledger | 由工具调用事件重建的 `tool_calls` 派生账本，记录调用状态、输入、结果与时间，见 [`architecture/persistence.md`](architecture/persistence.md)。 |
 | Event log（事件日志） | 追加写的持久事件序列，是全部持久状态的真相来源；append-only 即仅追加。 |
-| Memory file | Memory namespace 中的 UTF-8 文本文件（四类记忆、`journal/*.jsonl`、`state.json` 与派生索引文本/元数据），只允许文本内容。 |
+| Memory file | Memory namespace 中的 Markdown 文本文件，只允许文本内容。 |
 | MCP | Model Context Protocol；Agos 作为 client 调用外部工具，另提供薄适配器供 MCP 客户端接入。 |
 | 子代理（subagent） | 运行在子线程上的代理执行单元；M2 的 `fake_subagent` 为测试用可后台工具，真实子代理工具/权限在 M4 定义。 |
 | opencode 最新实现 | 作为 Agos 设计参考的 opencode 仓库 `origin/v2` 分支实现（旧 dev 分支仅作旧版对照，不作为规范依据）。 |
@@ -90,7 +86,7 @@
 | Open Question | 归属某份规范文档的未决问题，编号 `Q-<领域>-<序号>`。 |
 | Thread lane（per-thread 串行 lane） | 每个 Thread 独立的有界命令信箱 + 单飞处理上下文，由 kernel 注入的共享线程池排空（不每 Thread 常驻 OS 线程）；同一 Thread 同一时刻只执行一个 turn/命令，Thread 之间并行，Step 内工具并行。 |
 | 统一 subscribe（Thread 订阅流） | Thread 是唯一事件源；事件 payload/信封/事件 kind/订阅契约类型全部定义在 `agos-domain`；storage/client/bot/指标/测试实现同一订阅接口；kernel 只调用 `Thread::subscribe` 连接，不做逐字段映射。 |
-| Thread hook / HookHost | Thread 的通用扩展点（`ContextHook::inject_context`/`on_fork`/`on_compact`、`ToolHook`、`LifecycleHook` 含通用 `on_turn_finished` 等）、L0 通用 `ExtensionRuntime`/`HookLedgerSource` 端口与 L1 kernel 提供的能力端口（命令路由/执行池/定时器/子线程工厂/只读扩展 ledger `extension_ledger`/只读 Thread 历史查询/扩展后台任务静默等待）；L2 `agos-tools` 扩展由 `agos-server` 组合根构造并经 kernel 公开注入 API 按固定顺序注册（`ExtensionRuntime` 亦注入，tools 不接触 storage；fake 仅 `test-support`），M3a memory 扩展与后台任务归 `agos-bot`（L1）并经 kernel 固定顺序注入，不写进 Thread 本体；Thread/hook 端口不出现 memory 术语/类型/路径。 |
+| Thread hook / HookHost | Thread 的通用扩展点（`ContextHook`/`ToolHook`/`LifecycleHook` 等）、L0 通用 `ExtensionRuntime`/`HookLedgerSource` 端口与 L1 kernel 提供的能力端口（命令路由/执行池/定时器/子线程工厂/只读扩展 ledger `extension_ledger`）；L2 `agos-tools` 扩展由 `agos-server` 组合根构造并经 kernel 公开注入 API 按固定顺序注册（`ExtensionRuntime` 亦注入，tools 不接触 storage；fake 仅 `test-support`），M3 memory 扩展归 `agos-bot`（L1）并经 kernel 注入，不写进 Thread 本体。 |
 | Waitability | 工具分为 `Waitable`（可后台/可等待/跨 Step 存活）与 `NonWaitable`（Step 内完成）的抽象；**不持久化**，工具能否等待只看当前注册的工具并按工具名匹配；已持久历史引用工具缺失/改名时按 [`architecture/tools.md`](architecture/tools.md) 在模型投影尾部输出 `<agos_tool_unavailable>` 注记；同名分类变化不触发注记且按当前分类用于后续快照/注入、已有 Job 不迁移/取消；恢复/fork/compact 未终态一律取消不重跑、已终态历史不改写（见 `INV-TOOL-3`）。 |
 | 最佳努力持久化（Best-effort persistence） | Thread 状态更新/事件发布后立即返回，不等待 storage 确认；storage 作为单订阅者单飞有序的普通订阅者异步按批次尽力落盘、不重试/不重交付、不依赖事件级/线程级序号幂等键；不做 storage ack 水位、不等待提交响应、不做事务失败回滚/失败重载/跨 Thread 单事务；意外重启丢失未落盘尾部事件可接受，恢复仅基于已持久内容。 |
 | 无错终止收敛 | `terminate`/`delete`/`bot.delete` 由 `agos-bot` 经注入端口调用受影响 Thread（kernel 只做薄接线/清理），合法参数下无错误返回（不存在/已终态幂等空列表）、并发安全、总能收敛到终态；确定性级联顺序、异步持久化、重启从持久记录重建所有权并对已持久 tombstone 拥有者下存活后代继续收敛。 |
