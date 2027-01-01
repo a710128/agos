@@ -24,6 +24,10 @@
 - 调度核心只等事件；全局唯一的**基于时间的事件触发线程**（在 `agos-runtime-host`）到点向 scheduler 投递等待超时/重试到期事件；取消后的定时项不再触发。
 - 调度决策出口 = sink 注入：`agos-scheduler` 定义 `DispatchSink`/`WakeSink`/`DispatchDecision`；runtime-host 的 `SchedulerHost` 驱动循环持有 sink 调用；kernel 构造时注入 lane 路由闭包（`ThreadId` → 对应 lane 命令信箱）。runtime-host 不依赖 `agos-thread`、不持线程句柄；职责严格限定为共享执行池、全局定时线程、`SchedulerHost` 驱动循环。
 - kernel 只做宿主驱动与端口接线；不把调度策略写进 kernel，也不把 Thread 句柄传进 scheduler。
+- `agos-scheduler` 公开面：`Scheduler::new(SchedulerConfig, SchedulerSinks)`、`handle(now_ms, SchedulerCommand) -> Result<CommandOutcome, SchedulerError>`、`tick(now_ms)`/`retry_due(now_ms)`、只读查询 `phase`/`effective_priority`/`base_priority`/`wait_call_ids`/`retry_info`/`next_retry_deadline_ms`/`metrics`。配置含 `global_slots`（0 不限）、有序 `pools: Vec<ModelPoolSpec{driver,model,limit}>` 与 `max_queued_turns`（默认 1024）。命令含 `RegisterThread{parent?,base_priority,internal,ephemeral}`、`SetBasePriority`、`RequestWake{wake}`、`RequestSlot{driver,model}`、`SlotReleased`、`BeginTools`/`EndTools`、`BeginWait`/`EndWait{parent,child,call_id}`、`ScheduleRetry{next_attempt_at_ms,error}`、`RetryDue`、`Interrupt`、`Cancel`、`UpdateJobCounts{running,backgrounded}`。
+- 出口语义：`DispatchSink::dispatch(DispatchDecision::StartModel{thread_id})` 在槽位原子授予后调用；`WakeSink::wake(thread_id)` 在重试到期提升为 `Ready` 或父线程最后一个等待边移除后调用，kernel 将其路由到对应 lane 信箱。
+- 状态驱动：`RequestWake` 只创建/复用 `Ready` 项（`wake=false` 返回 `NotQueued` 不建项；已在 `Ready`/`QueuedForSlot` 返回 `AlreadyQueued`；`RunningModel`/`RunningTools`/`WaitingChild` 返回 `Busy`）；`RequestSlot` 只接受 `Ready` 并转 `QueuedForSlot`，随后扫描授权；`SlotReleased` 幂等释放该 Thread 的槽位分配并把 `RunningModel` 置回空闲（后续相位由命令或新 wake 驱动）；`BeginTools`/`EndTools` 维护工具阶段；`ScheduleRetry` 保留该 Thread 现有 wake 序号（无则分配）并清工具标志；`Interrupt` 保留注册但清空队列项并递增 `interrupt_count`，`Cancel` 清空并注销注册且递增 `cancel_count`；两者都按引用计数清理等待边且不提前释放槽位分配，分配只在 `SlotReleased` 解除。
+- `agos-runtime-host` 公开面：`HostClock`（`SystemClock`/`ManualClock`）、`ExecutionPool`（固定共享 worker，`spawn` fire-and-forget、`try_spawn -> Result<(), SpawnError{Closed|QueueFull}>`、`shutdown`/`Drop` 优雅排空并 join；任务 panic 捕获计数后继续）、`TimerService`（唯一 `agos-timer` 线程按最近到期条件变量等待，`schedule_at`/`cancel`/`notify_time_changed`/`shutdown`；到点回调投递共享执行池不阻塞定时线程；`cancel` 返回 true 保证回调不执行、返回 false 表示已提交执行）、`SchedulerHost`（`start(scheduler, clock, timer)` 创建单线程 `agos-scheduler` 驱动循环；`submit`/`wake`/`shutdown`；错误 `HostError{Closed|Scheduler(SchedulerError)}`；循环按 `next_retry_deadline_ms` 重设/取消重试定时并用代号丢弃过期定时事件）。停机顺序：先 `SchedulerHost::shutdown`，再 `TimerService::shutdown`，最后 `ExecutionPool::shutdown`/Drop。
 
 ## 槽位与模型池
 
@@ -60,6 +64,7 @@
 
 - 可重试模型失败由 Thread 报告调度核心；仅在内存记录 `attempt_count`/最后一条 `last_error`/`next_attempt_at`（注入时钟计算，不 sleep、不使用真随机数）。可重试失败与重试等待零事件、零持久化、不写 `model.requested` 或任何数据库行；重启后内存状态丢失、从最后已持久检查点重新发起。
 - 全局重试等待队列无大小限制，不受 `max_queued_turns` 限制，按 `next_attempt_at` 升序、同时间按 wake 序号排序；到期提升回 Ready 并保留原 wake 与优先级；达到重试预算转为不可重试终态。
+- 新 wake 命中 `RetryWait` 时移除重试项、清空该次重试的 `attempt_count`/`last_error`/`next_attempt_at` 并创建新的 `Ready` 项；重试项到期提升使用当时重算后的有效优先级顺序进入就绪队列。
 - `max_queued_turns`（默认 1024）只限制调度就绪排队（Ready + QueuedForSlot 的 turn 数，每 Thread 至多一条）；不含 RetryWait、RunningModel、RunningTools、WaitingChild、后台 Job。超限时 `thread.send` 返回可重试错误 `quota_exceeded`（`retryable=true`），不写消息/事件；`wake=false` 发送与只追加到已有 turn 的 inbox 消息不新建排队项、不受该上限拒绝。
 - 生命周期强制终止/删除与 interrupt 必须把受影响 Thread 从 Ready、QueuedForSlot、RetryWait、RunningModel 移除；待交付 inbox 保留，不自动续跑。
 
@@ -73,6 +78,7 @@
 - `jobs`（running/backgrounded，经 `ExtensionRuntime::work_counts` 回报）；
 - `wait_ms`（注入时钟：total/max/current_max）；`cancel_count`、`interrupt_count`、`retry_count`、`admission_rejected`。
 - 指标包含 internal/ephemeral 线程计数并标注 internal，只给计数、不暴露身份。
+- 字段口径：`queues.waiting_child` 为活动等待边数；`queues.by_priority` 统计 `Ready`+`QueuedForSlot` 项；`threads.blocked` 为其余已注册线程数（四个互斥相位计数覆盖全部已注册线程）；`threads.internal`/`ephemeral` 为已注册标志计数；`slots.pools` 按配置声明序给出 `driver`/`model`/`used`/`limit`；`jobs` 由 `UpdateJobCounts` 外部回报；`wait_ms.total`/`max` 为已获槽请求的排队时长累计/最大值，`current_max` 为当前 `QueuedForSlot` 相对最近注入 `now_ms` 的最大等待时长；`retry_count` 为 `ScheduleRetry` 次数；`cancel_count`/`interrupt_count` 为对已注册线程的 `Cancel`/`Interrupt` 次数；重试到期提升不触发 `max_queued_turns` 拒绝。
 
 ## 约束
 

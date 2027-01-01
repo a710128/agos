@@ -27,9 +27,18 @@
 | `v0.thread.subscribe/unsubscribe` | 仅 `{thread_id} → {subscription_id, thread_id}`；volatile 流 + 权威快照对账 |
 | `v0.scheduler.metrics` | 内存计数快照；含 internal/ephemeral 线程计数并标注 internal（只给计数，不暴露身份） |
 
-- JSON-RPC 2.0 over NDJSON；每行上限 1MiB；错误码：`not_found`/`conflict`/`invalid_params`/`unsupported`/`internal`；`quota_exceeded` 为可重试错误（见 [`scheduler.md`](scheduler.md)）。
-- `v0.thread.event` 外层仅 `{subscription_id, thread_id, event}`；`event` 是 domain 事件 serde 原样透传：协议层零事件映射、零序号。domain serde 形状即 wire 形状，加性演进、容忍未知字段。
-- `v0.thread.fork` 映射：`title → hint`（合成任务指令文本；缺省保持 `<agos_forked>` 默认 hint 语义）、`priority → Fixed(u8)`（clamp 不高于源 base，数值不小于源 base）、缺省 `EqualSource`；固定 `durability=Durable`、`ownership=SourceSubthread`、`model_projection=Full`、`tool_policy=All`、`task_tag=None`；CLI `agos thread fork`。
+- JSON-RPC 2.0 over NDJSON：每行一个 JSON-RPC 对象（不支持 batch），行负载上限 1MiB（不含换行符）；空行忽略、行尾 `\r` 容错；编码为确定性紧凑 JSON 加 `\n`，超限/非法 UTF-8/非法 JSON/非法结构返回帧或协议错误（映射到 `parse_error` 或 `invalid_request`）。
+- `id`：字符串、有符号 64 位整数或 `null`；通知省略 `id`；显式 `"id": null` 是请求；其它类型非法。响应必须带 `id` 且 `result`/`error` 恰有其一。
+- 错误对象形状 `{code, message, data?}`；`code` 为数值 JSON-RPC 码，Agos 错误的 `data` 为 `{"error_code": "<语义名>", "retryable": <bool>}`（解析时容忍缺失 `data` 与未知字段）。语义码与数值码映射：`parse_error=-32700`、`invalid_request=-32600`、`method_not_found=-32601`、`invalid_params=-32602`、`internal=-32603`、`not_found=-32001`、`conflict=-32002`、`unsupported=-32003`、`quota_exceeded=-32004`（仅 `quota_exceeded` `retryable=true`，见 [`scheduler.md`](scheduler.md)）。未知方法返回 `method_not_found`；参数必须为 JSON 对象（缺失或 `null` 视为空对象），类型/范围/必填校验失败返回 `invalid_params`；所有对象容忍未知字段（加性演进）。
+- 方法参数与结果（公共形状 `BotInfo{bot_id,name?,priority}`、`ThreadInfo{thread_id,bot_id,parent_thread_id?,title?,priority}`）：
+  - `v0.bot.create{name?,priority?} → {bot}`（priority 缺省 128）；`v0.bot.get{bot_id} → {bot}`；`v0.bot.delete{bot_id} → {}`。
+  - `v0.thread.create{bot_id,title?,priority?} → {thread}`（priority 缺省 Bot priority）；`v0.thread.get{thread_id,after_message_id?,limit?} → {thread,messages}`；`v0.thread.send{thread_id,content,delivery?,wake?,dedup_key?,metadata?} → {message_id}`（缺省 `delivery=steer`、`wake=true`、`dedup_key=""`，来源为 user）。
+  - `v0.thread.terminate{thread_id,reason?} → {}`；`v0.thread.delete{thread_id,reason?} → {}`；`v0.thread.interrupt{thread_id,reason?} → {}`；`v0.thread.background{thread_id} → {backgrounded:[call_id]}`。
+  - `v0.thread.inbox{thread_id} → {items:[InboxItem]}`；`v0.thread.inbox.cancel/steer/queue{thread_id,inbox_id} → {}`。
+  - `v0.thread.subscribe{thread_id} → {subscription_id,thread_id}`；`v0.thread.unsubscribe{thread_id} → {}`。
+  - `v0.scheduler.metrics{} → {queues:{ready,queued_for_slot,retry_wait,waiting_child,by_priority:[{priority,count}]},slots:{global:{used,limit},pools:[{driver,model,used,limit}]},threads:{running_model,running_tools,waiting_child,blocked,internal,ephemeral},jobs:{running,backgrounded},wait_ms:{total,max,current_max},cancel_count,interrupt_count,retry_count,admission_rejected}`（字段口径见 [`scheduler.md`](scheduler.md)）。
+- `v0.thread.event` 外层仅 `{subscription_id, thread_id, event}`（作为通知方法，`params` 为该对象）；`event` 是 domain 事件 serde 原样透传：协议层零事件映射、零序号。domain serde 形状即 wire 形状，加性演进、容忍未知字段；外层未知字段忽略、`event` 内未知字段原样保留。
+- `v0.thread.fork` 参数 `{thread_id,title?,priority?} → {thread}`；映射：`title → hint`（`ForkHint{marker:"<agos_forked>",title}`；缺省保持 `<agos_forked>` 默认 hint 语义）、`priority` 缺省 `EqualSource`，给出时 `Fixed(max(priority, 源 base))`（`u8` clamp，不高于源 base、数值不小于源 base；超出 `u8` 返回 `invalid_params`）；固定 `durability=Durable`、`ownership=SourceSubthread`、`model_projection=Full`、`tool_policy=All`、`task_tag=None`；协议层以 `ThreadForkParams::mapping(source_base_priority)` 暴露该映射结果（`ForkMapping`）；CLI `agos thread fork`。
 - `v0.thread.get`：组合逻辑历史按段链顺序返回共享前缀 + own tail；消息 `thread_id` 惰性改为查看者线程；`after_message_id` 分页跨前缀/tail 边界按逻辑历史顺序连续（前缀中的消息 id 可作游标值）。
 - Internal 线程（visibility 由 task_tag/durability 派生）对协议一律 `not_found`，不泄露存在性；EventHub 不挂 Internal 订阅，其事件不进协议流。
 - v0 无向前兼容：字段/方法一步到位，不做旧 DTO 可选兼容；旧数据目录拒绝启动（见 [`persistence.md`](persistence.md)）。

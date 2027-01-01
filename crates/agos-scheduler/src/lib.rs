@@ -4,9 +4,22 @@
 
 #![forbid(unsafe_code)]
 
-#[allow(unused_imports)]
-use agos_domain as _;
+pub mod command;
+pub mod config;
+pub mod metrics;
+pub mod phase;
+pub mod scheduler;
+pub mod sink;
 
-// Declared architecture dependencies; replaced by real usage in later slices.
-#[allow(unused_imports)]
-use agos_domain as _;
+pub use command::{CommandOutcome, JobCounts, SchedulerCommand, SchedulerError, WakeOutcome};
+pub use config::{
+    DEFAULT_BOT_PRIORITY, DEFAULT_MAX_QUEUED_TURNS, ModelPoolSpec, SchedulerConfig,
+    model_pattern_matches,
+};
+pub use metrics::{
+    JobMetrics, PoolSlotUsage, PriorityCount, QueueMetrics, SchedulerMetrics, SlotMetrics,
+    SlotUsage, ThreadMetrics, WaitMetrics,
+};
+pub use phase::ThreadPhase;
+pub use scheduler::{RetryInfo, Scheduler};
+pub use sink::{DispatchDecision, DispatchSink, SchedulerSinks, WakeSink};

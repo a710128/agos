@@ -4,7 +4,12 @@
 
 #![forbid(unsafe_code)]
 
-// Declared architecture dependencies; replaced by real usage in later slices.
-#[allow(unused_imports)]
-use agos_domain as _;
-use agos_scheduler as _;
+pub mod clock;
+pub mod pool;
+pub mod scheduler_host;
+pub mod timer;
+
+pub use clock::{HostClock, ManualClock, SystemClock};
+pub use pool::{ExecutionPool, SpawnError};
+pub use scheduler_host::{HostError, SchedulerHost};
+pub use timer::{TimerError, TimerService, TimerToken};

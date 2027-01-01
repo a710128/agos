@@ -1,11 +1,18 @@
-//! JSON-RPC 2.0 + NDJSON wire protocol, UDS server and CLI client.
+//! JSON-RPC 2.0 + NDJSON wire protocol, method table and error codes.
 //!
 //! Spec: docs/architecture/protocol.md
 
 #![forbid(unsafe_code)]
 
-// Declared architecture dependencies; replaced by real usage in later slices.
-#[allow(unused_imports)]
-use agos_domain as _;
-use serde as _;
-use serde_json as _;
+pub mod dto;
+pub mod error;
+pub mod jsonrpc;
+pub mod methods;
+
+pub use dto::*;
+pub use error::{ErrorCode, ProtocolError, RpcError};
+pub use jsonrpc::{
+    LineDecoder, MAX_LINE_BYTES, RequestId, RpcMessage, RpcNotification, RpcRequest, RpcResponse,
+    RpcResponseBody, encode_json, encode_line, message_from_value, parse_line,
+};
+pub use methods::{Method, MethodCall, MethodParams};
