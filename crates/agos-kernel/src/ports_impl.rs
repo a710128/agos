@@ -44,6 +44,13 @@ impl Core {
             if self.registry_get(&target).is_none() {
                 continue;
             }
+            if let Some(thread) = self.registry_get(&target) {
+                thread.fence_in_flight();
+            }
+            let cancel_reason = reason.as_deref().unwrap_or("interrupted");
+            for runtime in self.extension_runtimes() {
+                let _ = runtime.cancel_thread_work(&target, cancel_reason, false);
+            }
             self.scheduler_submit_lossy(SchedulerCommand::Interrupt {
                 thread_id: target.clone(),
             });
@@ -468,5 +475,31 @@ impl HookHost for Core {
             }
             None => false,
         }
+    }
+
+    fn publish_extension_event(
+        &self,
+        thread_id: &ThreadId,
+        payload: agos_domain::EventPayload,
+    ) -> Result<(), HostError> {
+        let Some(meta) = self.thread_meta(thread_id) else {
+            return Err(HostError::NotFound);
+        };
+        if self.bot_deleted(&meta.bot_id) {
+            return Err(HostError::Conflict(format!(
+                "bot {} is deleted",
+                meta.bot_id
+            )));
+        }
+        let Some(thread) = self.registry_get(thread_id) else {
+            return Err(HostError::NotFound);
+        };
+        if thread.lifecycle_state() != agos_thread::LifecycleState::Active {
+            return Err(HostError::Conflict(
+                "thread is not active for extension events".to_owned(),
+            ));
+        }
+        thread.submit_command(ThreadCommand::ExtensionEvent { payload });
+        Ok(())
     }
 }

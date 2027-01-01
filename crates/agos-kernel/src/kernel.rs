@@ -205,7 +205,7 @@ impl Kernel {
         }
     }
 
-    /// Background conversion; S3 has no foreground backgroundable Jobs yet.
+    /// Convert blocking foreground extension work of one thread to background.
     pub fn background(&self, thread_id: &ThreadId) -> Result<Vec<ToolCallId>, KernelError> {
         let core = self.recovered_core()?;
         let thread = core.registry_get(thread_id).ok_or(KernelError::NotFound)?;
@@ -216,7 +216,16 @@ impl Kernel {
                 "thread has a pending gate".to_owned(),
             ));
         }
-        Ok(Vec::new())
+        let mut backgrounded = Vec::new();
+        for runtime in core.extension_runtimes() {
+            for call_id in runtime.background_thread(thread_id) {
+                if !backgrounded.contains(&call_id) {
+                    backgrounded.push(call_id);
+                }
+            }
+        }
+        core.sync_extension_work_counts();
+        Ok(backgrounded)
     }
 
     /// Query pending inbox items in delivery order.

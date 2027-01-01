@@ -28,7 +28,7 @@
 | `v0.scheduler.metrics` | 内存计数快照；含 internal/ephemeral 线程计数并标注 internal（只给计数，不暴露身份） |
 
 - JSON-RPC 2.0 over NDJSON：每行一个 JSON-RPC 对象（不支持 batch），行负载上限 1MiB（不含换行符）；空行忽略、行尾 `\r` 容错；编码为确定性紧凑 JSON 加 `\n`，超限/非法 UTF-8/非法 JSON/非法结构返回帧或协议错误（映射到 `parse_error` 或 `invalid_request`）。
-- `id`：字符串、有符号 64 位整数或 `null`；通知省略 `id`；显式 `"id": null` 是请求；其它类型非法。响应必须带 `id` 且 `result`/`error` 恰有其一。
+- `id`：字符串、有符号 64 位整数或 `null`；通知省略 `id`；显式 `"id": null` 是请求；其它类型非法。响应必须带 `id` 且 `result`/`error` 恰有其一。服务端错误映射：`KernelError::NotFound`→`not_found`，`Conflict`/`ShuttingDown`→`conflict`，`Invalid`→`invalid_params`，帧/解析→`parse_error`/`invalid_request`，未知方法→`method_not_found`，调度的 `QuotaExceeded`→`quota_exceeded`（`retryable=true`），其余→`internal`；所有错误 `data={error_code,retryable}`。
 - 错误对象形状 `{code, message, data?}`；`code` 为数值 JSON-RPC 码，Agos 错误的 `data` 为 `{"error_code": "<语义名>", "retryable": <bool>}`（解析时容忍缺失 `data` 与未知字段）。语义码与数值码映射：`parse_error=-32700`、`invalid_request=-32600`、`method_not_found=-32601`、`invalid_params=-32602`、`internal=-32603`、`not_found=-32001`、`conflict=-32002`、`unsupported=-32003`、`quota_exceeded=-32004`（仅 `quota_exceeded` `retryable=true`，见 [`scheduler.md`](scheduler.md)）。未知方法返回 `method_not_found`；参数必须为 JSON 对象（缺失或 `null` 视为空对象），类型/范围/必填校验失败返回 `invalid_params`；所有对象容忍未知字段（加性演进）。
 - 方法参数与结果（公共形状 `BotInfo{bot_id,name?,priority}`、`ThreadInfo{thread_id,bot_id,parent_thread_id?,title?,priority}`）：
   - `v0.bot.create{name?,priority?} → {bot}`（priority 缺省 128）；`v0.bot.get{bot_id} → {bot}`；`v0.bot.delete{bot_id} → {}`。
@@ -39,23 +39,24 @@
   - `v0.scheduler.metrics{} → {queues:{ready,queued_for_slot,retry_wait,waiting_child,by_priority:[{priority,count}]},slots:{global:{used,limit},pools:[{driver,model,used,limit}]},threads:{running_model,running_tools,waiting_child,blocked,internal,ephemeral},jobs:{running,backgrounded},wait_ms:{total,max,current_max},cancel_count,interrupt_count,retry_count,admission_rejected}`（字段口径见 [`scheduler.md`](scheduler.md)）。
 - `v0.thread.event` 外层仅 `{subscription_id, thread_id, event}`（作为通知方法，`params` 为该对象）；`event` 是 domain 事件 serde 原样透传：协议层零事件映射、零序号。domain serde 形状即 wire 形状，加性演进、容忍未知字段；外层未知字段忽略、`event` 内未知字段原样保留。
 - `v0.thread.fork` 参数 `{thread_id,title?,priority?} → {thread}`；映射：`title → hint`（`ForkHint{marker:"<agos_forked>",title}`；缺省保持 `<agos_forked>` 默认 hint 语义）、`priority` 缺省 `EqualSource`，给出时 `Fixed(max(priority, 源 base))`（`u8` clamp，不高于源 base、数值不小于源 base；超出 `u8` 返回 `invalid_params`）；固定 `durability=Durable`、`ownership=SourceSubthread`、`model_projection=Full`、`tool_policy=All`、`task_tag=None`；协议层以 `ThreadForkParams::mapping(source_base_priority)` 暴露该映射结果（`ForkMapping`）；CLI `agos thread fork`。
-- `v0.thread.get`：组合逻辑历史按段链顺序返回共享前缀 + own tail；消息 `thread_id` 惰性改为查看者线程；`after_message_id` 分页跨前缀/tail 边界按逻辑历史顺序连续（前缀中的消息 id 可作游标值）。
+- `v0.thread.get`：组合逻辑历史按段链顺序返回共享前缀 + own tail；消息 `thread_id` 惰性改为查看者线程；`after_message_id` 分页跨前缀/tail 边界按逻辑历史顺序连续（前缀中的消息 id 可作分页锚点）；`limit` 为 0/缺省按过滤函数默认。
 - Internal 线程（visibility 由 task_tag/durability 派生）对协议一律 `not_found`，不泄露存在性；EventHub 不挂 Internal 订阅，其事件不进协议流。
 - v0 无向前兼容：字段/方法一步到位，不做旧 DTO 可选兼容；旧数据目录拒绝启动（见 [`persistence.md`](persistence.md)）。
 
 ## 订阅与快照对账
 
 - 订阅是纯 volatile 实时流：无游标、无历史重放、无修订纪元状态；只保证同一订阅/连接内的推送顺序（FIFO 单飞 + NDJSON 保序）与事件语义（`turn_id`/`reply_message_id`/`block_index`、`message_id`、`call_id` 等）。事件可能先于落盘可见。
-- 断连、慢消费者或队列满时断开该订阅/连接，不阻塞 Thread/其他订阅者；断线期间事件可能丢失，客户端断线/重启后重新 subscribe 并重新拉权威快照。
-- **快照对账规则**：客户端先 subscribe 并缓冲实时事件，再拉权威快照（`thread.get`/历史/inbox）作为基线，应用缓冲事件后再应用实时增量。快照基线 = 订阅建立后收到的首个事件；**共享前缀消息没有对应的订阅事件，不参与对账**（对账算法跳过无对应事件的前缀消息，不误判缺失/重复）。
-- 客户端 helper 统一封装连接/请求/订阅/快照对账（`agos-cli` lib = client，bin = CLI）。
+- 慢消费者或队列满时只断开该连接（每连接有界发送队列，hub 的 `on_batch_published` 仅非阻塞入队，编码与 socket 发送在连接写线程完成；hub 锁不跨编码/发送）；断线期间事件可能丢失，客户端重连后重新 subscribe 并重新拉权威快照。
+- **快照对账规则**：客户端先 subscribe 并缓冲实时事件，再拉权威快照（`thread.get`/历史/inbox）作为基线，应用缓冲事件后再应用实时增量。快照基线 = 订阅建立后收到的首个事件；**共享前缀消息没有对应的订阅事件，不参与对账**（对账算法跳过无对应事件的前缀消息，不误判缺失/重复）。`agos-cli` helper `reconcile_snapshot` 返回消息列表与 `skipped_without_event`/`already_present`/`appended` 计数。
+- 服务端响应编码超 1MiB 时以同一 request id 返回 `invalid_request` 错误帧（连接保持可用）；事件帧编码失败只断开该订阅连接。
 
 ## Server 与 CLI 表面
 
-- `agos-server` 是 L2 产品组合根：`composition.rs` 按 [`kernel.md`](kernel.md) 的两阶段序列构造 driver/tools/memory/storage 适配器并注入 kernel；`server.rs` 为 UDS 监听与纯 std 线程模型（不引入 tokio）；`hub.rs` 为 EventHub 直接实现 domain `ThreadSubscriber` 挂接 Thread 原始流，hub 锁不跨事件编码/发送持有，清理连接时退订全部订阅；`config.rs` 为 `config.toml` 严格校验的唯一读取点（未知键/越界值报错）。
-- 运行目录：`<home>/data/agos.db`、`<home>/bots/<bot_id>/memory/`、`<home>/run/agos.sock`、`<home>/run/server.lock`、`<home>/config.toml`；目录 0700、socket/数据库文件 0600；Server 前台运行、日志写 stderr。
-- CLI 只做 Client（依赖见 [`repository.md`](repository.md)），不读 `config.toml`；子命令覆盖 bot/thread（create/get/send/terminate/delete/interrupt/background/fork/inbox 控制）/subscribe/unsubscribe/scheduler metrics；`stdout` 输出确定性 JSON，`stderr` 输出错误，退出码 `0` 成功 / `1` 运行错误 / `2` 用法错误。
-- `agos-model-rig` 经 server 组合根构造注入；Mock 默认可用；真实 provider 配置/网络联调在后续切片按需扩展，不在协议层硬编码。
+- `agos-server` 是 L2 产品组合根：`composition.rs` 按 [`kernel.md`](kernel.md) 的两阶段序列构造 driver/tools/memory/storage 适配器并注入 kernel；`server.rs` 为 UDS 监听与纯 std 线程模型（不引入 tokio，每连接读/写线程）；`hub.rs` 为 EventHub，按 `(connection, thread)` 挂接 domain `ThreadSubscriber` 到 Thread 原始流，清理连接时退订全部订阅；`config.rs` 为 `config.toml` 严格校验的唯一读取点（未知键/越界值报错）。
+- 运行目录：`<home>/data/agos.db`、`<home>/bots/<bot_id>/memory/`、`<home>/run/agos.sock`、`<home>/run/server.lock`、`<home>/config.toml`；目录 0700、socket/数据库文件 0600；`server.lock` 独占锁先于 storage 打开，重启清理陈旧 socket；Server 前台运行、日志写 stderr。
+- `config.toml` 严格 schema：顶层 `home` 必填；`[socket]{path?,mode?}`（默认 `<home>/run/agos.sock`、`0600`）；`[models.main]` 与可选 `[models.background]`（省略回退主 driver）`kind="mock"` 可带 `script_file`，`kind="rig"` 需 `provider`/`model`/`base_url?`/`timeout_ms?`/`stream?` 与恰一 `api_key_env|api_key_file`（key 只解析到 `ModelRigConfig`，不写日志/报告/Debug，构造失败显式报错不回退 Mock）；`[scheduler]{max_concurrent_requests,max_queued_turns,retry_max_attempts,pool_workers,pool_queue_capacity?,pools:[{driver,model,limit}]}`；`[tools]{max_terminal_jobs,max_notifications,max_terminal_subagents}`；`[memory]{enabled, ...MemoryConfig 字段}` 默认值来自 `agos-bot`；`[server]{outbound_queue_capacity,max_connections?,shutdown_timeout_ms}`。示例见 `crates/agos-server/agos.example.toml`。
+- CLI 只做 Client（依赖见 [`repository.md`](repository.md)），不读 `config.toml`；全局 `--socket <path>` 或 `AGOS_SOCKET`、`--timeout-ms`；子命令覆盖 bot/thread（create/get/send/terminate/delete/interrupt/background/fork/inbox 控制）/subscribe/unsubscribe/scheduler metrics；`thread subscribe` 每行输出一个 `{subscription_id,thread_id,event}` 事件帧 NDJSON；`stdout` 输出确定性 JSON，`stderr` 输出错误，退出码 `0` 成功 / `1` 运行错误 / `2` 用法错误。
+- `agos-model-rig` 经 server 组合根构造注入；Mock 默认可用；真实 provider 构造离线完成，网络调用仅在该 driver 被模型请求触发时发生。
 
 ## 约束
 
@@ -67,9 +68,9 @@
 ## 实现入口
 
 - `agos-protocol`（`Spec: docs/architecture/protocol.md`）：JSON-RPC 2.0 + NDJSON 编解码、方法表、错误码；无独立事件 DTO。
-- `agos-server`（`Spec: docs/architecture/protocol.md`）：组合根/UDS/EventHub/config/v0 路由/Internal 过滤/组合历史；依赖 kernel/bot/protocol/tools/model-rig/storage/domain/model/toml。
-- `agos-cli`（`Spec: docs/architecture/protocol.md`）：lib = client，bin = `agos` CLI；只依赖 protocol + domain，不依赖 kernel。
-- 骨架阶段仅模块占位；实现按 roadmap S1/S6 落地。
+- `agos-server`（`Spec: docs/architecture/protocol.md`）：组合根/UDS/EventHub/config/v0 路由/Internal 过滤/组合历史；依赖 kernel/bot/protocol/tools/model-rig/storage/domain/model/thread/scheduler/runtime-host/serde/serde_json/toml。
+- `agos-cli`（`Spec: docs/architecture/protocol.md`）：lib = client，bin = `agos` CLI；只依赖 protocol + domain + serde/serde_json，不依赖 kernel。
+- S6b 已实现 `agos-server` 产品组合根/UDS/EventHub/config 与 `agos-cli` client/CLI；协议、Internal 过滤、快照对账与错误码由 server/cli 测试覆盖。
 
 ## 待定问题
 

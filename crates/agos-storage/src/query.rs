@@ -775,7 +775,7 @@ fn job_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BackgroundJobRecord
     })
 }
 
-fn tool_calls_query_conn(
+pub(crate) fn tool_calls_query_conn(
     conn: &Connection,
     query: &ToolCallQuery,
 ) -> Result<Vec<ToolCallRecord>, StorageError> {
@@ -827,7 +827,7 @@ fn tool_calls_query_conn(
     Ok(records)
 }
 
-fn background_jobs_query_conn(
+pub(crate) fn background_jobs_query_conn(
     conn: &Connection,
     query: &BackgroundJobQuery,
 ) -> Result<Vec<BackgroundJobRecord>, StorageError> {

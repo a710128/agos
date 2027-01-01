@@ -198,7 +198,7 @@ impl Thread {
     }
 
     fn activate_root_after_gate(self: &Arc<Self>, predicted_root: &RootTurnKey) {
-        let (batches, deadline) = {
+        let (batches, deadline, delivered_ids) = {
             let mut state = self
                 .state
                 .lock()
@@ -272,18 +272,20 @@ impl Thread {
                 started_at: now,
                 tool_steps: 0,
                 model_calls: 0,
-                consumed_for_new_turn: delivered_ids,
+                consumed_for_new_turn: delivered_ids.clone(),
                 current: CurrentPhase::BetweenSteps,
             };
             state.active = Some(active);
             state.phase = ExecutionPhase::Working;
             let deadline = state.budgets.deadline_ms.map(|ms| (now, ms));
-            (vec![batch], deadline)
+            (vec![batch], deadline, delivered_ids)
         };
+        let (batches, deadline, delivered_ids) = (batches, deadline, delivered_ids);
         if let Some((now, ms)) = deadline {
             self.schedule_root_deadline(now, ms);
         }
         self.publish(batches);
+        self.notify_inbox_delivered(&delivered_ids);
         self.begin_model_turn();
     }
 

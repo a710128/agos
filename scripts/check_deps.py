@@ -40,8 +40,8 @@ NORMAL_ALLOWED = {
     "agos-tools": {"agos-domain", "agos-thread", "agos-model", "serde_json"},
     # agos-model-rig is the only crate allowed rig-core/tokio/reqwest/futures; normal deps only.
     "agos-model-rig": {"agos-model", "rig-core", "tokio", "reqwest", "futures", "serde_json"},
-    "agos-server": {"agos-kernel", "agos-bot", "agos-protocol", "agos-tools", "agos-model-rig", "agos-storage", "agos-domain", "agos-model", "toml"},
-    "agos-cli": {"agos-protocol", "agos-domain"},
+    "agos-server": {"agos-kernel", "agos-bot", "agos-protocol", "agos-tools", "agos-model-rig", "agos-storage", "agos-domain", "agos-model", "agos-thread", "agos-scheduler", "agos-runtime-host", "serde", "serde_json", "toml"},
+    "agos-cli": {"agos-protocol", "agos-domain", "serde", "serde_json"},
     "agos-testkit": {"agos-protocol", "serde_json"},
     "agos-memory-bench": {"agos-kernel", "agos-model", "agos-model-rig", "agos-tools", "agos-storage", "agos-thread", "agos-domain", "agos-bot"},
     "xtask": set(),
@@ -49,6 +49,8 @@ NORMAL_ALLOWED = {
 ALLOWED_DEV = {name: {"agos-testkit"} for name in NORMAL_ALLOWED}
 ALLOWED_DEV["agos-domain"].add("serde_json")  # wire-shape tests in crates/agos-domain/tests
 ALLOWED_DEV["agos-kernel"].add("agos-tools")  # kernel integration tests inject L2 test-support tools via ports
+ALLOWED_DEV["agos-server"].add("agos-tools")  # server e2e tests enable test-support fakes
+ALLOWED_DEV["agos-server"].add("agos-cli")  # server e2e tests use the client library
 ALLOWED_BUILD = {name: set() for name in NORMAL_ALLOWED}
 
 # Allowlist entries: path glob -> (terms, reason). "*" matches any term.

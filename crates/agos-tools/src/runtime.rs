@@ -349,6 +349,7 @@ pub struct ToolRuntime {
     guard: Arc<dyn ToolIdempotencyGuard>,
     ledger: Option<Arc<dyn HookLedgerSource>>,
     ids: Arc<dyn IdGenerator>,
+    dispatch_env: DispatchEnv,
 }
 
 impl fmt::Debug for ToolRuntime {
@@ -391,7 +392,24 @@ impl ToolRuntime {
             guard,
             ledger,
             ids,
+            dispatch_env: DispatchEnv::default(),
         }
+    }
+
+    /// Attach the default host ports/executor used by `ToolSource::start`.
+    pub fn with_dispatch_env(mut self, env: DispatchEnv) -> Self {
+        self.dispatch_env = env;
+        self
+    }
+
+    /// Replace the default dispatch environment.
+    pub fn set_dispatch_env(&mut self, env: DispatchEnv) {
+        self.dispatch_env = env;
+    }
+
+    /// Current default dispatch environment.
+    pub fn dispatch_env(&self) -> &DispatchEnv {
+        &self.dispatch_env
     }
 
     /// Shared engine handle for Job/wait/subagent operations.
@@ -879,11 +897,6 @@ impl ToolSource for ToolRuntime {
     }
 
     fn start(&self, call: ToolCallRequest, ctx: &TaskContext) -> Result<ToolExecution, ToolError> {
-        self.dispatch(
-            call,
-            ctx,
-            &DispatchEnv::default(),
-            DispatchOptions::default(),
-        )
+        self.dispatch(call, ctx, &self.dispatch_env, DispatchOptions::default())
     }
 }

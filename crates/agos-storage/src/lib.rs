@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+mod adapters;
 mod codec;
 mod error;
 mod graph;
@@ -15,9 +16,10 @@ mod schema;
 mod store;
 mod view;
 
+pub use adapters::{IdempotencyWrite, StoredIdempotencyRecord, StoredLedgerRow};
 pub use error::{Diagnostic, DiagnosticKind, DiagnosticsSnapshot, StorageError};
 pub use schema::{CURRENT_SCHEMA_VERSION, schema_version};
-pub use store::{Storage, StorageEnqueueHandle};
+pub use store::{Storage, StorageEnqueueHandle, StorageHandle};
 pub use view::{
     BackgroundJobQuery, BackgroundJobRecord, BotRecord, BotStatus, DEFAULT_QUEUE_CAPACITY,
     EnqueueOutcome, ForkRecord, HistoryGraph, JobWaitConsumedRecord, MessageProjection,

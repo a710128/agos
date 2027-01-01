@@ -3,10 +3,21 @@
 //! Spec: docs/architecture/models.md
 
 use crate::input::{ModelInput, ModelOptions, ToolDefinition};
-use agos_domain::{ContentBlock, ItemType, Message, MessageSource, Provenance};
+use agos_domain::{ContentBlock, ItemType, JsonValue, Message, MessageSource, Provenance};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::fmt;
+
+/// Convert a domain tool parameter value into a provider-neutral JSON schema.
+///
+/// `JsonValue::Null` is unconstrained in the tool layer; providers receive the
+/// canonical empty object schema. Other values are encoded as ordinary JSON.
+pub fn tool_schema_from_domain(parameters: &JsonValue) -> Value {
+    match parameters {
+        JsonValue::Null => json!({"type": "object", "properties": {}}),
+        other => serde_json::to_value(other).unwrap_or_else(|_| json!({})),
+    }
+}
 
 /// Default bounded window size for TaskScoped projections.
 pub const DEFAULT_TASK_RECENT: usize = 6;

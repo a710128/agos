@@ -18,7 +18,7 @@
 ## 测试布局与夹具
 
 - 单元测试内联在源文件 `#[cfg(test)]` 模块；crate 级集成测试在各 crate `tests/`；端到端测试在 server/cli 测试中。
-- `agos-testkit` 是 dev-only 夹具 crate（临时 home、mock 脚本、fake server、wait helper），只可出现在 `[dev-dependencies]`；测试不依赖仓库外或本机可变文件。`agos-kernel` 集成测试可在 `[dev-dependencies]` 使用 `agos-tools` 的 `test-support` fake（经 `KernelHooks` ports 注入，不进入 normal 依赖）。
+- `agos-testkit` 是 dev-only 夹具 crate（临时 home/config/socket 路径、mock 脚本 JSON、raw NDJSON client、`ChildServer` 子进程夹具、有限轮询 wait helper），只可出现在 `[dev-dependencies]`；测试不依赖仓库外或本机可变文件。`agos-kernel` 集成测试可在 `[dev-dependencies]` 使用 `agos-tools` 的 `test-support` fake（经 `KernelHooks` ports 注入，不进入 normal 依赖）。
 - 默认测试必须确定性运行并用 `agos-model` Mock 驱动；真实模型/真实网络测试必须显式门控，默认不执行。`agos-model-rig` 默认测试全部离线（纯请求转换、错误分类、流归一化、取消/drop、共享 runtime 与 key 脱敏，无网络无 key）；真实调用 smoke 仅 `AGOS_RIG_LIVE_TEST=1` 且提供对应 live 环境变量时运行，默认跳过。调度测试用可控时钟/手动 tick，不真实 sleep；memory 测试使用临时 home，不读写用户真实 profile。
 - 数据库迁移文件只放 `agos-storage/migrations/`；记忆文件只由 `agos-bot::memory` 管理；prompt 资产只放 `crates/agos-bot/src/memory/prompts/` 并经 `include_str!` 内置。
 - `bench/memory/**` 是冻结用户资产：80 例 JSON、schema、coverage、`validate_cases.py`、README 不随产品实现改动；仅当测例或 runner 输出字段变化时同步更新 `SUMMARY.md`，保持摘要/quadrant/trace_profile 等列与 JSON 一致。`--memory real` 经组合根构造真实 memory（server 同一 `MemorySubsystem::new` 构造面）；主 scripted driver 不看输入；recall/collector/tidy 用独立后台 driver（live=独立 rig 实例；`--no-live`=确定性合法 JSON stub 并在报告标注）；内部任务工具策略隔离 world/fake 工具；内部调用/工具/步数独立统计；runner 每 trace 步/写段结束/restart 前/eval 前/cleanup 前调用 `wait_for_extension_idle`；`restart` 走真实 `recover_startup` + memory pending 恢复；`compact` 保持 UNSUPPORTED。
@@ -40,6 +40,7 @@
 - **S4**：槽位门禁确定性并发（`max_concurrent=1` 与模型池上限下仅 1 个驱动调用并发、等待方释放后唤醒、取消等待不泄漏槽、驱动 panic 幂等释放、指标不超卖）；gate full fence（迟到/重复/批次变化/interrupt/terminate 丢弃，gate pending 槽=0/队列空/lane 空闲且内部 ForkFrom 可先取槽，interrupt 级联 SourceSubthread 且 detached 存活）；ForkOptions 全量（ephemeral/detached/durable detached 拒绝、优先级 clamp、TaskScoped 长链有界、driver override/background、ToolPolicy Allow/None、task_tag/Internal、hint、步数/调用/ManualClock deadline 预算与迟到结果丢弃）；多 ExtensionRuntime 注册序/错误回滚/shutdown 序；honest busy 单锁+条件变量 idle 无 lost-wake、Timeout/ParkedRemain/ShuttingDown；recovery/续接/重试/预算各路径 `on_turn_settled` 恰一次；默认关闭时 S3 全绿。测试确定性用 `ManualClock`、通道/Barrier、条件变量，无长 sleep、无真实网络/模型。
 - **S5**：store 崩溃注入（tx 前后/逐 rename 间/journal 半行/state 损坏/外部修改哈希冲突）；`--no-live` 结构干跑；365 天合成累积（open 不读 journal/注入上界/省略计数精确/内存峰值不随天数线性）；tidy 水位幂等；journal 启动对账；防作弊 grep 零命中；live 模型后置。S5b1（memory 编排）测试位于 `agos-kernel/tests/s5b1_*.rs`：真实 kernel + 真实 `MemorySubsystem` + 脚本 driver + `ManualClock`，覆盖 recall gate/超时/降级/steer/interrupt/恢复、collector pending 先落盘/纠错/park/历史不可读/源删除/多步只读工具循环/并发顺序/原子提交、启动 pending 与 journal 对账、TaskScoped own tail 防泄漏与有界回归、工具 specs/dispatch 同源过滤、证据索引缓存、bot 级纠错清理、busy/idle/bot_deleted/shutdown 与 prompt 版本；S5b2a tidy 测试位于 `agos-kernel/tests/s5b2a_tidy.rs`（窗口内外/空闲追赶/多 Bot 独立、真实 ephemeral 只读 unit 任务与增量提交、保护/evidence/journal 拒绝与同线程纠错/park、新 pending 取消不推进游标并空闲重启、崩溃恢复从持久游标续跑、机械分片在模型无效时仍有界且不丢条目、水位只推进一次）；S5b2b（`agos-model-rig` 离线适配）测试位于该 crate 单元测试与 `tests/adapter.rs`，覆盖转换/错误表/流归一化/取消/共享 runtime/配置脱敏并引用 `INV-MOD-1/3/4`；live smoke 仅 env 门控；bench 接线在 S5b2c。
 - **S6**：e2e CLI 发送/订阅/快照对账（含前缀消息不参与对账）/中断/后台/inbox/fork/生命周期/重启恢复；慢订阅断开隔离；Internal `not_found`；`<agos_tool_unavailable>` 注记；错误码全表；`thread.fork` 参数映射与组合视图。S6a tools 库单测用 `cargo test -p agos-tools --features test-support` 覆盖注册/策略/校验/panic、幂等同键/冲突/ledger、Job 后台/转后台/通知归属/wait 消费/并发等待/超时与终态同刻/跨线程拒绝、fake_subagent 完成/失败/取消/等待/级联、恢复 at-most-once、waitability 动态分类与失效注记排序/去重/无缺失/不写历史；默认构建只运行生产面测试，fake 仅在 `test-support` 编译；测试使用可控 fake/条件变量/通道，无真实 shell/网络/sleep 长等待；并覆盖有界 retention（长期大量 Job/通知/subagent 计数有界且 wait/通知语义保持）与恢复通知的准入/投递/清理路径（INV-PERS-8）。
+- **S6b**：`agos-server/tests/` 真实 UDS server + `agos-cli` client 的 e2e 覆盖配置严格校验/rig key 脱敏、生命周期/send/订阅事件/快照对账与跨前缀分页/fork 映射与零前缀行/fork-of-fork/inbox 控制/错误码与超 1MiB 行/Internal `not_found` 与 metrics/slow subscriber 断开隔离/多连接多 Bot 隔离/重启恢复/socket 权限与 lock/shutdown 幂等；`e2e_tools.rs`/`e2e_subagent.rs` 覆盖真实 tool schema、fake_echo/gate/shell/subagent 工具循环与并行/失败、background 通知与 wait 消费、interrupt 协作取消、真实 subagent 完成/失败/后台通知与 child 工具策略、`<agos_tool_unavailable>` 重启/fork 注记不改历史；`e2e_memory.rs` 覆盖真实 memory recall gate→context 注入→collector journal/条目→重启 recall 闭环、内部任务仅见只读 memory 工具、主线程工具与 memory 工具共存；`e2e_recovery.rs` 用真实 storage 行恢复 pending notification（apply_recovery_with_notification_states/入队确认/投递 delivered）；`e2e_cli.rs` 与 `agos-cli` binary 测试覆盖全 CLI 子命令、JSON 输出、subscribe NDJSON 与退出码。全部测试用 Mock/脚本 driver、临时 home 与受控通道，无真实网络/真实模型；live rig 仍仅 env 门控跳过。
 - **S7**：80 例真实模型 `--jobs 4` 分模式分批（先 no/real 定功能，再补 naive/oracle）；`manual_rubric` 人工抽检；`--llm-judge` 可后置；独立 reviewer 防作弊清单；`check_docs.py --strict` 未引用 INV 清零；性能报告（fork O(1)/恢复线性/注入预算/后台 driver 每例调用与费用增量/collector 积压深度/`load_history_graph` 启动税）。
 
 ## 检查命令与提交清单
@@ -52,7 +53,7 @@ python3 scripts/check_docs.py
 python3 scripts/check_docs.py --strict
 python3 scripts/check_deps.py
 python3 scripts/check_deps.py --self-test
-python3 scripts/check_docs_impact.py --base 17b863b
+python3 scripts/check_docs_impact.py --base 175f14f
 cargo xtask check
 ```
 
@@ -72,7 +73,7 @@ cargo xtask check
 ## 实现入口
 
 - 各 crate `tests/` 与源码 `#[cfg(test)]`；`agos-testkit`；`scripts/` 与 `xtask`（`Spec: docs/architecture/repository.md`）。
-- P0 阶段仅骨架与门禁，无行为测试。
+- S6b 起 `agos-server/tests/` 与 `agos-cli/tests/` 承载产品 e2e；`agos-testkit` 仅 dev 依赖。
 
 ## 待定问题
 

@@ -376,7 +376,16 @@ impl Thread {
                 turn_id,
                 result,
                 duration_ms,
-            } => self.handle_tool_result(call_id, turn_id, result, duration_ms),
+            } => {
+                let fenced = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .stop_fenced;
+                if !fenced {
+                    self.handle_tool_result(call_id, turn_id, result, duration_ms);
+                }
+            }
         }
     }
 
@@ -736,6 +745,7 @@ impl Thread {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let max_model_retries = state.max_model_retries;
             let Some(active) = state.active.as_mut() else {
                 return;
             };
@@ -751,7 +761,7 @@ impl Thread {
             if *current_serial != attempt_serial || turn.turn_id != turn_id {
                 return;
             }
-            if error.retryable && *retries < MAX_MODEL_RETRIES {
+            if error.retryable && *retries < max_model_retries {
                 *retries += 1;
                 let turn = TurnRuntime {
                     turn_id: turn.turn_id.clone(),
@@ -1207,7 +1217,7 @@ impl Thread {
     }
 
     fn deliver_steers_at_boundary(self: &Arc<Self>) {
-        let batch = {
+        let delivered = {
             let mut state = self
                 .state
                 .lock()
@@ -1260,11 +1270,13 @@ impl Thread {
             let batch = self.seal_durable(&mut state, events, messages);
             if let Some(active) = state.active.as_mut() {
                 active.message_ids.extend(delivered_ids.clone());
-                active.consumed_for_new_turn.extend(delivered_ids);
+                active.consumed_for_new_turn.extend(delivered_ids.clone());
             }
-            batch
+            (batch, delivered_ids)
         };
+        let (batch, delivered_ids) = delivered;
         self.publish(vec![batch]);
+        self.notify_inbox_delivered(&delivered_ids);
     }
 }
 

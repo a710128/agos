@@ -4,7 +4,10 @@
 
 #![forbid(unsafe_code)]
 
-// Declared architecture dependencies; replaced by real usage in later slices.
-#[allow(unused_imports)]
-use agos_domain as _;
-use agos_protocol as _;
+pub mod cli;
+pub mod client;
+pub mod reconcile;
+
+pub use cli::{CliError, run_cli};
+pub use client::{Client, ClientError, Subscription};
+pub use reconcile::{ReconcileResult, event_messages, reconcile_snapshot};

@@ -350,6 +350,7 @@ fn restore_threads(
         config.tool_policy = ToolPolicy::All;
         config.model_projection = ProjectionScope::Full;
         config.task_tag = None;
+        config.max_model_retries = core.runtime_config.max_model_retries;
         config.env = env;
         let thread = Thread::restore(config, data).map_err(KernelError::Thread)?;
         core.registry_insert(Arc::clone(&thread));

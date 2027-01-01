@@ -8,7 +8,7 @@ use rusqlite::Connection;
 /// Current v0 storage schema version.
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 
-const REQUIRED_TABLES: [&str; 19] = [
+const REQUIRED_TABLES: [&str; 20] = [
     "schema_meta",
     "event_log",
     "history_segments",
@@ -28,6 +28,7 @@ const REQUIRED_TABLES: [&str; 19] = [
     "turn_resumes",
     "execution_interruptions",
     "wake_signals",
+    "tool_idempotency",
 ];
 
 const SCHEMA_SQL: &str = r#"
@@ -240,6 +241,15 @@ CREATE TABLE wake_signals (
 );
 
 CREATE INDEX idx_wake_signals_thread ON wake_signals (thread_id, seq);
+
+CREATE TABLE tool_idempotency (
+    bot_id TEXT NOT NULL,
+    idem_key TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    canonical_arguments TEXT NOT NULL,
+    outcome_json TEXT NOT NULL,
+    PRIMARY KEY (bot_id, idem_key)
+);
 
 CREATE TABLE tool_calls (
     thread_id TEXT NOT NULL,

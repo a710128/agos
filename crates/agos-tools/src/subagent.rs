@@ -5,9 +5,12 @@
 use crate::engine::{SubagentOutcome, ToolEngine};
 use crate::error;
 use crate::runtime::{ToolCallContext, ToolInvoker, ToolPreparation, ToolRuntime};
-use agos_domain::{JobType, JsonValue};
+use agos_domain::{
+    ContentBlock, Delivery, InboxItem, ItemType, JobType, JsonValue, MessageSource, Provenance,
+};
 use agos_thread::{
     ForkOptions, HintSpec, TaskOrigin, TaskSpec, ToolError, ToolExecution, ToolSpec, Waitability,
+    WakeInput,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -81,7 +84,7 @@ impl ToolInvoker for SubagentToolInvoker {
             },
             options: ForkOptions {
                 tool_policy: ctx.task.tool_policy.clone(),
-                hint: (!prompt.is_empty()).then(|| HintSpec::new(prompt)),
+                hint: (!prompt.is_empty()).then(|| HintSpec::new(prompt.clone())),
                 ..ForkOptions::default()
             },
         };
@@ -99,6 +102,39 @@ impl ToolInvoker for SubagentToolInvoker {
             child.clone(),
             job_id,
         )?;
+        let hook_host = ctx.hook_host.clone().ok_or_else(|| {
+            ToolError::new("subagent requires an injected HookHost")
+                .with_code(error::SUBAGENT_UNAVAILABLE)
+        })?;
+        let now = hook_host.now();
+        let instruction = if prompt.is_empty() {
+            "Run the subagent task.".to_owned()
+        } else {
+            prompt
+        };
+        let item = InboxItem::from_parts(
+            ctx.ids.next_message_id(),
+            ItemType::Synthetic,
+            Delivery::Steer,
+            true,
+            MessageSource::System,
+            vec![ContentBlock::text(instruction, Provenance::System)],
+            format!("subagent:{}:{}", child.as_str(), now.as_unix_millis()),
+            None,
+            now,
+        );
+        if let Err(host_error) = hook_host.wake_thread(&child, WakeInput::new(item)) {
+            let _ = self.engine.complete_subagent_child(
+                &child,
+                crate::engine::SubagentOutcome::Cancelled {
+                    reason: format!("failed to wake subagent child: {host_error}"),
+                },
+            );
+            return Err(
+                ToolError::new(format!("failed to start subagent child: {host_error}"))
+                    .with_code(error::SUBAGENT_SPAWN_FAILED),
+            );
+        }
         Ok(ToolPreparation {
             child_thread_id: Some(child),
             job_type: Some(JobType::Subagent),

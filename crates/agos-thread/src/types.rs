@@ -3,9 +3,10 @@
 //! Spec: docs/architecture/threads.md
 
 use agos_domain::{
-    BotId, ContentBlock, Delivery, EventEnvelope, ForkRestore, HistoryPage, HistoryQuery,
-    HistorySnapshot, InboxItem, JobSnapshot, JsonValue, LogicalHistory, Message, MessageId,
-    RootTurnKey, SegmentId, TaskTag, ThreadId, Timestamp, ToolCallId, TurnId, TurnSettled,
+    BotId, ContentBlock, Delivery, EventEnvelope, EventPayload, ForkRestore, HistoryPage,
+    HistoryQuery, HistorySnapshot, InboxItem, JobSnapshot, JsonValue, LogicalHistory, Message,
+    MessageId, RootTurnKey, SegmentId, TaskTag, ThreadId, Timestamp, ToolCallId, TurnId,
+    TurnSettled,
 };
 use agos_model::{DEFAULT_TASK_RECENT, ModelDriver, TailBlock};
 use std::collections::BTreeSet;
@@ -686,6 +687,17 @@ pub trait HookHost: Send + Sync {
         let _ = key;
         false
     }
+    /// Publish one extension-authored durable event through the owning thread lane.
+    fn publish_extension_event(
+        &self,
+        thread_id: &ThreadId,
+        payload: EventPayload,
+    ) -> Result<(), HostError> {
+        let _ = (thread_id, payload);
+        Err(HostError::Invalid(
+            "extension event publication is not supported by this host".to_owned(),
+        ))
+    }
 }
 
 /// Wake payload passed through `HookHost::wake_thread`.
@@ -1054,6 +1066,23 @@ pub trait ExtensionRuntime: Send + Sync {
         WorkCounts::default()
     }
 
+    /// Convert blocking foreground extension work of one thread to background.
+    fn background_thread(&self, thread_id: &ThreadId) -> Vec<ToolCallId> {
+        let _ = thread_id;
+        Vec::new()
+    }
+
+    /// Cancel in-flight extension work owned by one thread.
+    fn cancel_thread_work(
+        &self,
+        thread_id: &ThreadId,
+        reason: &str,
+        wake: bool,
+    ) -> Vec<ToolCallId> {
+        let _ = (thread_id, reason, wake);
+        Vec::new()
+    }
+
     /// Converge extension state for closed threads.
     fn converge_closed_threads(&self, closed_threads: &[ThreadId]) -> Result<(), ExtError> {
         let _ = closed_threads;
@@ -1120,6 +1149,11 @@ pub trait LifecycleObserver: Send + Sync {
     /// Called when a thread reaches Terminated or Deleted.
     fn on_thread_closed(&self, bot_id: &BotId, thread_id: &ThreadId) {
         let _ = (bot_id, thread_id);
+    }
+
+    /// Called after a pending inbox item was delivered as a canonical message.
+    fn on_inbox_delivered(&self, bot_id: &BotId, thread_id: &ThreadId, inbox_id: &MessageId) {
+        let _ = (bot_id, thread_id, inbox_id);
     }
 
     /// Called during thread restore.
@@ -1212,6 +1246,11 @@ pub enum ThreadCommand {
     SlotGranted {
         /// Request serial captured at dispatch time; stale grants are released.
         serial: Option<u64>,
+    },
+    /// Publish one extension-authored durable event in this thread's own segment.
+    ExtensionEvent {
+        /// Durable event payload to persist and broadcast in FIFO order.
+        payload: EventPayload,
     },
 }
 

@@ -353,6 +353,7 @@ impl Core {
         config.bot_base_priority = bot_priority;
         config.durability = Durability::Durable;
         config.ownership = Ownership::BotRootDetached;
+        config.max_model_retries = self.runtime_config.max_model_retries;
         config.env = env;
         config
     }

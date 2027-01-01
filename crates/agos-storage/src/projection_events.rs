@@ -277,6 +277,34 @@ pub(crate) fn apply_thread_event(
                     |row| row.get(0),
                 )
                 .optional()?;
+            let message = &payload.message;
+            if item_json.is_none()
+                && fork_init_segment
+                && payload.item_type == agos_domain::ItemType::Synthetic
+                && !message.wake
+            {
+                // Fork init hints are delivered directly into the init segment
+                // without an inbox enqueue row.
+                if message.id != payload.inbox_id {
+                    return Err(StorageError::InvalidEvent(format!(
+                        "inbox.delivered message id {} does not match inbox_id {}",
+                        message.id, payload.inbox_id
+                    )));
+                }
+                if &message.thread_id != thread_id {
+                    return Err(StorageError::InvalidEvent(format!(
+                        "inbox.delivered message thread {} does not match event thread {thread_id}",
+                        message.thread_id
+                    )));
+                }
+                if message.item_type != Some(payload.item_type) {
+                    return Err(StorageError::InvalidEvent(
+                        "inbox.delivered message.item_type does not match item_type".to_owned(),
+                    ));
+                }
+                insert_message_row(conn, message, seq_i64, created_i64)?;
+                return Ok(());
+            }
             let item_json = item_json.ok_or_else(|| {
                 StorageError::InvalidEvent(format!(
                     "pending inbox item {} does not exist in thread {thread_id}",

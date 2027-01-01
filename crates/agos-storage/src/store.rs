@@ -332,6 +332,21 @@ pub struct StorageEnqueueHandle {
     pub(crate) shared: Arc<Shared>,
 }
 
+/// Cloneable shared storage handle for read/auxiliary-table adapters.
+#[derive(Clone)]
+pub struct StorageHandle {
+    pub(crate) shared: Arc<Shared>,
+}
+
+impl StorageHandle {
+    pub(crate) fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, StorageError> {
+        self.shared
+            .conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned)
+    }
+}
+
 impl Storage {
     /// Open or create a storage database at `path` with default options.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
@@ -416,6 +431,13 @@ impl Storage {
     /// Return the cloneable synchronous enqueue handle.
     pub fn enqueue_handle(&self) -> StorageEnqueueHandle {
         StorageEnqueueHandle {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
+    /// Return a cloneable handle for auxiliary storage adapters.
+    pub fn handle(&self) -> StorageHandle {
+        StorageHandle {
             shared: Arc::clone(&self.shared),
         }
     }

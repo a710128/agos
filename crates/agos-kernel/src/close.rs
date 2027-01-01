@@ -69,6 +69,16 @@ impl Core {
                     return;
                 }
                 if let Some(thread) = self.registry_get(&thread_id) {
+                    thread.fence_in_flight();
+                }
+                for runtime in self.extension_runtimes() {
+                    let _ = runtime.cancel_thread_work(
+                        &thread_id,
+                        request.reason.as_deref().unwrap_or("terminated"),
+                        false,
+                    );
+                }
+                if let Some(thread) = self.registry_get(&thread_id) {
                     if agos_thread::in_lane_of(&thread_id) {
                         thread.terminate(request.reason.clone());
                     } else {
@@ -90,6 +100,16 @@ impl Core {
             CloseOp::Delete => {
                 if meta.status == LifecycleState::Deleted {
                     return;
+                }
+                if let Some(thread) = self.registry_get(&thread_id) {
+                    thread.fence_in_flight();
+                }
+                for runtime in self.extension_runtimes() {
+                    let _ = runtime.cancel_thread_work(
+                        &thread_id,
+                        request.reason.as_deref().unwrap_or("deleted"),
+                        false,
+                    );
                 }
                 let bot_deleted = self.bot_deleted(&meta.bot_id);
                 if let Some(thread) = self.registry_get(&thread_id) {
@@ -151,6 +171,12 @@ impl Core {
         };
         if !meta.kind.is_ephemeral() {
             return false;
+        }
+        if let Some(thread) = self.registry_get(thread_id) {
+            thread.fence_in_flight();
+        }
+        for runtime in self.extension_runtimes() {
+            let _ = runtime.cancel_thread_work(thread_id, "thread retired", false);
         }
         let removed = {
             let mut directory = self

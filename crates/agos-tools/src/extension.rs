@@ -2,17 +2,21 @@
 //!
 //! Spec: docs/architecture/tools.md
 
+use crate::engine::{SubagentOutcome, ToolNotificationState};
+use crate::error;
 use crate::runtime::ToolRuntime;
 use crate::unavailable;
 use agos_domain::{
-    BotId, JobStatus, JobType, JsonValue, MessageId, ThreadId, Timestamp, ToolCallId, TurnId,
-    TurnSettled,
+    BotId, ContentBlock, JobStatus, JobType, JsonValue, MessageId, ThreadId, Timestamp, ToolCallId,
+    TurnId, TurnOutcome, TurnSettled,
 };
 use agos_model::TailBlock;
 use agos_thread::{
     BusySnapshot, ContextHook, ExtError, ExtensionRuntime, IdleStatus, LifecycleObserver,
-    OpaqueRow, RestoreCtx, RestoredJob, WakeCtx, WorkCounts,
+    OpaqueRow, RestoreCtx, RestoredJob, RestoredToolCall, ToolError, WakeCtx, WakeInput,
+    WorkCounts,
 };
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 fn parse_field<'a>(value: &'a JsonValue, key: &str) -> Option<&'a JsonValue> {
@@ -36,7 +40,21 @@ fn parse_bool(value: &JsonValue, key: &str) -> Option<bool> {
     }
 }
 
-fn parse_job_row(row: &OpaqueRow) -> Result<Option<RestoredJob>, ExtError> {
+fn parse_notification_state(raw: &str) -> Option<ToolNotificationState> {
+    match raw {
+        "none" => Some(ToolNotificationState::None),
+        "pending" => Some(ToolNotificationState::Pending),
+        "admitted" => Some(ToolNotificationState::Admitted),
+        "delivered" => Some(ToolNotificationState::Delivered),
+        "cancelled" => Some(ToolNotificationState::Cancelled),
+        "consumed_by_wait" => Some(ToolNotificationState::ConsumedByWait),
+        _ => None,
+    }
+}
+
+fn parse_job_row_detailed(
+    row: &OpaqueRow,
+) -> Result<Option<(RestoredJob, Option<ToolNotificationState>)>, ExtError> {
     let kind = parse_string(&row.payload, "kind");
     if kind.as_deref() != Some("job") {
         return Ok(None);
@@ -101,18 +119,64 @@ fn parse_job_row(row: &OpaqueRow) -> Result<Option<RestoredJob>, ExtError> {
         })?),
         _ => None,
     };
-    Ok(Some(RestoredJob {
-        job_id,
+    let notification_state = match parse_field(&row.payload, "notification_state") {
+        Some(JsonValue::String(value)) => {
+            Some(parse_notification_state(value).ok_or_else(|| {
+                ExtError::new(format!(
+                    "ledger row {} has invalid notification_state {value:?}",
+                    row.key
+                ))
+            })?)
+        }
+        _ => None,
+    };
+    Ok(Some((
+        RestoredJob {
+            job_id,
+            call_id,
+            turn_id,
+            reply_message_id,
+            tool_name,
+            job_type,
+            status,
+            background,
+            notification_id,
+            notification_active,
+            child_thread_id,
+        },
+        notification_state,
+    )))
+}
+
+fn parse_job_row(row: &OpaqueRow) -> Result<Option<RestoredJob>, ExtError> {
+    Ok(parse_job_row_detailed(row)?.map(|(job, _)| job))
+}
+
+fn parse_tool_row(row: &OpaqueRow) -> Result<Option<RestoredToolCall>, ExtError> {
+    let kind = parse_string(&row.payload, "kind");
+    if kind.as_deref() != Some("tool") {
+        return Ok(None);
+    }
+    let required = |key: &str| -> Result<String, ExtError> {
+        parse_string(&row.payload, key)
+            .ok_or_else(|| ExtError::new(format!("ledger row {} missing {key}", row.key)))
+    };
+    let call_id = ToolCallId::parse(required("call_id")?)
+        .map_err(|_| ExtError::new(format!("ledger row {} has invalid call_id", row.key)))?;
+    let turn_id = TurnId::parse(required("turn_id")?)
+        .map_err(|_| ExtError::new(format!("ledger row {} has invalid turn_id", row.key)))?;
+    let reply_message_id = MessageId::parse(required("reply_message_id")?).map_err(|_| {
+        ExtError::new(format!(
+            "ledger row {} has invalid reply_message_id",
+            row.key
+        ))
+    })?;
+    let tool_name = required("tool_name")?;
+    Ok(Some(RestoredToolCall {
         call_id,
         turn_id,
         reply_message_id,
         tool_name,
-        job_type,
-        status,
-        background,
-        notification_id,
-        notification_active,
-        child_thread_id,
     }))
 }
 
@@ -149,13 +213,79 @@ impl ContextHook for ToolRuntime {
 }
 
 impl LifecycleObserver for ToolRuntime {
-    fn on_turn_settled(&self, _settled: &TurnSettled) {}
+    fn on_turn_settled(&self, settled: &TurnSettled) {
+        let engine = self.engine();
+        let Some(subagent) = engine.subagent(&settled.thread_id) else {
+            return;
+        };
+        if subagent.status != crate::SubagentStatus::Running {
+            return;
+        }
+        let outcome = match settled.outcome {
+            TurnOutcome::Completed => {
+                let output = final_reply_text(self, settled);
+                SubagentOutcome::Completed {
+                    output,
+                    result: None,
+                }
+            }
+            TurnOutcome::Failed => SubagentOutcome::Failed {
+                error: ToolError::new("subagent failed").with_code(error::SUBAGENT_FAILED),
+            },
+            TurnOutcome::Cancelled => SubagentOutcome::Cancelled {
+                reason: "subagent cancelled".to_owned(),
+            },
+        };
+        let _ = engine.complete_subagent_child(&settled.thread_id, outcome);
+    }
 
     fn on_thread_closed(&self, _bot_id: &BotId, thread_id: &ThreadId) {
-        let _ = self
-            .engine()
-            .cancel_thread_jobs(thread_id, "thread closed", false);
+        let engine = self.engine();
+        if let Some(subagent) = engine.subagent(thread_id)
+            && subagent.status == crate::SubagentStatus::Running
+        {
+            let _ = engine.complete_subagent_child(
+                thread_id,
+                SubagentOutcome::Cancelled {
+                    reason: "subagent thread closed".to_owned(),
+                },
+            );
+        }
+        let _ = engine.cancel_thread_jobs(thread_id, "thread closed", false);
     }
+
+    fn on_inbox_delivered(&self, _bot_id: &BotId, _thread_id: &ThreadId, inbox_id: &MessageId) {
+        let engine = self.engine();
+        if engine.notification(inbox_id).is_some() {
+            let _ = engine.mark_notification_delivered(inbox_id);
+        }
+    }
+}
+
+fn final_reply_text(runtime: &ToolRuntime, settled: &TurnSettled) -> String {
+    let Some(reply_id) = &settled.final_reply_message_id else {
+        return String::new();
+    };
+    let Some(host) = runtime.dispatch_env().hook_host.as_ref() else {
+        return String::new();
+    };
+    let Ok(history) = host.full_history(&settled.bot_id, &settled.thread_id) else {
+        return String::new();
+    };
+    history
+        .iter_messages()
+        .find(|message| &message.id == reply_id)
+        .map(|message| {
+            message
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<String>()
+        })
+        .unwrap_or_default()
 }
 
 impl ExtensionRuntime for ToolRuntime {
@@ -166,15 +296,33 @@ impl ExtensionRuntime for ToolRuntime {
     fn restore_thread(&self, ctx: &RestoreCtx) -> Result<(), ExtError> {
         let rows = rows_from_ledger(self, ctx)?;
         let mut jobs = Vec::new();
+        let mut open_tools = Vec::new();
+        let mut notification_states = BTreeMap::new();
         for row in &rows {
-            if let Some(job) = parse_job_row(row)? {
+            if let Some((job, state)) = parse_job_row_detailed(row)? {
+                if let (Some(notification_id), Some(state)) = (&job.notification_id, state) {
+                    notification_states.insert(notification_id.clone(), state);
+                }
                 jobs.push(job);
+            } else if let Some(tool) = parse_tool_row(row)? {
+                open_tools.push(tool);
             }
         }
-        if !jobs.is_empty() {
-            let _ = self
-                .engine()
-                .apply_recovery(&ctx.bot_id, &ctx.thread_id, &jobs, &[]);
+        let running_notifications: Vec<MessageId> = jobs
+            .iter()
+            .filter(|job| job.status == JobStatus::Running)
+            .filter_map(|job| job.notification_id.clone())
+            .collect();
+        if !jobs.is_empty() || !open_tools.is_empty() {
+            let engine = self.engine();
+            let _ = engine.apply_recovery_with_notification_states(
+                &ctx.bot_id,
+                &ctx.thread_id,
+                &jobs,
+                &open_tools,
+                &notification_states,
+            );
+            reenqueue_terminal_pending(self, ctx, &running_notifications);
         }
         Ok(())
     }
@@ -200,6 +348,19 @@ impl ExtensionRuntime for ToolRuntime {
         }
     }
 
+    fn background_thread(&self, thread_id: &ThreadId) -> Vec<ToolCallId> {
+        self.engine().background_thread(thread_id).backgrounded
+    }
+
+    fn cancel_thread_work(
+        &self,
+        thread_id: &ThreadId,
+        reason: &str,
+        wake: bool,
+    ) -> Vec<ToolCallId> {
+        self.engine().cancel_thread_jobs(thread_id, reason, wake)
+    }
+
     fn converge_closed_threads(&self, closed_threads: &[ThreadId]) -> Result<(), ExtError> {
         let engine = self.engine();
         for thread_id in closed_threads {
@@ -211,6 +372,38 @@ impl ExtensionRuntime for ToolRuntime {
     fn shutdown(&self) -> Result<(), ExtError> {
         let _ = self.engine().shutdown();
         Ok(())
+    }
+}
+
+fn reenqueue_terminal_pending(
+    runtime: &ToolRuntime,
+    ctx: &RestoreCtx,
+    running_notifications: &[MessageId],
+) {
+    let engine = runtime.engine();
+    let host = runtime.dispatch_env().hook_host.as_ref();
+    for record in engine.pending_notifications() {
+        if running_notifications.contains(&record.inbox_id) {
+            // Without an injected host (unit tests) keep the raw pending recipe;
+            // with kernel wiring, thread recovery enqueues a wake=false synthetic
+            // cancellation notification, so confirm admission here.
+            if host.is_some() {
+                let _ = engine.mark_notification_admitted(&record.inbox_id);
+            }
+            continue;
+        }
+        let Some(host) = host else {
+            continue;
+        };
+        let Some(item) = record.item.clone() else {
+            continue;
+        };
+        if host
+            .wake_thread(&ctx.thread_id, WakeInput::new(item))
+            .is_ok()
+        {
+            let _ = engine.mark_notification_admitted(&record.inbox_id);
+        }
     }
 }
 

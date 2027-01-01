@@ -11,6 +11,7 @@ impl Thread {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.stop_fenced = false;
             let had_gate = state.pending_gate.take().is_some();
             if state.phase == ExecutionPhase::GatePending {
                 state.phase = ExecutionPhase::Idle;

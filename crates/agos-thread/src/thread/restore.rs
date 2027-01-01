@@ -210,6 +210,7 @@ impl Thread {
             model_projection: config.model_projection,
             task_tag: config.task_tag,
             budgets: config.budgets,
+            max_model_retries: config.max_model_retries,
             lifecycle: status,
             phase: ExecutionPhase::Idle,
             chain: HistoryChain::from_head(data.head),
@@ -224,6 +225,7 @@ impl Thread {
             pending_error_for_user: None,
             error_context: None,
             closed_notified: status != LifecycleState::Active,
+            stop_fenced: false,
             task_instruction: config.hint.as_ref().map(|hint| hint.text.clone()),
             attempt_counter: 0,
             recovery: Some(RecoveryInput {
@@ -719,6 +721,20 @@ impl Thread {
 
     /// Kick activation for recovered work after scheduler registration.
     pub fn resume_recovered_work(self: &Arc<Self>) {
+        let awaiting_slot = {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state
+                .active
+                .as_ref()
+                .is_some_and(|active| matches!(active.current, CurrentPhase::AwaitingSlot { .. }))
+        };
+        if awaiting_slot {
+            self.host.request_wake(self.id.clone());
+            return;
+        }
         self.try_start_activation(true);
     }
 

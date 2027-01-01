@@ -39,8 +39,6 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 
-const MAX_MODEL_RETRIES: u32 = 3;
-
 thread_local! {
     static ACTIVE_LANES: RefCell<Vec<ThreadId>> = const { RefCell::new(Vec::new()) };
 }
@@ -131,6 +129,8 @@ pub struct ThreadConfig {
     pub budgets: TaskBudgets,
     /// Optional synthetic instruction hint.
     pub hint: Option<HintSpec>,
+    /// Maximum retryable model error retries per turn (default 3).
+    pub max_model_retries: u32,
     /// Environment services.
     pub env: ThreadEnv,
 }
@@ -157,6 +157,7 @@ impl ThreadConfig {
             task_tag: None,
             budgets: TaskBudgets::default(),
             hint: None,
+            max_model_retries: 3,
             env: ThreadEnv::new(host, driver),
         }
     }
@@ -373,6 +374,7 @@ struct ThreadState {
     model_projection: ProjectionScope,
     task_tag: Option<TaskTag>,
     budgets: TaskBudgets,
+    max_model_retries: u32,
     lifecycle: LifecycleState,
     phase: ExecutionPhase,
     chain: HistoryChain,
@@ -387,6 +389,7 @@ struct ThreadState {
     pending_error_for_user: Option<agos_domain::TerminalErrorRef>,
     error_context: Option<(MessageId, agos_domain::TerminalErrorRef)>,
     closed_notified: bool,
+    stop_fenced: bool,
     task_instruction: Option<String>,
     attempt_counter: u64,
     recovery: Option<RecoveryInput>,
@@ -520,6 +523,7 @@ impl Thread {
             model_projection: config.model_projection,
             task_tag: config.task_tag,
             budgets: config.budgets,
+            max_model_retries: config.max_model_retries,
             lifecycle: LifecycleState::Active,
             phase: ExecutionPhase::Idle,
             chain: HistoryChain::new(),
@@ -534,6 +538,7 @@ impl Thread {
             pending_error_for_user: None,
             error_context: None,
             closed_notified: false,
+            stop_fenced: false,
             task_instruction: config.hint.as_ref().map(|hint| hint.text.clone()),
             attempt_counter: 0,
             recovery: None,
@@ -804,6 +809,15 @@ impl Thread {
         self.submit_command(ThreadCommand::GateComplete { gate_id, outcome });
     }
 
+    /// Mark in-flight tool results as fenced until the lane processes the stop.
+    pub fn fence_in_flight(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.stop_fenced = true;
+    }
+
     /// Interrupt the thread.
     pub fn interrupt(self: &Arc<Self>) {
         self.submit_command(ThreadCommand::Interrupt { reason: None });
@@ -843,6 +857,29 @@ impl Thread {
         let (tx, rx) = sync_channel(1);
         self.push_lane(LaneMessage::DeleteTombstoneReply { reason, reply: tx });
         let _ = rx.recv();
+    }
+
+    /// Find an existing pending inbox or own-tail message id for a dedup key.
+    pub fn dedup_message_id(&self, dedup_key: &str) -> Option<MessageId> {
+        if dedup_key.is_empty() {
+            return None;
+        }
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(item) = state
+            .inbox
+            .pending_items()
+            .into_iter()
+            .find(|item| item.dedup_key == dedup_key)
+        {
+            return Some(item.id);
+        }
+        let own = state.chain.own_history(&state.id);
+        own.iter_messages()
+            .find(|message| message.dedup_key == dedup_key)
+            .map(|message| message.id.clone())
     }
 
     /// Look up whether a dedup key exists in this thread's own tail (prefix excluded).
@@ -982,7 +1019,56 @@ impl Thread {
                 let _ = reply.send(point);
             }
             ThreadCommand::SlotGranted { serial } => self.handle_slot_granted(serial),
+            ThreadCommand::ExtensionEvent { payload } => self.handle_extension_event(payload),
         }
+    }
+
+    fn handle_extension_event(self: &Arc<Self>, payload: EventPayload) {
+        let batch = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.lifecycle != LifecycleState::Active {
+                return;
+            }
+            match &payload {
+                EventPayload::InboxCancelled(notice) => {
+                    if state.inbox.cancel(&notice.inbox_id).is_err() {
+                        return;
+                    }
+                }
+                EventPayload::JobStarted(started) => {
+                    let snapshot = JobSnapshot {
+                        job_id: started.job_id.clone(),
+                        call_id: started.call_id.clone(),
+                        tool_name: started.tool_name.clone(),
+                        job_type: started.job_type,
+                        status: agos_domain::JobStatus::Running,
+                        child_thread_id: started.child_thread_id.clone(),
+                    };
+                    if let Some(existing) = state
+                        .active_jobs
+                        .iter_mut()
+                        .find(|job| job.job_id == started.job_id)
+                    {
+                        *existing = snapshot;
+                    } else {
+                        state.active_jobs.push(snapshot);
+                    }
+                }
+                EventPayload::JobCompleted(completed) => {
+                    state
+                        .active_jobs
+                        .retain(|job| job.job_id != completed.job_id);
+                }
+                _ => {}
+            }
+            let now = self.host.now();
+            let event = self.event(now, payload);
+            self.seal_durable(&mut state, vec![event], Vec::new())
+        };
+        self.publish(vec![batch]);
     }
 
     fn event(&self, now: Timestamp, payload: EventPayload) -> EventEnvelope {
@@ -1051,6 +1137,14 @@ impl Thread {
     fn notify_closed(&self) {
         for observer in &self.hooks.lifecycle_observers {
             observer.on_thread_closed(&self.bot_id, &self.id);
+        }
+    }
+
+    fn notify_inbox_delivered(&self, delivered: &[MessageId]) {
+        for inbox_id in delivered {
+            for observer in &self.hooks.lifecycle_observers {
+                observer.on_inbox_delivered(&self.bot_id, &self.id, inbox_id);
+            }
         }
     }
 

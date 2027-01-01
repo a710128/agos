@@ -48,18 +48,18 @@ impl ProjectionSnapshot {
     }
 }
 
-/// Convert tool specs into neutral model definitions.
+/// Convert tool specs into neutral model definitions with real JSON schemas.
 ///
-/// The thread crate intentionally does not depend on a JSON toolkit, so tool
-/// parameter schemas are projected by tools through the model layer; the
-/// stable name/description pair is passed here with a null default schema.
-// TODO(S6): convert ToolSpec.parameters (domain JsonValue) to the model JSON
-// schema here/through a model-layer helper before claiming full real-driver schema support.
+/// Domain parameter values are converted through the model-layer helper; the
+/// thread crate does not depend on a JSON toolkit directly.
 pub(crate) fn tool_definitions(specs: &[ToolSpec]) -> Vec<ToolDefinition> {
     specs
         .iter()
         .map(|spec| {
-            let mut definition = ToolDefinition::new(spec.name.as_str(), Default::default());
+            let mut definition = ToolDefinition::new(
+                spec.name.as_str(),
+                agos_model::tool_schema_from_domain(&spec.parameters),
+            );
             if let Some(description) = &spec.description {
                 definition = definition.with_description(description.clone());
             }

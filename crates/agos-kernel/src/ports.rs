@@ -28,6 +28,8 @@ pub struct RuntimeHostConfig {
     pub pool_workers: usize,
     /// Optional bounded execution pool queue capacity.
     pub pool_queue_capacity: Option<usize>,
+    /// Maximum retryable model error retries per turn.
+    pub max_model_retries: u32,
 }
 
 impl Default for RuntimeHostConfig {
@@ -36,6 +38,7 @@ impl Default for RuntimeHostConfig {
             scheduler: SchedulerConfig::default(),
             pool_workers: 4,
             pool_queue_capacity: None,
+            max_model_retries: 3,
         }
     }
 }
@@ -61,6 +64,12 @@ impl RuntimeHostConfig {
     /// Set the scheduler configuration.
     pub fn with_scheduler(mut self, scheduler: SchedulerConfig) -> Self {
         self.scheduler = scheduler;
+        self
+    }
+
+    /// Set the per-turn retryable model error retry limit.
+    pub fn with_max_model_retries(mut self, max_model_retries: u32) -> Self {
+        self.max_model_retries = max_model_retries;
         self
     }
 }

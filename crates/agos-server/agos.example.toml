@@ -1,0 +1,77 @@
+# Example agos-server config.toml.
+# Strict parsing: unknown keys, wrong types, and invalid values are rejected.
+# Place this file at <home>/config.toml or pass --config <path>.
+
+home = "/var/lib/agos"
+
+[socket]
+# Default: <home>/run/agos.sock
+# path = "/var/lib/agos/run/agos.sock"
+mode = "0600"
+
+[models.main]
+# Deterministic Mock driver; script_file is optional JSON MockStep script.
+kind = "mock"
+# script_file = "/etc/agos/mock-script.json"
+#
+# Real provider example:
+# kind = "rig"
+# provider = "openai_compatible" # openai | openai_compatible | anthropic | gemini
+# model = "your-model"
+# base_url = "https://gateway.example/v1"
+# # exactly one of api_key_env or api_key_file is required
+# api_key_env = "AGOS_MODEL_API_KEY"
+# api_key_file = "/etc/agos/model.key"
+# timeout_ms = 60000
+# stream = true
+
+# Optional background/internal model; omitted reuses the main driver.
+# [models.background]
+# kind = "rig"
+# provider = "openai_compatible"
+# model = "your-small-model"
+# base_url = "https://gateway.example/v1"
+# api_key_env = "AGOS_BACKGROUND_API_KEY"
+
+[scheduler]
+max_concurrent_requests = 0 # 0 = unlimited
+max_queued_turns = 1024
+retry_max_attempts = 3
+pool_workers = 4
+# pool_queue_capacity = 256
+
+# [[scheduler.pools]]
+# driver = "rig"
+# model = "*"
+# limit = 2
+
+[tools]
+max_terminal_jobs = 1024
+max_notifications = 1024
+max_terminal_subagents = 1024
+
+[memory]
+enabled = true
+# Remaining fields default to agos-bot MemoryConfig defaults:
+# recall_timeout_ms = 10000
+# recall_recent = 6
+# recall_window_chars = 4000
+# recall_max_items = 8
+# inject_max_lines = 200
+# inject_max_line_chars = 200
+# collector_concurrency = 1
+# collector_max_corrections = 2
+# collector_max_dispatch = 3
+# collector_backoff_base_ms = 1000
+# collector_backoff_max_ms = 60000
+# tidy_window_start_hour = 3
+# tidy_window_end_hour = 8
+# tidy_page_soft_lines = 120
+# tidy_shard_soft_lines = 200
+# shard_hard_bytes = 262144
+# shard_hard_lines = 2000
+
+[server]
+outbound_queue_capacity = 64
+# max_connections = 64
+shutdown_timeout_ms = 5000

@@ -676,6 +676,7 @@ impl Scheduler {
         let Some(state) = self.threads.get_mut(thread_id) else {
             return;
         };
+        state.running_tools = false;
         let effective_priority = state.effective_priority;
         let previous = std::mem::replace(&mut state.queue, QueueState::Idle);
         match previous {
