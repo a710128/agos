@@ -7,8 +7,8 @@ mod memory_common;
 use std::fs;
 
 use agos_bot::memory::{
-    EntryListQuery, EntrySearchQuery, MemoryCategory, MemoryConfig, MemoryError, MemoryOrigin,
-    MemoryPath, MemoryScope, MemoryStatus, NewEntry, TimeOfDay, parse_entries_file,
+    EntryListQuery, EntrySearchQuery, JournalQuery, MemoryCategory, MemoryConfig, MemoryError,
+    MemoryOrigin, MemoryPath, MemoryScope, MemoryStatus, NewEntry, TimeOfDay, parse_entries_file,
     parse_entry_locator,
 };
 use memory_common::{
@@ -669,7 +669,6 @@ fn read_only_queries_search_and_index_snapshot() {
     assert_eq!(index.journal.len(), 0);
     let dir = memory_dir(&home, &active);
     assert!(dir.join("index").join("entries.jsonl").is_file());
-    assert!(dir.join("index").join("journal.jsonl").is_file());
     assert!(dir.join("index").join("manifest.json").is_file());
     let index_text = read_text(&dir.join("index").join("entries.jsonl"));
     assert!(index_text.contains("\"id\":\"R-0001\""));
@@ -693,7 +692,7 @@ fn read_only_queries_search_and_index_snapshot() {
     fs::write(dir.join("index").join("entries.jsonl"), fake).expect("write fake index");
     fs::write(
         dir.join("index").join("manifest.json"),
-        "{\"schema_version\":1,\"entry_count\":1,\"journal_count\":0}\n",
+        "{\"schema_version\":1,\"entry_count\":1,\"journal_dates\":[]}\n",
     )
     .expect("write fake manifest");
     let reopened = open_memory(&home, &active);
@@ -730,6 +729,11 @@ fn entry_parse_diagnostics_skip_malformed_lines_without_crashing() {
             .iter()
             .any(|diag| diag.kind == "entry_parse" && diag.line == Some(2))
     );
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diag| diag.kind == "entry_unexpected_line" && diag.line == Some(3))
+    );
     let entries = reopened
         .list_entries(&active, &EntryListQuery::default())
         .expect("list");
@@ -739,6 +743,21 @@ fn entry_parse_diagnostics_skip_malformed_lines_without_crashing() {
         .append_entry(&active, draft(MemoryCategory::Rules, "another good"))
         .expect("append after malformed");
     assert_eq!(ok.id.to_canonical_string(), "R-0002");
+    // Lossy old content (malformed line + prose) is backed up, not dropped.
+    let backup = read_text(&dir.join("rules.md.bak"));
+    assert!(backup.contains("- [R-0002] broken without metadata"));
+    assert!(backup.contains("not an entry prose"));
+    let active_text = read_text(&rules_path);
+    assert!(!active_text.contains("broken without metadata"));
+    assert!(!active_text.contains("not an entry prose"));
+    let clean = open_memory(&home, &active);
+    assert!(
+        clean
+            .diagnostics(&active)
+            .expect("diagnostics")
+            .iter()
+            .all(|diag| diag.kind != "entry_parse" && diag.kind != "entry_unexpected_line")
+    );
 }
 
 #[test]
@@ -827,6 +846,17 @@ fn symlink_escape_is_rejected_and_outside_files_are_untouched() {
         fs::write(&outside_journal, "outside journal bytes").expect("outside journal");
         symlink(&outside_journal, journal_dir.join("2027-01-03.jsonl")).expect("symlink journal");
         let reopened = open_memory(&home, &active);
+        // Journal day loading is lazy: the symlink is detected when the date
+        // is queried (or appended), not on open.
+        let _ = reopened
+            .search_journal(
+                &active,
+                &JournalQuery {
+                    date: Some("2027-01-03".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .expect("lazy journal query");
         assert!(
             reopened
                 .diagnostics(&active)

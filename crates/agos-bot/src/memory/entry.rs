@@ -612,13 +612,34 @@ pub struct ParsedEntry {
     pub line_end: usize,
 }
 
-/// Diagnostic for one malformed line/block inside an entry file.
+/// Classification of an entry-file parse diagnostic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryParseDiagnosticKind {
+    /// A line/block that looks like an entry but is malformed or invalid.
+    MalformedEntry,
+    /// Unexpected non-empty non-entry text (prose/headings/index text) outside
+    /// an entry; tolerated on read, diagnosed so rewrites can back it up.
+    UnexpectedText,
+}
+
+/// Diagnostic for one malformed line/block or unexpected non-entry text inside
+/// an entry file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntryParseDiagnostic {
+    /// Diagnostic classification.
+    pub kind: EntryParseDiagnosticKind,
     /// 1-based line number.
     pub line: usize,
     /// Sanitized diagnostic message.
     pub message: String,
+}
+
+impl EntryParseDiagnostic {
+    /// Whether this diagnostic blocks staged rewrites (malformed entry vs
+    /// tolerated prose/index text).
+    pub fn is_malformed_entry(&self) -> bool {
+        self.kind == EntryParseDiagnosticKind::MalformedEntry
+    }
 }
 
 /// Result of parsing one entry file.
@@ -691,6 +712,7 @@ pub fn parse_entries_file(path: &MemoryPath, text: &str, config: &MemoryConfig) 
         return ParsedEntryFile {
             entries: Vec::new(),
             diagnostics: vec![EntryParseDiagnostic {
+                kind: EntryParseDiagnosticKind::MalformedEntry,
                 line: 1,
                 message: "journal file is not an entry file".to_owned(),
             }],
@@ -706,6 +728,11 @@ pub fn parse_entries_file(path: &MemoryPath, text: &str, config: &MemoryConfig) 
                     continue;
                 }
                 if !line.starts_with("- [") {
+                    result.diagnostics.push(EntryParseDiagnostic {
+                        kind: EntryParseDiagnosticKind::UnexpectedText,
+                        line: line_number,
+                        message: "unexpected non-entry text line".to_owned(),
+                    });
                     continue;
                 }
                 match parse_flat_line(line_number, line, config) {
@@ -717,10 +744,12 @@ pub fn parse_entries_file(path: &MemoryPath, text: &str, config: &MemoryConfig) 
                         });
                     }
                     Ok(_) => result.diagnostics.push(EntryParseDiagnostic {
+                        kind: EntryParseDiagnosticKind::MalformedEntry,
                         line: line_number,
                         message: "entry category does not match file".to_owned(),
                     }),
                     Err(message) => result.diagnostics.push(EntryParseDiagnostic {
+                        kind: EntryParseDiagnosticKind::MalformedEntry,
                         line: line_number,
                         message,
                     }),
@@ -775,6 +804,13 @@ fn parse_knowledge_blocks(text: &str, config: &MemoryConfig, result: &mut Parsed
     while index < lines.len() {
         let line = lines[index];
         if !line.starts_with("## [") {
+            if !line.is_empty() {
+                result.diagnostics.push(EntryParseDiagnostic {
+                    kind: EntryParseDiagnosticKind::UnexpectedText,
+                    line: index + 1,
+                    message: "unexpected non-entry knowledge prose line".to_owned(),
+                });
+            }
             index += 1;
             continue;
         }
@@ -785,6 +821,7 @@ fn parse_knowledge_blocks(text: &str, config: &MemoryConfig, result: &mut Parsed
         };
         let Some((id_part, after_id)) = rest.split_once(']') else {
             result.diagnostics.push(EntryParseDiagnostic {
+                kind: EntryParseDiagnosticKind::MalformedEntry,
                 line: header_line,
                 message: "malformed knowledge block header".to_owned(),
             });
@@ -795,6 +832,7 @@ fn parse_knowledge_blocks(text: &str, config: &MemoryConfig, result: &mut Parsed
             Ok(id) if id.category() == MemoryCategory::Knowledge => id,
             _ => {
                 result.diagnostics.push(EntryParseDiagnostic {
+                    kind: EntryParseDiagnosticKind::MalformedEntry,
                     line: header_line,
                     message: "invalid knowledge entry id".to_owned(),
                 });
@@ -806,6 +844,7 @@ fn parse_knowledge_blocks(text: &str, config: &MemoryConfig, result: &mut Parsed
         let meta_line_index = index + 1;
         let Some(meta_line) = lines.get(meta_line_index) else {
             result.diagnostics.push(EntryParseDiagnostic {
+                kind: EntryParseDiagnosticKind::MalformedEntry,
                 line: header_line,
                 message: "knowledge block missing metadata line".to_owned(),
             });
@@ -817,6 +856,7 @@ fn parse_knowledge_blocks(text: &str, config: &MemoryConfig, result: &mut Parsed
             .and_then(|value| value.strip_suffix(META_CLOSE))
         else {
             result.diagnostics.push(EntryParseDiagnostic {
+                kind: EntryParseDiagnosticKind::MalformedEntry,
                 line: header_line,
                 message: "knowledge block missing metadata comment".to_owned(),
             });
@@ -827,6 +867,7 @@ fn parse_knowledge_blocks(text: &str, config: &MemoryConfig, result: &mut Parsed
             Ok(entry) => entry,
             Err(message) => {
                 result.diagnostics.push(EntryParseDiagnostic {
+                    kind: EntryParseDiagnosticKind::MalformedEntry,
                     line: header_line,
                     message: format!("invalid metadata: {message}"),
                 });
@@ -836,6 +877,7 @@ fn parse_knowledge_blocks(text: &str, config: &MemoryConfig, result: &mut Parsed
         };
         if entry.id != id {
             result.diagnostics.push(EntryParseDiagnostic {
+                kind: EntryParseDiagnosticKind::MalformedEntry,
                 line: header_line,
                 message: "knowledge header id does not match metadata id".to_owned(),
             });
@@ -844,6 +886,7 @@ fn parse_knowledge_blocks(text: &str, config: &MemoryConfig, result: &mut Parsed
         }
         if entry.title != title {
             result.diagnostics.push(EntryParseDiagnostic {
+                kind: EntryParseDiagnosticKind::MalformedEntry,
                 line: header_line,
                 message: "knowledge header title does not match metadata title".to_owned(),
             });
@@ -864,6 +907,7 @@ fn parse_knowledge_blocks(text: &str, config: &MemoryConfig, result: &mut Parsed
         entry.normalize();
         if let Err(error) = entry.validate(config) {
             result.diagnostics.push(EntryParseDiagnostic {
+                kind: EntryParseDiagnosticKind::MalformedEntry,
                 line: header_line,
                 message: format!("entry validation failed: {error}"),
             });

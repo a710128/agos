@@ -1,16 +1,18 @@
-//! Derived text index over memory entry files and daily journal files.
+//! Derived text index over memory entry files and per-day journal files.
 //!
 //! Spec: docs/architecture/memory-retrieval.md, docs/architecture/memory-store.md
 //!
 //! The index is a derived view only: memory files and journal files remain the
-//! source of truth. Index files live under `index/` as UTF-8 text/JSONL and are
-//! rebuilt automatically when missing, stale, or corrupt. No embedding or
-//! external search dependency is used.
+//! source of truth. Entry index lives in `index/entries.jsonl`; journal index
+//! is split per day under `index/journal/<YYYY-MM-DD>.jsonl` so opening a store
+//! or querying one date never reads all historical journal index files. Index
+//! files are rebuilt automatically when missing, stale, or corrupt. No
+//! embedding or external search dependency is used.
 
 use serde_json::{Map, Value, json};
 
 use crate::memory::entry::{MemoryEntry, MemoryOrigin, MemoryStatus};
-use crate::memory::error::{MemoryError, MemoryResult};
+use crate::memory::error::MemoryResult;
 use crate::memory::journal::JournalRecord;
 use crate::memory::paths::{MemoryCategory, MemoryPath};
 
@@ -18,10 +20,69 @@ use crate::memory::paths::{MemoryCategory, MemoryPath};
 pub const INDEX_SCHEMA_VERSION: u32 = 1;
 /// Relative path of the derived entry index file.
 pub const ENTRY_INDEX_FILE: &str = "index/entries.jsonl";
-/// Relative path of the derived journal index file.
-pub const JOURNAL_INDEX_FILE: &str = "index/journal.jsonl";
 /// Relative path of the derived index manifest.
 pub const INDEX_MANIFEST_FILE: &str = "index/manifest.json";
+
+/// Relative path of one derived per-day journal index file.
+pub fn journal_index_file(date: &str) -> String {
+    format!("index/journal/{date}.jsonl")
+}
+
+/// Derived index manifest (entry count + journal dates with index shards).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexManifest {
+    /// Schema version.
+    pub schema_version: u32,
+    /// Number of entry index records.
+    pub entry_count: usize,
+    /// Sorted journal dates present in the namespace.
+    pub journal_dates: Vec<String>,
+}
+
+impl IndexManifest {
+    /// Build a manifest from counts and sorted journal dates.
+    pub fn new(entry_count: usize, journal_dates: impl IntoIterator<Item = String>) -> Self {
+        let mut dates: Vec<String> = journal_dates.into_iter().collect();
+        dates.sort();
+        dates.dedup();
+        Self {
+            schema_version: INDEX_SCHEMA_VERSION,
+            entry_count,
+            journal_dates: dates,
+        }
+    }
+
+    /// Render deterministic pretty JSON text.
+    pub fn render(&self) -> String {
+        let value = json!({
+            "schema_version": self.schema_version,
+            "entry_count": self.entry_count,
+            "journal_dates": &self.journal_dates,
+        });
+        serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_owned()) + "\n"
+    }
+
+    /// Parse and validate manifest text.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let value: Value =
+            serde_json::from_str(text).map_err(|_| "invalid manifest JSON".to_owned())?;
+        let object = value
+            .as_object()
+            .ok_or_else(|| "manifest must be an object".to_owned())?;
+        let schema = required_u64(object, "schema_version")?;
+        if schema != u64::from(INDEX_SCHEMA_VERSION) {
+            return Err("unsupported manifest schema_version".to_owned());
+        }
+        let entry_count = usize::try_from(required_u64(object, "entry_count")?)
+            .map_err(|_| "entry_count out of range".to_owned())?;
+        let journal_dates = required_string_array(object, "journal_dates")?;
+        Ok(Self {
+            schema_version: INDEX_SCHEMA_VERSION,
+            entry_count,
+            journal_dates,
+        })
+    }
+}
 
 /// Derived index record for one entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,7 +221,7 @@ pub struct JournalIndexRecord {
     pub logical_path: String,
     /// Timestamp ms.
     pub ts: u64,
-    /// Kind.
+    /// Record kind.
     pub kind: String,
     /// Thread id.
     pub thread_id: String,
@@ -252,7 +313,7 @@ impl JournalIndexRecord {
     }
 }
 
-/// Complete derived index snapshot.
+/// Complete derived index snapshot (explicit full snapshot API).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DerivedIndex {
     /// Schema version.
@@ -286,67 +347,80 @@ impl DerivedIndex {
             journal,
         }
     }
+}
 
-    /// Render the derived index files (`index/entries.jsonl`,
-    /// `index/journal.jsonl`, `index/manifest.json`).
-    pub fn render_files(&self) -> MemoryResult<Vec<(String, String)>> {
-        let mut entries_text = String::new();
-        for record in &self.entries {
-            entries_text.push_str(&record.to_json());
-            entries_text.push('\n');
-        }
-        let mut journal_text = String::new();
-        for record in &self.journal {
-            journal_text.push_str(&record.to_json());
-            journal_text.push('\n');
-        }
-        let manifest = serde_json::to_string_pretty(&json!({
-            "schema_version": self.schema_version,
-            "entry_count": self.entries.len(),
-            "journal_count": self.journal.len(),
-        }))
-        .map_err(|_| MemoryError::InvalidConfig("failed to render index manifest".to_owned()))?;
-        Ok(vec![
-            (ENTRY_INDEX_FILE.to_owned(), entries_text),
-            (JOURNAL_INDEX_FILE.to_owned(), journal_text),
-            (INDEX_MANIFEST_FILE.to_owned(), format!("{manifest}\n")),
-        ])
+/// Render entry index JSONL text.
+pub fn render_entry_index(records: &[EntryIndexRecord]) -> String {
+    let mut text = String::new();
+    for record in records {
+        text.push_str(&record.to_json());
+        text.push('\n');
     }
+    text
+}
 
-    /// Parse derived index files and verify manifest counts.
-    pub fn parse_files(
-        entries_text: &str,
-        journal_text: &str,
-        manifest_text: &str,
-    ) -> Result<Self, String> {
-        let manifest: Value =
-            serde_json::from_str(manifest_text).map_err(|_| "invalid manifest JSON".to_owned())?;
-        let object = manifest
-            .as_object()
-            .ok_or_else(|| "manifest must be an object".to_owned())?;
-        let schema = required_u64(object, "schema_version")?;
-        if schema != u64::from(INDEX_SCHEMA_VERSION) {
-            return Err("unsupported manifest schema_version".to_owned());
-        }
-        let entry_count = required_u64(object, "entry_count")?;
-        let journal_count = required_u64(object, "journal_count")?;
-        let mut entries = Vec::new();
-        for line in entries_text.lines().filter(|line| !line.trim().is_empty()) {
-            entries.push(EntryIndexRecord::parse(line)?);
-        }
-        let mut journal = Vec::new();
-        for line in journal_text.lines().filter(|line| !line.trim().is_empty()) {
-            journal.push(JournalIndexRecord::parse(line)?);
-        }
-        if entries.len() as u64 != entry_count || journal.len() as u64 != journal_count {
-            return Err("manifest counts do not match index files".to_owned());
-        }
-        Ok(Self {
-            schema_version: INDEX_SCHEMA_VERSION,
-            entries,
-            journal,
-        })
+/// Parse entry index JSONL text.
+pub fn parse_entry_index(text: &str) -> Result<Vec<EntryIndexRecord>, String> {
+    let mut records = Vec::new();
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        records.push(EntryIndexRecord::parse(line)?);
     }
+    Ok(records)
+}
+
+/// Render one day's derived journal index JSONL text.
+pub fn render_journal_day_index(records: &[JournalIndexRecord]) -> String {
+    let mut text = String::new();
+    for record in records {
+        text.push_str(&record.to_json());
+        text.push('\n');
+    }
+    text
+}
+
+/// Parse one day's derived journal index JSONL text.
+pub fn parse_journal_day_index(text: &str) -> Result<Vec<JournalIndexRecord>, String> {
+    let mut records = Vec::new();
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        records.push(JournalIndexRecord::parse(line)?);
+    }
+    Ok(records)
+}
+
+/// Render a complete derived index from an explicit snapshot (used by tests or
+/// callers that want all records in memory).
+pub fn render_full_index(index: &DerivedIndex) -> MemoryResult<Vec<(String, String)>> {
+    let manifest = IndexManifest::new(
+        index.entries.len(),
+        index
+            .journal
+            .iter()
+            .map(|record| record.date.clone())
+            .collect::<Vec<_>>(),
+    );
+    let mut files = vec![
+        (
+            ENTRY_INDEX_FILE.to_owned(),
+            render_entry_index(&index.entries),
+        ),
+        (INDEX_MANIFEST_FILE.to_owned(), manifest.render()),
+    ];
+    // Group journal records by date and emit one derived file per day.
+    let mut by_date: std::collections::BTreeMap<String, Vec<JournalIndexRecord>> =
+        std::collections::BTreeMap::new();
+    for record in &index.journal {
+        by_date
+            .entry(record.date.clone())
+            .or_default()
+            .push(record.clone());
+    }
+    for (date, records) in by_date {
+        files.push((
+            journal_index_file(&date),
+            render_journal_day_index(&records),
+        ));
+    }
+    Ok(files)
 }
 
 fn required_str<'a>(object: &'a Map<String, Value>, key: &str) -> Result<&'a str, String> {

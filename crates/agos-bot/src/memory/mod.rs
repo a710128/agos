@@ -38,7 +38,7 @@ pub use state::{
     IdCounters, JournalState, MemoryState, PendingTask, STATE_SCHEMA_VERSION, TidyState,
 };
 pub use store::{
-    EntryDetail, EntryListQuery, EntrySearchQuery, EntrySummary, LogicalFileSummary,
+    EntryDetail, EntryListQuery, EntrySearchQuery, EntrySummary, IndexSummary, LogicalFileSummary,
     MemoryDiagnostic, MemoryStore,
 };
 pub use tools::{

@@ -4,37 +4,43 @@
 //!
 //! Spec: docs/architecture/memory-store.md, docs/architecture/memory-retrieval.md
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs::File;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use agos_domain::{Bot, BotId, BotStatus};
 
 use crate::memory::atomic::{
-    append_text_bytes, apply_staged_text_files, atomic_write_text, cleanup_stale_temp_files,
-    quarantine_relative, read_optional_text, relative_path, resolve_existing_dir_secure,
+    MAX_FILE_BYTES, append_text_bytes, apply_staged_text_files, backup_relative,
+    cleanup_stale_temp_files, file_ends_with_newline, quarantine_relative, read_optional_text,
+    relative_path, resolve_existing_dir_secure, resolve_secure, tighten_memory_tree_permissions,
     validate_text_bytes,
 };
 use crate::memory::config::MemoryConfig;
 use crate::memory::entry::{
-    EntryId, MemoryEntry, MemoryOrigin, MemoryScope, MemoryStatus, NewEntry, parse_entries_file,
-    parse_entry_locator, serialize_entries_file,
+    EntryId, MemoryEntry, MemoryOrigin, MemoryScope, MemoryStatus, NewEntry, ParsedEntry,
+    parse_entries_file, parse_entry_locator, serialize_entries_file,
 };
 use crate::memory::error::{MemoryError, MemoryResult};
 use crate::memory::index::{
-    DerivedIndex, ENTRY_INDEX_FILE, EntryIndexRecord, INDEX_MANIFEST_FILE, JOURNAL_INDEX_FILE,
-    JournalIndexRecord,
+    DerivedIndex, ENTRY_INDEX_FILE, EntryIndexRecord, INDEX_MANIFEST_FILE, IndexManifest,
+    JournalIndexRecord, journal_index_file, parse_journal_day_index, render_entry_index,
+    render_journal_day_index,
 };
 use crate::memory::journal::{
     DEFAULT_QUERY_LIMIT, JournalAppend, JournalHit, JournalQuery, JournalRecord, JournalRecordView,
 };
-use crate::memory::paths::{MemoryCategory, MemoryPath};
+use crate::memory::paths::{MemoryCategory, MemoryPath, is_valid_date};
 use crate::memory::state::MemoryState;
 
 /// Relative path of the internal state file.
 const STATE_RELATIVE: &str = "state.json";
 const DEFAULT_LIST_LIMIT: usize = 100;
 const MAX_LIST_LIMIT: usize = 200;
+/// Maximum number of lazily loaded journal day files kept in memory.
+const JOURNAL_CACHE_MAX_DAYS: usize = 4;
 
 /// Non-fatal diagnostic collected while loading/recovering memory files.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,6 +154,15 @@ pub struct LogicalFileSummary {
     pub journal_dates: Vec<String>,
 }
 
+/// Lightweight derived index summary that does not read journal day files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexSummary {
+    /// Number of entry index records.
+    pub entry_count: usize,
+    /// Journal dates discovered on disk (no journal contents loaded).
+    pub journal_dates: Vec<String>,
+}
+
 /// Filter for listing memory entries.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EntryListQuery {
@@ -202,13 +217,23 @@ struct LocatedJournal {
     line: usize,
 }
 
+#[derive(Debug, Clone, Default)]
+struct CachedJournalDay {
+    records: Vec<LocatedJournal>,
+    raw_line_count: usize,
+    trailing_partial: bool,
+    exists: bool,
+}
+
 struct StoreInner {
     bot_status: BotStatus,
     state: MemoryState,
     entries: Vec<LocatedEntry>,
-    journal: Vec<LocatedJournal>,
+    journal_dates: BTreeSet<String>,
+    journal_cache: BTreeMap<String, CachedJournalDay>,
+    journal_cache_lru: VecDeque<String>,
+    journal_diagnostics: BTreeMap<String, Vec<MemoryDiagnostic>>,
     diagnostics: Vec<MemoryDiagnostic>,
-    index: DerivedIndex,
     temp_seq: u64,
 }
 
@@ -218,9 +243,11 @@ impl StoreInner {
             bot_status,
             state: MemoryState::new(),
             entries: Vec::new(),
-            journal: Vec::new(),
+            journal_dates: BTreeSet::new(),
+            journal_cache: BTreeMap::new(),
+            journal_cache_lru: VecDeque::new(),
+            journal_diagnostics: BTreeMap::new(),
             diagnostics: Vec::new(),
-            index: DerivedIndex::default(),
             temp_seq: 0,
         }
     }
@@ -229,12 +256,92 @@ impl StoreInner {
         self.diagnostics.push(diagnostic);
     }
 
-    fn write_text(&mut self, root: &Path, relative: &Path, text: &str) -> MemoryResult<()> {
-        atomic_write_text(root, relative, text, &mut self.temp_seq)
+    fn all_diagnostics(&self) -> Vec<MemoryDiagnostic> {
+        let mut all = self.diagnostics.clone();
+        for diagnostics in self.journal_diagnostics.values() {
+            all.extend(diagnostics.iter().cloned());
+        }
+        all
     }
 
     fn apply_staged(&mut self, root: &Path, files: &[(PathBuf, Vec<u8>)]) -> MemoryResult<()> {
         apply_staged_text_files(root, files, &mut self.temp_seq)
+    }
+
+    fn touch_journal_cache(&mut self, date: &str) {
+        self.journal_cache_lru.retain(|cached| cached != date);
+        self.journal_cache_lru.push_back(date.to_owned());
+    }
+
+    fn insert_journal_cache(&mut self, date: &str, day: CachedJournalDay) {
+        self.journal_cache.insert(date.to_owned(), day);
+        self.touch_journal_cache(date);
+        while self.journal_cache_lru.len() > JOURNAL_CACHE_MAX_DAYS {
+            if let Some(evicted) = self.journal_cache_lru.pop_front() {
+                self.journal_cache.remove(&evicted);
+            }
+        }
+    }
+
+    fn ensure_journal_day(
+        &mut self,
+        root: &Path,
+        config: &MemoryConfig,
+        owner_bot_id: &str,
+        date: &str,
+    ) -> MemoryResult<()> {
+        if self.journal_cache.contains_key(date) {
+            self.touch_journal_cache(date);
+            return Ok(());
+        }
+        let loaded = match load_journal_day_from_disk(root, date, config, owner_bot_id) {
+            Ok(day) => day,
+            Err(error) => {
+                let relative = relative_path(&MemoryPath::Journal {
+                    date: date.to_owned(),
+                });
+                let mut diagnostics = Vec::new();
+                if is_content_error(&error) {
+                    let _ = quarantine_relative(root, &relative);
+                    self.journal_dates.remove(date);
+                }
+                diagnostics.push(MemoryDiagnostic::new(
+                    "journal_file_corrupt",
+                    Some(format!("journal/{date}.jsonl")),
+                    None,
+                    error.to_string(),
+                ));
+                self.journal_diagnostics
+                    .insert(date.to_owned(), diagnostics);
+                self.insert_journal_cache(date, CachedJournalDay::default());
+                return Ok(());
+            }
+        };
+        if !loaded.diagnostics.is_empty() {
+            self.journal_diagnostics
+                .insert(date.to_owned(), loaded.diagnostics.clone());
+        } else {
+            self.journal_diagnostics.remove(date);
+        }
+        if loaded.exists {
+            self.journal_dates.insert(date.to_owned());
+        } else {
+            self.journal_dates.remove(date);
+        }
+        let loaded_exists = loaded.exists;
+        let records_for_index = loaded.records.clone();
+        let cached = CachedJournalDay {
+            records: loaded.records,
+            raw_line_count: loaded.raw_line_count,
+            trailing_partial: loaded.trailing_partial,
+            exists: loaded.exists,
+        };
+        let exists = loaded_exists;
+        self.insert_journal_cache(date, cached);
+        if exists {
+            persist_journal_day_index_best_effort(root, self, date, &records_for_index, false);
+        }
+        Ok(())
     }
 }
 
@@ -264,10 +371,13 @@ impl MemoryStore {
         }
         let root = crate::memory::atomic::ensure_memory_root(home, bot.id().as_str())?;
         cleanup_stale_temp_files(&root);
+        // Tighten permissions of pre-existing memory directories/files too.
+        tighten_memory_tree_permissions(&root);
         let mut inner = StoreInner::new(bot.status());
-        let state_was_loaded = load_state(&root, &mut inner);
+        let original_state_text = load_state(&root, &mut inner);
+        let state_was_loaded = original_state_text.is_some();
         load_entry_files(&root, &config, &mut inner)?;
-        load_journal_files(&root, bot.id().as_str(), &config, &mut inner);
+        discover_journal_files(&root, &mut inner);
         let entries_for_state: Vec<MemoryEntry> = inner
             .entries
             .iter()
@@ -275,14 +385,18 @@ impl MemoryStore {
             .collect();
         if !state_was_loaded {
             let mut rebuilt = MemoryState::rebuild_from_entries(&entries_for_state);
-            // Preserve non-counter fields if a state document was loaded but
-            // marked corrupt only for counters? A corrupt document is replaced.
             rebuilt.updated_at_ms = None;
             inner.state = rebuilt;
         } else {
             inner.state.observe_entries(&entries_for_state);
         }
-        if let Err(error) = persist_state(&root, &mut inner) {
+        let state_text = inner.state.to_json()?;
+        if original_state_text.as_deref() != Some(state_text.as_str())
+            && let Err(error) = inner.apply_staged(
+                &root,
+                &[(PathBuf::from(STATE_RELATIVE), state_text.into_bytes())],
+            )
+        {
             inner.diagnostics_push(MemoryDiagnostic::new(
                 "state_write_failed",
                 Some(STATE_RELATIVE.to_owned()),
@@ -333,7 +447,7 @@ impl MemoryStore {
     /// Return load/recovery diagnostics (logical references only).
     pub fn diagnostics(&self, caller: &Bot) -> MemoryResult<Vec<MemoryDiagnostic>> {
         let inner = self.authorize(caller)?;
-        Ok(inner.diagnostics.clone())
+        Ok(inner.all_diagnostics())
     }
 
     /// Return the current internal state snapshot.
@@ -342,19 +456,80 @@ impl MemoryStore {
         Ok(inner.state.clone())
     }
 
-    /// Return the current derived index snapshot.
-    pub fn index_snapshot(&self, caller: &Bot) -> MemoryResult<DerivedIndex> {
+    /// Return a lightweight index summary without loading journal day files.
+    pub fn index_summary(&self, caller: &Bot) -> MemoryResult<IndexSummary> {
         let inner = self.authorize(caller)?;
-        Ok(inner.index.clone())
+        Ok(IndexSummary {
+            entry_count: inner.entries.len(),
+            journal_dates: inner.journal_dates.iter().cloned().collect(),
+        })
     }
 
-    /// Rebuild and persist the derived index from source files.
+    /// Return a full derived index snapshot; journal day files are loaded
+    /// lazily one date at a time with a bounded cache (this explicit full
+    /// snapshot necessarily touches all dates).
+    pub fn index_snapshot(&self, caller: &Bot) -> MemoryResult<DerivedIndex> {
+        let mut inner = self.authorize(caller)?;
+        let entry_records = build_entry_index_records(&inner);
+        let dates: Vec<String> = inner.journal_dates.iter().cloned().collect();
+        let mut journal = Vec::new();
+        for date in dates {
+            inner.ensure_journal_day(
+                &self.root,
+                &self.config,
+                self.owner_bot_id.as_str(),
+                &date,
+            )?;
+            if let Some(day) = inner.journal_cache.get(&date) {
+                for located in &day.records {
+                    journal.push(JournalIndexRecord::from_record(
+                        &located.record,
+                        located.line,
+                    ));
+                }
+            }
+        }
+        Ok(DerivedIndex::new(entry_records, journal))
+    }
+
+    /// Rebuild and persist the full derived index from source files.
     pub fn rebuild_index(&self, caller: &Bot) -> MemoryResult<DerivedIndex> {
         let mut inner = self.authorize(caller)?;
-        let built = build_index(&inner);
-        let files = render_index_files(&built)?;
+        let entry_records = build_entry_index_records(&inner);
+        let dates: Vec<String> = inner.journal_dates.iter().cloned().collect();
+        let mut journal = Vec::new();
+        for date in dates {
+            inner.ensure_journal_day(
+                &self.root,
+                &self.config,
+                self.owner_bot_id.as_str(),
+                &date,
+            )?;
+            if let Some(day) = inner.journal_cache.get(&date) {
+                for located in &day.records {
+                    journal.push(JournalIndexRecord::from_record(
+                        &located.record,
+                        located.line,
+                    ));
+                }
+            }
+        }
+        let built = DerivedIndex::new(entry_records, journal);
+        let mut files = render_entry_manifest_files(&inner, &built.entries)?;
+        let mut by_date: BTreeMap<String, Vec<JournalIndexRecord>> = BTreeMap::new();
+        for record in &built.journal {
+            by_date
+                .entry(record.date.clone())
+                .or_default()
+                .push(record.clone());
+        }
+        for (date, records) in by_date {
+            files.push((
+                PathBuf::from(journal_index_file(&date)),
+                render_journal_day_index(&records).into_bytes(),
+            ));
+        }
         inner.apply_staged(&self.root, &files)?;
-        inner.index = built.clone();
         Ok(built)
     }
 
@@ -524,19 +699,13 @@ impl MemoryStore {
                 }
             })
             .collect();
-        let mut journal_by_date: BTreeMap<String, usize> = BTreeMap::new();
-        for located in &inner.journal {
-            *journal_by_date
-                .entry(located.record.date.clone())
-                .or_insert(0) += 1;
-        }
-        for date in journal_by_date.into_keys() {
+        for date in &inner.journal_dates {
             let logical_path = MemoryPath::Journal { date: date.clone() }.to_logical_string();
             files.push(LogicalFileSummary {
                 logical_path,
                 category: None,
                 entry_ids: Vec::new(),
-                journal_dates: vec![date],
+                journal_dates: vec![date.clone()],
             });
         }
         files.sort_by(|left, right| left.logical_path.cmp(&right.logical_path));
@@ -602,8 +771,15 @@ impl MemoryStore {
                 entry.id.to_canonical_string(),
             ));
         }
-        inner
-            .state
+        let mut new_state = inner.state.clone();
+        let existing_for_state: Vec<MemoryEntry> = inner
+            .entries
+            .iter()
+            .map(|located| located.entry.clone())
+            .collect();
+        new_state.observe_entries(&existing_for_state);
+        new_state.observe_entries(std::iter::once(&entry));
+        new_state
             .next_ids
             .set_next(draft.category, candidate.saturating_add(1));
         let mut file_entries: Vec<MemoryEntry> = inner
@@ -615,10 +791,13 @@ impl MemoryStore {
         file_entries.sort_by_key(|existing| existing.id);
         file_entries.push(entry.clone());
         let text = serialize_entries_file(&target_path, &file_entries)?;
-        inner.write_text(&self.root, &relative_path(&target_path), &text)?;
-        replace_path_entries(&mut inner, &target_path, &text, &self.config)?;
-        persist_state(&self.root, &mut inner)?;
-        persist_index_best_effort(&self.root, &mut inner);
+        apply_entry_batch(
+            &self.root,
+            &mut inner,
+            &self.config,
+            vec![(target_path, text)],
+            new_state,
+        )?;
         Ok(entry)
     }
 
@@ -669,9 +848,22 @@ impl MemoryStore {
         file_entries.sort_by_key(|entry| entry.id);
         file_entries.push(replacement.clone());
         let text = serialize_entries_file(&path, &file_entries)?;
-        inner.write_text(&self.root, &relative_path(&path), &text)?;
-        replace_path_entries(&mut inner, &path, &text, &self.config)?;
-        persist_index_best_effort(&self.root, &mut inner);
+        let mut new_state = inner.state.clone();
+        let mut all_after: Vec<MemoryEntry> = inner
+            .entries
+            .iter()
+            .map(|located| located.entry.clone())
+            .filter(|entry| entry.id != replacement.id)
+            .collect();
+        all_after.push(replacement.clone());
+        new_state.observe_entries(&all_after);
+        apply_entry_batch(
+            &self.root,
+            &mut inner,
+            &self.config,
+            vec![(path, text)],
+            new_state,
+        )?;
         Ok(replacement)
     }
 
@@ -703,9 +895,21 @@ impl MemoryStore {
             .collect();
         file_entries.sort_by_key(|entry| entry.id);
         let text = serialize_entries_file(&path, &file_entries)?;
-        inner.write_text(&self.root, &relative_path(&path), &text)?;
-        replace_path_entries(&mut inner, &path, &text, &self.config)?;
-        persist_index_best_effort(&self.root, &mut inner);
+        let mut new_state = inner.state.clone();
+        let all_after: Vec<MemoryEntry> = inner
+            .entries
+            .iter()
+            .map(|located| located.entry.clone())
+            .filter(|entry| entry.id != id)
+            .collect();
+        new_state.observe_entries(&all_after);
+        apply_entry_batch(
+            &self.root,
+            &mut inner,
+            &self.config,
+            vec![(path, text)],
+            new_state,
+        )?;
         Ok(removed.entry)
     }
 
@@ -713,7 +917,9 @@ impl MemoryStore {
     ///
     /// Used by P3 tidy to rewrite/split/merge files atomically after all
     /// structural/protection checks pass. Journal files are never writable
-    /// through this path.
+    /// through this path. Non-entry prose lines in staged files are allowed and
+    /// written verbatim (P3 index/instruction prose); malformed entry lines are
+    /// rejected. Entry files and `state.json` are replaced as one staged batch.
     pub fn apply_staged_text(
         &self,
         caller: &Bot,
@@ -725,8 +931,9 @@ impl MemoryStore {
             return Ok(());
         }
         let mut seen_paths = BTreeSet::new();
-        let mut staged_parsed: Vec<(MemoryPath, Vec<MemoryEntry>)> = Vec::new();
-        for (path, bytes) in &files {
+        let mut staged_parsed: Vec<(MemoryPath, Vec<ParsedEntry>)> = Vec::new();
+        let mut staged_texts: Vec<(MemoryPath, String)> = Vec::new();
+        for (path, bytes) in files {
             if path.is_journal() {
                 return Err(MemoryError::ReadOnly("journal"));
             }
@@ -735,9 +942,13 @@ impl MemoryStore {
                     "duplicate logical path in staged write set".to_owned(),
                 ));
             }
-            let text = validate_text_bytes(bytes)?.to_owned();
-            let parsed = parse_entries_file(path, &text, &self.config);
-            if let Some(diagnostic) = parsed.diagnostics.first() {
+            let text = validate_text_bytes(&bytes)?.to_owned();
+            let parsed = parse_entries_file(&path, &text, &self.config);
+            if let Some(diagnostic) = parsed
+                .diagnostics
+                .iter()
+                .find(|diag| diag.is_malformed_entry())
+            {
                 return Err(MemoryError::StagedWrite(format!(
                     "staged file {} has malformed entry at line {}: {}",
                     path.to_logical_string(),
@@ -748,47 +959,45 @@ impl MemoryStore {
             let category = path.category().ok_or_else(|| {
                 MemoryError::InvalidPath("staged file is not an entry file".to_owned())
             })?;
-            let entries: Vec<MemoryEntry> = parsed
-                .entries
-                .into_iter()
-                .map(|parsed| parsed.entry)
-                .collect();
-            for entry in &entries {
-                if entry.id.category() != category {
+            for parsed_entry in &parsed.entries {
+                if parsed_entry.entry.id.category() != category {
                     return Err(MemoryError::InvalidEntry(
                         "staged entry category does not match file".to_owned(),
                     ));
                 }
             }
-            staged_parsed.push((path.clone(), entries));
+            staged_parsed.push((path.clone(), parsed.entries));
+            staged_texts.push((path, text));
         }
         enforce_staged_rules(&inner, actor, &staged_parsed)?;
-        let relative_files: Vec<(PathBuf, Vec<u8>)> = files
-            .iter()
-            .map(|(path, bytes)| (relative_path(path), bytes.clone()))
-            .collect();
-        inner.apply_staged(&self.root, &relative_files)?;
-        for (path, _) in &staged_parsed {
-            let relative = relative_path(path);
-            let staged_text = relative_files
-                .iter()
-                .find(|(candidate, _)| candidate == &relative)
-                .and_then(|(_, bytes)| std::str::from_utf8(bytes).ok())
-                .ok_or_else(|| MemoryError::StagedWrite("staged text missing".to_owned()))?;
-            replace_path_entries(&mut inner, path, staged_text, &self.config)?;
-        }
-        let entries_for_state: Vec<MemoryEntry> = inner
+        let mut new_state = inner.state.clone();
+        let staged_paths: BTreeSet<MemoryPath> =
+            staged_parsed.iter().map(|(path, _)| path.clone()).collect();
+        let mut all_after: Vec<MemoryEntry> = inner
             .entries
             .iter()
-            .map(|entry| entry.entry.clone())
+            .filter(|located| !staged_paths.contains(&located.path))
+            .map(|located| located.entry.clone())
             .collect();
-        inner.state.observe_entries(&entries_for_state);
-        persist_state(&self.root, &mut inner)?;
-        persist_index_best_effort(&self.root, &mut inner);
+        for (_, entries) in &staged_parsed {
+            all_after.extend(entries.iter().map(|parsed| parsed.entry.clone()));
+        }
+        new_state.observe_entries(&all_after);
+        apply_entry_batch(
+            &self.root,
+            &mut inner,
+            &self.config,
+            staged_texts,
+            new_state,
+        )?;
         Ok(())
     }
 
     /// Append a journal record idempotently by `(thread_id, turn_id)`.
+    ///
+    /// Only the target date shard is loaded/checked lazily. The new line is
+    /// parsed directly into the bounded in-memory day cache and its per-day
+    /// derived index is updated without re-reading the whole journal file.
     pub fn append_journal(
         &self,
         caller: &Bot,
@@ -805,112 +1014,164 @@ impl MemoryStore {
             ));
         }
         record.validate(&self.config)?;
-        if let Some(existing) = inner.journal.iter().find(|located| {
-            located.record.thread_id == record.thread_id && located.record.turn_id == record.turn_id
-        }) {
+        let date = record.date.clone();
+        inner.ensure_journal_day(&self.root, &self.config, self.owner_bot_id.as_str(), &date)?;
+        if let Some(existing) = inner
+            .journal_cache
+            .get(&date)
+            .and_then(|day| {
+                day.records.iter().find(|located| {
+                    located.record.thread_id == record.thread_id
+                        && located.record.turn_id == record.turn_id
+                })
+            })
+            .cloned()
+        {
             return Ok(JournalAppend::Existing {
-                date: existing.record.date.clone(),
+                date: existing.record.date,
                 line: existing.line,
-                id: existing.record.id.clone(),
+                id: existing.record.id,
             });
         }
-        if inner
-            .journal
-            .iter()
-            .any(|located| located.record.id == record.id)
-        {
+        if inner.journal_cache.get(&date).is_some_and(|day| {
+            day.records
+                .iter()
+                .any(|located| located.record.id == record.id)
+        }) {
             return Err(MemoryError::InvalidJournal(
                 "duplicate journal record id".to_owned(),
             ));
         }
-        let path = MemoryPath::Journal {
-            date: record.date.clone(),
-        };
+        let path = MemoryPath::Journal { date: date.clone() };
+        let logical_path = path.to_logical_string();
         let relative = relative_path(&path);
-        let existing_text = match read_optional_text(&self.root, &relative) {
-            Ok(text) => text,
-            Err(error) => {
-                if is_content_error(&error) {
-                    inner.diagnostics_push(MemoryDiagnostic::new(
-                        "journal_file_corrupt",
-                        Some(path.to_logical_string()),
-                        None,
-                        error.to_string(),
-                    ));
-                    let _ = quarantine_relative(&self.root, &relative);
-                    None
-                } else {
-                    return Err(error);
-                }
-            }
-        };
+        let ends_with_newline = file_ends_with_newline(&self.root, &relative)?;
         let mut bytes = Vec::new();
-        if let Some(text) = &existing_text
-            && !text.is_empty()
-            && !text.ends_with('\n')
-        {
+        if !ends_with_newline {
             bytes.push(b'\n');
         }
         let line_json = record.to_json_line()?;
         bytes.extend_from_slice(line_json.as_bytes());
         bytes.push(b'\n');
+        let previous_raw_lines = inner
+            .journal_cache
+            .get(&date)
+            .map_or(0, |day| day.raw_line_count);
+        let previous_trailing_partial = inner
+            .journal_cache
+            .get(&date)
+            .is_some_and(|day| day.trailing_partial);
+        let new_line_number = previous_raw_lines + 1;
         append_text_bytes(&self.root, &relative, &bytes)?;
-        let updated_text = read_optional_text(&self.root, &relative)?.ok_or_else(|| {
-            MemoryError::io("read", &std::io::Error::other("journal file missing"))
-        })?;
-        refresh_journal_day(
-            &mut inner,
-            &record.date,
-            &updated_text,
-            &self.config,
-            self.owner_bot_id.as_str(),
-        );
-        inner.state.journal.last_date = Some(record.date.clone());
-        inner.state.journal.last_appended_ts = Some(record.ts);
-        persist_state(&self.root, &mut inner)?;
-        persist_index_best_effort(&self.root, &mut inner);
-        let Some(located) = inner
-            .journal
-            .iter()
-            .find(|located| located.record.id == record.id)
-        else {
-            return Err(MemoryError::InvalidJournal(
-                "appended journal record could not be reloaded".to_owned(),
-            ));
+        let new_located = LocatedJournal {
+            record: record.clone(),
+            line: new_line_number,
         };
+        if previous_trailing_partial {
+            inner
+                .journal_diagnostics
+                .entry(date.clone())
+                .or_default()
+                .push(MemoryDiagnostic::new(
+                    "journal_bad_line",
+                    Some(logical_path.clone()),
+                    Some(previous_raw_lines),
+                    "previous truncated trailing line terminated by append".to_owned(),
+                ));
+        }
+        if let Some(day) = inner.journal_cache.get_mut(&date) {
+            day.records.push(new_located);
+            day.records.sort_by_key(|located| located.line);
+            day.raw_line_count = new_line_number;
+            day.trailing_partial = false;
+            day.exists = true;
+        }
+        inner.touch_journal_cache(&date);
+        inner.journal_dates.insert(date.clone());
+        inner.state.journal.last_date = Some(date.clone());
+        inner.state.journal.last_appended_ts = Some(record.ts);
+        let state_text = inner.state.to_json()?;
+        if let Err(error) = inner.apply_staged(
+            &self.root,
+            &[(PathBuf::from(STATE_RELATIVE), state_text.into_bytes())],
+        ) {
+            inner.diagnostics_push(MemoryDiagnostic::new(
+                "state_write_failed",
+                Some(STATE_RELATIVE.to_owned()),
+                None,
+                error.to_string(),
+            ));
+        }
+        let day_records = inner
+            .journal_cache
+            .get(&date)
+            .map(|day| day.records.clone())
+            .unwrap_or_default();
+        persist_journal_day_index_best_effort(&self.root, &mut inner, &date, &day_records, true);
+        let _ = persist_entry_index_best_effort(&self.root, &mut inner);
         Ok(JournalAppend::Appended {
-            date: record.date,
-            line: located.line,
+            date,
+            line: new_line_number,
             id: record.id,
         })
     }
 
+    fn selected_journal_dates(inner: &StoreInner, query: &JournalQuery) -> Vec<String> {
+        if let Some(date) = &query.date {
+            return if inner.journal_dates.contains(date) {
+                vec![date.clone()]
+            } else {
+                Vec::new()
+            };
+        }
+        inner
+            .journal_dates
+            .iter()
+            .filter(|date| {
+                query
+                    .date_from
+                    .as_deref()
+                    .is_none_or(|from| date.as_str() >= from)
+                    && query
+                        .date_to
+                        .as_deref()
+                        .is_none_or(|to| date.as_str() <= to)
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Search journal summaries by date/thread/turn/keyword.
+    ///
+    /// Only date shards selected by the query range are loaded lazily; an
+    /// unbounded query scans one day file at a time with the bounded cache.
     pub fn search_journal(
         &self,
         caller: &Bot,
         query: &JournalQuery,
     ) -> MemoryResult<Vec<JournalHit>> {
         let limit = query.validate()?;
-        let inner = self.authorize(caller)?;
-        let mut matches: Vec<&LocatedJournal> = inner
-            .journal
-            .iter()
-            .filter(|located| query.matches(&located.record))
-            .collect();
-        matches.sort_by(|left, right| {
-            (&left.record.date, left.line, &left.record.id).cmp(&(
-                &right.record.date,
-                right.line,
-                &right.record.id,
-            ))
-        });
-        Ok(matches
-            .into_iter()
-            .take(limit)
-            .map(|located| {
+        let mut inner = self.authorize(caller)?;
+        let dates = Self::selected_journal_dates(&inner, query);
+        let mut hits = Vec::new();
+        for date in dates {
+            inner.ensure_journal_day(
+                &self.root,
+                &self.config,
+                self.owner_bot_id.as_str(),
+                &date,
+            )?;
+            let records = inner
+                .journal_cache
+                .get(&date)
+                .map(|day| day.records.clone())
+                .unwrap_or_default();
+            for located in records {
+                if !query.matches(&located.record) {
+                    continue;
+                }
                 let record = &located.record;
-                JournalHit {
+                hits.push(JournalHit {
                     id: record.id.clone(),
                     date: record.date.clone(),
                     line: located.line,
@@ -926,9 +1187,13 @@ impl MemoryStore {
                     outcome: record.outcome.clone(),
                     message_ids: record.message_ids.clone(),
                     source_refs: record.source_refs.clone(),
+                });
+                if hits.len() >= limit {
+                    return Ok(hits);
                 }
-            })
-            .collect())
+            }
+        }
+        Ok(hits)
     }
 
     /// Read full journal records matching a query (optionally one line).
@@ -944,29 +1209,42 @@ impl MemoryStore {
                 "journal line must be >= 1".to_owned(),
             ));
         }
-        let inner = self.authorize(caller)?;
-        let mut matches: Vec<&LocatedJournal> = inner
-            .journal
-            .iter()
-            .filter(|located| {
-                query.matches(&located.record) && line.is_none_or(|target| located.line == target)
-            })
-            .collect();
-        matches.sort_by(|left, right| {
-            (&left.record.date, left.line).cmp(&(&right.record.date, right.line))
-        });
-        Ok(matches
-            .into_iter()
-            .take(limit)
-            .map(|located| JournalRecordView {
-                record: located.record.clone(),
-                logical_path: MemoryPath::Journal {
-                    date: located.record.date.clone(),
+        let mut inner = self.authorize(caller)?;
+        let dates = Self::selected_journal_dates(&inner, query);
+        let mut views = Vec::new();
+        for date in dates {
+            inner.ensure_journal_day(
+                &self.root,
+                &self.config,
+                self.owner_bot_id.as_str(),
+                &date,
+            )?;
+            let records = inner
+                .journal_cache
+                .get(&date)
+                .map(|day| day.records.clone())
+                .unwrap_or_default();
+            for located in records {
+                if !query.matches(&located.record) {
+                    continue;
                 }
-                .to_logical_string(),
-                line: located.line,
-            })
-            .collect())
+                if line.is_some_and(|target| located.line != target) {
+                    continue;
+                }
+                views.push(JournalRecordView {
+                    logical_path: MemoryPath::Journal {
+                        date: located.record.date.clone(),
+                    }
+                    .to_logical_string(),
+                    record: located.record,
+                    line: located.line,
+                });
+                if views.len() >= limit {
+                    return Ok(views);
+                }
+            }
+        }
+        Ok(views)
     }
 }
 
@@ -1010,78 +1288,96 @@ fn validate_provenance_preserved(
     Ok(())
 }
 
+/// Automatic staged rewrite rules (INV-MEM-8 and provenance preservation).
+///
+/// Builds an old -> new EntryId map across ALL staged files so cross-file
+/// moves/splits are checked uniformly:
+/// - automatic flows cannot add protected markers on new entries or existing
+///   non-protected entries;
+/// - protected entries may only survive unchanged (exact entry equality),
+///   including unchanged cross-file migration for P3 splitting;
+/// - non-protected entries may move/update only when existing src/confirmed
+///   references are preserved.
 fn enforce_staged_rules(
     inner: &StoreInner,
     actor: MemoryOrigin,
-    staged: &[(MemoryPath, Vec<MemoryEntry>)],
+    staged: &[(MemoryPath, Vec<ParsedEntry>)],
 ) -> MemoryResult<()> {
     let staged_paths: BTreeSet<MemoryPath> = staged.iter().map(|(path, _)| path.clone()).collect();
+    let mut old_entries: BTreeMap<EntryId, &LocatedEntry> = BTreeMap::new();
+    for located in &inner.entries {
+        old_entries.insert(located.entry.id, located);
+    }
     let mut seen_ids: BTreeMap<EntryId, MemoryPath> = BTreeMap::new();
     for located in &inner.entries {
         if !staged_paths.contains(&located.path) {
             seen_ids.insert(located.entry.id, located.path.clone());
         }
     }
+    let mut new_entries: BTreeMap<EntryId, (&MemoryEntry, &MemoryPath)> = BTreeMap::new();
     for (path, entries) in staged {
-        for entry in entries {
+        for parsed in entries {
+            let entry = &parsed.entry;
             if seen_ids.insert(entry.id, path.clone()).is_some() {
                 return Err(MemoryError::DuplicateEntryId(
                     entry.id.to_canonical_string(),
                 ));
             }
+            new_entries.insert(entry.id, (entry, path));
         }
     }
     if actor == MemoryOrigin::User {
         return Ok(());
     }
-    for located in &inner.entries {
-        if !staged_paths.contains(&located.path) {
+    // Automatic flows must not create protected entries anywhere in staged
+    // files (origin=user / pinned / user markers).
+    for (id, (entry, _)) in &new_entries {
+        if !old_entries.contains_key(id) && entry.is_protected() {
+            return Err(MemoryError::ProtectedEntry(format!(
+                "automatic flow cannot add protected entry {}",
+                id.to_canonical_string()
+            )));
+        }
+    }
+    for (id, old) in &old_entries {
+        if !staged_paths.contains(&old.path) {
             continue;
         }
-        let replacement = staged
-            .iter()
-            .filter(|(path, _)| path == &located.path)
-            .flat_map(|(_, entries)| entries.iter())
-            .find(|entry| entry.id == located.entry.id);
-        match replacement {
-            Some(replacement) => {
-                if located.entry.is_protected() && replacement != &located.entry {
-                    return Err(MemoryError::ProtectedEntry(
-                        located.entry.id.to_canonical_string(),
-                    ));
-                }
-                validate_provenance_preserved(&located.entry, replacement)?;
-                if replacement.is_protected()
-                    && (replacement.pinned != located.entry.pinned
-                        || replacement.user != located.entry.user
-                        || replacement.origin == MemoryOrigin::User
-                            && located.entry.origin != MemoryOrigin::User)
-                {
-                    return Err(MemoryError::ProtectedEntry(
-                        "automatic flow cannot add user/pinned markers".to_owned(),
-                    ));
-                }
+        let Some((replacement, _new_path)) = new_entries.get(id) else {
+            if old.entry.is_protected() {
+                return Err(MemoryError::ProtectedEntry(id.to_canonical_string()));
             }
-            None => {
-                if located.entry.is_protected() {
-                    return Err(MemoryError::ProtectedEntry(
-                        located.entry.id.to_canonical_string(),
-                    ));
-                }
+            continue;
+        };
+        if old.entry.is_protected() {
+            // Protected entries must remain byte-for-byte semantically
+            // unchanged; moving to another shard file is allowed for P3.
+            if *replacement != &old.entry {
+                return Err(MemoryError::ProtectedEntry(id.to_canonical_string()));
             }
+            continue;
         }
+        if replacement.is_protected() {
+            return Err(MemoryError::ProtectedEntry(
+                "automatic flow cannot add user/pinned markers".to_owned(),
+            ));
+        }
+        validate_provenance_preserved(&old.entry, replacement)?;
     }
     Ok(())
 }
 
-fn replace_path_entries(
-    inner: &mut StoreInner,
+fn parse_located_entries(
     path: &MemoryPath,
     text: &str,
     config: &MemoryConfig,
-) -> MemoryResult<()> {
+) -> MemoryResult<Vec<LocatedEntry>> {
     let parsed = parse_entries_file(path, text, config);
-    if let Some(diagnostic) = parsed.diagnostics.first() {
+    if let Some(diagnostic) = parsed
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.is_malformed_entry())
+    {
         return Err(MemoryError::InvalidEntry(format!(
             "serialized entry file {} is malformed at line {}: {}",
             path.to_logical_string(),
@@ -1089,27 +1385,102 @@ fn replace_path_entries(
             diagnostic.message
         )));
     }
-    inner.entries.retain(|located| &located.path != path);
-    for parsed_entry in parsed.entries {
-        inner.entries.push(LocatedEntry {
+    Ok(parsed
+        .entries
+        .into_iter()
+        .map(|parsed_entry| LocatedEntry {
             entry: parsed_entry.entry,
             path: path.clone(),
             line_start: parsed_entry.line_start,
             line_end: parsed_entry.line_end,
-        });
+        })
+        .collect())
+}
+
+/// Back up an existing entry file before a rewrite if parsing it yields any
+/// diagnostic (malformed entry or unexpected non-entry prose/index text), so
+/// non-entry content is never silently erased by canonical serialization.
+fn backup_lossy_entry_file(
+    root: &Path,
+    path: &MemoryPath,
+    config: &MemoryConfig,
+) -> MemoryResult<bool> {
+    let relative = relative_path(path);
+    match read_optional_text(root, &relative) {
+        Ok(Some(text)) => {
+            let parsed = parse_entries_file(path, &text, config);
+            if parsed.diagnostics.is_empty() {
+                Ok(false)
+            } else {
+                backup_relative(root, &relative)
+            }
+        }
+        Ok(None) => Ok(false),
+        Err(error) => {
+            if is_content_error(&error) {
+                if backup_relative(root, &relative)? {
+                    Ok(true)
+                } else {
+                    Err(error)
+                }
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
+
+/// Replace one or more entry files and `state.json` as a single staged atomic
+/// batch. On any validation/staging/rename failure, old files are preserved
+/// and in-memory entries/state are not changed (no partial success, no ID
+/// reuse after failed state write).
+fn apply_entry_batch(
+    root: &Path,
+    inner: &mut StoreInner,
+    config: &MemoryConfig,
+    entry_files: Vec<(MemoryPath, String)>,
+    new_state: MemoryState,
+) -> MemoryResult<()> {
+    let mut parsed_located: Vec<(MemoryPath, Vec<LocatedEntry>)> = Vec::new();
+    for (path, text) in &entry_files {
+        let located = parse_located_entries(path, text, config)?;
+        parsed_located.push((path.clone(), located));
+    }
+    for (path, _) in &entry_files {
+        if backup_lossy_entry_file(root, path, config)? {
+            inner.diagnostics_push(MemoryDiagnostic::new(
+                "entry_backup_created",
+                Some(path.to_logical_string()),
+                None,
+                "existing file with diagnostics/prose backed up before rewrite".to_owned(),
+            ));
+        }
+    }
+    let state_text = new_state.to_json()?;
+    let mut relative_files: Vec<(PathBuf, Vec<u8>)> = entry_files
+        .iter()
+        .map(|(path, text)| (relative_path(path), text.clone().into_bytes()))
+        .collect();
+    relative_files.push((PathBuf::from(STATE_RELATIVE), state_text.into_bytes()));
+    inner.apply_staged(root, &relative_files)?;
+    for (path, located) in parsed_located {
+        inner.entries.retain(|existing| existing.path != path);
+        inner.entries.extend(located);
     }
     inner.entries.sort_by_key(|located| located.entry.id);
+    inner.state = new_state;
+    let _ = persist_entry_index_best_effort(root, inner);
     Ok(())
 }
 
-fn load_state(root: &Path, inner: &mut StoreInner) -> bool {
+fn load_state(root: &Path, inner: &mut StoreInner) -> Option<String> {
     let relative = Path::new(STATE_RELATIVE);
     match read_optional_text(root, relative) {
-        Ok(None) => false,
+        Ok(None) => None,
         Ok(Some(text)) => match MemoryState::parse(&text) {
             Ok(state) => {
                 inner.state = state;
-                true
+                Some(text)
             }
             Err(error) => {
                 inner.diagnostics_push(MemoryDiagnostic::new(
@@ -1120,7 +1491,7 @@ fn load_state(root: &Path, inner: &mut StoreInner) -> bool {
                 ));
                 let _ = quarantine_relative(root, relative);
                 inner.state = MemoryState::new();
-                false
+                None
             }
         },
         Err(error) => {
@@ -1134,7 +1505,7 @@ fn load_state(root: &Path, inner: &mut StoreInner) -> bool {
                 let _ = quarantine_relative(root, relative);
             }
             inner.state = MemoryState::new();
-            false
+            None
         }
     }
 }
@@ -1223,8 +1594,13 @@ fn load_one_entry_file(
     };
     let parsed = parse_entries_file(path, &text, config);
     for diagnostic in parsed.diagnostics {
+        let kind = if diagnostic.is_malformed_entry() {
+            "entry_parse"
+        } else {
+            "entry_unexpected_line"
+        };
         inner.diagnostics_push(MemoryDiagnostic::new(
-            "entry_parse",
+            kind,
             Some(path.to_logical_string()),
             Some(diagnostic.line),
             diagnostic.message,
@@ -1254,12 +1630,9 @@ fn load_one_entry_file(
     }
 }
 
-fn load_journal_files(
-    root: &Path,
-    owner_bot_id: &str,
-    config: &MemoryConfig,
-    inner: &mut StoreInner,
-) {
+/// Discover journal date shards by directory listing only; no journal file
+/// content is read on store open (S5 lazy journal loading).
+fn discover_journal_files(root: &Path, inner: &mut StoreInner) {
     let dir_relative = PathBuf::from("journal");
     let dir_path = match resolve_existing_dir_secure(root, &dir_relative) {
         Ok(Some(path)) => path,
@@ -1274,7 +1647,7 @@ fn load_journal_files(
             return;
         }
     };
-    let mut files: Vec<String> = match std::fs::read_dir(&dir_path) {
+    let files: Vec<String> = match std::fs::read_dir(&dir_path) {
         Ok(entries) => entries
             .flatten()
             .filter_map(|entry| entry.file_name().into_string().ok())
@@ -1289,67 +1662,100 @@ fn load_journal_files(
             return;
         }
     };
-    files.sort();
     for file_name in files {
         let Some(date) = file_name.strip_suffix(".jsonl") else {
             continue;
         };
-        if !crate::memory::paths::is_valid_date(date) {
-            continue;
+        if is_valid_date(date) {
+            inner.journal_dates.insert(date.to_owned());
         }
-        let path = MemoryPath::Journal {
-            date: date.to_owned(),
-        };
-        let relative = relative_path(&path);
-        let text = match read_optional_text(root, &relative) {
-            Ok(Some(text)) => text,
-            Ok(None) => continue,
-            Err(error) => {
-                inner.diagnostics_push(MemoryDiagnostic::new(
-                    "journal_file_corrupt",
-                    Some(path.to_logical_string()),
-                    None,
-                    error.to_string(),
-                ));
-                if is_content_error(&error) {
-                    let _ = quarantine_relative(root, &relative);
-                }
-                continue;
-            }
-        };
-        refresh_journal_day(inner, date, &text, config, owner_bot_id);
     }
-    inner.journal.sort_by(|left, right| {
-        (&left.record.date, left.line).cmp(&(&right.record.date, right.line))
-    });
 }
 
-fn refresh_journal_day(
-    inner: &mut StoreInner,
+struct LoadedJournalDay {
+    records: Vec<LocatedJournal>,
+    diagnostics: Vec<MemoryDiagnostic>,
+    raw_line_count: usize,
+    trailing_partial: bool,
+    exists: bool,
+}
+
+/// Stream and parse one journal day file line by line without whole-file
+/// loading and without applying the entry-file 8 MiB limit. Too-large journal
+/// files are diagnosed but still read best-effort and never quarantined as
+/// corrupt; only invalid UTF-8/binary content is quarantined by the caller.
+fn load_journal_day_from_disk(
+    root: &Path,
     date: &str,
-    text: &str,
     config: &MemoryConfig,
     owner_bot_id: &str,
-) {
-    inner.journal.retain(|located| located.record.date != date);
-    let logical_path = MemoryPath::Journal {
-        date: date.to_owned(),
-    }
-    .to_logical_string();
-    let lines: Vec<&str> = text.split('\n').collect();
-    let trailing_partial = !text.is_empty() && !text.ends_with('\n');
-    let line_count = if text.ends_with('\n') {
-        lines.len().saturating_sub(1)
-    } else {
-        lines.len()
+) -> MemoryResult<LoadedJournalDay> {
+    let logical_path = format!("journal/{date}.jsonl");
+    let relative = PathBuf::from("journal").join(format!("{date}.jsonl"));
+    let path = resolve_secure(root, &relative, false)?;
+    let metadata = match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(LoadedJournalDay {
+                records: Vec::new(),
+                diagnostics: Vec::new(),
+                raw_line_count: 0,
+                trailing_partial: false,
+                exists: false,
+            });
+        }
+        Err(error) => return Err(MemoryError::io("inspect", &error)),
     };
-    for (index, line) in lines.iter().take(line_count).enumerate() {
-        let line_number = index + 1;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(MemoryError::InvalidPath(
+            "journal path must be a regular file".to_owned(),
+        ));
+    }
+    let mut diagnostics = Vec::new();
+    if metadata.len() > MAX_FILE_BYTES as u64 {
+        diagnostics.push(MemoryDiagnostic::new(
+            "journal_file_too_large",
+            Some(logical_path.clone()),
+            None,
+            "journal file exceeds 8 MiB; reading lines best-effort without quarantine".to_owned(),
+        ));
+    }
+    let file = File::open(&path).map_err(|error| MemoryError::io("open", &error))?;
+    let mut reader = BufReader::new(file);
+    let mut line_bytes: Vec<u8> = Vec::new();
+    let mut raw_line_count = 0_usize;
+    let mut trailing_partial = false;
+    let mut records: Vec<LocatedJournal> = Vec::new();
+    let mut seen_turn_keys: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+    loop {
+        line_bytes.clear();
+        let read = reader
+            .read_until(b'\n', &mut line_bytes)
+            .map_err(|error| MemoryError::io("read", &error))?;
+        if read == 0 {
+            break;
+        }
+        raw_line_count += 1;
+        let line_number = raw_line_count;
+        let had_newline = line_bytes.last() == Some(&b'\n');
+        if had_newline {
+            line_bytes.pop();
+            if line_bytes.last() == Some(&b'\r') {
+                line_bytes.pop();
+            }
+        } else {
+            trailing_partial = true;
+        }
+        let line = match std::str::from_utf8(&line_bytes) {
+            Ok(line) => line,
+            Err(_) => return Err(MemoryError::InvalidUtf8),
+        };
         if line.is_empty() {
             continue;
         }
-        if trailing_partial && line_number == line_count {
-            inner.diagnostics_push(MemoryDiagnostic::new(
+        if !had_newline {
+            diagnostics.push(MemoryDiagnostic::new(
                 "journal_bad_line",
                 Some(logical_path.clone()),
                 Some(line_number),
@@ -1360,7 +1766,7 @@ fn refresh_journal_day(
         let record = match JournalRecord::parse(line, config) {
             Ok(record) => record,
             Err(error) => {
-                inner.diagnostics_push(MemoryDiagnostic::new(
+                diagnostics.push(MemoryDiagnostic::new(
                     "journal_bad_line",
                     Some(logical_path.clone()),
                     Some(line_number),
@@ -1370,7 +1776,7 @@ fn refresh_journal_day(
             }
         };
         if record.date != date {
-            inner.diagnostics_push(MemoryDiagnostic::new(
+            diagnostics.push(MemoryDiagnostic::new(
                 "journal_bad_line",
                 Some(logical_path.clone()),
                 Some(line_number),
@@ -1381,7 +1787,7 @@ fn refresh_journal_day(
         if let Some(bot_id) = &record.bot_id
             && bot_id != owner_bot_id
         {
-            inner.diagnostics_push(MemoryDiagnostic::new(
+            diagnostics.push(MemoryDiagnostic::new(
                 "journal_bot_mismatch",
                 Some(logical_path.clone()),
                 Some(line_number),
@@ -1389,10 +1795,9 @@ fn refresh_journal_day(
             ));
             continue;
         }
-        if inner.journal.iter().any(|located| {
-            located.record.thread_id == record.thread_id && located.record.turn_id == record.turn_id
-        }) {
-            inner.diagnostics_push(MemoryDiagnostic::new(
+        let turn_key = (record.thread_id.clone(), record.turn_id.clone());
+        if !seen_turn_keys.insert(turn_key) {
+            diagnostics.push(MemoryDiagnostic::new(
                 "journal_duplicate",
                 Some(logical_path.clone()),
                 Some(line_number),
@@ -1400,12 +1805,8 @@ fn refresh_journal_day(
             ));
             continue;
         }
-        if inner
-            .journal
-            .iter()
-            .any(|located| located.record.id == record.id)
-        {
-            inner.diagnostics_push(MemoryDiagnostic::new(
+        if !seen_ids.insert(record.id.clone()) {
+            diagnostics.push(MemoryDiagnostic::new(
                 "journal_duplicate",
                 Some(logical_path.clone()),
                 Some(line_number),
@@ -1413,18 +1814,64 @@ fn refresh_journal_day(
             ));
             continue;
         }
-        inner.journal.push(LocatedJournal {
+        records.push(LocatedJournal {
             record,
             line: line_number,
         });
     }
-    inner.journal.sort_by(|left, right| {
-        (&left.record.date, left.line).cmp(&(&right.record.date, right.line))
-    });
+    Ok(LoadedJournalDay {
+        records,
+        diagnostics,
+        raw_line_count,
+        trailing_partial,
+        exists: true,
+    })
 }
 
-fn build_index(inner: &StoreInner) -> DerivedIndex {
-    let entries = inner
+fn persist_journal_day_index_best_effort(
+    root: &Path,
+    inner: &mut StoreInner,
+    date: &str,
+    records: &[LocatedJournal],
+    _check_existing: bool,
+) {
+    let index_records: Vec<JournalIndexRecord> = records
+        .iter()
+        .map(|located| JournalIndexRecord::from_record(&located.record, located.line))
+        .collect();
+    let text = render_journal_day_index(&index_records);
+    let relative = PathBuf::from(journal_index_file(date));
+    let unchanged = match read_optional_text(root, &relative) {
+        Ok(Some(existing)) => {
+            existing == text
+                || parse_journal_day_index(&existing)
+                    .map(|parsed| parsed == index_records)
+                    .unwrap_or(false)
+        }
+        _ => false,
+    };
+    if unchanged {
+        return;
+    }
+    let logical_index = format!("index/journal/{date}.jsonl");
+    inner.diagnostics_push(MemoryDiagnostic::new(
+        "index_rebuilt",
+        Some(logical_index.clone()),
+        None,
+        "derived journal day index missing, stale, or corrupt; rebuilt".to_owned(),
+    ));
+    if let Err(error) = inner.apply_staged(root, &[(relative, text.into_bytes())]) {
+        inner.diagnostics_push(MemoryDiagnostic::new(
+            "index_write_failed",
+            Some(logical_index),
+            None,
+            error.to_string(),
+        ));
+    }
+}
+
+fn build_entry_index_records(inner: &StoreInner) -> Vec<EntryIndexRecord> {
+    inner
         .entries
         .iter()
         .map(|located| {
@@ -1435,76 +1882,53 @@ fn build_index(inner: &StoreInner) -> DerivedIndex {
                 located.line_end,
             )
         })
-        .collect();
-    let journal = inner
-        .journal
-        .iter()
-        .map(|located| JournalIndexRecord::from_record(&located.record, located.line))
-        .collect();
-    DerivedIndex::new(entries, journal)
+        .collect()
 }
 
-fn render_index_files(index: &DerivedIndex) -> MemoryResult<Vec<(PathBuf, Vec<u8>)>> {
-    let files = index.render_files()?;
-    Ok(files
-        .into_iter()
-        .map(|(relative, text)| (PathBuf::from(relative), text.into_bytes()))
-        .collect())
+fn render_entry_manifest_files(
+    inner: &StoreInner,
+    entry_records: &[EntryIndexRecord],
+) -> MemoryResult<Vec<(PathBuf, Vec<u8>)>> {
+    let entries_text = render_entry_index(entry_records);
+    let manifest = IndexManifest::new(entry_records.len(), inner.journal_dates.iter().cloned());
+    Ok(vec![
+        (PathBuf::from(ENTRY_INDEX_FILE), entries_text.into_bytes()),
+        (
+            PathBuf::from(INDEX_MANIFEST_FILE),
+            manifest.render().into_bytes(),
+        ),
+    ])
 }
 
-fn index_matches_persisted(root: &Path, built: &DerivedIndex) -> bool {
+fn entry_index_matches_persisted(
+    root: &Path,
+    entry_records: &[EntryIndexRecord],
+    inner: &StoreInner,
+) -> bool {
+    let entries_text = render_entry_index(entry_records);
+    let manifest_text =
+        IndexManifest::new(entry_records.len(), inner.journal_dates.iter().cloned()).render();
     let entries = read_optional_text(root, Path::new(ENTRY_INDEX_FILE));
-    let journal = read_optional_text(root, Path::new(JOURNAL_INDEX_FILE));
     let manifest = read_optional_text(root, Path::new(INDEX_MANIFEST_FILE));
-    let (Ok(Some(entries)), Ok(Some(journal)), Ok(Some(manifest))) = (entries, journal, manifest)
-    else {
+    let (Ok(Some(entries)), Ok(Some(manifest))) = (entries, manifest) else {
         return false;
     };
-    match DerivedIndex::parse_files(&entries, &journal, &manifest) {
-        Ok(parsed) => parsed == *built,
-        Err(_) => false,
-    }
+    entries == entries_text && manifest == manifest_text
 }
 
 fn refresh_index_on_open(root: &Path, inner: &mut StoreInner) {
-    let built = build_index(inner);
-    if index_matches_persisted(root, &built) {
-        inner.index = built;
+    let entry_records = build_entry_index_records(inner);
+    if entry_index_matches_persisted(root, &entry_records, inner) {
         return;
     }
     inner.diagnostics_push(MemoryDiagnostic::new(
         "index_rebuilt",
         Some("index/".to_owned()),
         None,
-        "derived index missing, stale, or corrupt; rebuilt from memory files".to_owned(),
+        "derived entry index/manifest missing, stale, or corrupt; rebuilt from memory files"
+            .to_owned(),
     ));
-    match render_index_files(&built) {
-        Ok(files) => {
-            if let Err(error) = inner.apply_staged(root, &files) {
-                inner.diagnostics_push(MemoryDiagnostic::new(
-                    "index_write_failed",
-                    Some("index/".to_owned()),
-                    None,
-                    error.to_string(),
-                ));
-            }
-        }
-        Err(error) => {
-            inner.diagnostics_push(MemoryDiagnostic::new(
-                "index_write_failed",
-                Some("index/".to_owned()),
-                None,
-                error.to_string(),
-            ));
-        }
-    }
-    inner.index = built;
-}
-
-fn persist_index_best_effort(root: &Path, inner: &mut StoreInner) {
-    let built = build_index(inner);
-    inner.index = built.clone();
-    match render_index_files(&built) {
+    match render_entry_manifest_files(inner, &entry_records) {
         Ok(files) => {
             if let Err(error) = inner.apply_staged(root, &files) {
                 inner.diagnostics_push(MemoryDiagnostic::new(
@@ -1526,9 +1950,21 @@ fn persist_index_best_effort(root: &Path, inner: &mut StoreInner) {
     }
 }
 
-fn persist_state(root: &Path, inner: &mut StoreInner) -> MemoryResult<()> {
-    let text = inner.state.to_json()?;
-    inner.write_text(root, Path::new(STATE_RELATIVE), &text)
+fn persist_entry_index_best_effort(root: &Path, inner: &mut StoreInner) -> MemoryResult<()> {
+    let entry_records = build_entry_index_records(inner);
+    if entry_index_matches_persisted(root, &entry_records, inner) {
+        return Ok(());
+    }
+    let files = render_entry_manifest_files(inner, &entry_records)?;
+    if let Err(error) = inner.apply_staged(root, &files) {
+        inner.diagnostics_push(MemoryDiagnostic::new(
+            "index_write_failed",
+            Some("index/".to_owned()),
+            None,
+            error.to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn is_content_error(error: &MemoryError) -> bool {

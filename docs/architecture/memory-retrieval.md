@@ -12,7 +12,7 @@
 
 - 记忆检索/注入实现位于 L1 `agos-bot` 的 memory 模块，使用通用 hooks（`ContextHook::inject_context` 与记忆只读工具作为 `ToolHook` 定义）经 kernel 固定顺序注册注入 Thread；不依赖 `agos-storage` 或事件日志；Thread 不认识 memory 术语/类型/路径，只接收通用 hook 的上下文贡献并像普通只读工具一样调用工具。
 - 内核/`agos-bot` 从 Bot 记忆目录派生可搜索索引（v0 以文本全文检索为主；不引入 embedding/向量语义检索，推迟到后续确认）。索引是派生视图，可从规则/知识/事实/日志文件删除重建，**记忆文件才是事实来源**；索引包含全文倒排、日期与 thread/turn 映射；写入后增量更新或按版本/mtime 懒重建；索引损坏自动重建并记录诊断；检索只返回调用方 Bot 命名空间内的结果（`INV-RET-4`）。
-- **M3 状态**：设计已接受（ADR-0027）；M3a P1 已在 `agos-bot::memory` 落地派生文本索引基础（`index/` 可重建、损坏/缺失自动重建）以及可构造的只读记忆工具定义/handler/`ToolHook` 适配器（条目/索引列出、读取、active 记忆搜索、基础 journal 检索/读取，含调用方 Bot 身份隔离与逻辑引用输出）；`memory_context` 注入、通用 hooks/后台任务、kernel 固定顺序注入、完整 journal 回查工具与按引用回查原 Thread 历史留 P2；旧 M2 预检索占位端口代码仍待 P2 清理（P1 未改 kernel/product 其他 crate；见 [`../architecture/repository.md`](repository.md) 的 M3 清理计划）。
+- **M3 状态**：设计已接受（ADR-0027）；M3a P1 已在 `agos-bot::memory` 落地派生文本索引基础（`index/entries.jsonl` + `manifest.json` + 按日 `index/journal/<YYYY-MM-DD>.jsonl` 可重建、损坏/缺失按需重建）以及可构造的只读记忆工具定义/handler/`ToolHook` 适配器（条目/索引列出、读取、active 记忆搜索、基础 journal 检索/读取，含调用方 Bot 身份隔离与逻辑引用输出）；store 打开只列举 journal 日期，搜索/读取/幂等检查按查询日期范围懒读取单个日文件（有界缓存，不整篇加载全部历史 journal）并增量更新该日索引。`memory_context` 注入、通用 hooks/后台任务、kernel 固定顺序注入、完整 journal 回查工具与按引用回查原 Thread 历史留 P2；旧 M2 预检索占位端口代码仍待 P2 清理（P1 未改 kernel/product 其他 crate；见 [`../architecture/repository.md`](repository.md) 的 M3 清理计划）。P2 接线 `MemoryToolHook` 时必须解决与 `ToolsToolHook` 的工具派发互斥（按工具名路由到唯一 owning hook，避免同一调用被两个 hook 竞争执行）、Bot 删除路径调用 `MemoryStore::mark_bot_deleted`、并补 Thread 级集成测试（成功/错误结果、删除 Bot 拒绝、跨 Bot ctx 拒绝）。
 
 ## 唤醒注入与 `memory_context`
 

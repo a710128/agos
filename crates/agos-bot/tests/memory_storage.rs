@@ -162,6 +162,18 @@ fn journal_corrupt_file_is_quarantined_not_silently_overwritten() {
     fs::write(journal_dir.join("2027-01-02.jsonl"), [0xFF_u8, 0x00, 0xFE])
         .expect("corrupt journal file");
     let reopened = open_memory(&home, &active);
+    // Journal loading is lazy; accessing the corrupt date diagnoses and
+    // quarantines it without breaking open or other days.
+    let _ = reopened
+        .read_journal(
+            &active,
+            &JournalQuery {
+                date: Some("2027-01-02".to_owned()),
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("lazy journal read");
     let diagnostics = reopened.diagnostics(&active).expect("diagnostics");
     assert!(
         diagnostics
@@ -228,28 +240,36 @@ fn inv_mem_5_atomic_write_failure_preserves_old_files_and_cleans_temp_files() {
         );
     }
 
-    // Failure during atomic write (read-only memory dir) preserves old file.
+    // Failure during atomic write (read-only memory dir) preserves old file;
+    // permission-dependent assertion is skipped when running as root-like uid.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let old_permissions = fs::metadata(&dir).expect("metadata").permissions();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).expect("make dir readonly");
-        let result = store.append_entry(&active, draft(MemoryCategory::Rules, "new content"));
-        assert!(matches!(result, Err(MemoryError::Io { .. })));
-        fs::set_permissions(&dir, old_permissions).expect("restore dir permissions");
-        assert_eq!(
-            fs::read(&rules_path).expect("read after failure"),
-            old_bytes
-        );
-        assert!(temp_files(&dir).is_empty());
-        assert_eq!(
-            store
-                .read_entry(&active, "R-0001")
-                .expect("old entry")
-                .entry
-                .body,
-            "old content"
-        );
+        let probe = dir.join("readonly-probe");
+        let root_like = fs::write(&probe, b"x").is_ok();
+        if root_like {
+            let _ = fs::remove_file(&probe);
+            fs::set_permissions(&dir, old_permissions).expect("restore dir permissions");
+        } else {
+            let result = store.append_entry(&active, draft(MemoryCategory::Rules, "new content"));
+            assert!(matches!(result, Err(MemoryError::Io { .. })));
+            fs::set_permissions(&dir, old_permissions).expect("restore dir permissions");
+            assert_eq!(
+                fs::read(&rules_path).expect("read after failure"),
+                old_bytes
+            );
+            assert!(temp_files(&dir).is_empty());
+            assert_eq!(
+                store
+                    .read_entry(&active, "R-0001")
+                    .expect("old entry")
+                    .entry
+                    .body,
+                "old content"
+            );
+        }
     }
 
     // Multi-file staged write: validation failure leaves every old file intact
@@ -609,12 +629,6 @@ fn journal_append_only_idempotent_truncated_lines_and_long_term_retention() {
             .expect("write partial tail");
     }
     let reopened = open_memory(&home, &active);
-    let diagnostics = reopened.diagnostics(&active).expect("diagnostics");
-    assert!(
-        diagnostics
-            .iter()
-            .any(|diag| diag.kind == "journal_bad_line" && diag.line == Some(3))
-    );
     let hits = reopened
         .search_journal(
             &active,
@@ -625,6 +639,12 @@ fn journal_append_only_idempotent_truncated_lines_and_long_term_retention() {
         )
         .expect("search");
     assert_eq!(hits.len(), 2);
+    let diagnostics = reopened.diagnostics(&active).expect("diagnostics");
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diag| diag.kind == "journal_bad_line" && diag.line == Some(3))
+    );
 
     // Appending after a truncated tail inserts a newline separator before the
     // new record; the old partial bytes remain in the append-only file.
@@ -910,6 +930,14 @@ fn inv_persist_6_memory_files_are_source_of_truth_without_event_log() {
             .body,
         "direct fact file"
     );
+    // Journal day index is rebuilt lazily when that date is queried.
+    assert_eq!(
+        reopened
+            .search_journal(&active, &JournalQuery::default())
+            .expect("lazy persisted journal")
+            .len(),
+        1
+    );
     assert!(fs::read(dir.join("facts.md")).expect("source untouched") == persisted);
     // No temporary files remain and state/index are text UTF-8 files.
     assert!(temp_files(&dir).is_empty());
@@ -917,7 +945,7 @@ fn inv_persist_6_memory_files_are_source_of_truth_without_event_log() {
         "state.json",
         "facts.md",
         "index/entries.jsonl",
-        "index/journal.jsonl",
+        "index/journal/2027-01-01.jsonl",
         "index/manifest.json",
     ] {
         let bytes = fs::read(dir.join(name)).unwrap_or_else(|_| panic!("read {name}"));

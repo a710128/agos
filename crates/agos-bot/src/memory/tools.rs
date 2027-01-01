@@ -141,13 +141,13 @@ impl MemoryToolHandler {
         };
         let entries = self.store.list_entries(caller, &query)?;
         let files = self.store.list_files(caller)?;
-        let index = self.store.index_snapshot(caller)?;
+        let index = self.store.index_summary(caller)?;
         Ok(json!({
             "entries": entries.iter().map(entry_summary_json).collect::<Vec<_>>(),
             "files": files.iter().map(file_summary_json).collect::<Vec<_>>(),
             "index": {
-                "entry_count": index.entries.len(),
-                "journal_count": index.journal.len(),
+                "entry_count": index.entry_count,
+                "journal_dates": index.journal_dates,
             },
         }))
     }

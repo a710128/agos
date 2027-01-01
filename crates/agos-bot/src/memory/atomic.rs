@@ -8,7 +8,7 @@
 //! writes never corrupt the old file and always clean temporary files.
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 
 use crate::memory::error::{MemoryError, MemoryResult};
@@ -64,6 +64,10 @@ pub(crate) fn ensure_memory_root(home: &Path, bot_id: &str) -> MemoryResult<Path
     }
     if !home.exists() {
         fs::create_dir_all(home).map_err(|error| MemoryError::io("create_home", &error))?;
+    } else if !fs::metadata(home).is_ok_and(|metadata| metadata.is_dir()) {
+        return Err(MemoryError::InvalidPath(
+            "home path must be a directory".to_owned(),
+        ));
     }
     let mut current = home.to_path_buf();
     for component in ["bots", bot_id, "memory"] {
@@ -75,6 +79,9 @@ pub(crate) fn ensure_memory_root(home: &Path, bot_id: &str) -> MemoryResult<Path
                         "memory directory must be a real directory".to_owned(),
                     ));
                 }
+                // Tighten permissions of pre-existing memory directories too
+                // (0700), not only newly created ones.
+                restrict_dir_permissions(&current)?;
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let mut builder = DirBuilder::new();
@@ -107,6 +114,33 @@ pub(crate) fn ensure_root(root: &Path) -> MemoryResult<()> {
         }
         Err(error) => Err(MemoryError::io("inspect", &error)),
     }
+}
+
+/// Best-effort tightening of every existing directory (0700) and regular file
+/// (0600) below the memory root; symbolic links are skipped.
+pub(crate) fn tighten_memory_tree_permissions(root: &Path) {
+    fn visit(dir: &Path) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(metadata) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if metadata.file_type().is_symlink() {
+                continue;
+            }
+            if metadata.is_dir() {
+                let _ = restrict_dir_permissions(&path);
+                visit(&path);
+            } else if metadata.is_file() {
+                let _ = restrict_file_permissions(&path);
+            }
+        }
+    }
+    let _ = restrict_dir_permissions(root);
+    visit(root);
 }
 
 /// Resolve a validated relative path under `root`, rejecting symlinks at every
@@ -246,19 +280,6 @@ pub(crate) fn read_optional_text(root: &Path, relative: &Path) -> MemoryResult<O
     let bytes = fs::read(&path).map_err(|error| MemoryError::io("read", &error))?;
     let text = validate_text_bytes(&bytes)?.to_owned();
     Ok(Some(text))
-}
-
-/// Atomically replace one text file: temp file in the same directory, fsync,
-/// rename, then fsync the parent directory.
-pub(crate) fn atomic_write_text(
-    root: &Path,
-    relative: &Path,
-    text: &str,
-    temp_seq: &mut u64,
-) -> MemoryResult<()> {
-    validate_text_bytes(text.as_bytes())?;
-    let destination = resolve_secure(root, relative, true)?;
-    atomic_write_resolved(&destination, text.as_bytes(), temp_seq)
 }
 
 /// Atomically replace an already resolved destination path with validated
@@ -480,7 +501,7 @@ fn stage_temp_file(destination: &Path, bytes: &[u8], temp_seq: &mut u64) -> Memo
 pub(crate) fn append_text_bytes(root: &Path, relative: &Path, bytes: &[u8]) -> MemoryResult<()> {
     validate_text_bytes(bytes)?;
     let destination = resolve_secure(root, relative, true)?;
-    match fs::symlink_metadata(&destination) {
+    let existing_len = match fs::symlink_metadata(&destination) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             return Err(MemoryError::InvalidPath(
                 "refusing to append to a symbolic link".to_owned(),
@@ -491,9 +512,15 @@ pub(crate) fn append_text_bytes(root: &Path, relative: &Path, bytes: &[u8]) -> M
                 "refusing to append to a directory".to_owned(),
             ));
         }
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(metadata) => metadata.len(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
         Err(error) => return Err(MemoryError::io("inspect", &error)),
+    };
+    let appended_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if existing_len.saturating_add(appended_len) > MAX_FILE_BYTES as u64 {
+        return Err(MemoryError::TooLarge(
+            "journal file would exceed maximum memory text size".to_owned(),
+        ));
     }
     let mut options = OpenOptions::new();
     options.append(true).create(true);
@@ -515,6 +542,85 @@ pub(crate) fn append_text_bytes(root: &Path, relative: &Path, bytes: &[u8]) -> M
         return Ok(());
     };
     fsync_directory(parent)
+}
+
+/// Copy an existing regular memory file to a sibling `.bak[.N]` backup without
+/// overwriting any existing backup. Returns whether a backup was created.
+pub(crate) fn backup_relative(root: &Path, relative: &Path) -> MemoryResult<bool> {
+    let path = resolve_secure(root, relative, false)?;
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(MemoryError::io("inspect", &error)),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Ok(false);
+    }
+    let bytes = fs::read(&path).map_err(|error| MemoryError::io("read", &error))?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| MemoryError::InvalidPath("backup path has no parent".to_owned()))?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| MemoryError::InvalidPath("backup path has no file name".to_owned()))?;
+    for attempt in 0..10_000_u32 {
+        let backup_name = if attempt == 0 {
+            format!("{file_name}.bak")
+        } else {
+            format!("{file_name}.bak.{attempt}")
+        };
+        let backup_path = parent.join(backup_name);
+        if fs::symlink_metadata(&backup_path).is_ok() {
+            continue;
+        }
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&backup_path)
+            .map_err(|error| MemoryError::io("create_backup", &error))?;
+        file.write_all(&bytes)
+            .map_err(|error| MemoryError::io("write", &error))?;
+        file.sync_all()
+            .map_err(|error| MemoryError::io("fsync", &error))?;
+        drop(file);
+        restrict_file_permissions(&backup_path)?;
+        fsync_directory(parent)?;
+        return Ok(true);
+    }
+    Err(MemoryError::StagedWrite(
+        "unable to allocate backup file name".to_owned(),
+    ))
+}
+
+/// Return whether an existing journal file ends with a newline byte.
+pub(crate) fn file_ends_with_newline(root: &Path, relative: &Path) -> MemoryResult<bool> {
+    let path = resolve_secure(root, relative, false)?;
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(MemoryError::io("inspect", &error)),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(MemoryError::InvalidPath(
+            "journal path must be a regular file".to_owned(),
+        ));
+    }
+    if metadata.len() == 0 {
+        return Ok(true);
+    }
+    let mut file = File::open(&path).map_err(|error| MemoryError::io("open", &error))?;
+    file.seek(SeekFrom::End(-1))
+        .map_err(|error| MemoryError::io("seek", &error))?;
+    let mut byte = [0_u8; 1];
+    file.read_exact(&mut byte)
+        .map_err(|error| MemoryError::io("read", &error))?;
+    Ok(byte[0] == b'\n')
 }
 
 /// Move a corrupt source file aside without overwriting an existing backup.
