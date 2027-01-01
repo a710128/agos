@@ -14,6 +14,8 @@ pub mod types;
 pub use history::{HistoryChain, OwnHistory, SegmentDraft};
 pub use projection::TASK_INSTRUCTION_MARKER;
 pub use thread::{
-    ExecutionPhase, LifecycleState, Thread, ThreadConfig, ThreadEnv, ThreadHooks, in_lane_of,
+    ExecutionPhase, LifecycleState, RestoredCheckpoint, RestoredJob, RestoredToolCall,
+    RestoredTurn, Thread, ThreadConfig, ThreadEnv, ThreadError, ThreadHooks, ThreadRestoreData,
+    current_lane_thread, in_lane_of,
 };
 pub use types::*;

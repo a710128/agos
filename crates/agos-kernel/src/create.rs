@@ -1,0 +1,457 @@
+//! Bot/Thread/Fork creation and bot lifecycle events.
+//!
+//! Spec: docs/architecture/kernel.md
+
+use crate::core::Core;
+use crate::error::KernelError;
+use agos_bot::{
+    BotCascadeStep, BotRecord, BotStatus, BotThreadHost, CloseRequest, ThreadKind, ThreadMeta,
+    bot_deleted_batch,
+};
+use agos_domain::{BotId, ThreadId};
+use agos_model::ModelDriver;
+use agos_scheduler::SchedulerCommand;
+use agos_thread::{
+    Durability, ForkError, ForkOptions, ForkPoint, HookHost, Ownership, PriorityPolicy, TaskOrigin,
+    TaskSpec, Thread, ThreadConfig, ThreadEnv, ThreadHost,
+};
+use std::sync::Arc;
+
+impl Core {
+    pub(crate) fn create_bot_internal(
+        self: &Arc<Self>,
+        name: Option<String>,
+        priority: Option<u8>,
+    ) -> Result<BotId, KernelError> {
+        self.ensure_recovering_or_running()?;
+        let bot_id = self.ids.next_bot_id();
+        let record = BotRecord::with_profile(
+            bot_id.clone(),
+            name,
+            priority.unwrap_or(agos_bot::DEFAULT_BOT_PRIORITY),
+        );
+        self.install_bot(record)?;
+        Ok(bot_id)
+    }
+
+    pub(crate) fn install_bot(&self, record: BotRecord) -> Result<(), KernelError> {
+        let bot_id = record.bot_id.clone();
+        if self.bot_record(&bot_id).is_some() {
+            return Err(KernelError::Conflict(format!(
+                "bot {bot_id} already exists"
+            )));
+        }
+        // Notify extension runtimes before publishing lifecycle state; a failing
+        // runtime rejects creation without partial bot state.
+        for runtime in self.extension_runtimes() {
+            runtime.bot_created(&bot_id)?;
+        }
+        {
+            let mut directory = self
+                .directory
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            directory.register_bot(record.clone())?;
+        }
+        self.bots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(bot_id.clone(), record.clone());
+        let now = self.now();
+        let batch = record
+            .created_batch(now)
+            .map_err(|error| KernelError::Batch(error.to_string()))?;
+        if let Err(error) = self.enqueue.enqueue_bot(batch)
+            && !matches!(error, agos_storage::StorageError::Closed)
+        {
+            return Err(KernelError::Storage(error));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn create_root_thread(
+        self: &Arc<Self>,
+        bot_id: &BotId,
+        title: Option<String>,
+        priority: Option<u8>,
+    ) -> Result<ThreadId, KernelError> {
+        self.ensure_recovering_or_running()?;
+        let bot = self.bot_record(bot_id).ok_or(KernelError::NotFound)?;
+        if bot.is_deleted() {
+            return Err(KernelError::Conflict(format!("bot {bot_id} is deleted")));
+        }
+        let thread_id = self.ids.next_thread_id();
+        let base_priority = priority.unwrap_or(bot.priority);
+        let config = self.root_config(
+            bot_id.clone(),
+            thread_id.clone(),
+            title,
+            base_priority,
+            bot.priority,
+            Arc::clone(&self.main_driver) as Arc<dyn ModelDriver>,
+        );
+        let thread = Thread::new_root(config);
+        let meta = ThreadMeta::root(bot_id.clone(), thread_id.clone(), base_priority);
+        self.register_new_thread(thread, meta, None, false, false)?;
+        Ok(thread_id)
+    }
+
+    pub(crate) fn fork_thread_from_lane(
+        self: &Arc<Self>,
+        source: ThreadId,
+        options: ForkOptions,
+    ) -> Result<ThreadId, KernelError> {
+        self.ensure_recovering_or_running()?;
+        if agos_thread::in_lane_of(&source) {
+            return Err(KernelError::Reentrant);
+        }
+        let source_thread = self
+            .registry_get(&source)
+            .ok_or(KernelError::Fork(ForkError::SourceUnavailable))?;
+        let meta = self
+            .thread_meta(&source)
+            .ok_or(KernelError::Fork(ForkError::SourceUnavailable))?;
+        if self.bot_deleted(&meta.bot_id) {
+            return Err(KernelError::Conflict(format!(
+                "bot {} is deleted",
+                meta.bot_id
+            )));
+        }
+        if source_thread.lifecycle_state() != agos_thread::LifecycleState::Active {
+            return Err(KernelError::Fork(ForkError::SourceUnavailable));
+        }
+        let point = source_thread.capture_fork_point_via_lane();
+        self.create_fork_from_point(
+            point,
+            options,
+            None,
+            Arc::clone(&self.main_driver) as Arc<dyn ModelDriver>,
+            false,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_fork_from_point(
+        self: &Arc<Self>,
+        point: ForkPoint,
+        options: ForkOptions,
+        title: Option<String>,
+        env_driver: Arc<dyn ModelDriver>,
+        force_task: bool,
+        internal: bool,
+    ) -> Result<ThreadId, KernelError> {
+        let bot_id = point.bot.clone();
+        let bot = self.bot_record(&bot_id).ok_or(KernelError::NotFound)?;
+        if bot.is_deleted() {
+            return Err(KernelError::Conflict(format!("bot {bot_id} is deleted")));
+        }
+        let source_meta = self
+            .thread_meta(&point.source)
+            .ok_or(KernelError::Fork(ForkError::SourceUnavailable))?;
+        if source_meta.bot_id != bot_id {
+            return Err(KernelError::Fork(ForkError::InvalidOptions(
+                "cross-bot fork".to_owned(),
+            )));
+        }
+        if source_meta.status != agos_thread::LifecycleState::Active {
+            return Err(KernelError::Fork(ForkError::SourceUnavailable));
+        }
+        let durability = options.durability;
+        let ownership = options.ownership;
+        let task_tag = options.task_tag.clone();
+        if durability == Durability::Durable && source_meta.kind.is_ephemeral() {
+            return Err(KernelError::Fork(ForkError::InvalidOptions(
+                "durable fork requires a persisted source thread".to_owned(),
+            )));
+        }
+        if durability == Durability::Durable && ownership == Ownership::BotRootDetached {
+            return Err(KernelError::Fork(ForkError::InvalidOptions(
+                "durable detached forks are unsupported; use a Fresh detached task".to_owned(),
+            )));
+        }
+        let env = self.thread_env(env_driver);
+        let thread =
+            Thread::from_fork_titled(point, options, env, title).map_err(KernelError::Fork)?;
+        let thread_id = thread.id().clone();
+        let parent = match ownership {
+            Ownership::SourceSubthread => Some(source_meta.thread_id.clone()),
+            Ownership::BotRootDetached => None,
+        };
+        let has_tag = task_tag.is_some();
+        let kind = if ownership == Ownership::BotRootDetached
+            || has_tag
+            || durability == Durability::Ephemeral
+            || force_task
+        {
+            ThreadKind::Task {
+                tag: task_tag,
+                durability,
+            }
+        } else {
+            ThreadKind::Subthread
+        };
+        let priority = thread.base_priority();
+        let parent_for_meta = parent.clone();
+        let meta = ThreadMeta {
+            bot_id,
+            thread_id: thread_id.clone(),
+            parent: parent_for_meta,
+            priority,
+            kind,
+            status: agos_thread::LifecycleState::Active,
+        };
+        self.register_new_thread(
+            thread,
+            meta,
+            parent,
+            internal || has_tag || force_task,
+            durability == Durability::Ephemeral,
+        )?;
+        Ok(thread_id)
+    }
+
+    pub(crate) fn spawn_task_thread_internal(
+        self: &Arc<Self>,
+        spec: TaskSpec,
+    ) -> Result<ThreadId, KernelError> {
+        self.ensure_recovering_or_running()?;
+        let bot = self.bot_record(&spec.bot_id).ok_or(KernelError::NotFound)?;
+        if bot.is_deleted() {
+            return Err(KernelError::Conflict(format!(
+                "bot {} is deleted",
+                spec.bot_id
+            )));
+        }
+        match spec.origin {
+            TaskOrigin::ForkFrom { source } => {
+                if agos_thread::in_lane_of(&source) {
+                    return Err(KernelError::Reentrant);
+                }
+                let source_thread = self
+                    .registry_get(&source)
+                    .ok_or(KernelError::Fork(ForkError::SourceUnavailable))?;
+                let meta = self
+                    .thread_meta(&source)
+                    .ok_or(KernelError::Fork(ForkError::SourceUnavailable))?;
+                if meta.bot_id != spec.bot_id {
+                    return Err(KernelError::Conflict(
+                        "task bot does not own the fork source".to_owned(),
+                    ));
+                }
+                if source_thread.lifecycle_state() != agos_thread::LifecycleState::Active {
+                    return Err(KernelError::Fork(ForkError::SourceUnavailable));
+                }
+                let point = source_thread.capture_fork_point_via_lane();
+                self.create_fork_from_point(
+                    point,
+                    spec.options,
+                    Some(spec.title),
+                    self.background_driver(),
+                    true,
+                    true,
+                )
+            }
+            TaskOrigin::Fresh => self.create_fresh_task(&spec, bot.priority),
+        }
+    }
+
+    fn create_fresh_task(
+        self: &Arc<Self>,
+        spec: &TaskSpec,
+        bot_priority: u8,
+    ) -> Result<ThreadId, KernelError> {
+        let options = &spec.options;
+        let resolved_priority = match options.priority {
+            PriorityPolicy::EqualSource => bot_priority,
+            PriorityPolicy::LowFloor(floor) => floor.max(bot_priority),
+            PriorityPolicy::Fixed(value) => value,
+        };
+        let thread_id = self.ids.next_thread_id();
+        let driver = options
+            .driver
+            .as_ref()
+            .map(Arc::clone)
+            .unwrap_or_else(|| self.background_driver());
+        let mut config = self.root_config(
+            spec.bot_id.clone(),
+            thread_id.clone(),
+            Some(spec.title.clone()),
+            resolved_priority,
+            bot_priority,
+            driver,
+        );
+        config.durability = options.durability;
+        config.ownership = Ownership::BotRootDetached;
+        config.tool_policy = options.tool_policy.clone();
+        config.model_projection = options.model_projection.clone();
+        config.task_tag = options.task_tag.clone();
+        config.budgets = options.budgets.clone();
+        config.hint = options.hint.clone();
+        let thread = Thread::new_root(config);
+        let meta = ThreadMeta::task(
+            spec.bot_id.clone(),
+            thread_id.clone(),
+            None,
+            resolved_priority,
+            options.task_tag.clone(),
+            options.durability,
+        );
+        self.register_new_thread(
+            thread,
+            meta,
+            None,
+            true,
+            options.durability == Durability::Ephemeral,
+        )?;
+        Ok(thread_id)
+    }
+
+    fn ensure_recovering_or_running(&self) -> Result<(), KernelError> {
+        self.ensure_accepting()
+    }
+
+    fn root_config(
+        self: &Arc<Self>,
+        bot_id: BotId,
+        thread_id: ThreadId,
+        title: Option<String>,
+        base_priority: u8,
+        bot_priority: u8,
+        driver: Arc<dyn ModelDriver>,
+    ) -> ThreadConfig {
+        let env = self.thread_env(Arc::clone(&driver));
+        let host = Arc::clone(&env.host);
+        let mut config = ThreadConfig::new(bot_id, thread_id, host, driver);
+        config.title = title;
+        config.parent_thread_id = None;
+        config.base_priority = base_priority;
+        config.bot_base_priority = bot_priority;
+        config.durability = Durability::Durable;
+        config.ownership = Ownership::BotRootDetached;
+        config.env = env;
+        config
+    }
+
+    pub(crate) fn thread_host_arc(self: &Arc<Self>) -> Arc<dyn ThreadHost> {
+        Arc::clone(self) as Arc<dyn ThreadHost>
+    }
+
+    pub(crate) fn hook_host_arc(self: &Arc<Self>) -> Arc<dyn HookHost> {
+        Arc::clone(self) as Arc<dyn HookHost>
+    }
+
+    pub(crate) fn thread_env(self: &Arc<Self>, driver: Arc<dyn ModelDriver>) -> ThreadEnv {
+        ThreadEnv {
+            host: self.thread_host_arc(),
+            hook_host: Some(self.hook_host_arc()),
+            hooks: self.thread_hooks(),
+            driver,
+        }
+    }
+
+    fn register_new_thread(
+        self: &Arc<Self>,
+        thread: Arc<Thread>,
+        meta: ThreadMeta,
+        parent: Option<ThreadId>,
+        internal: bool,
+        ephemeral: bool,
+    ) -> Result<(), KernelError> {
+        let thread_id = thread.id().clone();
+        {
+            let mut directory = self
+                .directory
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            directory.register_thread(meta)?;
+        }
+        self.registry_insert(Arc::clone(&thread));
+        if !ephemeral {
+            let _ = self.attach_storage_subscriber(&thread);
+        }
+        if let Err(error) = self.scheduler_submit(SchedulerCommand::RegisterThread {
+            thread_id: thread_id.clone(),
+            parent,
+            base_priority: thread.base_priority(),
+            internal,
+            ephemeral,
+        }) {
+            self.registry_remove(&thread_id);
+            return Err(error);
+        }
+        let _ = thread.publish_initial_batch();
+        Ok(())
+    }
+
+    pub(crate) fn delete_bot_internal(
+        self: &Arc<Self>,
+        bot_id: &BotId,
+        reason: Option<String>,
+    ) -> Result<(), KernelError> {
+        self.ensure_accepting()?;
+        let Some(record) = self.bot_record(bot_id) else {
+            return Ok(());
+        };
+        if record.status == BotStatus::Deleted {
+            return Ok(());
+        }
+        let plan = {
+            let directory = self
+                .directory
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            directory.plan_delete_bot(bot_id)
+        };
+        if plan.is_empty() {
+            return Ok(());
+        }
+        // Gate: reject new threads, forks, and sends for this bot immediately.
+        {
+            let mut directory = self
+                .directory
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            directory.mark_bot_deleted(bot_id);
+        }
+        {
+            let mut bots = self
+                .bots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(record) = bots.get_mut(bot_id) {
+                record.delete();
+            }
+        }
+        let now = self.now();
+        match bot_deleted_batch(bot_id.clone(), reason.clone(), now) {
+            Ok(batch) => {
+                let _ = self.enqueue.enqueue_bot(batch);
+            }
+            Err(error) => return Err(KernelError::Batch(error.to_string())),
+        }
+        let mut first_error: Option<KernelError> = None;
+        for runtime in self.extension_runtimes() {
+            if let Err(error) = runtime.bot_deleted(bot_id)
+                && first_error.is_none()
+            {
+                first_error = Some(KernelError::Extension(error));
+            }
+        }
+        for step in plan.steps {
+            if let BotCascadeStep::Thread(entry) = step {
+                let request = CloseRequest::from_entry(&entry);
+                let request = match &reason {
+                    Some(reason) => request.with_reason(reason.clone()),
+                    None => request,
+                };
+                self.close_thread(request);
+            }
+        }
+        // Bot gate rejects new work after convergence too.
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}

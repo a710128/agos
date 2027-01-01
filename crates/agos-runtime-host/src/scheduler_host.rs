@@ -42,6 +42,9 @@ enum HostMessage {
         command: SchedulerCommand,
         reply: mpsc::SyncSender<Result<CommandOutcome, SchedulerError>>,
     },
+    Metrics {
+        reply: mpsc::SyncSender<agos_scheduler::SchedulerMetrics>,
+    },
     RetryTimer {
         generation: u64,
     },
@@ -141,6 +144,19 @@ impl SchedulerHost {
         })
     }
 
+    /// Query the current in-memory scheduler metrics snapshot.
+    pub fn metrics(&self) -> Result<agos_scheduler::SchedulerMetrics, HostError> {
+        if self.inner.closed.load(Ordering::SeqCst) {
+            return Err(HostError::Closed);
+        }
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.inner
+            .tx
+            .send(HostMessage::Metrics { reply: reply_tx })
+            .map_err(|_| HostError::Closed)?;
+        reply_rx.recv().map_err(|_| HostError::Closed)
+    }
+
     /// Stop the loop after earlier queued commands, join its thread.
     ///
     /// Idempotent. Pending retry timers owned by the loop are cancelled.
@@ -170,6 +186,9 @@ fn run_loop(
             HostMessage::Command { command, reply } => {
                 let result = scheduler.handle(clock.now_ms(), command);
                 let _ = reply.send(result);
+            }
+            HostMessage::Metrics { reply } => {
+                let _ = reply.send(scheduler.metrics());
             }
             HostMessage::RetryTimer { generation } => {
                 if generation == timer_generation {

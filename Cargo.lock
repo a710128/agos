@@ -39,6 +39,7 @@ dependencies = [
  "agos-scheduler",
  "agos-storage",
  "agos-thread",
+ "agos-tools",
 ]
 
 [[package]]

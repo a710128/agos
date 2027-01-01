@@ -150,7 +150,10 @@ pub trait HookHost: Send + Sync {
 - 订阅：`Thread::subscribe/unsubscribe` 生成 `subscription_` id；publish 同步调每个 `on_batch_published`（入队），`on_delivery` 每订阅由宿主 `spawn_blocking` 异步单飞 FIFO；慢订阅不影响发布/lane。`HistoryChain{head: Option<Arc<HistorySegment>>, draft: SegmentDraft{events,messages}}`，每 durable 事务封一个新段（`seg_` 由 host ids 注入），纯 volatile 不封段；`OwnHistory`/`own_dedup_exists` 仅遍历 owner 为自身的 own 段。
 - 定时器两套并存：`schedule_timer`（Thread 循环内部定时：重试等待、gate 超时等，到点投递 lane 命令，取消后不触发）与 `schedule_deadline`（扩展任务语义截止，到点 `interrupt_thread` 协作取消）。
 - `spawn_blocking` 两态并存：`ThreadHost` 是 fire-and-forget（丢任务无所谓）；`HookHost` 是 try_spawn（shutdown 返回错误不静默丢）。
-- `ThreadHost::schedule_retry` 只投递内存重试等待；`wait` 跨线程拒绝，`begin_wait` 仅创建者父线程可等待自己的子线程。
+- `ThreadHost::schedule_retry` 只投递内存重试等待；`wait` 跨线程拒绝，`begin_wait` 仅创建者父线程可等待自己的子线程；`begin_tools`/`end_tools` 默认钩子通知调度阶段；模型 worker 经 Drop guard 在实际返回或 panic 后幂等 `slot_released`。
+- 恢复接口：`Thread::restore(config, ThreadRestoreData)` 只消费 own 快照（`status` 必填，Active 需 `head`；`pending_inbox`、open tool calls、jobs、turns/checkpoints（含 `history_only`）、`resume_counts`、own terminal error 摘要、`interrupted_suspended`、`fork` 元数据、`auto_resume`）并引用共享图 `head` Arc，不加载/复制前缀，也不挂订阅/注册（由 kernel 负责）；`restore_fork()` 可查 fork 元数据。
+- `Thread::recover()` 只扫 own 段并幂等发布 durable 批次：过期未完成 tool call 统一 `tool.call.failed(cancelled)` + is_error 工具结果消息，open model.requested 补 `model.failed(cancelled)`，responded 未 checkpoint 补 `step.checkpointed`（消费 id 取同 turn checkpoint 或空），running Job 补 `job.completed(cancelled)` 并按通知矩阵补 `wake=false` synthetic 通知；已终态直接复用不重复追加。顶层用户 Root（`auto_resume` 且非 `interrupted_suspended`）对未终止 turn 续跑：写 `execution.interrupted(recovery)`、`turn.resumed{trigger, attempt}` 与 `wake=true` synthetic inbox `{notice:"restart"}`（正文固定为 `The server restarted while you were working. Continue from where you left off without repeating completed work.`），attempt 基于原触发消息计数（restart synthetic 追溯到最近 `turn.resumed` 触发 id），超过 10 次写 `execution.interrupted(resume_exhausted)` 与 `resume_exhausted` 终止错误、不再入队；子线程/detached/内部任务/history_only 不自动恢复。kernel 注册调度后调用 `resume_recovered_work()` 触发恢复后的 pending wake。
+- 恢复/关闭接缝：`cancel_active_token()` 仅取消在途模型取消令牌不写事件；`delete_tombstone(_and_wait)` 在 Bot 已删时经 lane 只发布 `thread.deleted` 墓碑；`terminate_and_wait`/`delete_and_wait` 等待 lane 发布终态批次；`current_lane_thread()` 暴露当前 lane 线程供 host 定时/路由。
 
 ## 约束
 

@@ -18,7 +18,7 @@
 ## 测试布局与夹具
 
 - 单元测试内联在源文件 `#[cfg(test)]` 模块；crate 级集成测试在各 crate `tests/`；端到端测试在 server/cli 测试中。
-- `agos-testkit` 是 dev-only 夹具 crate（临时 home、mock 脚本、fake server、wait helper），只可出现在 `[dev-dependencies]`；测试不依赖仓库外或本机可变文件。
+- `agos-testkit` 是 dev-only 夹具 crate（临时 home、mock 脚本、fake server、wait helper），只可出现在 `[dev-dependencies]`；测试不依赖仓库外或本机可变文件。`agos-kernel` 集成测试可在 `[dev-dependencies]` 使用 `agos-tools` 的 `test-support` fake（经 `KernelHooks` ports 注入，不进入 normal 依赖）。
 - 默认测试必须确定性运行并用 `agos-model` Mock 驱动；真实模型/真实网络测试必须显式门控，默认不执行。调度测试用可控时钟/手动 tick，不真实 sleep；memory 测试使用临时 home，不读写用户真实 profile。
 - 数据库迁移文件只放 `agos-storage/migrations/`；记忆文件只由 `agos-bot::memory` 管理；prompt 资产只放 `crates/agos-bot/src/memory/prompts/` 并经 `include_str!` 内置。
 - `bench/memory/**` 是冻结用户资产：80 例 JSON、schema、coverage、`validate_cases.py`、README 不随产品实现改动；仅当测例或 runner 输出字段变化时同步更新 `SUMMARY.md`，保持摘要/quadrant/trace_profile 等列与 JSON 一致。`--memory real` 经组合根构造真实 memory（server 同一 `MemorySubsystem::new` 构造面）；主 scripted driver 不看输入；recall/collector/tidy 用独立后台 driver（live=独立 rig 实例；`--no-live`=确定性合法 JSON stub 并在报告标注）；内部任务工具策略隔离 world/fake 工具；内部调用/工具/步数独立统计；runner 每 trace 步/写段结束/restart 前/eval 前/cleanup 前调用 `wait_for_extension_idle`；`restart` 走真实 `recover_startup` + memory pending 恢复；`compact` 保持 UNSUPPORTED。

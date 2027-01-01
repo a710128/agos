@@ -1,15 +1,28 @@
-//! Thin L1 kernel orchestration and port implementations.
+//! Thin L1 kernel orchestration: two-phase construction, ports, restore, and facade.
 //!
 //! Spec: docs/architecture/kernel.md
 
 #![forbid(unsafe_code)]
 
-// Declared architecture dependencies; replaced by real usage in later slices.
-#[allow(unused_imports)]
-use agos_bot as _;
-use agos_domain as _;
-use agos_model as _;
-use agos_runtime_host as _;
-use agos_scheduler as _;
-use agos_storage as _;
-use agos_thread as _;
+mod close;
+mod core;
+mod create;
+mod error;
+mod kernel;
+mod ports;
+mod ports_impl;
+mod restore;
+mod tools;
+
+pub use error::KernelError;
+pub use kernel::{Kernel, ThreadInfo, ThreadVisibility};
+pub use ports::{
+    ForkFactory, HistoryPort, KernelHooks, KernelPorts, RuntimeHostConfig,
+    default_runtime_host_config, idle_timeout,
+};
+
+// Re-export the port traits implemented by the kernel for extension authors.
+pub use agos_thread::{
+    ContextHook, ExtensionRuntime, HookHost, LifecycleObserver, PreResponseGate, ThreadHost,
+    ToolSource,
+};

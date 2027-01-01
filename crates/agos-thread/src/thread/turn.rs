@@ -200,6 +200,7 @@ impl Thread {
                 snapshot,
                 driver,
             } => {
+                self.host.request_wake(self.id.clone());
                 self.spawn_model_worker(attempt_serial, turn_id, cancel, *snapshot, driver);
             }
         }
@@ -219,6 +220,19 @@ impl Thread {
         let sources = self.hooks.tool_sources.clone();
         let thread_id = self.id.clone();
         host.spawn_blocking(Box::new(move || {
+            struct SlotReleaseGuard {
+                host: Arc<dyn ThreadHost>,
+                thread_id: ThreadId,
+            }
+            impl Drop for SlotReleaseGuard {
+                fn drop(&mut self) {
+                    self.host.slot_released(self.thread_id.clone());
+                }
+            }
+            let _slot_guard = SlotReleaseGuard {
+                host: Arc::clone(&worker_host),
+                thread_id,
+            };
             let wake_ctx = snapshot.wake_ctx();
             let mut hook_blocks = Vec::new();
             for hook in &snapshot.context_hooks {
@@ -274,7 +288,6 @@ impl Thread {
                     }
                 }
             }
-            worker_host.slot_released(thread_id);
         }));
     }
 
@@ -826,6 +839,7 @@ impl Thread {
             Some((attempt_serial, turn_id, snapshot, cancel))
         };
         if let Some((attempt_serial, turn_id, snapshot, cancel)) = action {
+            self.host.request_wake(self.id.clone());
             self.spawn_model_worker(
                 attempt_serial,
                 turn_id,
@@ -914,6 +928,7 @@ impl Thread {
             (batch, dispatch)
         };
         self.publish(vec![batch]);
+        self.host.begin_tools(self.id.clone());
         for call in dispatch {
             let tool_name = ToolName::new(call.name.clone());
             let allowed = task_context.tool_policy.allows(&tool_name);
@@ -1118,6 +1133,7 @@ impl Thread {
         if all_done {
             self.publish(checkpoint_batches);
             self.deliver_steers_at_boundary();
+            self.host.end_tools(self.id.clone());
             self.begin_model_turn();
         }
     }

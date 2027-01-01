@@ -5,7 +5,14 @@
 mod fork;
 mod inbox_gate;
 mod lifecycle;
+mod restore;
 mod turn;
+
+pub use restore::{
+    RestoredCheckpoint, RestoredJob, RestoredToolCall, RestoredTurn, ThreadError, ThreadRestoreData,
+};
+
+pub(crate) use restore::RecoveryInput;
 
 use crate::history::{HistoryChain, SubscriptionRegistry};
 use crate::json_parse::parse_tool_input;
@@ -41,6 +48,11 @@ thread_local! {
 /// Whether the current OS thread is executing the lane of `thread_id`.
 pub fn in_lane_of(thread_id: &ThreadId) -> bool {
     ACTIVE_LANES.with(|lanes| lanes.borrow().iter().any(|id| id == thread_id))
+}
+
+/// Identifier of the thread lane currently executing on this OS thread.
+pub fn current_lane_thread() -> Option<ThreadId> {
+    ACTIVE_LANES.with(|lanes| lanes.borrow().last().cloned())
 }
 
 /// Owner-provided hooks and tool sources registered on a thread.
@@ -369,6 +381,7 @@ struct ThreadState {
     closed_notified: bool,
     task_instruction: Option<String>,
     attempt_counter: u64,
+    recovery: Option<RecoveryInput>,
 }
 
 impl ThreadState {
@@ -410,6 +423,21 @@ enum LaneMessage {
     },
     CaptureReply {
         reply: SyncSender<ForkPoint>,
+    },
+    TerminateReply {
+        reason: Option<String>,
+        reply: SyncSender<()>,
+    },
+    DeleteReply {
+        reason: Option<String>,
+        reply: SyncSender<()>,
+    },
+    DeleteTombstoneReply {
+        reason: Option<String>,
+        reply: SyncSender<()>,
+    },
+    DeleteTombstone {
+        reason: Option<String>,
     },
 }
 
@@ -500,6 +528,7 @@ impl Thread {
             closed_notified: false,
             task_instruction: config.hint.as_ref().map(|hint| hint.text.clone()),
             attempt_counter: 0,
+            recovery: None,
         };
         let hooks = config.env.hooks;
         Arc::new(Self {
@@ -590,6 +619,15 @@ impl Thread {
     /// Owning Bot identifier.
     pub fn bot_id(&self) -> &BotId {
         &self.bot_id
+    }
+
+    /// Optional thread title.
+    pub fn title(&self) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .title
+            .clone()
     }
 
     /// Durable lifecycle state.
@@ -773,6 +811,32 @@ impl Thread {
         self.submit_command(ThreadCommand::Delete { reason });
     }
 
+    /// Delete a thread whose Bot is already deleted (emits only `thread.deleted`).
+    pub fn delete_tombstone(self: &Arc<Self>, reason: Option<String>) {
+        self.push_lane(LaneMessage::DeleteTombstone { reason });
+    }
+
+    /// Terminate through the lane and wait until the terminal batch is published.
+    pub fn terminate_and_wait(self: &Arc<Self>, reason: Option<String>) {
+        let (tx, rx) = sync_channel(1);
+        self.push_lane(LaneMessage::TerminateReply { reason, reply: tx });
+        let _ = rx.recv();
+    }
+
+    /// Delete through the lane and wait until the terminal batch is published.
+    pub fn delete_and_wait(self: &Arc<Self>, reason: Option<String>) {
+        let (tx, rx) = sync_channel(1);
+        self.push_lane(LaneMessage::DeleteReply { reason, reply: tx });
+        let _ = rx.recv();
+    }
+
+    /// Delete a thread whose Bot is already deleted (emits only `thread.deleted`).
+    pub fn delete_tombstone_and_wait(self: &Arc<Self>, reason: Option<String>) {
+        let (tx, rx) = sync_channel(1);
+        self.push_lane(LaneMessage::DeleteTombstoneReply { reason, reply: tx });
+        let _ = rx.recv();
+    }
+
     /// Look up whether a dedup key exists in this thread's own tail (prefix excluded).
     pub fn own_dedup_exists(&self, dedup_key: &str) -> bool {
         if dedup_key.is_empty() {
@@ -865,6 +929,21 @@ impl Thread {
             LaneMessage::CaptureReply { reply } => {
                 let point = self.capture_fork_point();
                 let _ = reply.send(point);
+            }
+            LaneMessage::TerminateReply { reason, reply } => {
+                self.handle_terminate(reason);
+                let _ = reply.send(());
+            }
+            LaneMessage::DeleteReply { reason, reply } => {
+                self.handle_delete(reason);
+                let _ = reply.send(());
+            }
+            LaneMessage::DeleteTombstoneReply { reason, reply } => {
+                self.handle_delete_tombstone(reason);
+                let _ = reply.send(());
+            }
+            LaneMessage::DeleteTombstone { reason } => {
+                self.handle_delete_tombstone(reason);
             }
         }
     }
@@ -1005,6 +1084,11 @@ impl Thread {
     /// Return the backing model driver name.
     pub fn driver_name(&self) -> &str {
         self.driver.driver_name()
+    }
+
+    /// Return the backing model name.
+    pub fn model_name(&self) -> &str {
+        self.driver.model_name()
     }
 
     /// Return the list of history-only turn identifiers from fork init cleanup.

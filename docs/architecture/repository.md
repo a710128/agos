@@ -38,7 +38,7 @@
 | `agos-testkit` | L2 测试 | dev-only 夹具：临时 home、mock 脚本、fake server、wait helper | `agos-protocol`, `serde_json`；仅可出现在 `[dev-dependencies]` |
 | `agos-memory-bench` | L2 测试 | test-only、`publish = false`：80 例 runner、scripted/live driver、no/naive/oracle/real、LLM judge | `agos-kernel`, `agos-model`, `agos-model-rig`, `agos-tools`, `agos-storage`, `agos-thread`, `agos-domain`, `agos-bot` |
 
-- 骨架阶段各 crate 只声明实际需要的允许子集（`agos-memory-bench` 显式 `publish = false`；`agos-model-rig` 仅 `agos-model`；不引入 rig/tokio 等重依赖）；后续切片按矩阵补依赖，绝不超出允许集合。`agos-domain` 的 `[dev-dependencies]` 仅额外允许 `serde_json`（tests/ wire 形状断言），其余 crate 的 dev 依赖仅允许 `agos-testkit`。`agos-tools` 的 `test-support` feature 不增加依赖，仅编译测试 fake。
+- 骨架阶段各 crate 只声明实际需要的允许子集（`agos-memory-bench` 显式 `publish = false`；`agos-model-rig` 仅 `agos-model`；不引入 rig/tokio 等重依赖）；后续切片按矩阵补依赖，绝不超出允许集合。`agos-domain` 的 `[dev-dependencies]` 仅额外允许 `serde_json`（tests/ wire 形状断言）；`agos-kernel` 的 dev 依赖额外允许 `agos-tools`（启用 `test-support` feature，仅集成测试经 ports 注入 fake 工具与并发夹具，L1 normal 仍不依赖 L2）；其余 crate 的 dev 依赖仅允许 `agos-testkit`。`agos-tools` 的 `test-support` feature 不增加依赖，仅编译测试 fake。
 - 每个 crate `src/lib.rs`/`src/main.rs` 顶部：`#![forbid(unsafe_code)]` + `//! Spec: docs/architecture/<归属>.md` + 简短模块占位；bin crate 仅占位；`agos-bot` 保留 `memory/` 目录与子模块占位。
 - prompt 资产位于 `crates/agos-bot/src/memory/prompts/`；`bench/memory/**` 是冻结的测试资产（80 例/schema/coverage/README/SUMMARY 同步规则见 [`testing.md`](testing.md)），不属于构建或产品运行路径。
 

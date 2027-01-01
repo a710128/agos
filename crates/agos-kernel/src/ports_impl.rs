@@ -1,0 +1,387 @@
+//! Port trait implementations (`ThreadHost`, `HookHost`) over `Core`.
+//!
+//! Spec: docs/architecture/kernel.md, docs/architecture/threads.md
+
+use crate::core::Core;
+use crate::error::KernelError;
+use agos_domain::{
+    BotId, GateId, HistoryPage, HistoryQuery, HistorySnapshot, IdGenerator, ThreadId, Timestamp,
+    filter_history,
+};
+use agos_model::ModelDriver;
+use agos_runtime_host::TimerToken;
+use agos_scheduler::SchedulerCommand;
+use agos_thread::{
+    BoxedTask, DeadlineToken, GateOutcome, HistoryError, HookHost, HostError,
+    SpawnError as ThreadSpawnError, ThreadCommand, ThreadHost, TimerGuard, TimerKey, WaitOutcome,
+    WakeInput, current_lane_thread,
+};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+impl Core {
+    pub(crate) fn request_interrupt(&self, thread_id: &ThreadId, reason: Option<String>) -> bool {
+        let Some(_) = self.registry_get(thread_id) else {
+            return false;
+        };
+        self.scheduler_submit_lossy(SchedulerCommand::Interrupt {
+            thread_id: thread_id.clone(),
+        });
+        self.submit_lane(thread_id.clone(), ThreadCommand::Interrupt { reason });
+        true
+    }
+}
+
+impl ThreadHost for Core {
+    fn submit_lane(&self, thread: ThreadId, cmd: ThreadCommand) {
+        Core::submit_lane(self, thread, cmd);
+    }
+
+    fn spawn_blocking(&self, job: BoxedTask) {
+        if let Some(runtime) = self.runtime.get() {
+            runtime.pool.spawn(job);
+        }
+    }
+
+    fn schedule_timer(&self, key: TimerKey, at: Instant) -> TimerGuard {
+        let Some(runtime) = self.runtime.get() else {
+            return TimerGuard::new(key);
+        };
+        let remaining = at.saturating_duration_since(Instant::now());
+        let remaining_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
+        let deadline_ms = self.clock.now_ms().saturating_add(remaining_ms);
+        let timer = Arc::clone(&runtime.timer);
+        let core_weak = Arc::downgrade(&self.arc());
+        let target = current_lane_thread();
+        let token_slot: Arc<Mutex<Option<TimerToken>>> = Arc::new(Mutex::new(None));
+        let scheduled = timer.schedule_at(deadline_ms, move || {
+            if let Some(core) = core_weak.upgrade()
+                && let Some(target) = target
+            {
+                core.submit_lane(target, ThreadCommand::RetryDue);
+            }
+        });
+        match scheduled {
+            Ok(token) => {
+                *token_slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(token);
+                let timer_for_cancel = Arc::clone(&runtime.timer);
+                TimerGuard::with_cancel(key, move || {
+                    if let Some(token) = token_slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take()
+                    {
+                        let _ = timer_for_cancel.cancel(&token);
+                    }
+                })
+            }
+            Err(_) => TimerGuard::new(key),
+        }
+    }
+
+    fn request_wake(&self, thread: ThreadId) {
+        self.wake_scheduler_for(&thread);
+    }
+
+    fn slot_released(&self, thread: ThreadId) {
+        self.scheduler_submit_lossy(SchedulerCommand::SlotReleased { thread_id: thread });
+    }
+
+    fn begin_wait(
+        &self,
+        parent: ThreadId,
+        child: ThreadId,
+        call: agos_domain::ToolCallId,
+    ) -> WaitOutcome {
+        match self.scheduler_submit(SchedulerCommand::BeginWait {
+            parent,
+            child,
+            call_id: call,
+        }) {
+            Ok(_) => WaitOutcome::Attached,
+            Err(error) => WaitOutcome::Rejected {
+                reason: error.to_string(),
+            },
+        }
+    }
+
+    fn end_wait(&self, parent: ThreadId, child: ThreadId, call: agos_domain::ToolCallId) {
+        let _ = self.scheduler_submit(SchedulerCommand::EndWait {
+            parent,
+            child,
+            call_id: call,
+        });
+    }
+
+    fn schedule_retry(&self, thread: ThreadId, at: Instant) {
+        let remaining = at.saturating_duration_since(Instant::now());
+        let remaining_ms = u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX);
+        let next_attempt_at_ms = self.clock.now_ms().saturating_add(remaining_ms);
+        self.scheduler_submit_lossy(SchedulerCommand::ScheduleRetry {
+            thread_id: thread,
+            next_attempt_at_ms,
+            error: "retryable".to_owned(),
+        });
+    }
+
+    fn begin_tools(&self, thread: ThreadId) {
+        self.scheduler_submit_lossy(SchedulerCommand::BeginTools { thread_id: thread });
+    }
+
+    fn end_tools(&self, thread: ThreadId) {
+        self.scheduler_submit_lossy(SchedulerCommand::EndTools { thread_id: thread });
+    }
+
+    fn fork_from_point(
+        &self,
+        point: agos_thread::ForkPoint,
+        opts: agos_thread::ForkOptions,
+    ) -> Result<ThreadId, agos_thread::ForkError> {
+        if agos_thread::in_lane_of(&point.source) {
+            return Err(agos_thread::ForkError::Internal(
+                "reentrant fork from source lane".to_owned(),
+            ));
+        }
+        let core = self.arc();
+        match core.create_fork_from_point(
+            point,
+            opts,
+            None,
+            Arc::clone(&core.main_driver) as Arc<dyn ModelDriver>,
+            false,
+            false,
+        ) {
+            Ok(thread_id) => Ok(thread_id),
+            Err(KernelError::Fork(error)) => Err(error),
+            Err(error) => Err(agos_thread::ForkError::Internal(error.to_string())),
+        }
+    }
+
+    fn history(&self, q: HistoryQuery) -> Result<HistoryPage, HistoryError> {
+        let Some(thread_id) = current_lane_thread() else {
+            return Err(HistoryError::NotFound);
+        };
+        let Some(thread) = self.registry_get(&thread_id) else {
+            return Err(HistoryError::NotFound);
+        };
+        let history = thread.logical_history();
+        let mut page = filter_history(&history, &q);
+        for message in &mut page.messages {
+            if message.thread_id != thread_id {
+                *message = message.with_thread_id(thread_id.clone());
+            }
+        }
+        Ok(page)
+    }
+
+    fn ids(&self) -> &dyn IdGenerator {
+        self.ids()
+    }
+
+    fn now(&self) -> Timestamp {
+        Core::now(self)
+    }
+}
+
+fn map_host_error(error: KernelError) -> HostError {
+    match error {
+        KernelError::Reentrant => HostError::Reentrant,
+        KernelError::NotFound => HostError::NotFound,
+        KernelError::Invalid(message) => HostError::Invalid(message),
+        KernelError::Conflict(message) => HostError::Conflict(message),
+        KernelError::Fork(agos_thread::ForkError::InvalidOptions(message)) => {
+            HostError::Invalid(message)
+        }
+        KernelError::Fork(agos_thread::ForkError::SourceUnavailable) => HostError::NotFound,
+        other => HostError::Internal(other.to_string()),
+    }
+}
+
+impl HookHost for Core {
+    fn spawn_task_thread(&self, spec: agos_thread::TaskSpec) -> Result<ThreadId, HostError> {
+        self.arc()
+            .spawn_task_thread_internal(spec)
+            .map_err(map_host_error)
+    }
+
+    fn wake_thread(&self, id: &ThreadId, input: WakeInput) -> Result<(), HostError> {
+        let Some(meta) = self.thread_meta(id) else {
+            return Err(HostError::NotFound);
+        };
+        if self.bot_deleted(&meta.bot_id) {
+            return Err(HostError::Conflict(format!(
+                "bot {} is deleted",
+                meta.bot_id
+            )));
+        }
+        let Some(thread) = self.registry_get(id) else {
+            return Err(HostError::NotFound);
+        };
+        if thread.lifecycle_state() != agos_thread::LifecycleState::Active {
+            return Err(HostError::Conflict("thread is not active".to_owned()));
+        }
+        thread.submit_command(ThreadCommand::EnqueueInbox { item: input.item });
+        Ok(())
+    }
+
+    fn interrupt_thread(&self, id: &ThreadId) -> Result<bool, HostError> {
+        if self.registry_get(id).is_none() {
+            return Ok(false);
+        }
+        self.scheduler_submit_lossy(SchedulerCommand::Interrupt {
+            thread_id: id.clone(),
+        });
+        self.submit_lane(id.clone(), ThreadCommand::Interrupt { reason: None });
+        Ok(true)
+    }
+
+    fn retire_thread(&self, id: &ThreadId) -> Result<(), HostError> {
+        self.retire_thread_internal(id).map_err(map_host_error)
+    }
+
+    fn complete_turn_gate(
+        &self,
+        id: &ThreadId,
+        g: &GateId,
+        o: GateOutcome,
+    ) -> Result<(), HostError> {
+        let Some(thread) = self.registry_get(id) else {
+            return Err(HostError::NotFound);
+        };
+        thread.submit_command(ThreadCommand::GateComplete {
+            gate_id: g.clone(),
+            outcome: o,
+        });
+        Ok(())
+    }
+
+    fn thread_history(
+        &self,
+        bot: &BotId,
+        id: &ThreadId,
+        q: HistoryQuery,
+    ) -> Result<HistorySnapshot, HostError> {
+        if let Some(thread) = self.registry_get(id) {
+            if thread.bot_id() != bot {
+                return Err(HostError::NotFound);
+            }
+            let history = thread.logical_history();
+            let mut page = filter_history(&history, &q);
+            for message in &mut page.messages {
+                if message.thread_id != *id {
+                    *message = message.with_thread_id(id.clone());
+                }
+            }
+            return Ok(HistorySnapshot {
+                thread_id: id.clone(),
+                page,
+            });
+        }
+        let record = self
+            .with_storage(|storage| storage.get_thread(id))
+            .map_err(|error| HostError::Internal(error.to_string()))?;
+        let Some(record) = record else {
+            return Err(HostError::NotFound);
+        };
+        if &record.bot_id != bot {
+            return Err(HostError::NotFound);
+        }
+        let page = self
+            .with_storage(|storage| storage.thread_history_page(id, &q))
+            .map_err(|error| HostError::Internal(error.to_string()))?;
+        Ok(HistorySnapshot {
+            thread_id: id.clone(),
+            page,
+        })
+    }
+
+    fn background_driver(&self) -> Arc<dyn ModelDriver> {
+        Core::background_driver(self)
+    }
+
+    fn schedule_deadline(&self, t: DeadlineToken, at: Timestamp) -> Result<(), HostError> {
+        let Some(runtime) = self.runtime.get() else {
+            return Err(HostError::Internal(
+                "runtime host is not started".to_owned(),
+            ));
+        };
+        let target = match ThreadId::parse(t.as_str()) {
+            Ok(thread_id) if self.registry_get(&thread_id).is_some() => thread_id,
+            _ => current_lane_thread().ok_or_else(|| {
+                HostError::Invalid(
+                    "deadline token must name an existing thread or be scheduled from its lane"
+                        .to_owned(),
+                )
+            })?,
+        };
+        if let Some((_, old_token)) = self
+            .deadlines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&t)
+        {
+            let _ = runtime.timer.cancel(&old_token);
+        }
+        let timer = Arc::clone(&runtime.timer);
+        let core_weak = Arc::downgrade(&self.arc());
+        let token_for_cancel = t.clone();
+        let callback_target = target.clone();
+        let token = timer
+            .schedule_at(at.as_unix_millis(), move || {
+                if let Some(core) = core_weak.upgrade() {
+                    core.deadlines
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&token_for_cancel);
+                    let _ = core.request_interrupt(&callback_target, Some("deadline".to_owned()));
+                }
+            })
+            .map_err(|error| HostError::Internal(error.to_string()))?;
+        self.deadlines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(t, (target, token));
+        Ok(())
+    }
+
+    fn cancel_deadline(&self, t: &DeadlineToken) -> Result<(), HostError> {
+        let removed = self
+            .deadlines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(t);
+        if let Some((_, token)) = removed
+            && let Some(runtime) = self.runtime.get()
+        {
+            let _ = runtime.timer.cancel(&token);
+        }
+        Ok(())
+    }
+
+    fn spawn_blocking(&self, f: BoxedTask) -> Result<(), ThreadSpawnError> {
+        if self.shutting_down.load(std::sync::atomic::Ordering::SeqCst)
+            || !self.accepting.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(ThreadSpawnError::ShuttingDown);
+        }
+        let Some(runtime) = self.runtime.get() else {
+            return Err(ThreadSpawnError::ShuttingDown);
+        };
+        runtime.pool.try_spawn(f).map_err(|error| match error {
+            agos_runtime_host::SpawnError::Closed => ThreadSpawnError::ShuttingDown,
+            agos_runtime_host::SpawnError::QueueFull => {
+                ThreadSpawnError::Rejected("execution pool queue full".to_owned())
+            }
+        })
+    }
+
+    fn now(&self) -> Timestamp {
+        Core::now(self)
+    }
+
+    fn ids(&self) -> &dyn IdGenerator {
+        Core::ids(self)
+    }
+}

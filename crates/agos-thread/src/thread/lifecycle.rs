@@ -113,6 +113,53 @@ impl Thread {
         }
     }
 
+    /// Delete a thread after its Bot was already deleted by emitting only the
+    /// `thread.deleted` tombstone event permitted on a deleted Bot stream.
+    pub(super) fn handle_delete_tombstone(self: &Arc<Self>, reason: Option<String>) {
+        let action = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.lifecycle == LifecycleState::Deleted {
+                return;
+            }
+            state.pending_gate = None;
+            state.lifecycle = LifecycleState::Deleted;
+            let active = state.active.take();
+            let cancel = active.as_ref().and_then(|active| match &active.current {
+                CurrentPhase::ModelInFlight { cancel, .. } => Some(cancel.clone()),
+                _ => None,
+            });
+            let settled = active
+                .map(|active| Self::settled_from_active(&state, active, TurnOutcome::Cancelled));
+            state.phase = ExecutionPhase::Idle;
+            state.active_tools.clear();
+            state.active_jobs.clear();
+            let now = self.host.now();
+            let events = vec![self.event(
+                now,
+                EventPayload::ThreadDeleted(ThreadDeletedPayload { reason }),
+            )];
+            let batch = self.seal_durable(&mut state, events, Vec::new());
+            let notify_closed = !state.closed_notified;
+            state.closed_notified = true;
+            Some((vec![batch], settled, cancel, notify_closed))
+        };
+        if let Some((batches, settled, cancel, notify_closed)) = action {
+            if let Some(cancel) = cancel {
+                cancel.cancel();
+            }
+            self.publish(batches);
+            if let Some(settled) = settled {
+                self.notify_settled(settled);
+            }
+            if notify_closed {
+                self.notify_closed();
+            }
+        }
+    }
+
     pub(super) fn handle_delete(self: &Arc<Self>, reason: Option<String>) {
         let action = {
             let mut state = self

@@ -17,3 +17,6 @@ agos-bot = { path = "../agos-bot" }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+agos-tools = { path = "../agos-tools", features = ["test-support"] }

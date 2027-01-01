@@ -1,0 +1,676 @@
+//! Shared kernel core state behind ports, facade, and port implementations.
+//!
+//! Spec: docs/architecture/kernel.md
+
+use crate::error::KernelError;
+use crate::ports::{KernelHooks, RuntimeHostConfig};
+use agos_bot::{BotDirectory, BotRecord};
+use agos_domain::{BotId, IdGenerator, SubscriptionId, ThreadEventBatch, ThreadId, Timestamp};
+use agos_model::ModelDriver;
+use agos_runtime_host::{ExecutionPool, HostClock, SchedulerHost, TimerService, TimerToken};
+use agos_scheduler::{
+    CommandOutcome, DispatchDecision, DispatchSink, Scheduler, SchedulerCommand, SchedulerMetrics,
+    SchedulerSinks, WakeSink,
+};
+use agos_storage::{Storage, StorageEnqueueHandle, StorageError};
+use agos_thread::{
+    ContextHook, DeadlineToken, ExtensionRuntime, LifecycleObserver, PreResponseGate, Thread,
+    ThreadCommand, ThreadHooks,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
+
+pub(crate) struct RuntimeHost {
+    pub(crate) pool: Arc<ExecutionPool>,
+    pub(crate) timer: Arc<TimerService>,
+    pub(crate) scheduler: SchedulerHost,
+}
+
+pub(crate) struct Core {
+    pub(crate) storage: Mutex<Option<Storage>>,
+    pub(crate) enqueue: StorageEnqueueHandle,
+    pub(crate) ids: Arc<dyn IdGenerator>,
+    pub(crate) clock: Arc<dyn HostClock>,
+    pub(crate) main_driver: Arc<dyn ModelDriver>,
+    pub(crate) background_driver: Mutex<Arc<dyn ModelDriver>>,
+    pub(crate) runtime_config: RuntimeHostConfig,
+    pub(crate) runtime: OnceLock<RuntimeHost>,
+    pub(crate) threads: Mutex<BTreeMap<ThreadId, Arc<Thread>>>,
+    pub(crate) directory: Mutex<BotDirectory>,
+    pub(crate) bots: Mutex<BTreeMap<BotId, BotRecord>>,
+    pub(crate) thread_hooks: Mutex<Option<ThreadHooks>>,
+    pub(crate) lifecycle_hooks: Mutex<Vec<Arc<dyn LifecycleObserver>>>,
+    pub(crate) context_hooks: Mutex<Vec<Arc<dyn ContextHook>>>,
+    pub(crate) pre_response_gates: Mutex<Vec<Arc<dyn PreResponseGate>>>,
+    pub(crate) extension_runtimes: Mutex<Vec<Arc<dyn ExtensionRuntime>>>,
+    pub(crate) tool_diagnostics: Arc<Mutex<Vec<String>>>,
+    pub(crate) enqueue_error: Arc<Mutex<Option<StorageError>>>,
+    pub(crate) subscriptions: Mutex<BTreeMap<ThreadId, Vec<SubscriptionId>>>,
+    pub(crate) deadlines: Mutex<BTreeMap<DeadlineToken, (ThreadId, TimerToken)>>,
+    pub(crate) restored_roots: Mutex<BTreeSet<ThreadId>>,
+    pub(crate) accepting: AtomicBool,
+    pub(crate) shutting_down: AtomicBool,
+    pub(crate) recovery_done: AtomicBool,
+    pub(crate) self_ref: OnceLock<Weak<Core>>,
+}
+
+pub(crate) struct StorageSubscriber {
+    enqueue: StorageEnqueueHandle,
+    errors: Arc<Mutex<Option<StorageError>>>,
+}
+
+impl StorageSubscriber {
+    pub(crate) fn new(
+        enqueue: StorageEnqueueHandle,
+        errors: Arc<Mutex<Option<StorageError>>>,
+    ) -> Self {
+        Self { enqueue, errors }
+    }
+}
+
+impl agos_domain::ThreadSubscriber for StorageSubscriber {
+    fn on_batch_published(&self, batch: &ThreadEventBatch) {
+        if batch.is_pure_volatile() {
+            return;
+        }
+        if let Err(error) = self.enqueue.enqueue_thread(batch.clone()) {
+            let mut slot = self
+                .errors
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slot.is_none() {
+                *slot = Some(error);
+            }
+        }
+    }
+}
+
+struct LaneDispatchSink {
+    core: Weak<Core>,
+}
+
+impl DispatchSink for LaneDispatchSink {
+    fn dispatch(&self, decision: DispatchDecision) {
+        match decision {
+            DispatchDecision::StartModel { thread_id } => {
+                // The thread starts its own model worker when activation runs; the
+                // scheduler grant is accounted for and released via slot_released.
+                let _ = (&self.core, thread_id);
+            }
+        }
+    }
+}
+
+struct LaneWakeSink {
+    core: Weak<Core>,
+}
+
+impl WakeSink for LaneWakeSink {
+    fn wake(&self, thread_id: ThreadId) {
+        if let Some(core) = self.core.upgrade() {
+            core.submit_lane(thread_id, ThreadCommand::RetryDue);
+        }
+    }
+}
+
+impl Core {
+    pub(crate) fn new(
+        storage: Storage,
+        main_driver: Arc<dyn ModelDriver>,
+        clock: Arc<dyn HostClock>,
+        ids: Arc<dyn IdGenerator>,
+        runtime_config: RuntimeHostConfig,
+    ) -> Arc<Self> {
+        let enqueue = storage.enqueue_handle();
+        let core = Arc::new(Self {
+            storage: Mutex::new(Some(storage)),
+            enqueue,
+            ids,
+            clock,
+            background_driver: Mutex::new(Arc::clone(&main_driver)),
+            main_driver,
+            runtime_config,
+            runtime: OnceLock::new(),
+            threads: Mutex::new(BTreeMap::new()),
+            directory: Mutex::new(BotDirectory::new()),
+            bots: Mutex::new(BTreeMap::new()),
+            thread_hooks: Mutex::new(None),
+            lifecycle_hooks: Mutex::new(Vec::new()),
+            context_hooks: Mutex::new(Vec::new()),
+            pre_response_gates: Mutex::new(Vec::new()),
+            extension_runtimes: Mutex::new(Vec::new()),
+            tool_diagnostics: Arc::new(Mutex::new(Vec::new())),
+            enqueue_error: Arc::new(Mutex::new(None)),
+            subscriptions: Mutex::new(BTreeMap::new()),
+            deadlines: Mutex::new(BTreeMap::new()),
+            restored_roots: Mutex::new(BTreeSet::new()),
+            accepting: AtomicBool::new(true),
+            shutting_down: AtomicBool::new(false),
+            recovery_done: AtomicBool::new(false),
+            self_ref: OnceLock::new(),
+        });
+        let _ = core.self_ref.set(Arc::downgrade(&core));
+        core
+    }
+
+    pub(crate) fn arc(&self) -> Arc<Core> {
+        self.self_ref
+            .get()
+            .and_then(Weak::upgrade)
+            .expect("kernel core still alive")
+    }
+
+    pub(crate) fn ids(&self) -> &dyn IdGenerator {
+        self.ids.as_ref()
+    }
+
+    pub(crate) fn now(&self) -> Timestamp {
+        Timestamp::from_unix_millis(self.clock.now_ms())
+    }
+
+    pub(crate) fn background_driver(&self) -> Arc<dyn ModelDriver> {
+        self.background_driver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn set_background_driver(&self, driver: Arc<dyn ModelDriver>) {
+        *self
+            .background_driver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = driver;
+    }
+
+    pub(crate) fn with_storage<T>(
+        &self,
+        f: impl FnOnce(&Storage) -> Result<T, StorageError>,
+    ) -> Result<T, KernelError> {
+        let guard = self
+            .storage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let storage = guard.as_ref().ok_or(KernelError::ShuttingDown)?;
+        f(storage).map_err(KernelError::Storage)
+    }
+
+    pub(crate) fn ensure_accepting(&self) -> Result<(), KernelError> {
+        if self.shutting_down.load(Ordering::SeqCst) || !self.accepting.load(Ordering::SeqCst) {
+            return Err(KernelError::ShuttingDown);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ensure_recovered(&self) -> Result<(), KernelError> {
+        self.ensure_accepting()?;
+        if !self.recovery_done.load(Ordering::SeqCst) {
+            return Err(KernelError::NotRecovered);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn thread_hooks(&self) -> ThreadHooks {
+        self.thread_hooks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn lifecycle_hooks(&self) -> Vec<Arc<dyn LifecycleObserver>> {
+        self.lifecycle_hooks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn extension_runtimes(&self) -> Vec<Arc<dyn ExtensionRuntime>> {
+        self.extension_runtimes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn install_hooks(&self, hooks: KernelHooks) {
+        let KernelHooks {
+            context_hooks,
+            tool_hooks,
+            lifecycle_hooks,
+            pre_response_gates,
+            extension_runtimes,
+        } = hooks;
+        let composite = Arc::new(crate::tools::CompositeToolSource::new(
+            tool_hooks,
+            Arc::clone(&self.tool_diagnostics),
+        ));
+        let thread_hooks = ThreadHooks {
+            context_hooks: context_hooks.clone(),
+            tool_sources: vec![composite as Arc<dyn agos_thread::ToolSource>],
+            lifecycle_observers: lifecycle_hooks.clone(),
+            pre_response_gates: pre_response_gates.clone(),
+        };
+        *self
+            .thread_hooks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(thread_hooks);
+        *self
+            .context_hooks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = context_hooks;
+        *self
+            .lifecycle_hooks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = lifecycle_hooks;
+        *self
+            .pre_response_gates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = pre_response_gates;
+        *self
+            .extension_runtimes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = extension_runtimes;
+    }
+
+    pub(crate) fn start_runtime(self: &Arc<Self>) -> Result<(), KernelError> {
+        let pool = match self.runtime_config.pool_queue_capacity {
+            Some(capacity) => {
+                ExecutionPool::with_queue_capacity(self.runtime_config.pool_workers, capacity)
+            }
+            None => ExecutionPool::new(self.runtime_config.pool_workers),
+        };
+        let pool = Arc::new(pool);
+        let timer = Arc::new(TimerService::new(
+            Arc::clone(&self.clock),
+            Arc::clone(&pool),
+        ));
+        let sinks = SchedulerSinks::new(
+            Arc::new(LaneDispatchSink {
+                core: Arc::downgrade(self),
+            }),
+            Arc::new(LaneWakeSink {
+                core: Arc::downgrade(self),
+            }),
+        );
+        let scheduler = Scheduler::new(self.runtime_config.scheduler.clone(), sinks);
+        let scheduler_host =
+            SchedulerHost::start(scheduler, Arc::clone(&self.clock), timer.clone());
+        self.runtime
+            .set(RuntimeHost {
+                pool,
+                timer,
+                scheduler: scheduler_host,
+            })
+            .map_err(|_| KernelError::Invalid("runtime host already started".to_owned()))
+    }
+
+    fn clear_hooks(&self) {
+        *self
+            .thread_hooks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.lifecycle_hooks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.context_hooks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.pre_response_gates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.extension_runtimes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    pub(crate) fn scheduler_submit(
+        &self,
+        command: SchedulerCommand,
+    ) -> Result<CommandOutcome, KernelError> {
+        let Some(runtime) = self.runtime.get() else {
+            return Ok(CommandOutcome::Applied);
+        };
+        runtime
+            .scheduler
+            .submit(command)
+            .map_err(|error| match error {
+                agos_runtime_host::HostError::Closed => KernelError::ShuttingDown,
+                agos_runtime_host::HostError::Scheduler(error) => {
+                    KernelError::Scheduler(error.to_string())
+                }
+            })
+    }
+
+    pub(crate) fn scheduler_submit_lossy(&self, command: SchedulerCommand) {
+        let _ = self.scheduler_submit(command);
+    }
+
+    pub(crate) fn scheduler_metrics(&self) -> Result<SchedulerMetrics, KernelError> {
+        self.sync_extension_work_counts();
+        let Some(runtime) = self.runtime.get() else {
+            return Ok(Scheduler::new(
+                self.runtime_config.scheduler.clone(),
+                SchedulerSinks::new(
+                    Arc::new(LaneDispatchSink { core: Weak::new() }),
+                    Arc::new(LaneWakeSink { core: Weak::new() }),
+                ),
+            )
+            .metrics());
+        };
+        runtime
+            .scheduler
+            .metrics()
+            .map_err(|error| KernelError::Scheduler(error.to_string()))
+    }
+
+    pub(crate) fn submit_lane(&self, thread_id: ThreadId, command: ThreadCommand) {
+        if let Some(thread) = self.registry_get(&thread_id) {
+            thread.submit_command(command);
+        }
+    }
+
+    pub(crate) fn registry_get(&self, thread_id: &ThreadId) -> Option<Arc<Thread>> {
+        self.threads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(thread_id)
+            .cloned()
+    }
+
+    pub(crate) fn registry_insert(&self, thread: Arc<Thread>) {
+        self.threads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(thread.id().clone(), thread);
+    }
+
+    pub(crate) fn registry_remove(&self, thread_id: &ThreadId) -> Option<Arc<Thread>> {
+        self.threads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(thread_id)
+    }
+
+    pub(crate) fn registry_ids(&self) -> Vec<ThreadId> {
+        self.threads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn registry_threads(&self) -> Vec<Arc<Thread>> {
+        self.threads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn thread_meta(&self, thread_id: &ThreadId) -> Option<agos_bot::ThreadMeta> {
+        self.directory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .thread(thread_id)
+            .cloned()
+    }
+
+    pub(crate) fn bot_record(&self, bot_id: &BotId) -> Option<BotRecord> {
+        self.bots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(bot_id)
+            .cloned()
+    }
+
+    pub(crate) fn bot_deleted(&self, bot_id: &BotId) -> bool {
+        self.bot_record(bot_id)
+            .is_some_and(|record| record.is_deleted())
+    }
+
+    pub(crate) fn attach_storage_subscriber(&self, thread: &Thread) -> SubscriptionId {
+        thread.subscribe(Arc::new(StorageSubscriber::new(
+            self.enqueue.clone(),
+            Arc::clone(&self.enqueue_error),
+        )))
+    }
+
+    pub(crate) fn take_enqueue_error(&self) -> Option<StorageError> {
+        self.enqueue_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    pub(crate) fn sync_extension_work_counts(&self) {
+        let runtimes = self.extension_runtimes();
+        if runtimes.is_empty() {
+            return;
+        }
+        let mut running = 0usize;
+        let mut backgrounded = 0usize;
+        for runtime in runtimes {
+            let counts = runtime.work_counts();
+            running = running.saturating_add(counts.running_jobs);
+            backgrounded = backgrounded.saturating_add(counts.backgrounded_jobs);
+        }
+        self.scheduler_submit_lossy(SchedulerCommand::UpdateJobCounts {
+            running,
+            backgrounded,
+        });
+    }
+
+    pub(crate) fn track_subscription(&self, thread_id: &ThreadId, id: SubscriptionId) {
+        self.subscriptions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(thread_id.clone())
+            .or_default()
+            .push(id);
+    }
+
+    pub(crate) fn untrack_subscription(&self, thread_id: &ThreadId, id: &SubscriptionId) -> bool {
+        let mut guard = self
+            .subscriptions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(ids) = guard.get_mut(thread_id) else {
+            return false;
+        };
+        let before = ids.len();
+        ids.retain(|existing| existing != id);
+        let removed = ids.len() != before;
+        if ids.is_empty() {
+            guard.remove(thread_id);
+        }
+        removed
+    }
+
+    pub(crate) fn take_subscriptions(&self, thread_id: &ThreadId) -> Vec<SubscriptionId> {
+        self.subscriptions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(thread_id)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn wake_scheduler_for(&self, thread_id: &ThreadId) {
+        let (driver, model) = match self.registry_get(thread_id) {
+            Some(thread) => (
+                thread.driver_name().to_owned(),
+                thread.model_name().to_owned(),
+            ),
+            None => (
+                self.main_driver.driver_name().to_owned(),
+                self.main_driver.model_name().to_owned(),
+            ),
+        };
+        let _ = self.scheduler_submit(SchedulerCommand::RequestWake {
+            thread_id: thread_id.clone(),
+            wake: true,
+        });
+        let _ = self.scheduler_submit(SchedulerCommand::RequestSlot {
+            thread_id: thread_id.clone(),
+            driver,
+            model,
+        });
+    }
+
+    pub(crate) fn notify_clock_changed(&self) {
+        if let Some(runtime) = self.runtime.get() {
+            runtime.timer.notify_time_changed();
+        }
+    }
+
+    pub(crate) fn flush_storage(&self) -> Result<(), KernelError> {
+        self.with_storage(|storage| storage.flush())
+    }
+
+    pub(crate) fn wait_for_extension_idle(&self, timeout: Duration) -> agos_thread::IdleStatus {
+        use agos_thread::{BusySnapshot, IdleStatus};
+        let runtimes = self.extension_runtimes();
+        if runtimes.is_empty() {
+            return IdleStatus::Idle;
+        }
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let mut all_idle = true;
+            let mut parked = 0usize;
+            for runtime in &runtimes {
+                match runtime.wait_idle(remaining) {
+                    IdleStatus::Idle => {}
+                    IdleStatus::Busy(_) => {
+                        all_idle = false;
+                    }
+                    IdleStatus::ParkedRemain { count } => {
+                        all_idle = false;
+                        parked = parked.saturating_add(count);
+                    }
+                }
+            }
+            if all_idle {
+                return IdleStatus::Idle;
+            }
+            if parked > 0 {
+                return IdleStatus::ParkedRemain { count: parked };
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                let mut snapshot = BusySnapshot::default();
+                for runtime in &runtimes {
+                    let busy = runtime.busy_snapshot();
+                    snapshot.pending = snapshot.pending.saturating_add(busy.pending);
+                    snapshot.active = snapshot.active.saturating_add(busy.active);
+                    snapshot.retiring = snapshot.retiring.saturating_add(busy.retiring);
+                }
+                if snapshot.pending == 0 && snapshot.active == 0 && snapshot.retiring == 0 {
+                    return IdleStatus::Idle;
+                }
+                return IdleStatus::Busy(snapshot);
+            }
+            std::thread::sleep(Duration::from_millis(1).min(remaining));
+        }
+    }
+
+    pub(crate) fn shutdown(&self) -> Result<(), KernelError> {
+        if self.shutting_down.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.accepting.store(false, Ordering::SeqCst);
+        let mut first_error: Option<KernelError> = None;
+
+        // 1. Cancel in-flight model cancellation tokens without lifecycle events.
+        let threads = self.registry_threads();
+        for thread in &threads {
+            thread.cancel_active_token();
+        }
+
+        // 2. Shut down extensions in registration order.
+        for runtime in self.extension_runtimes() {
+            if let Err(error) = runtime.shutdown()
+                && first_error.is_none()
+            {
+                first_error = Some(KernelError::Extension(error));
+            }
+        }
+
+        // 3. Close/stop threads: cancel scheduling entries and wait briefly for lanes.
+        for thread_id in self.registry_ids() {
+            self.scheduler_submit_lossy(SchedulerCommand::Cancel {
+                thread_id: thread_id.clone(),
+            });
+        }
+        let lane_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let threads = self.registry_threads();
+            if threads.iter().all(|thread| thread.is_lane_idle()) {
+                break;
+            }
+            if std::time::Instant::now() >= lane_deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for thread_id in self.registry_ids() {
+            for subscription in self.take_subscriptions(&thread_id) {
+                if let Some(thread) = self.registry_get(&thread_id) {
+                    thread.unsubscribe(&subscription);
+                }
+            }
+        }
+        self.threads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+
+        // 4. Drain storage writer.
+        let storage = {
+            let mut guard = self
+                .storage
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.take()
+        };
+        if let Some(mut storage) = storage
+            && let Err(error) = storage.shutdown()
+            && first_error.is_none()
+        {
+            first_error = Some(KernelError::Storage(error));
+        }
+
+        // 5. Stop scheduler host and timer service, then join execution pool.
+        if let Some(runtime) = self.runtime.get() {
+            runtime.scheduler.shutdown();
+            runtime.timer.shutdown();
+            runtime.pool.shutdown();
+        }
+        self.clear_hooks();
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn shutdown_components_on_failure(&self) {
+        self.accepting.store(false, Ordering::SeqCst);
+        self.shutting_down.store(true, Ordering::SeqCst);
+        if let Some(runtime) = self.runtime.get() {
+            runtime.scheduler.shutdown();
+            runtime.timer.shutdown();
+            runtime.pool.shutdown();
+        }
+        self.threads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.clear_hooks();
+    }
+}

@@ -540,6 +540,14 @@ pub trait ThreadHost: Send + Sync {
     fn end_wait(&self, parent: ThreadId, child: ThreadId, call: ToolCallId);
     /// Schedule an runtime retry wake.
     fn schedule_retry(&self, thread: ThreadId, at: Instant);
+    /// Notify the host that a thread entered its tool execution phase.
+    fn begin_tools(&self, thread: ThreadId) {
+        let _ = thread;
+    }
+    /// Notify the host that a thread left its tool execution phase.
+    fn end_tools(&self, thread: ThreadId) {
+        let _ = thread;
+    }
     /// Create a fork thread outside the source lane.
     fn fork_from_point(&self, point: ForkPoint, opts: ForkOptions) -> Result<ThreadId, ForkError>;
     /// Query history through the host.

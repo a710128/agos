@@ -239,6 +239,7 @@ impl Thread {
             closed_notified: false,
             task_instruction,
             attempt_counter: 0,
+            recovery: None,
         };
         let hooks = env.hooks;
         Ok(Arc::new(Self {

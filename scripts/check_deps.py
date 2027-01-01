@@ -47,12 +47,14 @@ NORMAL_ALLOWED = {
 }
 ALLOWED_DEV = {name: {"agos-testkit"} for name in NORMAL_ALLOWED}
 ALLOWED_DEV["agos-domain"].add("serde_json")  # wire-shape tests in crates/agos-domain/tests
+ALLOWED_DEV["agos-kernel"].add("agos-tools")  # kernel integration tests inject L2 test-support tools via ports
 ALLOWED_BUILD = {name: set() for name in NORMAL_ALLOWED}
 
 # Allowlist entries: path glob -> (terms, reason). "*" matches any term.
 ALLOWLIST = {
     "scripts/check_deps.py": ({"*"}, "checker defines forbidden-term patterns itself"),
     "bench/**": ({"*"}, "frozen benchmark assets are outside product scope"),
+    "crates/agos-kernel/tests/**": ({"agos-kernel"}, "kernel integration tests inject L2 test-support tools via ports"),
 }
 MAX_FILE_LINES = 2000
 # Path glob -> reason. Empty by default: no file may exceed the hard line limit.
@@ -249,6 +251,10 @@ def self_test() -> int:
     records["agos-domain"]["dev"].add("serde_json")
     if check_dependency_graph(records):
         failures.append("self-test: agos-domain test-only serde_json dev-dependency must be allowed")
+    records = base_records()
+    records["agos-kernel"]["dev"].add("agos-tools")
+    if check_dependency_graph(records):
+        failures.append("self-test: agos-kernel test-only agos-tools dev-dependency must be allowed")
     for label, crate, rel, text in [
         ("thread-memory", "agos-thread", "crates/agos-thread/src/lib.rs", "fn f() { /* memory_read */ }"),
         ("scheduler-sleep", "agos-scheduler", "crates/agos-scheduler/src/lib.rs", "fn f() { sleep(1); }"),
