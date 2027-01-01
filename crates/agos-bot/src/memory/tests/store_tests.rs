@@ -1036,3 +1036,118 @@ fn missing_root_page_fails_closed_and_header_preserved_on_commit_inv_mem_10() {
         "# Facts\nHand written header"
     );
 }
+
+#[test]
+fn archived_evidence_chain_resolves_while_unknown_and_modified_archive_rejected_inv_mem_7() {
+    // INV-MEM-7: existing archived entries participate in evidence chains;
+    // fabricated evidence and externally modified archive pages stay fail-closed.
+    let fixture = Fixture::new("store-archive-evidence");
+    let bot_id = fixture.bot_id();
+    let msg = fixture.msg_id();
+    let resolver = Arc::new(FakeResolver::with_user(&[&msg]));
+    let mut store = open_store(&fixture, &bot_id, resolver);
+    add_entry(&mut store, "facts.md", &msg, "Archived fact\nbody");
+    let archived_id = EntryId::parse("F-0001").unwrap();
+    store
+        .commit(
+            Batch::new(BatchActor::Collector)
+                .with_ops(vec![MemoryOp::ArchiveEntry { id: archived_id }]),
+        )
+        .expect("archive fact");
+    drop(store);
+
+    // New instance resolver cannot resolve msg directly; archived chain does.
+    let empty_resolver = Arc::new(FakeResolver::accepting());
+    let mut store = open_store(&fixture, &bot_id, empty_resolver);
+    store
+        .commit(
+            Batch::new(BatchActor::Collector).with_ops(vec![MemoryOp::AddEntry {
+                target: PagePath::parse("rules.md").unwrap(),
+                draft: EntryDraft::new(
+                    "2027-01-02",
+                    EntryOrigin::Collect,
+                    vec![msg.clone()],
+                    "Rule citing archive\nbody",
+                ),
+            }]),
+        )
+        .expect("archived evidence chain accepted");
+    assert_eq!(
+        store
+            .view()
+            .entry(EntryId::parse("R-0001").unwrap())
+            .unwrap()
+            .1
+            .evidence,
+        vec![msg.clone()]
+    );
+
+    // Fabricated and malformed evidence remain rejected with zero writes.
+    let root_dir = root(&fixture, &bot_id);
+    let before = snapshot_tree(&root_dir);
+    let fabricated = fixture.msg_id();
+    let err = store
+        .commit(
+            Batch::new(BatchActor::Collector).with_ops(vec![MemoryOp::AddEntry {
+                target: PagePath::parse("rules.md").unwrap(),
+                draft: EntryDraft::new(
+                    "2027-01-03",
+                    EntryOrigin::Collect,
+                    vec![fabricated],
+                    "Fabricated evidence",
+                ),
+            }]),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        StoreError::Plan(PlanError::InvalidEvidence { .. })
+    ));
+    let err = store
+        .commit(
+            Batch::new(BatchActor::Collector).with_ops(vec![MemoryOp::AddEntry {
+                target: PagePath::parse("rules.md").unwrap(),
+                draft: EntryDraft::new(
+                    "2027-01-03",
+                    EntryOrigin::Collect,
+                    vec!["not-an-id".to_owned()],
+                    "Malformed evidence",
+                ),
+            }]),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        StoreError::Plan(PlanError::InvalidEvidence { .. })
+    ));
+    assert_eq!(snapshot_tree(&root_dir), before);
+
+    // Runtime external modification of an archive page is fail-closed before
+    // planning any batch that needs archived evidence.
+    let archive_path = archive_page_for(EntryKind::Facts, "2027-01-01").unwrap();
+    let archive_file = root_dir.join(archive_path.as_str());
+    let archive_bytes = memio::abs_read(&archive_file).unwrap();
+    memio::abs_append(&archive_file, b"\nExternal archive edit\n");
+    let modified = memio::abs_read(&archive_file).unwrap();
+    let before_modified = snapshot_tree(&root_dir);
+    let err = store
+        .commit(
+            Batch::new(BatchActor::Collector).with_ops(vec![MemoryOp::AddEntry {
+                target: PagePath::parse("rules.md").unwrap(),
+                draft: EntryDraft::new(
+                    "2027-01-04",
+                    EntryOrigin::Collect,
+                    vec![msg],
+                    "Uses archive after edit",
+                ),
+            }]),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, StoreError::ExternalModification(ref path) if path == archive_path.as_str()),
+        "{err:?}"
+    );
+    assert_eq!(memio::abs_read(&archive_file).unwrap(), modified);
+    assert_eq!(snapshot_tree(&root_dir), before_modified);
+    assert_ne!(archive_bytes, modified);
+}

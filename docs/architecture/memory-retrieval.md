@@ -48,7 +48,7 @@
 - 按 unit（kind → 页 → journal 日期窗口，单 unit 有界）输出增量 `writes + layout`（未列条目原地保留）；校验：仅当前 unit 范围 ID、保护条目仅原样移动、evidence 只增不丢、journal 硬拒、不删条目。
 - 游标与 unit 同批持久；全部 unit 完成才推进 watermark；崩溃从游标续跑。
 - 软目标（页 120 行、shard 200 行）只是 prompt 启发；**机械分片安全阀**：页超硬阈值（默认 256KiB 或 2000 行，见 `MemoryConfig`）时按完整条目搬入自动子页并更新索引，不丢条目；helper 语义见 [`memory-store.md`](memory-store.md)。
-- active 常驻；archive/superseded 惰性加载（open 不读 journal、不载冷页）；degraded/frozen 页不移动（见 `INV-MEM-8`）。
+- active 常驻；archive/superseded 惰性加载（open 不解析 journal 行、不载 archive/冷页）；degraded/frozen 页不移动（见 `INV-MEM-8`）。
 
 ## 注入与只读工具
 
@@ -80,7 +80,7 @@
 ## 实现入口
 
 - `agos-bot` 的 `memory` 模块（`Spec: docs/architecture/memory-retrieval.md`）：`render`（`RecallResult/render_context/render_memory_tail_block`）、`tools`（`MemoryTools` 实现 `ToolSource`、`HistoryPort`、5 个只读工具）、`prompts`（内置资产与版本常量）；`recall`/`collect`/`tidy` 调度与组合根接线由 S5b 落地。
-- S5a 已提供 S5b 所需接口：`BotStore::{open,open_at,view,view_handle,commit,arm_fault}`、`MemoryView/MemoryViewHandle`、`Batch/BatchActor/EntryDraft/MemoryOp/StatePatch`、`MemoryModel/plan_batch/PlannedBatch`、`EvidenceResolver`、`JournalLine`/journal 流式扫描、`State/PendingManifest/TidyState`、`render_context`、`MemoryTools`、`HistoryPort`、prompt 版本常量与已校验的 `MemoryConfig`。S5a 不实现调度、后台线程、真实模型调用或 bench real 接线。
+- S5a 已提供 S5b 所需接口：`BotStore::{open,open_at,view,view_handle,commit,arm_fault}`、`MemoryView/MemoryViewHandle`、`Batch/BatchActor/EntryDraft/MemoryOp/StatePatch`、`MemoryModel/plan_batch/PlannedBatch`、`EvidenceResolver`、`JournalLine`/journal 流式扫描、`State/PendingManifest/TidyState`、`render_context`、`MemoryTools`、`HistoryPort`、prompt 版本常量与已校验的 `MemoryConfig`。S5a 不实现调度、后台线程、真实模型调用或真实评测接线。
 - 骨架阶段占位已替换为上述读侧与存储实现；后续切片按 roadmap S5 完成调度与真实接线。
 
 ## 待定问题

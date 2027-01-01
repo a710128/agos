@@ -31,10 +31,10 @@
 ## 单写者与原子提交
 
 - 每 Bot 一条串行任务队列（collector/tidy/pending 持久化共用）→ 唯一 `BotStore::commit(Batch)`；每 Bot 一把 `.lock` 文件锁（`File::try_lock`，第二实例返回 `Locked`）；`.tx` 仅由持锁单写者使用；`agos-bot` 不依赖 storage。
-- `MemoryView` 为 `Arc` 不可变读快照：open 载入全部 active 页（根页+分片，含 degraded 诊断），只记录 archive 逻辑路径清单而不解析其内容；`MemoryViewHandle` 在每次 commit/恢复后原子换快照并保温 archive 页按需读取；open 不读取 journal 正文（只列日期名并检查尾部换行）。
+- `MemoryView` 为 `Arc` 不可变读快照：open 载入全部 active 页（根页+分片，含 degraded 诊断），只记录 archive 逻辑路径清单而不解析其内容；`MemoryViewHandle` 在每次 commit/恢复后原子换快照并保温 archive 页按需读取；open 不解析 journal 行（只列日期名、检查尾部换行并为已存在日文件建立原始字节 hash 基线）。
 - 一次提交恰属一个语义操作：turn 提交 = 当日 journal 一行 + 受影响页面 + state；tidy unit = 页面 + state；pending-only = 仅 state。`Batch{actor, journal?, ops[], state:{pending?, tidy?}}`；`actor` 为 `Collector|Tidy|User`；`ops` 为 `AddEntry/UpdateEntry/ReplaceEntry/MergeEntries/ArchiveEntry/MoveEntry/SetPageHeader`。
-- `plan_batch(&MemoryModel, &Batch)` 是纯函数并先行全量校验（schema/evidence/保护/路径/ID/布局守恒/ID 单调唯一/不改 journal/不物理删除）；校验失败零写盘。`MemoryModel` 提供 bot、当前页面（含按需载入的 archive 页）、state 与 `EvidenceResolver`。
-- `EvidenceResolver::resolve(bot, evidence) -> UserOrClient|AssistantOnly|Missing|Unavailable`；新条目 evidence 必须解析为源 root turn 的 user/client 消息，或等于任一既有条目的 evidence（既有证据链，含 superseded/archived/degraded 既有条目）；update/replace/merge 的新证据必须包含全部旧证据。真实解析器在 S5b 经历史端口注入，测试注入 fake。
+- `plan_batch(&MemoryModel, &Batch)` 是纯函数并先行全量校验（schema/evidence/保护/路径/ID/布局守恒/ID 单调唯一/不改 journal/不物理删除）；校验失败零写盘。`MemoryModel` 提供 bot、当前页面（含 commit 规划时按需 baseline 校验载入的 archive 页）、state 与 `EvidenceResolver`。
+- `EvidenceResolver::resolve(bot, evidence) -> UserOrClient|AssistantOnly|Missing|Unavailable`；新条目 evidence 必须解析为源 root turn 的 user/client 消息，或等于任一既有条目的 evidence（既有证据链，含 superseded/archived/degraded 既有条目；commit 为含 ops 的批载入并校验 archive 页，归档页外部修改 fail-closed）；update/replace/merge 的新证据必须包含全部旧证据。真实解析器在 S5b 经历史端口注入，测试注入 fake。
 - 提交协议（redo-tx + 真 append）：
   1. 受影响文件（变更页 + `state.json`）与 journal 行分别写同目录 `.new`（0600、拒 symlink、拒二进制）+ 文件 fsync + 父目录 fsync。
   2. 原子写 `.tx/tx.json`：`{schema_version, files:{path:{old_hash,new_hash}}, journal:{path,base_len,base_hash,line_bytes}|null}`；hash 为内容 64 位 FNV-1a 小写十六进制；journal 的 `.new` 只含待追加行字节。
@@ -44,7 +44,7 @@
 - 恢复只 roll-forward，无回滚：tx 存在时对每文件按 old/new hash 判定已 rename/待 rename（校验 `.new` hash）并续做；journal 校验 base_len/base_hash 前缀与 line_bytes，按 `.new` 字节前缀补齐半行或接受完整行；全部完成后删除 tx，重复打开幂等且不重复 journal 行。
 - `.new` 丢失、目标被外部修改（当前 hash 既非 old 也非 new）或 tx 损坏/结构非法 → fail-closed 打开为只读诊断（`is_read_only()`、`diagnostics()` 记录原因），不覆盖外部内容、不删除 tx、`commit` 返回 `ReadOnly`；无 tx 的孤儿 `.new` 在 open 清理并诊断。
 - journal 尾部撕裂行：tx 佐证时按 tx 补齐；无 tx 时 open 截到最后一个完整行并诊断（`journal_torn_truncated`），只读模式不做任何修复。
-- 提交前重读写集合与 journal 文件 hash 与缓存基线比对（运行中外部修改返回 `ExternalModification` 零写盘）；支持停机离线手编（重开读取外部修改后的页面与新增 ID，`origin=user`/`pinned` 保护生效）；无 tx 运行时外部修改 journal 或尾部不完整返回错误。
+- 提交前重读写集合与 journal 文件 hash 与缓存基线比对：基线覆盖 open 时已存在的日 journal 文件与运行中新建日文件（运行中外部修改已有/当日文件或外部出现新日文件返回 `ExternalModification` 零写盘）；支持停机离线手编（重开读取外部修改后的页面与新增 ID，`origin=user`/`pinned` 保护生效）；无 tx 运行时外部修改 journal 或尾部不完整返回错误。
 - 外部可见性措辞：**无半写**限定为“进程内快照与重启恢复后无半批”；rename 序列进行中磁盘外部读者可能看到混合态。
 - `next_ids` 在每次 open 扫描全部页面（含 archive/degraded）原始字节取 max+1（也覆盖离线手编新增 ID），绝不复用；`state.json` 缺失或损坏 → 一次性隔离为 `state.corrupt`（重命名单文件），pending 清空（丢失窗口），tidy 水位保守置最新 journal 日（无 journal 为 null）、run 清空，next_ids 由扫描恢复；`schema_version` 不符返回明确错误不隔离。
 - 测试用确定性故障注入：`arm_fault(FaultPoint::{AfterNewFiles, AfterTxWritten, AfterRename(n), DuringJournalHalfLine, BeforeDeleteTx, AfterDeleteTx})` 一次消费后 poison 当前实例，重开同目录走真实恢复。

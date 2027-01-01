@@ -391,6 +391,15 @@ impl BotStore {
                 diagnostics.push(format!("journal_torn_truncated: {date}"));
             }
         }
+        // Existing day files get raw-byte hash baselines so runtime external
+        // modifications are detected even before this instance appends to them.
+        let mut journal_baselines: Vec<(String, String)> = Vec::new();
+        for date in journal::list_journal_dates(&memory_root)? {
+            let rel = journal_rel_path(&date)?;
+            if let Some(bytes) = memio::read_bytes(&memory_root, &rel)? {
+                journal_baselines.push((rel, memio::content_hash(&bytes)));
+            }
+        }
 
         // 5. Load or conservatively reset state.json.
         let mut state_reset = false;
@@ -419,6 +428,9 @@ impl BotStore {
         let mut pages: BTreeMap<PagePath, Arc<Page>> = BTreeMap::new();
         let mut archive_paths: BTreeSet<PagePath> = BTreeSet::new();
         let mut baseline: BTreeMap<String, Option<String>> = BTreeMap::new();
+        for (rel, hash) in journal_baselines {
+            baseline.insert(rel, Some(hash));
+        }
         let mut scanned_max = [0_u64; 3];
 
         for root_path in &root_pages {
@@ -677,7 +689,7 @@ impl BotStore {
     }
 
     fn load_archive_page_for_plan(
-        &mut self,
+        &self,
         path: &PagePath,
         model_pages: &mut BTreeMap<PagePath, Arc<Page>>,
     ) -> Result<(), StoreError> {
@@ -691,24 +703,24 @@ impl BotStore {
         Ok(())
     }
 
+    fn load_all_archive_pages_for_plan(
+        &self,
+        model_pages: &mut BTreeMap<PagePath, Arc<Page>>,
+    ) -> Result<(), StoreError> {
+        for path in &self.archive_pages {
+            self.load_archive_page_for_plan(path, model_pages)?;
+        }
+        Ok(())
+    }
+
     /// Commit one planned batch using the redo-tx protocol.
     pub fn commit(&mut self, batch: Batch) -> Result<CommitReport, StoreError> {
         self.ensure_not_blocked()?;
         let mut model_pages = self.pages.clone();
-        // Preload archive pages needed by archive ops so planning is pure.
-        for op in &batch.ops {
-            if let crate::memory::batch::MemoryOp::ArchiveEntry { id } = op {
-                for page in self.pages.values() {
-                    if let Some(entry) = page.entries.iter().find(|entry| entry.id == *id) {
-                        if let Ok(path) =
-                            crate::memory::model::archive_page_for(entry.id.kind, &entry.date)
-                        {
-                            self.load_archive_page_for_plan(&path, &mut model_pages)?;
-                        }
-                        break;
-                    }
-                }
-            }
+        // Evidence chains include archived entries, and archive targets must be
+        // read before planning so archived evidence and pages stay fail-closed.
+        if !batch.ops.is_empty() {
+            self.load_all_archive_pages_for_plan(&mut model_pages)?;
         }
         let model = MemoryModel {
             bot_id: &self.bot_id,
@@ -722,9 +734,13 @@ impl BotStore {
 
     /// Plan a batch without writing (pure; useful for validation previews).
     pub fn preview(&self, batch: &Batch) -> Result<PlannedBatch, StoreError> {
+        let mut model_pages = self.pages.clone();
+        if !batch.ops.is_empty() {
+            self.load_all_archive_pages_for_plan(&mut model_pages)?;
+        }
         let model = MemoryModel {
             bot_id: &self.bot_id,
-            pages: &self.pages,
+            pages: &model_pages,
             state: &self.state,
             resolver: self.resolver.as_ref(),
         };
@@ -747,12 +763,24 @@ impl BotStore {
         }
         let journal_preflight = if let Some(planned_journal) = &planned.journal {
             let rel = &planned_journal.rel_path;
-            let current = memio::read_bytes(&self.memory_root, rel)?.unwrap_or_default();
-            if let Some(expected) = self.baseline.get(rel) {
-                if memio::content_hash(&current) != expected.clone().unwrap_or_default() {
-                    return Err(StoreError::ExternalModification(rel.clone()));
+            let current_opt = memio::read_bytes(&self.memory_root, rel)?;
+            match self.baseline.get(rel) {
+                Some(Some(expected)) => {
+                    let Some(bytes) = &current_opt else {
+                        return Err(StoreError::ExternalModification(rel.clone()));
+                    };
+                    if memio::content_hash(bytes) != *expected {
+                        return Err(StoreError::ExternalModification(rel.clone()));
+                    }
                 }
-            } else if !current.is_empty() && current.last() != Some(&b'\n') {
+                Some(None) | None => {
+                    if current_opt.is_some() {
+                        return Err(StoreError::ExternalModification(rel.clone()));
+                    }
+                }
+            }
+            let current = current_opt.unwrap_or_default();
+            if !current.is_empty() && current.last() != Some(&b'\n') {
                 return Err(StoreError::TornJournal(rel.clone()));
             }
             self.ensure_journal_index()?;

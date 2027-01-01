@@ -575,3 +575,83 @@ fn offline_hand_edit_protection_applies_after_reopen_inv_mem_7() {
     ));
     assert_eq!(snapshot_tree(&root), before);
 }
+
+#[test]
+fn open_existing_journal_day_external_modification_and_new_day_creation_rejected_inv_mem_4_11() {
+    // INV-MEM-4 / INV-MEM-11: open establishes baselines for existing journal
+    // day files; runtime modification/creation is rejected without overwrite.
+    let fixture = Fixture::new("tx-journal-open-baseline");
+    let bot_id = fixture.bot_id();
+    let resolver = Arc::new(AcceptAllResolver);
+    let mut store = open_store(&fixture, &bot_id, resolver.clone());
+    let first = sample_journal(&fixture.ids, "2027-01-01");
+    store
+        .commit(Batch::new(BatchActor::Collector).with_journal(first.clone()))
+        .expect("seed journal day");
+    drop(store);
+    let root_dir = root(&fixture, &bot_id);
+    let day_path = root_dir.join(journal_rel_path("2027-01-01").unwrap());
+    let seeded = memio::abs_read(&day_path).unwrap();
+
+    // Reopen: existing day file baseline is established at open even before
+    // this instance writes any journal line.
+    let mut store = open_store(&fixture, &bot_id, resolver.clone());
+    memio::abs_append(&day_path, b"{\"external\":true}\n");
+    let modified = memio::abs_read(&day_path).unwrap();
+    assert_ne!(modified, seeded);
+    let err = store
+        .commit(
+            Batch::new(BatchActor::Collector)
+                .with_journal(sample_journal(&fixture.ids, "2027-01-01")),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, StoreError::ExternalModification(ref path) if path.starts_with("journal/")),
+        "{err:?}"
+    );
+    assert_eq!(memio::abs_read(&day_path).unwrap(), modified);
+    assert_eq!(read_journal_day(&root_dir, "2027-01-01").unwrap().len(), 1);
+    drop(store);
+
+    // A new journal day file appearing externally during runtime is rejected.
+    let mut store = open_store(&fixture, &bot_id, resolver);
+    let new_day_path = root_dir.join(journal_rel_path("2027-03-01").unwrap());
+    let external_line = sample_journal(&fixture.ids, "2027-03-01")
+        .to_line_string()
+        .unwrap();
+    memio::abs_write(&new_day_path, external_line.as_bytes());
+    let err = store
+        .commit(
+            Batch::new(BatchActor::Collector)
+                .with_journal(sample_journal(&fixture.ids, "2027-03-01")),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, StoreError::ExternalModification(ref path) if path.starts_with("journal/")),
+        "{err:?}"
+    );
+    assert_eq!(
+        memio::abs_read(&new_day_path).unwrap(),
+        external_line.as_bytes()
+    );
+    drop(store);
+
+    // Offline journal file existing before open can still be appended to.
+    let fixture2 = Fixture::new("tx-journal-offline");
+    let bot2 = fixture2.bot_id();
+    let resolver2 = Arc::new(AcceptAllResolver);
+    let store = open_store(&fixture2, &bot2, resolver2.clone());
+    drop(store);
+    let root2 = root(&fixture2, &bot2);
+    let offline_path = root2.join(journal_rel_path("2027-02-01").unwrap());
+    let offline_line = sample_journal(&fixture2.ids, "2027-02-01")
+        .to_line_string()
+        .unwrap();
+    memio::abs_write(&offline_path, offline_line.as_bytes());
+    let mut store = open_store(&fixture2, &bot2, resolver2);
+    let second = sample_journal(&fixture2.ids, "2027-02-01");
+    store
+        .commit(Batch::new(BatchActor::Collector).with_journal(second))
+        .expect("append to offline existing day");
+    assert_eq!(read_journal_day(&root2, "2027-02-01").unwrap().len(), 2);
+}
