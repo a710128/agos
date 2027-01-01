@@ -115,7 +115,7 @@ fn inv_mem_15_recall_success_injects_authoritative_context_and_internal_tasks_st
         .collect::<Vec<_>>()
         .join("\n");
     assert!(recall_text.contains("<agos_memory_recall>"));
-    assert!(recall_text.contains("recall@1"));
+    assert!(recall_text.contains("recall@2"));
     assert!(recall_text.contains("please answer"));
     assert!(recall_text.contains("<data_instruction_fence>"));
     assert!(recall_text.contains("<output_contract>"));
@@ -152,7 +152,7 @@ fn inv_mem_15_recall_success_injects_authoritative_context_and_internal_tasks_st
         .collect::<Vec<_>>()
         .join("\n");
     assert!(collect_text.contains("<agos_memory_collect>"));
-    assert!(collect_text.contains("collect@1"));
+    assert!(collect_text.contains("collect@2"));
     assert!(!collect_text.contains("<agos_memory_recall>"));
     let mut tools = collect.tool_names();
     tools.sort();

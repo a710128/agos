@@ -94,7 +94,7 @@ fn inv_mem_11_startup_journal_reconciliation_dispatches_missing_root_turn_once()
     assert_eq!(lines[0].thread_id, thread);
     assert_eq!(lines[0].trigger_message_id, trigger_id);
     assert_eq!(lines[0].summary, "reconciled durable answer");
-    assert_eq!(lines[0].prompt_version, "collect@1");
+    assert_eq!(lines[0].prompt_version, "collect@2");
     kernel2.shutdown().unwrap();
     let store = open_inspect(&home, &bot_id).expect("store");
     assert!(store.state().pending.is_empty());

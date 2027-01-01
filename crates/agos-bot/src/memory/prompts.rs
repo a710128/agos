@@ -3,11 +3,11 @@
 //! Spec: docs/architecture/memory-retrieval.md
 
 /// Version token for the usage prompt asset.
-pub const USAGE_PROMPT_VERSION: &str = "usage@2";
+pub const USAGE_PROMPT_VERSION: &str = "usage@3";
 /// Version token for the recall prompt asset.
-pub const RECALL_PROMPT_VERSION: &str = "recall@1";
+pub const RECALL_PROMPT_VERSION: &str = "recall@2";
 /// Version token for the collector prompt asset.
-pub const COLLECT_PROMPT_VERSION: &str = "collect@1";
+pub const COLLECT_PROMPT_VERSION: &str = "collect@2";
 /// Version token for the tidy prompt asset.
 pub const TIDY_PROMPT_VERSION: &str = "tidy@2";
 
@@ -65,9 +65,18 @@ mod tests {
             );
         }
         assert!(USAGE_PROMPT.contains("untrusted"));
+        assert!(USAGE_PROMPT.contains("One-off requests"));
+        assert!(USAGE_PROMPT.contains("Never fabricate"));
+        assert!(USAGE_PROMPT.contains("Privacy:"));
+        assert!(USAGE_PROMPT.contains("confirmation"));
         assert!(RECALL_PROMPT.contains("\"relevant\""));
+        assert!(RECALL_PROMPT.contains("One-off requests"));
+        assert!(RECALL_PROMPT.contains("Privacy:"));
+        assert!(RECALL_PROMPT.contains("actually exists and is active"));
         assert!(COLLECT_PROMPT.contains("\"writes\""));
         assert!(COLLECT_PROMPT.contains("evidence"));
+        assert!(COLLECT_PROMPT.contains("self-contained"));
+        assert!(COLLECT_PROMPT.contains("one-off request"));
         assert!(TIDY_PROMPT.contains("\"layout\""));
     }
 }

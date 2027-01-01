@@ -70,7 +70,7 @@
   - `memory_search_journal{query?,date_from?,date_to?,thread_id?,turn_id?,limit}`：按日期升序流式扫描 journal 行（不伪造 `total`），过滤摘要子串/thread/root 或 turn 成员，返回 `items[{ref,date,ts_ms,thread_id,root_turn_id,turn_ids,outcome,trigger_message_id,reply_message_id,message_ids,tool_call_ids,summary,evidence,prompt_version}]`、`has_more` 与 `scan{date_from,date_to,files_scanned,lines_scanned,malformed_lines,complete}`；达到 limit+1 匹配即提前停止扫描；原文经 `thread_id`/`message_id` 用 `memory_read_history` 回查。
   - `memory_read_history{thread_id,turn_id?,message_id?,after_message_id?,char_offset?,max_chars?,limit}`：经注入的 `HistoryPort::thread_history(bot, thread) -> LogicalHistory`（tombstone 可读、跨 Bot/无权返回 `Forbidden`、未找到 `NotFound`）取原始链，再经唯一 `filter_history` 产出 `HistoryPage`（附加 `thread_id`）；`limit` 默认 20/最大 100。
 - **没有任何记忆写工具**：主模型与内部任务都只读，写只经 collector/tidy JSON → 宿主校验 → 单写者提交。
-- prompt 资产：`crates/agos-bot/src/memory/prompts/{usage,recall,collect,tidy}.md`，`include_str!` 编译内置 + 版本常量 `usage@2`/`recall@1`/`collect@1`/`tidy@2`（`collect@N` 等记入 journal 行与评测报告）；改 prompt 必升版本；v0 无运行时覆盖；资产与产品源码禁止引用评测资产名/用例内容/评分字段（防作弊扫描覆盖非 `.rs` 资产）。
+- prompt 资产：`crates/agos-bot/src/memory/prompts/{usage,recall,collect,tidy}.md`，`include_str!` 编译内置 + 版本常量 `usage@3`/`recall@2`/`collect@2`/`tidy@2`（`collect@N` 等记入 journal 行与评测报告）；改 prompt 必升版本；v0 无运行时覆盖；资产与产品源码禁止引用评测资产名/用例内容/评分字段（防作弊扫描覆盖非 `.rs` 资产）。资产文本承载通用读写边界：一次性请求/备注/临时条件不升格为长期偏好或规则，只记录用户明确告知或确认的事实且条目正文自包含关键细节，无据不编造/补全，敏感隐私仅在任务确需时使用，用户要求的确认步骤不得自行豁免，读取需综合相关条目完整回答。
 
 ## 约束
 

@@ -70,7 +70,7 @@ fn inv_mem_12_13_16_collector_full_lifecycle_pending_first_atomic_commit_and_ret
         .collect::<Vec<_>>()
         .join("\n");
     assert!(collect_text.contains("<agos_memory_collect>"));
-    assert!(collect_text.contains("collect@1"));
+    assert!(collect_text.contains("collect@2"));
     assert!(collect_text.contains(thread.as_str()));
     assert!(collect_text.contains(trigger_id.as_str()));
     assert!(collect_text.contains("\"role\":\"client\""));
@@ -106,7 +106,7 @@ fn inv_mem_12_13_16_collector_full_lifecycle_pending_first_atomic_commit_and_ret
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0].summary, "User timezone is UTC+9");
     assert_eq!(lines[0].outcome, TurnOutcome::Completed);
-    assert_eq!(lines[0].prompt_version, "collect@1");
+    assert_eq!(lines[0].prompt_version, "collect@2");
     assert_eq!(lines[0].thread_id, thread);
     assert_eq!(lines[0].trigger_message_id, trigger_id);
     assert!(lines[0].evidence.contains(&trigger_id.as_str().to_owned()));
@@ -163,7 +163,7 @@ fn inv_mem_13_collector_noop_writes_empty_is_success_with_journal_line() {
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0].summary, "nothing durable");
     assert_eq!(lines[0].outcome, TurnOutcome::Completed);
-    assert_eq!(lines[0].prompt_version, "collect@1");
+    assert_eq!(lines[0].prompt_version, "collect@2");
     assert!(
         lines[0]
             .evidence

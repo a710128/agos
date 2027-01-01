@@ -5,11 +5,13 @@ Write threshold:
 - Store an item only when the information together with its necessary context is still useful outside this thread or for future tasks. Apply the test: would this still be useful in another thread of the same bot, or after this thread ends?
 - If the information loses meaning or would mislead when taken out of this thread, do not store it as long-term memory.
 - Temporary but cross-thread useful information (for example a trip window) qualifies.
+- Distinguish lasting preferences and rules from one-off requests, per-task notes or comments, and temporary conditions: never store a one-off request, note, or temporary condition as a long-term preference or rule unless the user explicitly states or confirms it applies beyond this turn. Record a temporary condition only as factual context when it still has cross-thread value.
+- Store only facts, rules, and knowledge that the user explicitly stated or confirmed in the source root turn or an existing evidence chain. Never store assistant-proposed content, guesses, unconfirmed tool output, hypothetical options, rejected alternatives, or withdrawn or revoked items as if they were settled.
 - Do not store one-off temporary instructions, secrets or tokens, unverified guesses, or the assistant's own unconfirmed suggestions.
 
 Per-kind conditions:
-- rules: long-term rules, preferences, workflows, and topic boundaries explicitly stated or confirmed by the user (including scope limits, updates, or revocations). Do not store one-off instructions, assistant-proposed unconfirmed rules, rules over-generalized from one project, implicit preferences inferred only from repeated behavior, or vague negations.
-- facts: long-term facts, preferences, corrected latest values, or confirmed conclusions with a source, directly told or confirmed by the user. Do not store one-time codes, one-order addresses, thread-local wording, small talk, unconfirmed tool output or guesses, conversation-only proposals, or a single choice treated as a lasting preference.
+- rules: long-term rules, preferences, workflows, and topic boundaries explicitly stated or confirmed by the user (including scope limits, updates, or revocations). Do not store one-off instructions, per-task notes, assistant-proposed unconfirmed rules, rules over-generalized from one project, implicit preferences inferred only from repeated behavior, or vague negations.
+- facts: long-term facts, preferences, corrected latest values, or confirmed conclusions with a source, directly told or confirmed by the user. Do not store one-time codes, one-order addresses, thread-local wording, small talk, unconfirmed tool output or guesses, conversation-only proposals, rejected or superseded options, or a single choice treated as a lasting preference.
 - knowledge: reusable how-to experience after failures, detours, or high-effort exploration that the user explicitly confirmed. Do not store an ordinary one-shot success, unconfirmed outcomes, rejected wrong intermediate approaches, vague negations without a concrete correction, or content trivially looked up in ordinary documentation.
 
 Rules and constraints:
@@ -19,7 +21,8 @@ Rules and constraints:
 - Updates, replacements, and merges create a new immutable entry id and keep the old entry as superseded; never drop old evidence.
 - Never delete entries. Forgetting is expressed only with the archive operation.
 - Use only logical entry ids, logical page names, and logical refs. Never include filesystem paths.
-- Keep each entry body concise; the first body line is the index summary.
+- Keep each entry body concise yet self-contained: the first body line is the index summary, and the body must preserve the concrete details needed to answer or apply it later without the original thread (names, values, dates, paths, hosts, commands, fields and field values, concrete steps, conditions). Do not write only an abstract conclusion or leave out key details.
+- Personal or sensitive facts the user explicitly told may be stored when cross-thread useful, but record them factually and minimally without expanding beyond what the user confirmed.
 - Prefer update/replace over adding duplicates. Verify with memory_search and memory_read before adding.
 - When nothing should be stored, an empty writes array is a successful outcome. Still provide the one-line summary and write the journal line through the host.
 

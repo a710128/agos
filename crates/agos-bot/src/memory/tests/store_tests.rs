@@ -943,7 +943,7 @@ fn state_roundtrip_and_journal_schema_validation() {
     line.summary = "one line".to_owned();
     line.prompt_version = "bad version".to_owned();
     assert!(line.to_line_string().is_err());
-    line.prompt_version = "collect@1".to_owned();
+    line.prompt_version = "collect@2".to_owned();
     assert!(line.to_line_string().is_ok());
 
     // State validation rejects duplicate pending identities and reversed tidy windows.

@@ -757,7 +757,7 @@ fn search_journal_streams_bounds_has_more_no_total_inv_mem_19_11() {
             .unwrap()
             .starts_with("journal:2027-01-01:")
     );
-    assert_eq!(value["items"][0]["prompt_version"], "collect@1");
+    assert_eq!(value["items"][0]["prompt_version"], "collect@2");
 
     let filtered = invoke(
         &tools,
@@ -1237,9 +1237,9 @@ fn render_sharded_sections_include_full_entry_bodies_inv_mem_18() {
 
 #[test]
 fn prompt_versions_are_recorded_tokens() {
-    assert_eq!(USAGE_PROMPT_VERSION, "usage@2");
-    assert_eq!(RECALL_PROMPT_VERSION, "recall@1");
-    assert_eq!(COLLECT_PROMPT_VERSION, "collect@1");
+    assert_eq!(USAGE_PROMPT_VERSION, "usage@3");
+    assert_eq!(RECALL_PROMPT_VERSION, "recall@2");
+    assert_eq!(COLLECT_PROMPT_VERSION, "collect@2");
     assert_eq!(TIDY_PROMPT_VERSION, "tidy@2");
     let _ = filter_history;
 }
