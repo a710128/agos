@@ -1,6 +1,6 @@
 # 术语表
 
-本表定义正文中保留的领域术语与关键英文/缩写术语；标准技术名称（如 JSON、RPC、SQLite、UTF-8 等）按业界通用含义使用。机制细节见各术语指向的规范文档；首次出现处以中文说明为准。当前实现基线为 M2（含 WP-S7 收口完成）与 M3a P1（文件记忆存储/只读基础）；M3a 记忆闭环其余部分（P2–P4）、M3b 上下文压缩（P5）与 M4 真实工具/MCP/真实 provider 配置联调/录制回放为后续里程碑（见 [`roadmap.md`](roadmap.md)）。
+本表定义正文中保留的领域术语与关键英文/缩写术语；标准技术名称（如 JSON、RPC、SQLite、UTF-8 等）按业界通用含义使用。机制细节见各术语指向的规范文档；首次出现处以中文说明为准。当前实现基线为 M2（含 WP-S7 收口完成）；M3a 记忆闭环（P0–P4）、M3b 上下文压缩（P5）与 M4 真实工具/MCP/真实 provider 配置联调/录制回放为后续里程碑（见 [`roadmap.md`](roadmap.md)）。
 
 | 术语 | 定义 |
 |---|---|
@@ -24,17 +24,17 @@
 | 入队 / 准入（admit / admission） | 将输入写入持久 inbox 并执行幂等核对/容量准入控制；同 id/thread/type 重复入队返回既有项；`max_queued_turns` 仅限制调度就绪队列，不计重试等待。 |
 | Message（消息） | 内核统一投递给 Thread 的内容信封；交付后的 canonical 消息保留 `item_type`、`source`、`provenance`、可选 `metadata`。 |
 | Wake（唤醒） | 控制 inbox 输入是否立即唤醒执行的标志（对应 opencode `resume` 语义），不影响持久性；唤醒序号是调度器确定性分配的先到先服务序号。 |
-| Memory（记忆） | Bot 级长期共享的文本存储，由 `agos-bot` 包内 memory 模块以普通文本文件直接读写管理（prompt 驱动），按 Bot 逻辑隔离；四类存储 `rules`/`knowledge`/`facts`/`journal` 的文件本身是事实来源（不是事件日志派生视图），不依赖 storage/SQLite。P1 已落地文件存储/只读基础；prompt 驱动写入/hooks/注入/tidy 等 P2–P4 待实现。 |
+| Memory（记忆） | Bot 级长期共享的文本存储，由 `agos-bot` 包内 memory 模块以普通文本文件直接读写管理（prompt 驱动），按 Bot 逻辑隔离；四类存储 `rules`/`knowledge`/`facts`/`journal` 的文件本身是事实来源（不是事件日志派生视图），不依赖 storage/SQLite。M2 仅保留该模块边界占位，M3a P1–P4 实现。 |
 | Memory namespace（记忆命名空间） | 每个 Bot 独占的逻辑记忆命名空间；真实磁盘位置不是公开接口。 |
 | Memory entry（记忆条目） | active 记忆中的可寻址条目（稳定 ID 如 `R-0001`/`K-0001`/`F-0001`），含类型、日期、状态、scope、来源 thread/turn、确认依据、provenance、更新/取代关系；见 [`architecture/memory-store.md`](architecture/memory-store.md)。 |
 | RULES / HOWTO / FACTS | 三类 active 记忆：RULES 为必须遵守的规则/偏好/流程/边界；HOWTO（`knowledge` 存储）为经高投入探索/失败弯路且最终获用户确认的可复用经验；FACTS 为用户直接告知或确认的长期事实/偏好/最新值。记忆必须来自用户或用户确认的信息，确认由 prompt 让模型结合上下文判断并带可审计证据引用。 |
 | Journal（记忆流水） | `journal/YYYY-MM-DD.jsonl`：每天一个 append-only JSONL 文件，记录每 turn 摘要与原始 `thread_id`/`turn_id`/消息/事件引用；长期保存不清理、不进入 tidy 整理范围；AI 可只读检索并按引用回查原 Thread。 |
 | Tidy（每日整理） | Bot 空闲窗口运行的低优先级短生命周期 tidy Thread/任务：读取前一天 journal 与新增/当前记忆做重整优化（合并去重、纠正组织、更新/取代过时、动态拆分/合并/索引/分层、改进可读与检索），保留/归档旧内容与 provenance，不丢追溯；不是主要写入路径；见 [`architecture/memory-store.md`](architecture/memory-store.md)。 |
 | Memory writer（记忆单写者） | 每 Bot 只有 `agos-bot::memory` 模块一个串行写入口（模块锁/队列）；普通 Thread 只读，写入只由 memory 模块后台任务（每 turn 摘要/提取与每日 tidy 短生命周期 Thread）完成；没有长期常驻 Thread。 |
-| Memory state（`state.json`） | memory 目录内部文本状态文件：保存 schema 版本、tidy 水位、待处理 turn/任务、prompt/tidy 版本、幂等键等，用于重启补偿；不是记忆内容事实来源，也不在 storage 派生视图中。P1 定义 schema 基础结构、ID 计数器与读写/损坏隔离重建，补偿执行在 P2/P3。 |
+| Memory state（`state.json`） | memory 目录内部文本状态文件：保存 schema 版本、tidy 水位、待处理 turn/任务、prompt/tidy 版本、幂等键等，用于重启补偿；不是记忆内容事实来源，也不在 storage 派生视图中。 |
 | Prompt asset（prompt 资产） | memory 模块版本化文本资产（turn 总结/提取 prompt、tidy prompt、使用说明等），版本记录进 journal/`state.json` 与评测报告可审计；P4 专项迭代，见 [`architecture/memory-store.md`](architecture/memory-store.md)。 |
 | Index / shard（索引 / 分片） | 记忆组织形态：初始为平文件 `rules.md`/`facts.md`/`knowledge.md`；变大或组织变差时由 tidy 依据 prompt 启发式 + 模型判断动态拆为 `rules/<topic>.md`、`facts/<topic>.md`、`knowledge/<topic>.md` 及索引/摘要，可继续分层；无固定单文件硬上限，不硬截断/丢弃。 |
-| Derived index（派生索引） | 从记忆文件（rules/knowledge/facts/journal）派生的全文/日期/thread 检索索引，可删除重建，不是事实来源；v0 全文检索为主，不依赖 embedding。P1 已落地源码派生/损坏重建的文本索引基础（`index/`），注入/检索接线 P2、容量治理 P3。 |
+| Derived index（派生索引） | 从记忆文件（rules/knowledge/facts/journal）派生的全文/日期/thread 检索索引，可删除重建，不是事实来源；v0 全文检索为主，不依赖 embedding。 |
 | Memory context block（`memory_context`） | 注入到 Thread 尾部、标明来源为记忆子系统的唤醒记忆块：rules 入口/检查说明 + facts/knowledge 索引/摘要 + 记忆使用说明 + 省略提示，不含完整正文/真实磁盘路径，不是用户消息；见 [`architecture/memory-retrieval.md`](architecture/memory-retrieval.md)。 |
 | Error context（错误上下文注记） | 投影到 ModelDriver 时以确定性 `<agos_error_context>` 标记仅追加到对应用户消息模型投影尾部的系统注记；只取最近一条持久终态错误、不改写更早历史或持久化原文，与工具失效注记独立并存，见 [`architecture/threads.md`](architecture/threads.md)。 |
 | Tool unavailable notice（工具失效注记） | 模型投影尾部确定性系统注记：当前注册表按名匹配不到已持久历史引用的工具（缺失/改名）时输出稳定标记 `<agos_tool_unavailable>` 与确定性 JSON（`source/provenance=system`），仅投影不写历史/事件；同名分类变化不触发、已有 Job 不迁移/取消、不重跑/不改旧历史/不补终态；fork 仅追加复制前缀之后，见 [`architecture/tools.md`](architecture/tools.md) 与 `INV-TOOL-3`。 |

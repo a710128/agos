@@ -973,11 +973,8 @@ fn inv_repo_9_bot_dependency_whitelist_no_forbidden_types_or_memory_storage() {
     // INV-REPO-9: agos-bot (L1) depends only on L0 domain/thread/model +
     // serde_json, never storage/tools/scheduler/kernel/server/protocol/
     // serde/rusqlite/rig/tokio; only agos-kernel may depend on agos-bot, thread
-    // never depends on bot. Only the memory submodule may use restricted
-    // ordinary-file IO (std::fs/File/PathBuf) and must still forbid
-    // storage/SQL/threads/sleep/real-clock/third-party IO; all other agos-bot
-    // sources stay pure in-memory. Old M3 placeholder/maintainer tokens and
-    // TODO(M3) markers are forbidden (P1 replaced them with file memory).
+    // never depends on bot, and bot source stays pure in-memory with no SQL/
+    // file/OS-thread/real-clock/sleep/memory-storage implementation in M2.
     let manifest = read_manifest("agos-bot");
     let all = parse_manifest_dependencies(&manifest);
     assert_subset(
@@ -1051,10 +1048,8 @@ fn inv_repo_9_bot_dependency_whitelist_no_forbidden_types_or_memory_storage() {
     );
 
     let src_dir = workspace_root().join("crates/agos-bot/src");
-    let memory_dir = src_dir.join("memory");
     let mut scanned = 0_usize;
     scanned += scan_rust_sources(&src_dir, &mut |path, source| {
-        let is_memory = path.starts_with(&memory_dir);
         for forbidden in [
             "agos_storage",
             "agos_kernel",
@@ -1070,6 +1065,7 @@ fn inv_repo_9_bot_dependency_whitelist_no_forbidden_types_or_memory_storage() {
             "tokio::",
             "std::thread",
             "thread::spawn",
+            "std::fs",
             "std::net",
             "std::time",
             "std::process",
@@ -1087,82 +1083,33 @@ fn inv_repo_9_bot_dependency_whitelist_no_forbidden_types_or_memory_storage() {
             "fake_echo",
             "fake_gate",
             "memory_store",
+            "MemoryStore",
             "MemoryRevision",
             "MemoryChangeBlock",
             "MemoryNamespace",
-            concat!("TODO(M", "3)"),
-            concat!("MEMORY", ".md"),
-            concat!("memory/", "archive"),
-            concat!("memory/", "journal"),
-            "maintainer",
+            "File::",
+            "PathBuf",
         ] {
             assert!(
                 !source.contains(forbidden),
-                "agos-bot source {} must not contain forbidden memory/legacy/storage/thread/clock token: {forbidden}",
+                "agos-bot source {} must stay pure in-memory without SQL/file/thread/clock/memory storage token: {forbidden}",
                 path.display()
             );
         }
-        if !is_memory {
-            for forbidden in [
-                "std::fs",
-                "std::path",
-                "std::io",
-                "File::",
-                "OpenOptions",
-                "PathBuf",
-                "MemoryStore",
-                "MemoryEntry",
-                "MemoryConfig",
-                "MemoryPath",
-                "JournalRecord",
-                "MemoryState",
-                "MemoryDiagnostic",
-            ] {
-                assert!(
-                    !source.contains(forbidden),
-                    "agos-bot non-memory source {} must stay pure in-memory without file/memory-storage token: {forbidden}",
-                    path.display()
-                );
-            }
-        }
     });
     assert!(
-        scanned >= 18,
+        scanned >= 8,
         "agos-bot manifest guard must recursively scan all src files (scanned {scanned})"
     );
-    for required in [
-        "mod.rs",
-        "error.rs",
-        "config.rs",
-        "paths.rs",
-        "entry.rs",
-        "journal.rs",
-        "state.rs",
-        "index.rs",
-        "atomic.rs",
-        "store.rs",
-        "tools.rs",
-    ] {
-        assert!(
-            memory_dir.join(required).is_file(),
-            "agos-bot memory module missing P1 file {required}"
-        );
-    }
-    for removed in ["maintainer.rs", "files.rs", "hooks.rs"] {
-        assert!(
-            !memory_dir.join(removed).exists(),
-            "old memory placeholder file must be removed: {removed}"
-        );
-    }
-    let memory_mod = memory_dir.join("mod.rs");
+    let memory_mod = src_dir.join("memory/mod.rs");
+    assert!(
+        memory_mod.is_file(),
+        "agos-bot must keep the M3 memory boundary module"
+    );
     let memory_source = fs::read_to_string(&memory_mod).expect("memory module");
     assert!(
-        memory_source.contains("Spec: docs/architecture/memory-store.md"),
-        "memory module must identify its canonical spec"
-    );
-    assert!(
-        !memory_source.contains(concat!("not implemented in M", "2")),
-        "stale M2 placeholder text must be removed from memory module"
+        memory_source.contains(concat!("TODO(M", "3)")),
+        "memory placeholder must document the remaining M3 work"
     );
 }
 
@@ -1865,74 +1812,4 @@ fn inv_repo_9_10_memory_bench_is_test_only_l2_runner() {
             .expect("bench memory source");
     assert!(memory.contains("real memory not available (M3 not implemented)"));
     assert!(memory.contains("KernelConfig::with_context_hook"));
-}
-
-#[test]
-fn inv_repo_9_10_product_crates_do_not_reference_memory_bench_eval_data() {
-    // INV-REPO-9, INV-REPO-10: product crates (everything except the test-only
-    // agos-memory-bench runner) must not reference bench/memory evaluation
-    // data, oracle/scoring fields, or case ID prefixes; agos-memory-bench stays
-    // outside product dependencies and publish=false is guarded above.
-    let root = workspace_root();
-    let manifest_guard = root.join("crates/agos-domain/tests/manifest.rs");
-    let forbidden = [
-        "bench/memory",
-        "oracle_memory",
-        "OracleMemory",
-        "NaiveMemory",
-        "manual_rubric",
-        "must_include",
-        "must_exclude",
-        "RULES-",
-        "HOWTO-",
-        "FACTS-",
-        "SYSTEM-",
-    ];
-    let mut scanned = 0_usize;
-    for entry in fs::read_dir(root.join("crates")).expect("crates dir") {
-        let crate_dir = entry.expect("crate entry").path();
-        let Some(name) = crate_dir
-            .file_name()
-            .map(|value| value.to_string_lossy().into_owned())
-        else {
-            continue;
-        };
-        if !crate_dir.join("Cargo.toml").is_file() || name == "agos-memory-bench" {
-            continue;
-        }
-        let manifest = fs::read_to_string(crate_dir.join("Cargo.toml")).expect("manifest");
-        for (kind, names) in parse_manifest_dependencies(&manifest) {
-            assert!(
-                !names.contains("agos-memory-bench"),
-                "{name} [{kind}] must not depend on test-only agos-memory-bench"
-            );
-        }
-        for sub in ["src", "tests"] {
-            let dir = crate_dir.join(sub);
-            if !dir.is_dir() {
-                continue;
-            }
-            scanned += scan_rust_sources(&dir, &mut |path, source| {
-                if path == manifest_guard {
-                    return;
-                }
-                for token in forbidden {
-                    assert!(
-                        !source.contains(token),
-                        "product source {} must not reference benchmark/eval data token: {token}",
-                        path.display()
-                    );
-                }
-            });
-        }
-    }
-    assert!(
-        scanned >= 15,
-        "product source anti-cheat guard must scan product crates (scanned {scanned})"
-    );
-    let bench_manifest = read_manifest("agos-memory-bench");
-    assert!(
-        bench_manifest.contains("publish.workspace = true"),
-        "agos-memory-bench must keep publish=false inheritance"
-    );
 }

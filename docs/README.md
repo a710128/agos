@@ -3,7 +3,7 @@
 本目录是 Agos 设计的唯一规范来源。代码、测试、提交说明与后续文档都必须与本目录一致。
 本文档是写给未来维护者（包括 AI Agent）的操作手册，不只是目录索引。
 
-当前实现基线：**M2（含 WP-S7 收口清理、回归补齐与验收）已完成并冻结**；M3a P0 文档/ADR 与 **P1 文件记忆存储基础**（条目 schema/四类存储/journal/state/派生索引/单写者原子写/隔离与删除 gate/`MemoryConfig` 结构/只读查询与可构造只读工具基础）已落地，尚未接入 kernel/thread/server/tools 产品代码；M3a 记忆闭环其余部分（P2 及时写入/只读检索注入/hooks/回查/bench real、P3 tidy、P4 prompt 迭代）、M3b 上下文压缩（P5）与 M4（真实工具、MCP、真实 provider 配置联调、录制回放）为后续里程碑，范围与边界见 [`roadmap.md`](roadmap.md)。
+当前实现基线：**M2（含 WP-S7 收口清理、回归补齐与验收）已完成并冻结**；M3a 记忆闭环（prompt 驱动动态文件记忆、journal、只读检索注入、tidy、hooks，P0–P4）、M3b 上下文压缩（P5）与 M4（真实工具、MCP、真实 provider 配置联调、录制回放）为后续里程碑，范围与边界见 [`roadmap.md`](roadmap.md)。
 
 ## 文档模型与权威顺序
 

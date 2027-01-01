@@ -80,7 +80,7 @@ InboxItem 含：唯一 ID（`msg_...`）、目标 Thread、`type`、`delivery`�
 - 协议边界：`v0.thread.send` client `content` 只允许不带 `provenance` 的文本块；M2 不开放 client 发送工具块或 synthetic 输入；服务端权威 Message 可按加性规则包含工具块，客户端必须容忍未知块类型；消息可带可选 `metadata`。
 - 工具结果写回 canonical history：每个工具调用终态写一条独立 canonical Message，`source=tool {name}`，内容为一个 `ContentBlock::ToolResult { call_id, content, is_error }`（`provenance=tool {name}`），`wake=false`、`dedup_key=call_id`，经 `message.appended` 追加；`tool.call.completed(status="error")` 与 `tool.call.failed` 均投影为 `is_error=true` 工具结果；工具级失败不导致 Thread 崩溃。
 - M2 一次唤醒周期由一个或多个顺序 turn 组成（每个 turn 一次模型请求/响应，可有工具阶段）；`turn_id` 唯一标识模型请求 turn，`trigger_message_id` 为触发消息（工具续接沿用且不重复交付 inbox）。
-- M2 支持 Bot/Thread create/get/send/subscribe、生命周期 terminate/delete/bot.delete 级联、interrupt/background、inbox 查询控制、调度指标查询与测试用工具（具体工具见 [`tools.md`](tools.md)）；不实现 M3a 记忆闭环（见 [`memory-store.md`](memory-store.md)、[`memory-retrieval.md`](memory-retrieval.md)）、M3b 上下文压缩与真实工具/权限/workspace/完整真实工具循环（M4）。M3a P1 已在 `agos-bot::memory` 落地文件记忆存储/只读工具基础（未接入 Thread hooks/注入/kernel）；P2 才接入通用 turn-finished/注入 hooks。M2 Bot 创建不创建任何 Thread；M3a 记忆后台短生命周期 Thread 由 memory 模块按需创建（不在 Bot 创建时创建，P2 落地）。
+- M2 支持 Bot/Thread create/get/send/subscribe、生命周期 terminate/delete/bot.delete 级联、interrupt/background、inbox 查询控制、调度指标查询与测试用工具（具体工具见 [`tools.md`](tools.md)）；不实现 M3a 记忆闭环（见 [`memory-store.md`](memory-store.md)、[`memory-retrieval.md`](memory-retrieval.md)）、M3b 上下文压缩与真实工具/权限/workspace/完整真实工具循环（M4）。M2 Bot 创建不创建任何 Thread；M3a 记忆后台短生命周期 Thread 由 memory 模块按需创建（不在 Bot 创建时创建）。
 
 ## Fork 语义（M2 内部能力）
 

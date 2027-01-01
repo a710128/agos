@@ -5,16 +5,13 @@
 //! docs/architecture/persistence.md, docs/architecture/memory-store.md,
 //! docs/architecture/memory-retrieval.md
 //!
-//! This crate owns Bot/Thread ownership and cascade ordering in pure memory
-//! logic and reaches Threads only through the injected [`BotThreadHost`] port.
-//! The [`memory`] module implements the M3a P1 file-backed memory storage
-//! foundation (rules/knowledge/facts/journal, entry schema, single-writer atomic
-//! writes, state/index recovery, Bot isolation gate, and constructible
-//! read-only tools); P2/P3 add timely write hooks, injection, kernel wiring,
-//! tidy tasks, and bench `real`. Only the `memory` submodule performs restricted
-//! ordinary-file I/O; the rest of the crate performs no SQL, filesystem,
-//! OS-thread, real-clock, or sleep work and never depends on storage, tools,
-//! scheduler, kernel, server, or protocol crates.
+//! This is the minimal M2 `agos-bot` package. It owns Bot/Thread ownership and
+//! cascade ordering in pure memory logic and reaches Threads only through the
+//! injected [`BotThreadHost`] port. The [`memory`] module is a documentation and
+//! module boundary placeholder for M3; no file memory behavior is implemented in
+//! M2. This crate performs no SQL, filesystem, OS-thread, real-clock, or sleep
+//! work and never depends on storage, tools, scheduler, kernel, server, or
+//! protocol crates.
 
 #![forbid(unsafe_code)]
 

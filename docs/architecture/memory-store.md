@@ -10,7 +10,7 @@
 
 ## 归属、隔离与文件写入模型
 
-- 记忆逻辑位于 **`agos-bot` 包内 `memory` 模块**（文件存储/检索/tidy/journal/hooks/prompt 等子模块），通过 Thread 提供的通用 hooks/公开方法操作 Thread；`agos-thread` 不依赖 `agos-bot`，不认识 memory 术语、类型或存储。`agos-bot` 允许依赖 `agos-model`（用于投影 helper/后台模型请求），仅 `memory` 子模块允许受限普通文件 IO（`std::fs`、原子替换；manifest 守卫已更新为仅放行 memory 子模块的受限文件 IO，仍禁止 storage/SQL/线程/sleep/真实时钟/第三方 IO 依赖；时间通过注入时钟/`HookHost`）。不存在独立 `agos-memory` crate。**M3 状态**：设计已接受（ADR-0027）；M3a P1 已落地文件存储基础（条目 schema/四类存储/journal/state/派生索引/单写者原子写/损坏容忍/Bot 身份与删除 gate/`MemoryConfig` 结构与校验/只读查询与可构造只读工具）；P2 及时写入与 hooks/注入/回查、P3 tidy 与动态分片、P4 prompt 迭代仍待按 roadmap 落地。
+- 记忆逻辑位于 **`agos-bot` 包内 `memory` 模块**（文件存储/检索/tidy/journal/hooks/prompt 等子模块），通过 Thread 提供的通用 hooks/公开方法操作 Thread；`agos-thread` 不依赖 `agos-bot`，不认识 memory 术语、类型或存储。`agos-bot` 允许依赖 `agos-model`（用于投影 helper/后台模型请求），仅 `memory` 子模块允许受限普通文件 IO（`std::fs`、原子替换；manifest 守卫在 P1/P2 更新，仍禁止 storage/SQL/线程/sleep/真实时钟/第三方 IO 依赖；时间通过注入时钟/`HookHost`）。不存在独立 `agos-memory` crate。**M3 状态**：设计已接受（ADR-0027）；当前 M2 代码仍为边界占位与 `TODO(M3)`，P0 只改文档，实际实现按 roadmap 的 M3a P1–P4 落地。
 - **持久化直接使用普通文件**：每个 Bot 拥有独享逻辑记忆命名空间（消息/工具/模块协议永不暴露真实磁盘路径），文件本身是记忆内容的事实来源；`memory` 模块直接用 `std::fs` 读写文本文件，不依赖 `agos-storage`/SQLite/事务性端口或事件日志，恢复也不从事件日志重建记忆文件。
 - **单写者与原子写**：每 Bot 的记忆写操作由 memory 模块内互斥锁/串行队列串行执行（单写者）；普通文件写入一律“写临时文件 → fsync → rename 原子替换”（目录/单文件按需要 fsync），多文件整理先在内存/staging 完成全部校验再逐文件替换，失败保留旧文件并清理临时文件；写入损坏容忍/恢复（坏行/坏文件诊断、备份/隔离、从 archive/journal 重建可重建状态，绝不静默覆盖旧内容）；只允许 UTF-8 文本文件，拒绝二进制/非法路径/超限结构。Bot 删除后所有入口（工具、hook、后台任务、tidy、检索）以 Bot 状态 gate 拒绝访问（物理清理推迟，事件日志保留 tombstone）。普通 Thread 只读，写入只由 memory 模块后台任务完成（见「及时写入」与「每日 tidy」）。
 - **INV-MEM-1**：内核记忆接口/工具必须以调用方 Bot 身份确定命名空间，跨 Bot 读取、检索或写入必须被拒绝。
@@ -70,7 +70,7 @@
 
 ## 配置与默认
 
-`[memory]` 及子表的键、默认值与校验归属本文（Server 解析见 [`kernel.md`](kernel.md)）；P1 已落地 `MemoryConfig` 结构/默认值与校验（Server 解析转发在 P2 接入），尚未接入的运行时行为仍归属 P2–P3：
+`[memory]` 及子表的键、默认值与校验归属本文（Server 解析见 [`kernel.md`](kernel.md)）；未列实现前均视为待 P1–P3 落地：
 
 | 配置键 | 类型/校验 | 默认值 | 说明 |
 |---|---|---|---|
@@ -88,19 +88,9 @@
 | `memory.shard_soft_lines` | 整数 `>0` | `200` | 单分片软目标（提示 tidy 拆分/索引化，非硬截断） |
 | `memory.max_entry_chars` | 整数 `>0` | `2000` | 单条目/digest 结构 sanity 上限（超出拒绝/要求缩短，不截断用户原文） |
 
-## 实现入口与阶段状态（M3a P1）
-
-- P1 实现位于 `crates/agos-bot/src/memory/`：`config.rs`（`MemoryConfig` 默认值/类型/校验）；`paths.rs`（逻辑路径白名单、日期/分片名校验、逻辑引用解析）；`entry.rs`（`R-`/`K-`/`F-` 条目 schema、元数据解析/序列化、稳定 ID 与关系/确认/protection 字段）；`journal.rs`（`journal/YYYY-MM-DD.jsonl` 记录 schema/校验与查询类型）；`state.rs`（`state.json` schema_version/ID 计数器/水位/待处理基础结构）；`index.rs`（可重建派生文本索引）；`atomic.rs`（受限 UTF-8 文本校验、临时文件+fsync+rename+目录 fsync、多文件 staging 校验应用、损坏隔离备份、符号链接拒绝与受限权限）；`store.rs`（每 Bot 单写者锁、Bot 身份/状态 gate、受保护条目强制校验、只读快照查询/文本搜索/journal 检索）；`tools.rs`（可构造只读工具定义、handler 与 `ToolHook` 适配器，不接线 kernel）。
-- 物理布局仅为 memory 模块内部实现细节：`<home>/bots/<bot_id>/memory/` 下包含平文件 `rules.md`/`facts.md`/`knowledge.md`（及未来 tidy 分片 `rules/<name>.md` 等）、`journal/YYYY-MM-DD.jsonl`、`state.json`、派生 `index/` 与损坏文件旁置备份 `*.corrupt*`；真实路径不通过公开 API/工具结果/注入内容暴露，对外仅使用 `rules.md`、`rules/<topic>.md`、`journal/YYYY-MM-DD.jsonl` 等逻辑路径与条目 ID。
-- P1 只读工具/查询覆盖条目列出、按 ID/逻辑引用/逻辑文件读取、active 记忆文本搜索、基础 journal 按日期/thread/turn/关键词检索与读取；不实现写入/编辑/删除工具。journal append-only 追加按 `(thread_id, turn_id)` **全局跨日期幂等**、同一记录 `id` 全局唯一；通过按日轻量派生键索引 `index/journal-keys/<YYYY-MM-DD>.jsonl`（首行 `journal_index_meta` 记 `source_bytes`/`source_lines`/`record_count`/`last_record_id`，后续行仅 `id`/`thread_id`/`turn_id`/`date`/`line`；day 索引同样带该 meta 头）流式查找并随 append/日加载/隔离增量维护；读取前核对源 journal 文件当前字节长度、索引记录数/末记录 ID、每条 key 的 `date` 与文件名一致，空/截断/陈旧/损坏索引判为不可信并从未加限的 journal 日文件流式重建回写，不把全部记录加载入内存；append 跨日检查前对相关日期逐日校验/重建，任何其他日期无法读取或校验时记录诊断并保守拒绝 append（不静默漏检）；append 命中已有幂等键返回 `Existing` 且不写文件，跨日重复记录 id 拒绝（错误信息不带未校验字段），既有跨日重复文件在按需加载时产生 `journal_cross_date_duplicate` 诊断并按较早日期/行优先去重。journal 容忍/诊断坏行或末尾半行（截断尾行诊断去重）；单记忆文本源文件有 8 MiB 结构上限：journal append 前检查现有大小+本次字节，超限直接 `TooLarge` 不写入；已存在的超限 journal 在按需懒加载时只记诊断并按行 best-effort 读取，绝不当作损坏隔离成 `.corrupt`；append 成功后直接把新行解析进内存并增量更新该日索引，不整文件回读。打开 store 只列出 `journal/` 日期文件，不一次性读取解析全部历史 journal；search/read 按查询日期/范围懒读取单个日文件（有界 LRU 缓存最多 4 天）；派生索引为 `index/entries.jsonl` + `manifest.json`、按日 `index/journal/<YYYY-MM-DD>.jsonl` 与 `index/journal-keys/<YYYY-MM-DD>.jsonl`，缺失/损坏按需重建并可降级；派生索引文件不套用源文件 8 MiB 上限；`rebuild_index`/显式 `index_snapshot` 才遍历全部日期。懒加载隔离/移除日期时 best-effort 清理该日派生 day/key 索引并更新 `manifest.json` 的 `journal_dates`；open/`rebuild_index` 清理不属于当前日期集合的孤立日索引文件；transient I/O 错误只记 `journal_file_io_error` 诊断且不缓存空结果，允许后续查询重试。
-- P1 写入一致性：append/update/delete/staged 将条目文件与（内容确实变化的）`state.json` 作为同一批 staging 原子替换（全部校验/fsync 后逐文件 rename，失败整体回滚并清理临时文件），state 写失败不会返回成功、不会留下部分条目或造成 ID 复用；delete/update 若 state 内容未变化则不重写 state 文件，变化时与条目同批原子写入。自动流程（`actor != User`）staged 写入不能新增 `origin=user`/`pinned`/`user` 条目，也不能给已有非受保护条目添加这些标记；受保护条目只允许原样跨文件迁移（ID/内容/provenance/确认/状态均不变，支持 P3 拆分），任何修改/删除拒绝；非受保护条目跨文件移动也强制保留 `src`/`confirmed`，否则拒绝 `ProvenanceLoss`。自动流程删除旧非受保护 ID 并新增不同新 ID 的替代/provenance 规则留 P3 按 `INV-MEM-7` 与 `replaces`/`supersedes`/合并语义约束（P1 不实现 tidy 语义替换规则）。
-- P1 诊断/带外文本与备份：条目文件中意外非空行、损坏成非前缀形式的条目行与 knowledge 块外 prose/标题产生解析诊断（`entry_parse` 或 `entry_unexpected_line`）；不会当作整个文件损坏隔离。重写条目文件时仅在旧诊断/非条目文本**确实会被新内容丢失**时才复制备份为同目录 `.bak[.N]`（不静默丢弃旧内容）；已有相同内容的 `.bak*` 复用而不新增副本（staged 原样保留 prose 的重复重写不产生备份）；重写成功后清除该逻辑路径的旧 `entry_parse`/`entry_unexpected_line` 诊断并保留备份诊断；staged 写入允许非条目 prose/索引用说明原样落盘（P3 兼容），但仍拒绝 malformed 条目行。损坏/非 UTF-8/二进制源文件隔离为 `.corrupt[.N]`（不静默覆盖）；journal 非 UTF-8 文件在懒加载时诊断并隔离，超限 journal 不隔离。
-- P1 权限与打开成本：新建及已存在的每 Bot 记忆目录收紧为 `0700`、文件 `0600`（打开时递归收紧已有目录/文件）；打开时若 `state.json`/条目索引内容未变化则不重写（按序列化内容比较），不触发额外写入/fsync。安全边界（N1/TOCTOU）：路径白名单、符号链接拒绝与 `0700`/`0600` 单用户本地目录权限用于 v0 隔离；路径检查与后续 open/rename 不是 dirfd/openat 级原子操作，同用户并发外部进程在检查后替换路径的 TOCTOU 不在 v0 保证内。
-- 尚未实现（P2/P3/P4）：每 turn prompt 驱动的总结/提取即时写入与 hooks/后台任务、`memory_context` 注入、kernel/server `[memory]` 配置解析转发与 hooks 注入、按 journal 引用回查原 Thread 历史的工具接线、每日 tidy（合并/拆分/分片/归档/水位补偿）、prompt 资产与 bench `real`；P1 不伪造这些行为。
-
 ## 约束
 
-- 上述 `INV-MEM-1` 至 `INV-MEM-11` 为本文硬约束（定义分布在上文对应小节）；其中 prompt 驱动确认的结构校验不得伪造语义判断，引用格式/必填字段缺失的写入必须拒绝（由 P1/P2 测试引用；P1 已由条目/journal schema 校验测试覆盖结构字段与引用格式，语义确认判断待 P2 prompt 与测试）。
+- 上述 `INV-MEM-1` 至 `INV-MEM-11` 为本文硬约束（定义分布在上文对应小节）；其中 prompt 驱动确认的结构校验不得伪造语义判断，引用格式/必填字段缺失的写入必须拒绝（由 P1/P2 测试引用）。
 
 ## 已解决历史问题
 
