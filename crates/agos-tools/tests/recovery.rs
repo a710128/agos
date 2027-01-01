@@ -28,6 +28,7 @@ fn job(n: u128, status: JobStatus, background: bool, active_notification: bool) 
         background,
         notification_id: (background && active_notification).then(|| message_id(100 + n)),
         notification_active: active_notification,
+        output: None,
         child_thread_id: None,
     }
 }

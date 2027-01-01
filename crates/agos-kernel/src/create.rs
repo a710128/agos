@@ -372,6 +372,7 @@ impl Core {
             hook_host: Some(self.hook_host_arc()),
             hooks: self.thread_hooks(),
             driver,
+            max_model_retries: self.runtime_config.max_model_retries,
         }
     }
 

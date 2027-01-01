@@ -110,6 +110,7 @@ fn parse_job_row_detailed(
         _ => None,
     };
     let notification_active = parse_bool(&row.payload, "notification_active").unwrap_or(false);
+    let output = parse_string(&row.payload, "output");
     let child_thread_id = match parse_field(&row.payload, "child_thread_id") {
         Some(JsonValue::String(value)) => Some(ThreadId::parse(value).map_err(|_| {
             ExtError::new(format!(
@@ -142,6 +143,7 @@ fn parse_job_row_detailed(
             background,
             notification_id,
             notification_active,
+            output,
             child_thread_id,
         },
         notification_state,

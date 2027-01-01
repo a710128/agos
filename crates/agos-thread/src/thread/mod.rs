@@ -87,6 +87,8 @@ pub struct ThreadEnv {
     pub hooks: ThreadHooks,
     /// Default model driver.
     pub driver: Arc<dyn ModelDriver>,
+    /// Maximum retryable model error retries per turn inherited by forks.
+    pub max_model_retries: u32,
 }
 
 impl ThreadEnv {
@@ -97,6 +99,7 @@ impl ThreadEnv {
             hook_host: None,
             hooks: ThreadHooks::default(),
             driver,
+            max_model_retries: 3,
         }
     }
 }
@@ -684,6 +687,18 @@ impl Thread {
             .pending_items()
     }
 
+    /// Whether a new wake input would create a fresh scheduling turn.
+    pub fn needs_new_turn_schedule(&self) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.lifecycle == LifecycleState::Active
+            && state.phase == ExecutionPhase::Idle
+            && state.active.is_none()
+            && state.pending_gate.is_none()
+    }
+
     /// Pending gate identifier, if a gate is pending.
     pub fn pending_gate_id(&self) -> Option<GateId> {
         self.state
@@ -1223,6 +1238,14 @@ impl Thread {
             return;
         };
         let _ = hook_host.cancel_deadline(&self.deadline_token());
+    }
+
+    /// Return the configured per-turn model retry limit.
+    pub fn max_model_retries(&self) -> u32 {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .max_model_retries
     }
 
     /// Return the backing model driver name.

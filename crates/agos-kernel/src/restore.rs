@@ -228,6 +228,7 @@ fn convert_snapshot(
                 job.notification_state,
                 NotificationState::Pending | NotificationState::Admitted
             ),
+            output: job.output.clone(),
             child_thread_id: job.child_thread_id.clone(),
         })
         .collect();

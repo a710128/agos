@@ -101,6 +101,17 @@ pub enum SchedulerCommand {
         /// Thread identifier.
         thread_id: ThreadId,
     },
+    /// Probe whether a new wake admission for a thread would fit under quota
+    /// without inserting any queue entry.
+    ProbeAdmission {
+        /// Thread identifier to check.
+        thread_id: ThreadId,
+    },
+    /// Release a Ready queue entry reserved by a preflight wake admission.
+    ReleaseAdmission {
+        /// Thread identifier whose reserved Ready entry is removed.
+        thread_id: ThreadId,
+    },
     /// Report external background job counts for metrics.
     UpdateJobCounts {
         /// Running background jobs count.

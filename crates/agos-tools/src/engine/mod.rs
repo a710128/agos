@@ -1473,11 +1473,11 @@ impl ToolEngine {
                         ),
                         None,
                     ),
-                    JobStatus::Completed => (JobStatus::Completed, None, None),
+                    JobStatus::Completed => (JobStatus::Completed, None, job.output.clone()),
                     JobStatus::Error => (
                         JobStatus::Error,
                         Some(ToolError::new("failed before recovery")),
-                        None,
+                        job.output.clone(),
                     ),
                     JobStatus::Cancelled => (
                         JobStatus::Cancelled,

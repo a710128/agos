@@ -185,6 +185,7 @@ impl StorageHandle {
                 },
             );
             map.insert("background".to_owned(), JsonValue::Bool(job.background));
+            put_opt_string(&mut map, "output", job.output.as_deref());
             put_opt_string(
                 &mut map,
                 "notification_id",

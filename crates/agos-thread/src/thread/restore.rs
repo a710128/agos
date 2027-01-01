@@ -80,6 +80,8 @@ pub struct RestoredJob {
     pub notification_id: Option<MessageId>,
     /// Whether the notification is pending/admitted and not yet terminal.
     pub notification_active: bool,
+    /// Optional persisted Job output text for terminal notification recovery.
+    pub output: Option<String>,
     /// Optional subagent child thread identifier.
     pub child_thread_id: Option<ThreadId>,
 }

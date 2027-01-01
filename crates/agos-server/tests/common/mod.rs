@@ -12,9 +12,10 @@ use agos_testkit::TestHome;
 use agos_tools::ToolRuntime;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Condvar;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -328,4 +329,135 @@ pub fn start_server(
     let server = builder.start().expect("start server");
     let client = Client::connect(server.socket_path()).expect("connect client");
     (server, client)
+}
+
+struct BlockingState {
+    entered: usize,
+    permits: usize,
+    open: bool,
+}
+
+struct BlockingInner {
+    state: Mutex<BlockingState>,
+    cv: Condvar,
+}
+
+/// Blocking test driver whose streams wait for controlled release permits.
+pub struct BlockingDriver {
+    inner: Arc<BlockingInner>,
+}
+
+impl BlockingDriver {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Arc::new(BlockingInner {
+                state: Mutex::new(BlockingState {
+                    entered: 0,
+                    permits: 0,
+                    open: false,
+                }),
+                cv: Condvar::new(),
+            }),
+        })
+    }
+
+    pub fn wait_entered(&self, count: usize, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.inner.state.lock().unwrap();
+        while state.entered < count {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (guard, _) = self.inner.cv.wait_timeout(state, remaining).unwrap();
+            state = guard;
+        }
+        true
+    }
+
+    pub fn release(&self, count: usize) {
+        let mut state = self.inner.state.lock().unwrap();
+        state.permits += count;
+        self.inner.cv.notify_all();
+    }
+
+    pub fn open_all(&self) {
+        let mut state = self.inner.state.lock().unwrap();
+        state.open = true;
+        self.inner.cv.notify_all();
+    }
+
+    pub fn entered(&self) -> usize {
+        self.inner.state.lock().unwrap().entered
+    }
+}
+
+impl ModelDriver for BlockingDriver {
+    fn driver_name(&self) -> &str {
+        "blocking"
+    }
+
+    fn model_name(&self) -> &str {
+        "blocking"
+    }
+
+    fn stream(&self, input: ModelInput) -> Result<Box<dyn ModelStream>, ModelError> {
+        Ok(Box::new(BlockingStream {
+            inner: Arc::clone(&self.inner),
+            cancellation: input.cancellation().clone(),
+            entered: false,
+            stage: 0,
+        }))
+    }
+}
+
+struct BlockingStream {
+    inner: Arc<BlockingInner>,
+    cancellation: agos_model::CancellationToken,
+    entered: bool,
+    stage: u8,
+}
+
+impl ModelStream for BlockingStream {
+    fn next_event(&mut self) -> Option<agos_model::ModelEvent> {
+        if !self.entered {
+            self.entered = true;
+            self.inner.state.lock().unwrap().entered += 1;
+            self.inner.cv.notify_all();
+        }
+        if self.stage == 0 {
+            let mut state = self.inner.state.lock().unwrap();
+            loop {
+                if self.cancellation.is_cancelled() {
+                    return Some(agos_model::ModelEvent::Error(ModelError::cancelled()));
+                }
+                if state.open {
+                    break;
+                }
+                if state.permits > 0 {
+                    state.permits -= 1;
+                    break;
+                }
+                let (guard, _) = self
+                    .inner
+                    .cv
+                    .wait_timeout(state, Duration::from_millis(5))
+                    .unwrap();
+                state = guard;
+            }
+            drop(state);
+            self.stage = 1;
+            return Some(agos_model::ModelEvent::TextDelta {
+                delta: "blocked-ok".to_owned(),
+            });
+        }
+        if self.stage == 1 {
+            self.stage = 2;
+            return Some(agos_model::ModelEvent::Completed {
+                finish_reason: FinishReason::Stop,
+                usage: None,
+            });
+        }
+        None
+    }
 }

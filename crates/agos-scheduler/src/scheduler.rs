@@ -215,6 +215,8 @@ impl Scheduler {
                 error,
             } => self.schedule_retry(thread_id, next_attempt_at_ms, error),
             SchedulerCommand::RetryDue => self.apply_retry_due(now_ms),
+            SchedulerCommand::ProbeAdmission { thread_id } => self.probe_admission(&thread_id),
+            SchedulerCommand::ReleaseAdmission { thread_id } => self.release_admission(&thread_id),
             SchedulerCommand::Interrupt { thread_id } => self.interrupt(thread_id),
             SchedulerCommand::Cancel { thread_id } => self.cancel(thread_id),
             SchedulerCommand::UpdateJobCounts {
@@ -492,6 +494,41 @@ impl Scheduler {
         self.ready_queue
             .insert((effective_priority, wake_seq, thread_id.clone()));
         Ok(CommandOutcome::Wake(WakeOutcome::Admitted))
+    }
+
+    fn probe_admission(&mut self, thread_id: &ThreadId) -> Result<CommandOutcome, SchedulerError> {
+        let Some(state) = self.threads.get(thread_id) else {
+            return Ok(CommandOutcome::Applied);
+        };
+        if !matches!(state.queue, QueueState::Idle | QueueState::RetryWait { .. }) {
+            return Ok(CommandOutcome::Applied);
+        }
+        if state.running_tools || self.has_wait_edges_as_parent(thread_id) {
+            return Ok(CommandOutcome::Applied);
+        }
+        if self.ready_queue.len() >= self.config.max_queued_turns {
+            self.admission_rejected += 1;
+            return Err(SchedulerError::QuotaExceeded);
+        }
+        Ok(CommandOutcome::Applied)
+    }
+
+    fn release_admission(
+        &mut self,
+        thread_id: &ThreadId,
+    ) -> Result<CommandOutcome, SchedulerError> {
+        let Some(state) = self.threads.get_mut(thread_id) else {
+            return Ok(CommandOutcome::Applied);
+        };
+        if let QueueState::Ready { wake_seq } = state.queue {
+            let effective_priority = state.effective_priority;
+            self.ready_queue
+                .remove(&(effective_priority, wake_seq, thread_id.clone()));
+            if let Some(state) = self.threads.get_mut(thread_id) {
+                state.queue = QueueState::Idle;
+            }
+        }
+        Ok(CommandOutcome::Applied)
     }
 
     fn begin_wait(

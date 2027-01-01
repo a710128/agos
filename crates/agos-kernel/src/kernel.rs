@@ -188,7 +188,21 @@ impl Kernel {
                 "thread {thread_id} is not active"
             )));
         }
-        thread.enqueue_inbox_sync(item).map_err(map_inbox_error)
+        let needs_admission = item.wake && thread.needs_new_turn_schedule();
+        let reserved = if needs_admission {
+            core.ensure_send_admission(thread_id)?
+        } else {
+            false
+        };
+        match thread.enqueue_inbox_sync(item) {
+            Ok(stored) => Ok(stored),
+            Err(error) => {
+                if reserved {
+                    core.release_send_admission(thread_id);
+                }
+                Err(map_inbox_error(error))
+            }
+        }
     }
 
     /// Interrupt a thread cooperatively and clean its scheduler entries.

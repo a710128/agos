@@ -587,6 +587,7 @@ fn map_kernel_error(error: KernelError) -> RpcError {
         KernelError::Invalid(message) => RpcError::invalid_params(message),
         KernelError::ShuttingDown => RpcError::conflict("server is shutting down"),
         KernelError::NotRecovered => RpcError::internal("server recovery is not complete"),
+        KernelError::QuotaExceeded => RpcError::quota_exceeded("scheduling queue quota exceeded"),
         KernelError::Scheduler(message) if message.to_ascii_lowercase().contains("quota") => {
             RpcError::quota_exceeded(message)
         }

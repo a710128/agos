@@ -360,6 +360,9 @@ impl Core {
             .submit(command)
             .map_err(|error| match error {
                 agos_runtime_host::HostError::Closed => KernelError::ShuttingDown,
+                agos_runtime_host::HostError::Scheduler(
+                    agos_scheduler::SchedulerError::QuotaExceeded,
+                ) => KernelError::QuotaExceeded,
                 agos_runtime_host::HostError::Scheduler(error) => {
                     KernelError::Scheduler(error.to_string())
                 }
@@ -519,6 +522,43 @@ impl Core {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(thread_id)
             .unwrap_or_default()
+    }
+
+    pub(crate) fn has_pre_response_gates(&self) -> bool {
+        !self
+            .pre_response_gates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    }
+
+    /// Preflight admission for one wake=true send that would create a new turn.
+    ///
+    /// Without pre-response gates, reserve the Ready entry atomically via
+    /// RequestWake so concurrent sends cannot oversubscribe quota; with gates,
+    /// only probe without creating a queue entry so gate-pending keeps ready=0.
+    pub(crate) fn ensure_send_admission(&self, thread_id: &ThreadId) -> Result<bool, KernelError> {
+        if self.has_pre_response_gates() {
+            self.scheduler_submit(SchedulerCommand::ProbeAdmission {
+                thread_id: thread_id.clone(),
+            })?;
+            Ok(false)
+        } else {
+            let outcome = self.scheduler_submit(SchedulerCommand::RequestWake {
+                thread_id: thread_id.clone(),
+                wake: true,
+            })?;
+            Ok(matches!(
+                outcome,
+                agos_scheduler::CommandOutcome::Wake(agos_scheduler::WakeOutcome::Admitted)
+            ))
+        }
+    }
+
+    pub(crate) fn release_send_admission(&self, thread_id: &ThreadId) {
+        let _ = self.scheduler_submit(SchedulerCommand::ReleaseAdmission {
+            thread_id: thread_id.clone(),
+        });
     }
 
     pub(crate) fn wake_scheduler_for(&self, thread_id: &ThreadId) {

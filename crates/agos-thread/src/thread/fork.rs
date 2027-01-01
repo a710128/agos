@@ -39,6 +39,7 @@ impl Thread {
     ) -> Result<Arc<Thread>, ForkError> {
         let thread_id = env.host.ids().next_thread_id();
         let created_at = env.host.now();
+        let max_model_retries = env.max_model_retries;
         let priority = resolve_priority(&point, &opts);
         let driver = opts
             .driver
@@ -223,7 +224,7 @@ impl Thread {
             model_projection: opts.model_projection,
             task_tag: opts.task_tag,
             budgets: opts.budgets,
-            max_model_retries: 3,
+            max_model_retries,
             lifecycle: LifecycleState::Active,
             phase: ExecutionPhase::Idle,
             chain: HistoryChain::from_head(Some(segment)),

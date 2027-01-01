@@ -219,6 +219,7 @@ fn inv_proto_2_fork_snapshot_reconcile_skips_prefix_and_pages_across_boundary() 
     }));
 
     // Fork-of-fork shares its parent prefix with zero extra message rows.
+    ts.server.kernel().flush_storage().unwrap();
     let before_f2 = ts.server.kernel().storage_counts().unwrap();
     let fork2 = ts
         .client

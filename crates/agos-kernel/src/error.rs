@@ -40,6 +40,8 @@ pub enum KernelError {
     NotRecovered,
     /// Scheduler host rejected a command.
     Scheduler(String),
+    /// Scheduler admission quota for queued turns is exhausted.
+    QuotaExceeded,
     /// Event batch construction failed.
     Batch(String),
 }
@@ -62,6 +64,7 @@ impl fmt::Display for KernelError {
             Self::ShuttingDown => f.write_str("kernel is shutting down"),
             Self::NotRecovered => f.write_str("kernel recovery assembly is not complete"),
             Self::Scheduler(message) => write!(f, "scheduler error: {message}"),
+            Self::QuotaExceeded => f.write_str("scheduling queue quota exceeded"),
             Self::Batch(message) => write!(f, "batch error: {message}"),
         }
     }
