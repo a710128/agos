@@ -66,8 +66,19 @@ let kernel = Kernel::assemble(ports, KernelHooks {
 
 - Bot：身份、priority（0–255，默认 128）、状态 `active/deleted`（单调）；生命周期 create/delete。`bot.created`/`bot.deleted` 由 kernel 的 bot 事件观察者以 `BotEventBatch` 写同一 writer；`bot.deleted` 先于其级联关闭批次入队。
 - delete 先 gate 拒新再级联；`BotThreadHost::close_thread` 由 kernel 实现，无错、幂等、总能收敛。
-- `BotDirectory`：`ThreadMeta{thread_id, parent, priority, kind: Root|Subthread|Task{tag, durability}, status}` 是所有权树唯一权威；`remove_thread` O(1)（ephemeral 专用）。
-- `plan_terminate`/`plan_delete`/`plan_delete_bot`/`plan_restart_convergence` 是纯逻辑可单测；级联顺序确定（子树前序、同层 thread_id 升序；`bot.delete` 先发布 `bot.deleted` 再森林前序）。
+- 纯数据记录（不依赖 storage/serde 类型，由 kernel/storage 适配）：`BotRecord{bot_id, name: Option<String>, priority: u8, status: BotStatus}`，`BotStatus = Active | Deleted`，`DEFAULT_BOT_PRIORITY = 128`；`PersistedThreadState{bot_id, thread_id, parent, priority, kind, status}`；`PersistedState{bots: Vec<BotRecord>, threads: Vec<PersistedThreadState>}`。
+- `Bot` 聚合：`new(bot_id)`/`with_profile`/`from_record`/`record()`；`delete() -> bool` 仅 `Active → Deleted` 返回 true，重复 delete 为幂等 no-op，已删不可复活。`register_bot` 对完全相同记录返回 `Ok(false)`（重复 create 幂等），冲突返回 `DuplicateBot`，已删 Bot 以活跃记录重建返回 `BotDeleted`。
+- 事件 helper：`BotRecord`/`Bot` 的 `created_event/deleted_event/created_batch/deleted_batch` 与 `bot_created_batch/bot_deleted_batch` 仅构造 domain `bot.created`/`bot.deleted` 信封（`thread_id=None`）及单事件 `BotEventBatch`，不写 IO。
+- `BotDirectory`：节点 `ThreadMeta{bot_id, thread_id, parent: Option<ThreadId>, priority: u8, kind: ThreadKind, status: LifecycleState}`；`ThreadKind = Root | Subthread | Task{tag: Option<TaskTag>, durability: Durability}`（`Root`/`Subthread` 恒 durable）；`parent=None` 的 `Root`/`Task` 为 `BotRootDetached`，`parent=Some` 为 `SourceSubthread`。它是所有权树唯一权威，禁止跨 Bot 父链/孤儿。
+- 注册/恢复：`register_thread(ThreadMeta) -> Result<bool, DirectoryError>` 要求父先子、父同 Bot、`Root` 无 parent、`Subthread` 有 parent、子 priority 数值 ≥ 源 priority（不得高于源）；完全相同重复注册返回 `Ok(false)`，冲突报错。`from_records(&PersistedState)`/`restore_from_records` 接受任意顺序持久记录并校验缺父/环/跨 Bot。
+- 状态与移除：`set_thread_status`/`mark_bot_deleted` 仅单调升级（`Active → Terminated → Deleted`，可 `Active → Deleted`），重复/降级/未知返回 false。`remove_thread(&ThreadId) -> bool` 仅用于无子 ephemeral `Task`：HashMap + 邻接 HashSet 只改直接项，O(1)、无 tombstone、零持久行、幂等；durable 或有子 ephemeral 节点拒绝且不变更。
+- 查询：`thread`/`contains_thread`/`bot`/`children`/`roots`/`bot_threads`/`ancestors`（近→远）/`subtree`（迭代前序）/`is_ancestor`/`ownership`/`is_ephemeral`；列表均按 `thread_id.as_str()` 升序（`cmp_thread_id`）。
+- 计划形状（纯逻辑、无 IO、不 panic、幂等）：`CascadeAction = Terminate | Delete`；`CascadeEntry{thread_id, action}`；`CascadePlan{entries}`；`BotCascadeStep = PublishBotDeleted{bot_id} | Thread(CascadeEntry)`；`BotCascadePlan{bot_id, steps}`。顺序统一为子树/森林前序、同层 `thread_id.as_str()` 升序。
+  - `plan_terminate(id)`：不存在或已终态（`Terminated`/`Deleted`）返回空；仅 `Active` 节点得 `Terminate`，SourceSubthread 随源，detached 不在树内。
+  - `plan_delete(id)`：不存在或已 `Deleted` 返回空；`Active`/`Terminated` 得 `Delete`（`Terminated → Deleted` 升级），已 `Deleted` 节点跳过但仍遍历其子；不降级。
+  - `plan_delete_bot(bot_id)`：未知或已删 Bot 返回空；Active Bot 首步恒为 `PublishBotDeleted`（即使无线程），随后全部 roots（含 detached）森林前序，`Active`/`Terminated` 得 `Delete`，`Deleted` 跳过。
+  - 重启收敛 `plan_restart_convergence(&PersistedState) -> Vec<CascadePlan>`（`PersistedState::restart_convergence` 同义）：已删 Bot 整棵树（含 detached）收敛到 `Deleted`；tombstone 源（`Terminated`/`Deleted`）的 SourceSubthread 后代按源状态收敛（`Deleted` 源 → `Delete`；`Terminated` 源 → `Terminate`；后代自身 `Deleted` 将其子树升级为 `Delete`），detached 不随源。仅包含需要升级的节点（Delete 计划不含 `Deleted`，Terminate 计划不含 `Terminated`/`Deleted`，tombstone 源自身不列入）；计划顺序为已删 Bot（按 id）→ 最高 tombstone 线程（按 id）→ 畸形环/孤儿兜底，容忍任意输入。
+- `BotThreadHost` 端口：`CloseOp = Terminate | Delete`；`CloseRequest{thread_id, op, reason: Option<String>}`（`new`/`with_reason`/`from_entry`；`CascadeAction::close_op` 映射）；`trait BotThreadHost: Send + Sync { fn close_thread(&self, request: CloseRequest); }` 无错误返回，按计划 entries/steps 顺序执行，幂等且总能收敛。
 - `SourceSubthread` 随源级联；`BotRootDetached`（collector/tidy）源删存活、Bot 删取消。tombstone 后 durable fork 前缀仍可读（恢复只要求段存在且链合法）。
 - 重启收敛：持久 tombstone/Bot 删除状态的后代在 `Thread::recover` 之前执行 terminate/delete（不进入 recover），随后按所有权重建可运行集。
 
