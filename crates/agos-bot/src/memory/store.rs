@@ -27,7 +27,7 @@ use crate::memory::entry::{
 use crate::memory::error::{MemoryError, MemoryResult};
 use crate::memory::index::{
     DerivedIndex, ENTRY_INDEX_FILE, EntryIndexRecord, INDEX_MANIFEST_FILE, IndexManifest,
-    JournalIndexRecord, JournalKeyRecord, journal_index_file, journal_keys_file,
+    JournalIndexMeta, JournalIndexRecord, JournalKeyRecord, journal_index_file, journal_keys_file,
     render_entry_index, render_journal_day_index, render_journal_day_keys,
 };
 use crate::memory::journal::{
@@ -278,6 +278,9 @@ impl StoreInner {
     }
 
     fn touch_journal_cache(&mut self, date: &str) {
+        if !self.journal_cache.contains_key(date) {
+            return;
+        }
         self.journal_cache_lru.retain(|cached| cached != date);
         self.journal_cache_lru.push_back(date.to_owned());
     }
@@ -298,10 +301,10 @@ impl StoreInner {
         config: &MemoryConfig,
         owner_bot_id: &str,
         date: &str,
-    ) -> MemoryResult<()> {
+    ) -> MemoryResult<bool> {
         if self.journal_cache.contains_key(date) {
             self.touch_journal_cache(date);
-            return Ok(());
+            return Ok(true);
         }
         let mut loaded = match load_journal_day_from_disk(root, date, config, owner_bot_id) {
             Ok(day) => day,
@@ -325,23 +328,24 @@ impl StoreInner {
                     self.insert_journal_cache(date, CachedJournalDay::default());
                     cleanup_orphan_journal_index_files(root, &self.journal_dates);
                     let _ = persist_entry_index_best_effort(root, self);
-                } else {
-                    // Transient/non-content I/O errors are diagnosed but not
-                    // cached so a later query/append can retry.
-                    let diagnostic = MemoryDiagnostic::new(
-                        "journal_file_io_error",
-                        Some(logical_path),
-                        None,
-                        error.to_string(),
-                    );
-                    let entry = self.journal_diagnostics.entry(date.to_owned()).or_default();
-                    if !entry.contains(&diagnostic) {
-                        entry.push(diagnostic);
-                    }
+                    return Ok(true);
                 }
-                return Ok(());
+                // Transient/non-content I/O errors are diagnosed but not
+                // cached so a later query/append can retry.
+                let diagnostic = MemoryDiagnostic::new(
+                    "journal_file_io_error",
+                    Some(logical_path),
+                    None,
+                    error.to_string(),
+                );
+                let entry = self.journal_diagnostics.entry(date.to_owned()).or_default();
+                if !entry.contains(&diagnostic) {
+                    entry.push(diagnostic);
+                }
+                return Ok(false);
             }
         };
+        let loaded_raw_lines = loaded.raw_line_count;
         let (records, cross_diagnostics) =
             filter_cross_date_duplicates(root, config, owner_bot_id, self, date, loaded.records);
         loaded.records = records;
@@ -367,9 +371,15 @@ impl StoreInner {
         };
         self.insert_journal_cache(date, cached);
         if loaded_exists {
-            persist_journal_day_index_best_effort(root, self, date, &records_for_index);
+            persist_journal_day_index_best_effort(
+                root,
+                self,
+                date,
+                &records_for_index,
+                loaded_raw_lines,
+            );
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -502,12 +512,14 @@ impl MemoryStore {
         let dates: Vec<String> = inner.journal_dates.iter().cloned().collect();
         let mut journal = Vec::new();
         for date in dates {
-            inner.ensure_journal_day(
+            if !inner.ensure_journal_day(
                 &self.root,
                 &self.config,
                 self.owner_bot_id.as_str(),
                 &date,
-            )?;
+            )? {
+                continue;
+            }
             if let Some(day) = inner.journal_cache.get(&date) {
                 for located in &day.records {
                     journal.push(JournalIndexRecord::from_record(
@@ -527,14 +539,21 @@ impl MemoryStore {
         let dates: Vec<String> = inner.journal_dates.iter().cloned().collect();
         let mut journal = Vec::new();
         for date in dates {
-            inner.ensure_journal_day(
+            if !inner.ensure_journal_day(
                 &self.root,
                 &self.config,
                 self.owner_bot_id.as_str(),
                 &date,
-            )?;
+            )? {
+                continue;
+            }
             if let Some(day) = inner.journal_cache.get(&date) {
-                for located in &day.records {
+                let raw_lines = day.raw_line_count;
+                let records = day.records.clone();
+                persist_journal_day_index_best_effort(
+                    &self.root, &mut inner, &date, &records, raw_lines,
+                );
+                for located in &records {
                     journal.push(JournalIndexRecord::from_record(
                         &located.record,
                         located.line,
@@ -544,24 +563,7 @@ impl MemoryStore {
         }
         let built = DerivedIndex::new(entry_records, journal);
         cleanup_orphan_journal_index_files(&self.root, &inner.journal_dates);
-        let mut files = render_entry_manifest_files(&inner, &built.entries)?;
-        let mut by_date: BTreeMap<String, Vec<JournalIndexRecord>> = BTreeMap::new();
-        for record in &built.journal {
-            by_date
-                .entry(record.date.clone())
-                .or_default()
-                .push(record.clone());
-        }
-        for (date, records) in by_date {
-            files.push((
-                PathBuf::from(journal_index_file(&date)),
-                render_journal_day_index(&records).into_bytes(),
-            ));
-            files.push((
-                PathBuf::from(journal_keys_file(&date)),
-                render_journal_day_keys(&records).into_bytes(),
-            ));
-        }
+        let files = render_entry_manifest_files(&inner, &built.entries)?;
         inner.apply_derived_staged(&self.root, &files)?;
         Ok(built)
     }
@@ -1048,7 +1050,17 @@ impl MemoryStore {
         }
         record.validate(&self.config)?;
         let date = record.date.clone();
-        inner.ensure_journal_day(&self.root, &self.config, self.owner_bot_id.as_str(), &date)?;
+        let loaded = inner.ensure_journal_day(
+            &self.root,
+            &self.config,
+            self.owner_bot_id.as_str(),
+            &date,
+        )?;
+        if !loaded || !inner.journal_cache.contains_key(&date) {
+            return Err(MemoryError::Unavailable(
+                "journal day could not be loaded for append; retry later",
+            ));
+        }
         match find_global_journal_conflict(
             &self.root,
             &self.config,
@@ -1069,10 +1081,10 @@ impl MemoryStore {
                     id,
                 });
             }
-            GlobalJournalConflict::DuplicateId { date: id_date } => {
-                return Err(MemoryError::InvalidJournal(format!(
-                    "duplicate journal record id already present on {id_date}"
-                )));
+            GlobalJournalConflict::DuplicateId { date: _ } => {
+                return Err(MemoryError::InvalidJournal(
+                    "duplicate journal record id".to_owned(),
+                ));
             }
             GlobalJournalConflict::None => {}
         }
@@ -1124,7 +1136,13 @@ impl MemoryStore {
             .get(&date)
             .map(|day| day.records.clone())
             .unwrap_or_default();
-        persist_journal_day_index_best_effort(&self.root, &mut inner, &date, &day_records);
+        persist_journal_day_index_best_effort(
+            &self.root,
+            &mut inner,
+            &date,
+            &day_records,
+            new_line_number,
+        );
         let _ = persist_entry_index_best_effort(&self.root, &mut inner);
         Ok(JournalAppend::Appended {
             date,
@@ -1172,12 +1190,14 @@ impl MemoryStore {
         let dates = Self::selected_journal_dates(&inner, query);
         let mut hits = Vec::new();
         for date in dates {
-            inner.ensure_journal_day(
+            if !inner.ensure_journal_day(
                 &self.root,
                 &self.config,
                 self.owner_bot_id.as_str(),
                 &date,
-            )?;
+            )? {
+                continue;
+            }
             let records = inner
                 .journal_cache
                 .get(&date)
@@ -1230,12 +1250,14 @@ impl MemoryStore {
         let dates = Self::selected_journal_dates(&inner, query);
         let mut views = Vec::new();
         for date in dates {
-            inner.ensure_journal_day(
+            if !inner.ensure_journal_day(
                 &self.root,
                 &self.config,
                 self.owner_bot_id.as_str(),
                 &date,
-            )?;
+            )? {
+                continue;
+            }
             let records = inner
                 .journal_cache
                 .get(&date)
@@ -1931,18 +1953,32 @@ fn cleanup_orphan_journal_index_files(root: &Path, valid_dates: &BTreeSet<String
     }
 }
 
+fn journal_source_len(root: &Path, date: &str) -> Option<u64> {
+    let relative = PathBuf::from("journal").join(format!("{date}.jsonl"));
+    let path = resolve_secure(root, &relative, false).ok()?;
+    let metadata = std::fs::symlink_metadata(&path).ok()?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return None;
+    }
+    Some(metadata.len())
+}
+
 fn persist_journal_day_index_best_effort(
     root: &Path,
     inner: &mut StoreInner,
     date: &str,
     records: &[LocatedJournal],
+    source_lines: usize,
 ) {
+    let Some(source_bytes) = journal_source_len(root, date) else {
+        return;
+    };
     let index_records: Vec<JournalIndexRecord> = records
         .iter()
         .map(|located| JournalIndexRecord::from_record(&located.record, located.line))
         .collect();
-    let day_text = render_journal_day_index(&index_records);
-    let key_text = render_journal_day_keys(&index_records);
+    let day_text = render_journal_day_index(date, source_bytes, source_lines, &index_records);
+    let key_text = render_journal_day_keys(date, source_bytes, source_lines, &index_records);
     let mut files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     for (relative_string, logical_index, text) in [
         (
@@ -2092,14 +2128,19 @@ fn persist_entry_index_best_effort(root: &Path, inner: &mut StoreInner) -> Memor
     Ok(())
 }
 
-/// Stream one derived per-day journal key index file line by line. Returns
-/// false when the file is missing, unreadable, or malformed (caller falls back
-/// to streaming the source journal day file).
+/// Stream and verify one derived per-day journal key index file line by line.
+/// The first line must be freshness metadata whose date/source byte length
+/// matches the current source journal day file; the record count/last id must
+/// match the metadata. Returns false on any missing/stale/truncated/invalid
+/// index so the caller rebuilds it from the journal source file.
 fn scan_journal_key_file(
     root: &Path,
     date: &str,
     mut visit: impl FnMut(&JournalKeyRecord),
 ) -> bool {
+    let Some(source_bytes) = journal_source_len(root, date) else {
+        return false;
+    };
     let relative = PathBuf::from(journal_keys_file(date));
     let Ok(path) = resolve_secure(root, &relative, false) else {
         return false;
@@ -2116,62 +2157,103 @@ fn scan_journal_key_file(
     };
     let mut reader = BufReader::new(file);
     let mut line_bytes = Vec::new();
-    loop {
-        line_bytes.clear();
-        let read = match reader.read_until(b'\n', &mut line_bytes) {
-            Ok(read) => read,
-            Err(_) => return false,
-        };
-        if read == 0 {
-            return true;
-        }
-        if line_bytes.last() == Some(&b'\n') {
-            line_bytes.pop();
-            if line_bytes.last() == Some(&b'\r') {
-                line_bytes.pop();
+    let read_next_line =
+        |reader: &mut BufReader<File>, line_bytes: &mut Vec<u8>| -> Option<String> {
+            line_bytes.clear();
+            loop {
+                match reader.read_until(b'\n', line_bytes) {
+                    Ok(0) => return None,
+                    Ok(_) => {
+                        if line_bytes.last() == Some(&b'\n') {
+                            line_bytes.pop();
+                            if line_bytes.last() == Some(&b'\r') {
+                                line_bytes.pop();
+                            }
+                        }
+                        if line_bytes.is_empty() {
+                            continue;
+                        }
+                        return std::str::from_utf8(line_bytes).ok().map(str::to_owned);
+                    }
+                    Err(_) => return None,
+                }
             }
-        }
-        if line_bytes.is_empty() {
-            continue;
-        }
-        let Ok(line) = std::str::from_utf8(&line_bytes) else {
+        };
+    let Some(header_line) = read_next_line(&mut reader, &mut line_bytes) else {
+        return false;
+    };
+    let Ok(meta) = JournalIndexMeta::parse(&header_line) else {
+        return false;
+    };
+    if meta.date != date
+        || !is_valid_date(date)
+        || meta.source_bytes != source_bytes
+        || meta.source_lines < meta.record_count
+        || (meta.record_count > 0 && meta.source_lines == 0)
+    {
+        return false;
+    }
+    let mut count = 0_usize;
+    let mut last_id: Option<String> = None;
+    while let Some(line) = read_next_line(&mut reader, &mut line_bytes) {
+        let Ok(record) = JournalKeyRecord::parse(&line) else {
             return false;
         };
-        match JournalKeyRecord::parse(line) {
-            Ok(record) => visit(&record),
-            Err(_) => return false,
+        if record.date != date
+            || !is_valid_date(&record.date)
+            || record.id.is_empty()
+            || record.thread_id.is_empty()
+            || record.turn_id.is_empty()
+            || record.line == 0
+            || record.line > meta.source_lines
+        {
+            return false;
         }
+        count += 1;
+        last_id = Some(record.id.clone());
+        visit(&record);
     }
+    count == meta.record_count && last_id == meta.last_record_id
 }
 
-fn collect_day_journal_keys(
+/// Verify a per-day key index against its source journal freshness metadata;
+/// when missing/stale/corrupt, stream-rebuild keys from the journal day file
+/// and write back fresh day/key indexes.
+fn day_journal_keys_verified(
     root: &Path,
     config: &MemoryConfig,
     owner_bot_id: &str,
-    inner: &StoreInner,
+    inner: &mut StoreInner,
     date: &str,
-) -> Vec<JournalKeyRecord> {
+) -> MemoryResult<Vec<JournalKeyRecord>> {
     if let Some(day) = inner.journal_cache.get(date) {
-        return day
+        return Ok(day
             .records
             .iter()
             .map(|located| JournalKeyRecord::from_journal_record(&located.record, located.line))
-            .collect();
+            .collect());
     }
     let mut keys = Vec::new();
-    let valid = scan_journal_key_file(root, date, |record| keys.push(record.clone()));
-    if !valid {
-        keys.clear();
-        if let Ok(day) = load_journal_day_from_disk(root, date, config, owner_bot_id) {
-            for located in day.records {
-                keys.push(JournalKeyRecord::from_journal_record(
-                    &located.record,
-                    located.line,
-                ));
-            }
-        }
+    if scan_journal_key_file(root, date, |record| keys.push(record.clone())) {
+        return Ok(keys);
     }
-    keys
+    let loaded = load_journal_day_from_disk(root, date, config, owner_bot_id)?;
+    if !loaded.exists {
+        remove_journal_day_derived_files(root, date);
+        return Ok(Vec::new());
+    }
+    persist_journal_day_index_best_effort(
+        root,
+        inner,
+        date,
+        &loaded.records,
+        loaded.raw_line_count,
+    );
+    Ok(loaded
+        .records
+        .iter()
+        .map(|located| JournalKeyRecord::from_journal_record(&located.record, located.line))
+        .collect())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2189,8 +2271,9 @@ enum GlobalJournalConflict {
 
 /// Global `(thread_id, turn_id)` idempotency and journal record-id uniqueness
 /// check across all discovered journal dates without loading all records into
-/// memory (per-day key index streaming, rebuilt from the journal day file on
-/// missing/corrupt index).
+/// memory. Every relevant date's key index is freshness-verified against its
+/// source journal file (or rebuilt/written back); unreadable/unverifiable dates
+/// are diagnosed and conservatively reject the append instead of being skipped.
 fn find_global_journal_conflict(
     root: &Path,
     config: &MemoryConfig,
@@ -2203,30 +2286,22 @@ fn find_global_journal_conflict(
     let dates: Vec<String> = inner.journal_dates.iter().cloned().collect();
     let mut duplicate_id_date = None;
     for date in dates {
-        let keys = if let Some(day) = inner.journal_cache.get(&date) {
-            day.records
-                .iter()
-                .map(|located| JournalKeyRecord::from_journal_record(&located.record, located.line))
-                .collect::<Vec<_>>()
-        } else {
-            let mut keys = Vec::new();
-            let valid = scan_journal_key_file(root, &date, |record| keys.push(record.clone()));
-            if valid {
-                keys
-            } else {
-                match load_journal_day_from_disk(root, &date, config, owner_bot_id) {
-                    Ok(loaded) => {
-                        persist_journal_day_index_best_effort(root, inner, &date, &loaded.records);
-                        loaded
-                            .records
-                            .iter()
-                            .map(|located| {
-                                JournalKeyRecord::from_journal_record(&located.record, located.line)
-                            })
-                            .collect()
-                    }
-                    Err(_) => Vec::new(),
+        let keys = match day_journal_keys_verified(root, config, owner_bot_id, inner, &date) {
+            Ok(keys) => keys,
+            Err(error) => {
+                let diagnostic = MemoryDiagnostic::new(
+                    "journal_key_unverified",
+                    Some(format!("index/journal-keys/{date}.jsonl")),
+                    None,
+                    error.to_string(),
+                );
+                let entry = inner.journal_diagnostics.entry(date.clone()).or_default();
+                if !entry.contains(&diagnostic) {
+                    entry.push(diagnostic);
                 }
+                return Err(MemoryError::Unavailable(
+                    "journal keys could not be verified across all dates; append rejected",
+                ));
             }
         };
         for key in keys {
@@ -2249,12 +2324,13 @@ fn find_global_journal_conflict(
 }
 
 /// Detect records in `date` that duplicate an earlier journal date's key/id
-/// (earlier date/line wins deterministically) and produce diagnostics.
+/// (earlier date/line wins deterministically) and produce diagnostics. Earlier
+/// dates use freshness-verified key indexes or stream-rebuilt/written-back ones.
 fn filter_cross_date_duplicates(
     root: &Path,
     config: &MemoryConfig,
     owner_bot_id: &str,
-    inner: &StoreInner,
+    inner: &mut StoreInner,
     date: &str,
     records: Vec<LocatedJournal>,
 ) -> (Vec<LocatedJournal>, Vec<MemoryDiagnostic>) {
@@ -2276,6 +2352,7 @@ fn filter_cross_date_duplicates(
         .collect();
     let mut duplicate_turns: BTreeSet<(String, String)> = BTreeSet::new();
     let mut duplicate_ids: BTreeSet<String> = BTreeSet::new();
+    let mut diagnostics = Vec::new();
     let earlier_dates: Vec<String> = inner
         .journal_dates
         .iter()
@@ -2283,22 +2360,31 @@ fn filter_cross_date_duplicates(
         .cloned()
         .collect();
     for earlier in earlier_dates {
-        for key in collect_day_journal_keys(root, config, owner_bot_id, inner, &earlier) {
-            let turn = (key.thread_id, key.turn_id);
-            if current_turns.contains(&turn) {
-                duplicate_turns.insert(turn);
+        match day_journal_keys_verified(root, config, owner_bot_id, inner, &earlier) {
+            Ok(keys) => {
+                for key in keys {
+                    let turn = (key.thread_id, key.turn_id);
+                    if current_turns.contains(&turn) {
+                        duplicate_turns.insert(turn);
+                    }
+                    if current_ids.contains(&key.id) {
+                        duplicate_ids.insert(key.id);
+                    }
+                }
             }
-            if current_ids.contains(&key.id) {
-                duplicate_ids.insert(key.id);
-            }
+            Err(error) => diagnostics.push(MemoryDiagnostic::new(
+                "journal_cross_date_unverified",
+                Some(format!("journal/{earlier}.jsonl")),
+                None,
+                error.to_string(),
+            )),
         }
     }
     if duplicate_turns.is_empty() && duplicate_ids.is_empty() {
-        return (records, Vec::new());
+        return (records, diagnostics);
     }
     let logical_path = format!("journal/{date}.jsonl");
     let mut kept = Vec::new();
-    let mut diagnostics = Vec::new();
     for located in records {
         let turn = (
             located.record.thread_id.clone(),

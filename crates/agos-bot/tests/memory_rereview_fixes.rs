@@ -731,3 +731,298 @@ fn journal_io_error_is_not_cached_and_can_retry_after_permission_restored() {
     assert_eq!(second.len(), 1);
     assert_eq!(second[0].id, "J-0001");
 }
+
+#[test]
+fn journal_key_index_freshness_validation_rebuilds_empty_truncated_stale_and_misdated_indexes() {
+    // S1: per-day key index freshness metadata (source bytes/lines/record
+    // count/last id) rejects empty, line-truncated, stale/missing, and
+    // misdated key files; rebuilds from journal source and writes back; global
+    // cross-date idempotency still returns Existing without writing a new day.
+    let home = TempHome::new();
+    let active = bot(1);
+    let store = open_memory(&home, &active);
+    store
+        .append_journal(
+            &active,
+            journal_record("J-0001", "2027-01-01", "thr_1", "turn_1", "first"),
+        )
+        .expect("day1");
+    let dir = memory_dir(&home, &active);
+    let day_path = dir.join("journal").join("2027-01-01.jsonl");
+    let day_index = dir.join("index").join("journal").join("2027-01-01.jsonl");
+    let key_index = dir
+        .join("index")
+        .join("journal-keys")
+        .join("2027-01-01.jsonl");
+    let valid_day_index = read_text(&day_index);
+    let valid_key_index = read_text(&key_index);
+    assert!(valid_day_index.contains("\"kind\":\"journal_index_meta\""));
+    assert!(valid_key_index.contains("\"kind\":\"journal_index_meta\""));
+    assert!(valid_key_index.contains("\"record_count\":1"));
+    drop(store);
+    let reopened = open_memory(&home, &active);
+
+    // Empty key file for a non-empty journal is untrusted -> rebuilt.
+    fs::write(&key_index, "").expect("empty key index");
+    let outcome = reopened
+        .append_journal(
+            &active,
+            journal_record("J-0002", "2027-01-02", "thr_1", "turn_1", "retry"),
+        )
+        .expect("retry empty key");
+    assert!(matches!(
+        outcome,
+        JournalAppend::Existing { ref date, line: 1, ref id }
+            if date == "2027-01-01" && id == "J-0001"
+    ));
+    assert!(!dir.join("journal").join("2027-01-02.jsonl").exists());
+    assert!(read_text(&key_index).contains("\"kind\":\"journal_key\""));
+    assert!(read_text(&key_index).contains("\"record_count\":1"));
+
+    // Truncated at a complete line boundary (header only, count mismatch).
+    let header_only = valid_key_index
+        .lines()
+        .next()
+        .expect("header line")
+        .to_owned()
+        + "\n";
+    fs::write(&key_index, &header_only).expect("truncate key index");
+    let outcome = reopened
+        .append_journal(
+            &active,
+            journal_record("J-0003", "2027-01-03", "thr_1", "turn_1", "retry"),
+        )
+        .expect("retry truncated key");
+    assert!(matches!(outcome, JournalAppend::Existing { .. }));
+    assert!(!dir.join("journal").join("2027-01-03.jsonl").exists());
+    assert!(read_text(&key_index).contains("\"kind\":\"journal_key\""));
+
+    // Journal appended but key index missing.
+    fs::remove_file(&key_index).expect("remove key index");
+    let outcome = reopened
+        .append_journal(
+            &active,
+            journal_record("J-0004", "2027-01-04", "thr_1", "turn_1", "retry"),
+        )
+        .expect("retry missing key");
+    assert!(matches!(outcome, JournalAppend::Existing { .. }));
+    assert!(!dir.join("journal").join("2027-01-04.jsonl").exists());
+    assert!(read_text(&key_index).contains("\"kind\":\"journal_key\""));
+
+    // Journal appended externally while key index remains old-but-parseable
+    // (source byte length mismatch) -> rebuilt/written back and conflict found.
+    let extra_line = JournalRecord::turn_summary(
+        "J-EXTRA",
+        "2027-01-01",
+        10,
+        "thr_extra",
+        "turn_extra",
+        "external append",
+        "success",
+    )
+    .to_json_line()
+    .expect("json");
+    {
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(&day_path)
+            .expect("append journal");
+        file.write_all(extra_line.as_bytes()).expect("line");
+        file.write_all(b"\n").expect("nl");
+    }
+    drop(reopened);
+    let reopened = open_memory(&home, &active);
+    let outcome = reopened
+        .append_journal(
+            &active,
+            journal_record(
+                "J-0005",
+                "2027-01-05",
+                "thr_extra",
+                "turn_extra",
+                "retry external",
+            ),
+        )
+        .expect("retry stale key");
+    assert!(matches!(
+        outcome,
+        JournalAppend::Existing { ref date, line: 2, ref id }
+            if date == "2027-01-01" && id == "J-EXTRA"
+    ));
+    assert!(!dir.join("journal").join("2027-01-05.jsonl").exists());
+    let rebuilt_key = read_text(&key_index);
+    assert!(rebuilt_key.contains("J-EXTRA"));
+    assert!(rebuilt_key.contains("\"record_count\":2"));
+    assert!(rebuilt_key.contains("\"source_lines\":2"));
+
+    // Key record whose date does not match the filename is rejected/rebuilt.
+    let key_lines: Vec<&str> = rebuilt_key.lines().collect();
+    assert!(key_lines.len() >= 2);
+    let bad_key_line = key_lines[1].replace("\"date\":\"2027-01-01\"", "\"date\":\"2027-01-09\"");
+    let mut bad_key_text = String::new();
+    bad_key_text.push_str(key_lines[0]);
+    bad_key_text.push('\n');
+    for line in &key_lines[1..] {
+        if line == &key_lines[1] {
+            bad_key_text.push_str(&bad_key_line);
+        } else {
+            bad_key_text.push_str(line);
+        }
+        bad_key_text.push('\n');
+    }
+    fs::write(&key_index, bad_key_text).expect("misdated key index");
+    let outcome = reopened
+        .append_journal(
+            &active,
+            journal_record("J-0006", "2027-01-06", "thr_1", "turn_1", "retry"),
+        )
+        .expect("retry misdated key");
+    assert!(matches!(outcome, JournalAppend::Existing { .. }));
+    assert!(!dir.join("journal").join("2027-01-06.jsonl").exists());
+    let rebuilt_key = read_text(&key_index);
+    assert!(
+        !rebuilt_key.contains("\"kind\":\"journal_key\",\"id\":\"J-0001\",\"date\":\"2027-01-09\"")
+    );
+    assert!(rebuilt_key.contains("\"date\":\"2027-01-01\""));
+}
+
+#[test]
+fn append_journal_rejects_unverifiable_other_date_key_instead_of_skipping() {
+    // S1: an unreadable/corrupt other journal date with untrusted/missing key
+    // index cannot be verified; append records a diagnostic and conservatively
+    // rejects without writing journal or derived index files.
+    let home = TempHome::new();
+    let active = bot(1);
+    let store = open_memory(&home, &active);
+    store
+        .append_journal(
+            &active,
+            journal_record("J-0001", "2027-01-01", "thr_1", "turn_1", "day1"),
+        )
+        .expect("day1");
+    store
+        .append_journal(
+            &active,
+            journal_record("J-0002", "2027-01-02", "thr_2", "turn_2", "day2"),
+        )
+        .expect("day2");
+    let dir = memory_dir(&home, &active);
+    let journal_dir = dir.join("journal");
+    let key2 = dir
+        .join("index")
+        .join("journal-keys")
+        .join("2027-01-02.jsonl");
+    let day2_index = dir.join("index").join("journal").join("2027-01-02.jsonl");
+    drop(store);
+
+    // Corrupt day2 source and remove its key index so freshness fails and
+    // streaming source rebuild fails.
+    fs::write(journal_dir.join("2027-01-02.jsonl"), [0xFF_u8, 0x00, 0xFE]).expect("corrupt day2");
+    fs::remove_file(&key2).expect("remove day2 key index");
+    let reopened = open_memory(&home, &active);
+    let error = reopened
+        .append_journal(
+            &active,
+            journal_record("J-0003", "2027-01-03", "thr_3", "turn_3", "blocked"),
+        )
+        .expect_err("append conservatively rejected");
+    assert!(matches!(error, MemoryError::Unavailable(_)));
+    assert!(!journal_dir.join("2027-01-03.jsonl").exists());
+    assert!(
+        !dir.join("index")
+            .join("journal")
+            .join("2027-01-03.jsonl")
+            .exists()
+    );
+    assert!(
+        !dir.join("index")
+            .join("journal-keys")
+            .join("2027-01-03.jsonl")
+            .exists()
+    );
+    assert!(
+        !key2.exists(),
+        "no empty key index overwritten for corrupt date"
+    );
+    assert!(
+        !fs::read(day2_index)
+            .expect("day2 day index untouched")
+            .is_empty()
+    );
+    assert!(
+        reopened
+            .diagnostics(&active)
+            .expect("diagnostics")
+            .iter()
+            .any(|diag| diag.kind == "journal_key_unverified"
+                && diag.logical_path.as_deref() == Some("index/journal-keys/2027-01-02.jsonl"))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn append_journal_rejects_transient_journal_load_error_without_mutation() {
+    // S2: non-content I/O load failure must not let append continue with an
+    // absent day cache, empty index overwrite, ghost LRU entry, or file write.
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = TempHome::new();
+    let active = bot(1);
+    let store = open_memory(&home, &active);
+    store
+        .append_journal(
+            &active,
+            journal_record("J-0001", "2027-01-01", "thr_1", "turn_1", "first"),
+        )
+        .expect("day1");
+    let dir = memory_dir(&home, &active);
+    let day_path = dir.join("journal").join("2027-01-01.jsonl");
+    let day_index = dir.join("index").join("journal").join("2027-01-01.jsonl");
+    let key_index = dir
+        .join("index")
+        .join("journal-keys")
+        .join("2027-01-01.jsonl");
+    let journal_before = fs::read(&day_path).expect("journal bytes");
+    let day_index_before = fs::read(&day_index).expect("day index bytes");
+    let key_index_before = fs::read(&key_index).expect("key index bytes");
+    drop(store);
+    let reopened = open_memory(&home, &active);
+    fs::set_permissions(&day_path, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+    // Skip permission-dependent assertion under root/capabilities.
+    if fs::read(&day_path).is_ok() {
+        fs::set_permissions(&day_path, fs::Permissions::from_mode(0o600)).expect("restore");
+        return;
+    }
+    let error = reopened
+        .append_journal(
+            &active,
+            journal_record("J-0002", "2027-01-01", "thr_2", "turn_2", "blocked"),
+        )
+        .expect_err("append rejected on transient load error");
+    assert!(matches!(error, MemoryError::Unavailable(_)));
+    assert!(
+        reopened
+            .diagnostics(&active)
+            .expect("diagnostics")
+            .iter()
+            .any(|diag| diag.kind == "journal_file_io_error")
+    );
+    fs::set_permissions(&day_path, fs::Permissions::from_mode(0o600)).expect("restore perms");
+    assert_eq!(fs::read(&day_path).expect("journal bytes"), journal_before);
+    assert_eq!(
+        fs::read(&day_index).expect("day index bytes"),
+        day_index_before
+    );
+    assert_eq!(
+        fs::read(&key_index).expect("key index bytes"),
+        key_index_before
+    );
+    // Retry after restoring permissions succeeds (no ghost cache/poison).
+    let outcome = reopened
+        .append_journal(
+            &active,
+            journal_record("J-0002", "2027-01-01", "thr_2", "turn_2", "retry"),
+        )
+        .expect("retry append");
+    assert!(matches!(outcome, JournalAppend::Appended { line: 2, .. }));
+}

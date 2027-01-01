@@ -12,7 +12,6 @@
 use serde_json::{Map, Value, json};
 
 use crate::memory::entry::{MemoryEntry, MemoryOrigin, MemoryStatus};
-use crate::memory::error::MemoryResult;
 use crate::memory::journal::JournalRecord;
 use crate::memory::paths::{MemoryCategory, MemoryPath};
 
@@ -211,6 +210,107 @@ impl EntryIndexRecord {
             user: required_bool(object, "user")?,
         })
     }
+}
+
+/// Freshness metadata header for per-day derived journal index/key files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournalIndexMeta {
+    /// Schema version.
+    pub schema_version: u32,
+    /// Journal date this derived file corresponds to.
+    pub date: String,
+    /// Byte length of the source `journal/<date>.jsonl` file when generated.
+    pub source_bytes: u64,
+    /// Raw line count of the source journal day file when generated.
+    pub source_lines: usize,
+    /// Number of derived record lines following this header.
+    pub record_count: usize,
+    /// Record ID of the last derived record (None when record_count == 0).
+    pub last_record_id: Option<String>,
+}
+
+impl JournalIndexMeta {
+    /// Build metadata from source stats and derived records.
+    pub fn new(
+        date: &str,
+        source_bytes: u64,
+        source_lines: usize,
+        records: &[JournalIndexRecord],
+    ) -> Self {
+        Self {
+            schema_version: INDEX_SCHEMA_VERSION,
+            date: date.to_owned(),
+            source_bytes,
+            source_lines,
+            record_count: records.len(),
+            last_record_id: records.last().map(|record| record.id.clone()),
+        }
+    }
+
+    /// Serialize as compact JSON.
+    pub fn to_json(&self) -> String {
+        json!({
+            "schema_version": self.schema_version,
+            "kind": "journal_index_meta",
+            "date": &self.date,
+            "source_bytes": self.source_bytes,
+            "source_lines": self.source_lines,
+            "record_count": self.record_count,
+            "last_record_id": &self.last_record_id,
+        })
+        .to_string()
+    }
+
+    /// Parse and validate one metadata header line.
+    pub fn parse(line: &str) -> Result<Self, String> {
+        let value: Value =
+            serde_json::from_str(line).map_err(|_| "invalid journal index meta JSON".to_owned())?;
+        let object = value
+            .as_object()
+            .ok_or_else(|| "journal index meta must be an object".to_owned())?;
+        if required_str(object, "kind")? != "journal_index_meta" {
+            return Err("index line kind is not journal_index_meta".to_owned());
+        }
+        let schema = required_u64(object, "schema_version")?;
+        if schema != u64::from(INDEX_SCHEMA_VERSION) {
+            return Err("unsupported journal index meta schema_version".to_owned());
+        }
+        let date = required_str(object, "date")?.to_owned();
+        if !is_date_shape(&date) {
+            return Err("invalid journal index meta date".to_owned());
+        }
+        let source_bytes = required_u64(object, "source_bytes")?;
+        let source_lines = usize::try_from(required_u64(object, "source_lines")?)
+            .map_err(|_| "source_lines out of range".to_owned())?;
+        let record_count = usize::try_from(required_u64(object, "record_count")?)
+            .map_err(|_| "record_count out of range".to_owned())?;
+        let last_record_id = match object.get("last_record_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(value)) => Some(value.clone()),
+            Some(_) => return Err("last_record_id must be a string or null".to_owned()),
+        };
+        if (record_count == 0) != last_record_id.is_none() {
+            return Err("last_record_id does not match record_count".to_owned());
+        }
+        Ok(Self {
+            schema_version: INDEX_SCHEMA_VERSION,
+            date,
+            source_bytes,
+            source_lines,
+            record_count,
+            last_record_id,
+        })
+    }
+}
+
+fn is_date_shape(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[..4].iter().all(u8::is_ascii_digit)
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[8..].iter().all(u8::is_ascii_digit)
 }
 
 /// Derived index record for one journal record.
@@ -439,9 +539,15 @@ pub fn parse_entry_index(text: &str) -> Result<Vec<EntryIndexRecord>, String> {
     Ok(records)
 }
 
-/// Render one day's derived journal index JSONL text.
-pub fn render_journal_day_index(records: &[JournalIndexRecord]) -> String {
-    let mut text = String::new();
+/// Render one day's derived journal index JSONL text with freshness header.
+pub fn render_journal_day_index(
+    date: &str,
+    source_bytes: u64,
+    source_lines: usize,
+    records: &[JournalIndexRecord],
+) -> String {
+    let mut text = JournalIndexMeta::new(date, source_bytes, source_lines, records).to_json();
+    text.push('\n');
     for record in records {
         text.push_str(&record.to_json());
         text.push('\n');
@@ -449,18 +555,41 @@ pub fn render_journal_day_index(records: &[JournalIndexRecord]) -> String {
     text
 }
 
-/// Parse one day's derived journal index JSONL text.
-pub fn parse_journal_day_index(text: &str) -> Result<Vec<JournalIndexRecord>, String> {
+/// Parse one day's derived journal index JSONL text (validates header date).
+pub fn parse_journal_day_index(date: &str, text: &str) -> Result<Vec<JournalIndexRecord>, String> {
+    let mut lines = text.lines().filter(|line| !line.trim().is_empty());
+    let header = lines
+        .next()
+        .ok_or_else(|| "missing journal day index meta".to_owned())?;
+    let meta = JournalIndexMeta::parse(header)?;
+    if meta.date != date {
+        return Err("journal day index meta date mismatch".to_owned());
+    }
     let mut records = Vec::new();
-    for line in text.lines().filter(|line| !line.trim().is_empty()) {
-        records.push(JournalIndexRecord::parse(line)?);
+    for line in lines {
+        let record = JournalIndexRecord::parse(line)?;
+        if record.date != date {
+            return Err("journal day index record date mismatch".to_owned());
+        }
+        records.push(record);
+    }
+    if records.len() != meta.record_count
+        || records.last().map(|record| record.id.clone()) != meta.last_record_id
+    {
+        return Err("journal day index record count/last id mismatch".to_owned());
     }
     Ok(records)
 }
 
-/// Render per-day journal key index JSONL text.
-pub fn render_journal_day_keys(records: &[JournalIndexRecord]) -> String {
-    let mut text = String::new();
+/// Render per-day journal key index JSONL text with freshness header.
+pub fn render_journal_day_keys(
+    date: &str,
+    source_bytes: u64,
+    source_lines: usize,
+    records: &[JournalIndexRecord],
+) -> String {
+    let mut text = JournalIndexMeta::new(date, source_bytes, source_lines, records).to_json();
+    text.push('\n');
     for record in records {
         text.push_str(
             &JournalKeyRecord {
@@ -477,49 +606,30 @@ pub fn render_journal_day_keys(records: &[JournalIndexRecord]) -> String {
     text
 }
 
-/// Parse per-day journal key index JSONL text.
-pub fn parse_journal_day_keys(text: &str) -> Result<Vec<JournalKeyRecord>, String> {
+/// Parse per-day journal key index JSONL text (validates header date/count).
+pub fn parse_journal_day_keys(date: &str, text: &str) -> Result<Vec<JournalKeyRecord>, String> {
+    let mut lines = text.lines().filter(|line| !line.trim().is_empty());
+    let header = lines
+        .next()
+        .ok_or_else(|| "missing journal key index meta".to_owned())?;
+    let meta = JournalIndexMeta::parse(header)?;
+    if meta.date != date {
+        return Err("journal key index meta date mismatch".to_owned());
+    }
     let mut records = Vec::new();
-    for line in text.lines().filter(|line| !line.trim().is_empty()) {
-        records.push(JournalKeyRecord::parse(line)?);
+    for line in lines {
+        let record = JournalKeyRecord::parse(line)?;
+        if record.date != date {
+            return Err("journal key index record date mismatch".to_owned());
+        }
+        records.push(record);
+    }
+    if records.len() != meta.record_count
+        || records.last().map(|record| record.id.clone()) != meta.last_record_id
+    {
+        return Err("journal key index record count/last id mismatch".to_owned());
     }
     Ok(records)
-}
-
-/// Render a complete derived index from an explicit snapshot (used by tests or
-/// callers that want all records in memory).
-pub fn render_full_index(index: &DerivedIndex) -> MemoryResult<Vec<(String, String)>> {
-    let manifest = IndexManifest::new(
-        index.entries.len(),
-        index
-            .journal
-            .iter()
-            .map(|record| record.date.clone())
-            .collect::<Vec<_>>(),
-    );
-    let mut files = vec![
-        (
-            ENTRY_INDEX_FILE.to_owned(),
-            render_entry_index(&index.entries),
-        ),
-        (INDEX_MANIFEST_FILE.to_owned(), manifest.render()),
-    ];
-    // Group journal records by date and emit one derived file per day.
-    let mut by_date: std::collections::BTreeMap<String, Vec<JournalIndexRecord>> =
-        std::collections::BTreeMap::new();
-    for record in &index.journal {
-        by_date
-            .entry(record.date.clone())
-            .or_default()
-            .push(record.clone());
-    }
-    for (date, records) in by_date {
-        files.push((
-            journal_index_file(&date),
-            render_journal_day_index(&records),
-        ));
-    }
-    Ok(files)
 }
 
 fn required_str<'a>(object: &'a Map<String, Value>, key: &str) -> Result<&'a str, String> {

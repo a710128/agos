@@ -601,12 +601,9 @@ fn journal_lazy_loading_reads_only_queried_dates_and_rebuilds_per_day_index() {
             .join("2027-01-03.jsonl")
             .is_file()
     );
-    assert!(
-        !dir.join("index")
-            .join("journal")
-            .join("2027-01-01.jsonl")
-            .exists()
-    );
+    // Later dates are not loaded/verified until queried; earlier dates may have
+    // their key indexes freshness-checked/rebuilt for cross-date duplicate
+    // detection while loading the queried day.
     assert!(
         !dir.join("index")
             .join("journal")
@@ -629,10 +626,10 @@ fn journal_lazy_loading_reads_only_queried_dates_and_rebuilds_per_day_index() {
     assert_eq!(hits[0].date, "2027-01-05");
     assert_eq!(hits[1].date, "2027-01-06");
     assert!(
-        !dir.join("index")
+        dir.join("index")
             .join("journal")
-            .join("2027-01-01.jsonl")
-            .exists()
+            .join("2027-01-06.jsonl")
+            .is_file()
     );
     // Direct read of one line lazily loads that day too.
     let records = reopened

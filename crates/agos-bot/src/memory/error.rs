@@ -47,6 +47,8 @@ pub enum MemoryError {
     StagedWrite(String),
     /// Duplicate entry ID detected.
     DuplicateEntryId(String),
+    /// A transient operation could not complete and may be retried.
+    Unavailable(&'static str),
     /// Filesystem operation failed (sanitized, no real path).
     Io {
         /// Logical operation label such as `write`, `rename`, or `read`.
@@ -83,6 +85,7 @@ impl MemoryError {
             Self::ReadOnly(_) => "memory_read_only",
             Self::StagedWrite(_) => "memory_staged_write_failed",
             Self::DuplicateEntryId(_) => "memory_duplicate_entry_id",
+            Self::Unavailable(_) => "memory_unavailable",
             Self::Io { .. } => "memory_io_error",
         }
     }
@@ -116,6 +119,7 @@ impl fmt::Display for MemoryError {
             }
             Self::StagedWrite(detail) => write!(f, "staged memory write rejected: {detail}"),
             Self::DuplicateEntryId(id) => write!(f, "duplicate memory entry id: {id}"),
+            Self::Unavailable(detail) => write!(f, "memory temporarily unavailable: {detail}"),
             Self::Io { operation, kind } => write!(f, "memory {operation} failed: {kind:?}"),
         }
     }

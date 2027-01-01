@@ -29,7 +29,8 @@ pub use entry::{
 };
 pub use error::{MemoryError, MemoryResult};
 pub use index::{
-    DerivedIndex, EntryIndexRecord, IndexManifest, JournalIndexRecord, JournalKeyRecord,
+    DerivedIndex, EntryIndexRecord, IndexManifest, JournalIndexMeta, JournalIndexRecord,
+    JournalKeyRecord,
 };
 pub use journal::{
     JOURNAL_SCHEMA_VERSION, JournalAppend, JournalHit, JournalQuery, JournalRecord,
