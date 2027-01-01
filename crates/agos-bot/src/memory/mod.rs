@@ -27,4 +27,10 @@ pub mod tools;
 #[cfg(test)]
 mod tests;
 
+pub use prompts::TIDY_PROMPT_VERSION;
+pub use queue::{TIDY_MARKER, TIDY_TASK_TAG};
 pub use subsystem::{MemorySubsystem, MemorySubsystemError};
+pub use tidy::{
+    TIDY_JOURNAL_WINDOW_DAYS, TIDY_MAX_MODEL_CALLS, TIDY_MAX_TOOL_STEPS, is_tidy_task_tag,
+    tidy_budgets,
+};

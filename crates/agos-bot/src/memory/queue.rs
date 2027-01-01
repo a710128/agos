@@ -223,14 +223,6 @@ pub(crate) fn civil_date_from_unix_ms(ms: u64) -> String {
     format!("{year:04}-{m:02}-{d:02}")
 }
 
-/// Whether a root turn date is strictly before yesterday for tidy catch-up.
-pub(crate) fn watermark_before(watermark: Option<&str>, yesterday: &str) -> bool {
-    match watermark {
-        Some(value) => value < yesterday,
-        None => true,
-    }
-}
-
 /// Small helper for tests to map a root turn key into a stable diagnostic token.
 pub(crate) fn root_token(root: &RootTurnKey) -> String {
     format!(

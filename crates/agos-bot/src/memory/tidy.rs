@@ -164,11 +164,6 @@ fn add_days(date: &str, delta: i64) -> Option<String> {
     Some(days_to_date(days + delta))
 }
 
-/// Next day boundary timestamp in milliseconds (UTC) after `ms`.
-pub fn next_day_start_ms(ms: u64) -> u64 {
-    (ms / 86_400_000 + 1) * 86_400_000
-}
-
 /// Task budgets reserved for one tidy unit task.
 pub fn tidy_budgets() -> TaskBudgets {
     TaskBudgets {
