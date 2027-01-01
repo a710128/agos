@@ -7,8 +7,10 @@ use crate::memory::journal;
 use crate::memory::model::{Entry, EntryId, EntryKind, EntryStatus, PagePath};
 use crate::memory::prompts::USAGE_PROMPT;
 use crate::memory::store::MemoryView;
-use agos_domain::{Provenance, RootTurnKey, TurnId};
+use agos_domain::{BotId, Provenance, RootTurnKey, TurnId};
 use agos_model::{MEMORY_CONTEXT_MARKER, StableMarker, TailBlock};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// One recalled memory reference with a short reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,55 +47,155 @@ impl RecallResult {
     }
 }
 
-#[derive(Default)]
-struct Omitted {
-    rules: usize,
-    recalled: usize,
-    index: usize,
+/// Character-to-token estimate denominator used by [`ContextSize::estimated_tokens`].
+pub const ESTIMATED_TOKENS_CHARS_PER_TOKEN: u64 = 4;
+
+/// Observed size of one generated `<agos_memory_context>` block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ContextSize {
+    /// Number of newline-terminated lines (`str::lines().count()`).
+    pub lines: u64,
+    /// Number of Unicode scalar values (`str::chars().count()`), including tags.
+    pub chars: u64,
+    /// Simple token estimate `ceil(chars / 4)`.
+    pub estimated_tokens: u64,
 }
 
-struct Budget<'a> {
-    max_lines: usize,
-    max_chars: usize,
-    used: usize,
-    omitted: Omitted,
-    _config: &'a MemoryConfig,
+impl ContextSize {
+    /// Measure a rendered context string using the documented size definitions.
+    pub fn measure(content: &str) -> Self {
+        let chars = content.chars().count() as u64;
+        Self {
+            lines: content.lines().count() as u64,
+            chars,
+            estimated_tokens: chars.div_ceil(ESTIMATED_TOKENS_CHARS_PER_TOKEN),
+        }
+    }
 }
 
-impl Budget<'_> {
-    fn try_push(&mut self, lines: &mut Vec<String>, line: String, section: Section) -> bool {
-        if line.chars().count() > self.max_chars {
-            self.omitted.add(section, 1);
-            return false;
-        }
-        if self.used >= self.max_lines {
-            self.omitted.add(section, 1);
-            return false;
-        }
-        self.used += 1;
-        lines.push(line);
-        true
+/// Measure a rendered `<agos_memory_context>` block.
+pub fn measure_context_size(content: &str) -> ContextSize {
+    ContextSize::measure(content)
+}
+
+/// Aggregated context-size observation for one scope (overall or one Bot).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ContextSizeStats {
+    /// Number of generated memory context blocks.
+    pub calls: u64,
+    /// Total lines across generated blocks.
+    pub total_lines: u64,
+    /// Total characters across generated blocks.
+    pub total_chars: u64,
+    /// Total estimated tokens across generated blocks.
+    pub total_estimated_tokens: u64,
+    /// Maximum lines observed in one block.
+    pub max_lines: u64,
+    /// Maximum characters observed in one block.
+    pub max_chars: u64,
+    /// Maximum estimated tokens observed in one block.
+    pub max_estimated_tokens: u64,
+}
+
+impl ContextSizeStats {
+    /// Record one observed context size.
+    pub fn record(&mut self, size: ContextSize) {
+        self.calls = self.calls.saturating_add(1);
+        self.total_lines = self.total_lines.saturating_add(size.lines);
+        self.total_chars = self.total_chars.saturating_add(size.chars);
+        self.total_estimated_tokens = self
+            .total_estimated_tokens
+            .saturating_add(size.estimated_tokens);
+        self.max_lines = self.max_lines.max(size.lines);
+        self.max_chars = self.max_chars.max(size.chars);
+        self.max_estimated_tokens = self.max_estimated_tokens.max(size.estimated_tokens);
+    }
+
+    /// Merge another aggregate into this one.
+    pub fn merge(&mut self, other: &Self) {
+        self.calls = self.calls.saturating_add(other.calls);
+        self.total_lines = self.total_lines.saturating_add(other.total_lines);
+        self.total_chars = self.total_chars.saturating_add(other.total_chars);
+        self.total_estimated_tokens = self
+            .total_estimated_tokens
+            .saturating_add(other.total_estimated_tokens);
+        self.max_lines = self.max_lines.max(other.max_lines);
+        self.max_chars = self.max_chars.max(other.max_chars);
+        self.max_estimated_tokens = self.max_estimated_tokens.max(other.max_estimated_tokens);
+    }
+
+    /// Average observed lines per generated block (`0.0` when no calls).
+    pub fn avg_lines(&self) -> f64 {
+        ratio(self.total_lines, self.calls)
+    }
+
+    /// Average observed characters per generated block (`0.0` when no calls).
+    pub fn avg_chars(&self) -> f64 {
+        ratio(self.total_chars, self.calls)
+    }
+
+    /// Average estimated tokens per generated block (`0.0` when no calls).
+    pub fn avg_estimated_tokens(&self) -> f64 {
+        ratio(self.total_estimated_tokens, self.calls)
     }
 }
 
-#[derive(Clone, Copy)]
-enum Section {
-    Rules,
-    Recalled,
-    Index,
+fn ratio(total: u64, calls: u64) -> f64 {
+    if calls == 0 {
+        0.0
+    } else {
+        total as f64 / calls as f64
+    }
 }
 
-impl Omitted {
-    fn add(&mut self, section: Section, count: usize) {
-        match section {
-            Section::Rules => self.rules += count,
-            Section::Recalled => self.recalled += count,
-            Section::Index => self.index += count,
+/// Snapshot of memory context size observations: overall and per Bot.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ContextMetricsSnapshot {
+    /// Aggregate over every generated memory context block.
+    pub overall: ContextSizeStats,
+    /// Aggregate per Bot that generated memory context blocks.
+    pub per_bot: BTreeMap<BotId, ContextSizeStats>,
+}
+
+impl ContextMetricsSnapshot {
+    /// Merge another snapshot into this one.
+    pub fn merge(&mut self, other: &Self) {
+        self.overall.merge(&other.overall);
+        for (bot_id, stats) in &other.per_bot {
+            self.per_bot.entry(bot_id.clone()).or_default().merge(stats);
         }
     }
+}
 
-    fn total(&self) -> usize {
-        self.rules + self.recalled + self.index
+/// Shared, cloneable runtime metrics accumulator for memory context sizes.
+#[derive(Debug, Clone, Default)]
+pub struct ContextMetrics {
+    inner: Arc<Mutex<ContextMetricsSnapshot>>,
+}
+
+impl ContextMetrics {
+    /// Construct an empty metrics accumulator.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record one generated memory context block for a Bot.
+    pub fn record(&self, bot_id: &BotId, size: ContextSize) {
+        let mut snapshot = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        snapshot.overall.record(size);
+        snapshot
+            .per_bot
+            .entry(bot_id.clone())
+            .or_default()
+            .record(size);
+    }
+
+    /// Clone the current aggregate snapshot.
+    pub fn snapshot(&self) -> ContextMetricsSnapshot {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -119,14 +221,6 @@ fn active_entries(page: &crate::memory::model::Page) -> Vec<&Entry> {
         .collect()
 }
 
-fn shard_paths(view: &MemoryView, kind: EntryKind) -> Vec<PagePath> {
-    view.pages()
-        .keys()
-        .filter(|path| path.is_shard() && path.kind() == kind)
-        .cloned()
-        .collect()
-}
-
 fn has_any_active_entry(view: &MemoryView) -> bool {
     view.healthy_pages().any(|page| {
         page.entries
@@ -135,162 +229,53 @@ fn has_any_active_entry(view: &MemoryView) -> bool {
     })
 }
 
-fn sharded_present(view: &MemoryView) -> bool {
-    EntryKind::all()
-        .into_iter()
-        .any(|kind| !shard_paths(view, kind).is_empty())
-}
-
 /// Render the single trailing memory context block content.
 ///
-/// Returns `None` when the store is unavailable or memory is empty. The
-/// returned string is wrapped in `<agos_memory_context>` tags and contains
-/// deterministic section tags; it never writes canonical history.
+/// Returns `None` when the store is unavailable or memory is empty. Active
+/// rules, facts, and knowledge entries are injected in full from every healthy
+/// active page (root and shards, never archive/degraded pages); superseded and
+/// archived entries are excluded. The returned string is wrapped in
+/// `<agos_memory_context>` tags, keeps stable section tags, is deterministic,
+/// and never writes canonical history.
 pub fn render_context(
     view: &MemoryView,
-    config: &MemoryConfig,
+    _config: &MemoryConfig,
     _today: &str,
     recall: Option<&RecallResult>,
 ) -> Option<String> {
     if !view.is_available() {
         return None;
     }
-    if !has_any_active_entry(view) && !sharded_present(view) {
+    if !has_any_active_entry(view) {
         return None;
     }
 
-    let mut budget = Budget {
-        max_lines: config.inject_max_lines,
-        max_chars: config.inject_max_line_chars,
-        used: 0,
-        omitted: Omitted::default(),
-        _config: config,
-    };
-    let mut rules_lines: Vec<String> = Vec::new();
-    let mut recalled_lines: Vec<String> = Vec::new();
-    let mut index_lines: Vec<String> = Vec::new();
-
-    // Rules section: unsharded lists each active rule on one complete line;
-    // sharded lists root header, generated page directory, and read guidance.
-    render_kind_section(
-        view,
-        EntryKind::Rules,
-        &mut budget,
-        &mut rules_lines,
-        Section::Rules,
-        true,
-    );
-    if !shard_paths(view, EntryKind::Rules).is_empty()
-        && !rules_lines.is_empty()
-        && !rules_lines.iter().any(|line| line.contains("memory_read"))
-    {
-        rules_lines.push(read_guidance_line());
-    }
-
-    // Recalled section (dynamic; omitted entirely when it has no lines).
-    if let Some(recall) = recall {
-        let mut seen = std::collections::BTreeSet::new();
-        for item in &recall.relevant {
-            let (ref_label, summary) = if let Some(id) = EntryId::parse(&item.ref_id) {
-                if !seen.insert(item.ref_id.clone()) {
-                    continue;
-                }
-                let Some((_page, entry)) = view.entry(id) else {
-                    continue;
-                };
-                if entry.status != EntryStatus::Active {
-                    continue;
-                }
-                (id.to_string(), entry.summary().to_owned())
-            } else if let Some((date, turn)) = parse_journal_ref(&item.ref_id) {
-                if !seen.insert(item.ref_id.clone()) {
-                    continue;
-                }
-                let Some(summary) = journal_ref_summary_for(view, date, &turn) else {
-                    continue;
-                };
-                (item.ref_id.clone(), summary)
-            } else {
-                continue;
-            };
-            let why = single_line(&item.why);
-            let line = if why.is_empty() {
-                format!("- [{ref_label}] {summary}")
-            } else {
-                format!("- [{ref_label}] {summary} — {why}")
-            };
-            budget.try_push(&mut recalled_lines, line, Section::Recalled);
-        }
-    }
-
-    // Facts/knowledge index (newest -> oldest).
+    let rules_lines = render_full_kind_entries(view, EntryKind::Rules, false);
+    let recalled_lines = render_recalled_lines(view, recall);
+    let mut index_lines = Vec::new();
     for kind in [EntryKind::Facts, EntryKind::Knowledge] {
-        render_kind_section(
-            view,
-            kind,
-            &mut budget,
-            &mut index_lines,
-            Section::Index,
-            false,
-        );
-        if !shard_paths(view, kind).is_empty()
-            && !index_lines.is_empty()
-            && !index_lines.iter().any(|line| line.contains("memory_read"))
-        {
-            index_lines.push(read_guidance_line());
-        }
+        index_lines.extend(render_full_kind_entries(view, kind, true));
     }
 
-    let mut sections: Vec<(String, String, Vec<String>)> = Vec::new();
+    let mut sections: Vec<(String, Vec<String>)> = Vec::new();
     sections.push((
-        "memory_usage".to_owned(),
         "memory_usage".to_owned(),
         USAGE_PROMPT.lines().map(str::to_owned).collect::<Vec<_>>(),
     ));
     if !rules_lines.is_empty() {
-        sections.push((
-            "memory_rules".to_owned(),
-            "memory_rules".to_owned(),
-            rules_lines,
-        ));
+        sections.push(("memory_rules".to_owned(), rules_lines));
     }
     if !recalled_lines.is_empty() {
-        sections.push((
-            "agos_recalled_memories".to_owned(),
-            "agos_recalled_memories".to_owned(),
-            recalled_lines,
-        ));
+        sections.push(("agos_recalled_memories".to_owned(), recalled_lines));
     }
     if !index_lines.is_empty() {
-        sections.push((
-            "memory_index".to_owned(),
-            "memory_index".to_owned(),
-            index_lines,
-        ));
-    }
-    if budget.omitted.total() > 0 {
-        let mut lines = Vec::new();
-        if budget.omitted.rules > 0 {
-            lines.push(format!("rules: {} omitted", budget.omitted.rules));
-        }
-        if budget.omitted.recalled > 0 {
-            lines.push(format!("recalled: {} omitted", budget.omitted.recalled));
-        }
-        if budget.omitted.index > 0 {
-            lines.push(format!("index: {} omitted", budget.omitted.index));
-        }
-        lines.push(read_guidance_line());
-        sections.push((
-            "memory_omission".to_owned(),
-            "memory_omission".to_owned(),
-            lines,
-        ));
+        sections.push(("memory_index".to_owned(), index_lines));
     }
 
     let mut out = String::new();
     out.push_str(MEMORY_CONTEXT_MARKER);
     out.push('\n');
-    for (tag, _name, lines) in sections {
+    for (tag, lines) in sections {
         if lines.is_empty() {
             continue;
         }
@@ -309,72 +294,98 @@ pub fn render_context(
     Some(out)
 }
 
-fn read_guidance_line() -> String {
-    "Use memory_read with ref page:<logical-page> or memory_search to inspect memory.".to_owned()
-}
-
-fn render_kind_section(
+fn render_full_kind_entries(
     view: &MemoryView,
     kind: EntryKind,
-    budget: &mut Budget<'_>,
-    out: &mut Vec<String>,
-    section: Section,
-    rules_style: bool,
-) {
-    let shards = shard_paths(view, kind);
-    if !shards.is_empty() {
-        if let Some(root) = view.page(&root_page_path(kind))
-            && !root.degraded
-        {
-            for line in root.header.lines() {
-                if line.trim().is_empty() {
-                    continue;
-                }
-                budget.try_push(out, format!("header: {line}"), section);
-            }
+    sort_newest_first: bool,
+) -> Vec<String> {
+    let mut entries: Vec<(&PagePath, &Entry)> = Vec::new();
+    for (path, page) in view.pages() {
+        if path.is_archive() || path.kind() != kind || page.degraded {
+            continue;
         }
-        for shard in &shards {
-            let count = view
-                .page(shard)
-                .map(|page| active_entries(page).len())
-                .unwrap_or(0);
-            budget.try_push(
-                out,
-                format!("- page:{} ({count} entries)", shard.as_str()),
-                section,
-            );
+        for entry in active_entries(page) {
+            entries.push((path, entry));
         }
-        return;
     }
-    let Some(page) = view.page(&root_page_path(kind)) else {
-        return;
-    };
-    let mut entries = active_entries(page);
-    if !rules_style {
+    if sort_newest_first {
         entries.sort_by(|left, right| {
             right
+                .1
                 .date
-                .cmp(&left.date)
-                .then_with(|| right.id.number.cmp(&left.id.number))
+                .cmp(&left.1.date)
+                .then_with(|| right.1.id.number.cmp(&left.1.id.number))
         });
     }
-    for entry in entries {
-        let line = if rules_style {
-            format!("- [{}] {}", entry.id, entry.summary())
-        } else {
-            format!("- [{}] {} {}", entry.id, entry.date, entry.summary())
-        };
-        budget.try_push(out, line, section);
+    let mut lines = Vec::new();
+    for (index, (path, entry)) in entries.into_iter().enumerate() {
+        if index > 0 {
+            lines.push(String::new());
+        }
+        lines.push(render_full_entry(path, entry));
+    }
+    lines
+}
+
+fn render_full_entry(page: &PagePath, entry: &Entry) -> String {
+    let canonical = entry.render_canonical();
+    let (header, rest) = match canonical.split_once('\n') {
+        Some((header, rest)) => (header, rest),
+        None => (canonical.as_str(), ""),
+    };
+    if rest.is_empty() {
+        format!("{header}\npage: {}", page.as_str())
+    } else {
+        format!("{header}\npage: {}\n{rest}", page.as_str())
     }
 }
 
-fn root_page_path(kind: EntryKind) -> PagePath {
-    PagePath::parse(&format!("{}.md", kind.dir_name())).expect("static root path")
+fn render_recalled_lines(view: &MemoryView, recall: Option<&RecallResult>) -> Vec<String> {
+    let Some(recall) = recall else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for item in &recall.relevant {
+        if let Some(id) = EntryId::parse(&item.ref_id) {
+            if !seen.insert(item.ref_id.clone()) {
+                continue;
+            }
+            let Some((_page, entry)) = view.entry(id) else {
+                continue;
+            };
+            if entry.status != EntryStatus::Active {
+                continue;
+            }
+            let why = single_line(&item.why);
+            let line = if why.is_empty() {
+                format!("- [{}]", id)
+            } else {
+                format!("- [{}] {}", id, why)
+            };
+            lines.push(line);
+        } else if let Some((date, turn)) = parse_journal_ref(&item.ref_id) {
+            if !seen.insert(item.ref_id.clone()) {
+                continue;
+            }
+            let Some(summary) = journal_ref_summary_for(view, date, &turn) else {
+                continue;
+            };
+            let why = single_line(&item.why);
+            let line = if why.is_empty() {
+                format!("- [{}] {summary}", item.ref_id)
+            } else {
+                format!("- [{}] {summary} — {why}", item.ref_id)
+            };
+            lines.push(line);
+        }
+    }
+    lines
 }
 
-/// Whether a view carries any injectable active content or shard directory.
+/// Whether a view carries any injectable active entry content.
 pub fn has_injectable_content(view: &MemoryView) -> bool {
-    view.is_available() && (has_any_active_entry(view) || sharded_present(view))
+    view.is_available() && has_any_active_entry(view)
 }
 
 /// Parse a logical journal reference `journal:<YYYY-MM-DD>:<turn_id>`.
@@ -470,111 +481,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn render_respects_budget_order_and_omission_counts() {
-        // INV-MEM-18: bounded injection, deterministic ordering, exact omission counts.
-        let home = memio::TempHome::new("render-budget");
-        let ids = DeterministicIdGenerator::new(1_700_000_000_000);
-        let bot_id = ids.next_bot_id();
-        let msg = ids.next_message_id().to_string();
-        let mut store = BotStore::open(home.path(), &bot_id, Arc::new(AcceptAll)).expect("open");
-        let mut ops = Vec::new();
-        let path = PagePath::parse("rules.md").unwrap();
-        for index in 1..=5 {
-            ops.push(MemoryOp::AddEntry {
-                target: path.clone(),
-                draft: EntryDraft::new(
-                    "2027-01-01",
-                    EntryOrigin::Collect,
-                    vec![msg.clone()],
-                    format!("Rule summary {index}\nbody {index}"),
-                ),
-            });
-        }
-        store
-            .commit(
-                Batch::new(BatchActor::Collector)
-                    .with_ops(ops)
-                    .with_journal(sample_journal(&ids)),
-            )
-            .expect("commit");
-        let view = store.view();
-        let config = MemoryConfig {
-            inject_max_lines: 2,
-            ..MemoryConfig::default()
-        };
-        let first = render_context(&view, &config, "2027-01-01", None).expect("render");
-        let second = render_context(&view, &config, "2027-01-01", None).expect("render");
-        assert_eq!(first, second, "render must be deterministic");
-        assert!(first.contains("<agos_memory_context>"));
-        assert!(first.contains("[R-0001]"));
-        assert!(first.contains("[R-0002]"));
-        assert!(!first.contains("[R-0003]"));
-        assert!(first.contains("rules: 3 omitted"));
-        assert!(!first.contains("<agos_recalled_memories>"));
-        // Render does not mutate canonical files and the store lock stays held.
-        let reload = BotStore::open_at(
-            crate::memory::store::memory_root_for(home.path(), &bot_id),
-            bot_id.clone(),
-            Arc::new(AcceptAll),
-        );
-        assert!(reload.is_err(), "lock must still be held by the open store");
-    }
-
-    #[test]
-    fn render_omits_overlong_line_entirely_and_filters_invalid_recall() {
-        // INV-MEM-18: overlong lines are omitted whole, never truncated in storage.
-        let home = memio::TempHome::new("render-overlong");
-        let ids = DeterministicIdGenerator::new(1_700_000_000_000);
-        let bot_id = ids.next_bot_id();
-        let msg = ids.next_message_id().to_string();
-        let mut store = BotStore::open(home.path(), &bot_id, Arc::new(AcceptAll)).expect("open");
-        let long_summary = "x".repeat(80);
-        store
-            .commit(
-                Batch::new(BatchActor::Collector).with_ops(vec![MemoryOp::AddEntry {
-                    target: PagePath::parse("facts.md").unwrap(),
-                    draft: EntryDraft::new(
-                        "2027-01-01",
-                        EntryOrigin::Collect,
-                        vec![msg.clone()],
-                        format!("{long_summary}\nbody"),
-                    ),
-                }]),
-            )
-            .expect("commit");
-        let view = store.view();
-        let config = MemoryConfig {
-            inject_max_line_chars: 40,
-            ..MemoryConfig::default()
-        };
-        let rendered = render_context(&view, &config, "2027-01-01", None).expect("render");
-        assert!(!rendered.contains(&long_summary));
-        assert!(rendered.contains("index: 1 omitted"));
-        // Stored summary was not truncated.
-        assert_eq!(
-            view.entry(EntryId::parse("F-0001").unwrap())
-                .unwrap()
-                .1
-                .summary(),
-            long_summary
-        );
-
-        let thread_id = ThreadId::parse(ids.next_thread_id().as_str()).unwrap();
-        let recall = RecallResult::new(
-            RootTurnKey {
-                thread_id,
-                trigger_message_id: ids.next_message_id(),
-            },
-            vec![RecallItem::new("F-0001", "long")],
-        );
-        let with_recall =
-            render_context(&view, &MemoryConfig::default(), "2027-01-01", Some(&recall))
-                .expect("render");
-        assert!(with_recall.contains("<agos_recalled_memories>"));
-        assert!(with_recall.contains("long"));
-    }
-
     fn sample_journal(ids: &DeterministicIdGenerator) -> crate::memory::journal::JournalLine {
         crate::memory::journal::JournalLine {
             schema_version: MEMORY_SCHEMA_VERSION,
@@ -592,5 +498,281 @@ mod tests {
             evidence: vec![ids.next_message_id().to_string()],
             prompt_version: "collect@1".to_owned(),
         }
+    }
+
+    #[test]
+    fn render_injects_full_active_bodies_without_cap_inv_mem_18() {
+        // INV-MEM-18: full active entry bodies (header, fields, body) across
+        // rules/facts/knowledge without line/size truncation or omission.
+        let home = memio::TempHome::new("render-full-body");
+        let ids = DeterministicIdGenerator::new(1_700_000_000_000);
+        let bot_id = ids.next_bot_id();
+        let msg = ids.next_message_id().to_string();
+        let mut store = BotStore::open(home.path(), &bot_id, Arc::new(AcceptAll)).expect("open");
+        let long_tail = "tail-marker-".to_owned() + &"z".repeat(1200);
+        let mut ops = Vec::new();
+        let rules = PagePath::parse("rules.md").unwrap();
+        for index in 1..=2 {
+            ops.push(MemoryOp::AddEntry {
+                target: rules.clone(),
+                draft: EntryDraft::new(
+                    "2027-01-01",
+                    EntryOrigin::Collect,
+                    vec![msg.clone()],
+                    format!("Rule summary {index}\nRule body {index}"),
+                ),
+            });
+        }
+        ops.push(MemoryOp::AddEntry {
+            target: rules.clone(),
+            draft: EntryDraft::new(
+                "2027-01-01",
+                EntryOrigin::Collect,
+                vec![msg.clone()],
+                format!("Long rule summary\nFirst long line\n{long_tail}"),
+            ),
+        });
+        let facts = PagePath::parse("facts.md").unwrap();
+        ops.push(MemoryOp::AddEntry {
+            target: facts.clone(),
+            draft: EntryDraft::new(
+                "2027-01-02",
+                EntryOrigin::Collect,
+                vec![msg.clone()],
+                "Old fact summary\nOld fact body must be superseded",
+            ),
+        });
+        ops.push(MemoryOp::AddEntry {
+            target: facts.clone(),
+            draft: EntryDraft::new(
+                "2027-01-03",
+                EntryOrigin::Collect,
+                vec![msg.clone()],
+                "Archived fact summary\nArchived fact body must stay hidden",
+            ),
+        });
+        ops.push(MemoryOp::AddEntry {
+            target: PagePath::parse("knowledge.md").unwrap(),
+            draft: EntryDraft::new(
+                "2027-01-04",
+                EntryOrigin::Collect,
+                vec![msg.clone()],
+                "Knowledge summary\nKnowledge body line one\nKnowledge body line two",
+            ),
+        });
+        store
+            .commit(
+                Batch::new(BatchActor::Collector)
+                    .with_ops(ops)
+                    .with_journal(sample_journal(&ids)),
+            )
+            .expect("commit seed");
+        store
+            .commit(Batch::new(BatchActor::Collector).with_ops(vec![
+                MemoryOp::UpdateEntry {
+                    id: EntryId::parse("F-0001").unwrap(),
+                    draft: EntryDraft::new(
+                        "2027-01-05",
+                        EntryOrigin::Collect,
+                        vec![msg.clone()],
+                        "New fact summary\nNew fact body replaces old fact body",
+                    ),
+                },
+                MemoryOp::ArchiveEntry {
+                    id: EntryId::parse("F-0002").unwrap(),
+                },
+            ]))
+            .expect("commit supersede/archive");
+        let view = store.view();
+        let config = MemoryConfig::default();
+        let first = render_context(&view, &config, "2027-01-05", None).expect("render");
+        let second = render_context(&view, &config, "2027-01-05", None).expect("render again");
+        assert_eq!(first, second, "render must be deterministic");
+        assert!(first.starts_with(MEMORY_CONTEXT_MARKER));
+        assert!(first.ends_with("</agos_memory_context>\n"));
+        for tag in [
+            "<memory_usage>",
+            "<memory_rules>",
+            "<memory_index>",
+            "</agos_memory_context>",
+        ] {
+            assert!(first.contains(tag), "missing {tag}: {first}");
+        }
+        let top_level_tags: Vec<&str> = first
+            .lines()
+            .filter(|line| {
+                line.starts_with('<')
+                    && line.ends_with('>')
+                    && !line.starts_with("</")
+                    && line != &MEMORY_CONTEXT_MARKER
+            })
+            .collect();
+        assert_eq!(
+            top_level_tags,
+            vec!["<memory_usage>", "<memory_rules>", "<memory_index>"]
+        );
+        assert!(!first.contains("<agos_recalled_memories>"));
+        // Full entry header, fields, page name and complete body are injected.
+        assert!(first.contains("## R-0001"));
+        assert!(first.contains("page: rules.md"));
+        assert!(first.contains("status: active"));
+        assert!(first.contains("date: 2027-01-01"));
+        assert!(first.contains("origin: collect"));
+        assert!(first.contains(&format!("evidence: {msg}")));
+        assert!(first.contains("pinned: false"));
+        assert!(first.contains("Rule summary 1\nRule body 1"));
+        assert!(first.contains("Long rule summary\nFirst long line\n"));
+        assert!(
+            first.contains(&long_tail),
+            "long body must not be truncated"
+        );
+        assert!(first.contains("New fact summary\nNew fact body replaces old fact body"));
+        assert!(
+            first.contains("Knowledge summary\nKnowledge body line one\nKnowledge body line two")
+        );
+        // Superseded and archived entries are never injected.
+        assert!(!first.contains("Old fact summary"));
+        assert!(!first.contains("Old fact body"));
+        assert!(!first.contains("Archived fact summary"));
+        assert!(!first.contains("Archived fact body"));
+        // Logical names only: no real filesystem path leaks.
+        assert!(!first.contains(&home.path().to_string_lossy().into_owned()));
+        // Sections preserve stable order.
+        let usage = first.find("<memory_usage>").unwrap();
+        let rules_pos = first.find("<memory_rules>").unwrap();
+        let index_pos = first.find("<memory_index>").unwrap();
+        assert!(usage < rules_pos && rules_pos < index_pos);
+        // Facts newest -> oldest and knowledge follows facts inside memory_index.
+        let index = first.split("<memory_index>").nth(1).unwrap();
+        assert!(index.find("New fact summary").unwrap() < index.find("## K-0001").unwrap());
+        // Render does not mutate canonical files and the store lock stays held.
+        let reload = BotStore::open_at(
+            crate::memory::store::memory_root_for(home.path(), &bot_id),
+            bot_id.clone(),
+            Arc::new(AcceptAll),
+        );
+        assert!(reload.is_err(), "lock must still be held by the open store");
+    }
+
+    #[test]
+    fn render_recalled_hints_avoid_body_duplication_inv_mem_18() {
+        // INV-MEM-18: recalled section keeps ref/why hints and filters invalid,
+        // inactive, missing, and duplicate refs without duplicating entry bodies.
+        let home = memio::TempHome::new("render-recalled");
+        let ids = DeterministicIdGenerator::new(1_700_000_000_000);
+        let bot_id = ids.next_bot_id();
+        let msg = ids.next_message_id().to_string();
+        let mut store = BotStore::open(home.path(), &bot_id, Arc::new(AcceptAll)).expect("open");
+        store
+            .commit(
+                Batch::new(BatchActor::Collector).with_ops(vec![MemoryOp::AddEntry {
+                    target: PagePath::parse("facts.md").unwrap(),
+                    draft: EntryDraft::new(
+                        "2027-01-01",
+                        EntryOrigin::Collect,
+                        vec![msg.clone()],
+                        "Teal preference summary\nfull body sentinel",
+                    ),
+                }]),
+            )
+            .expect("commit");
+        let view = store.view();
+        let thread_id = ThreadId::parse(ids.next_thread_id().as_str()).unwrap();
+        let recall = RecallResult::new(
+            RootTurnKey {
+                thread_id,
+                trigger_message_id: ids.next_message_id(),
+            },
+            vec![
+                RecallItem::new("F-0001", "directly relevant\nline two"),
+                RecallItem::new("F-0001", "duplicate filtered"),
+                RecallItem::new("F-9999", "missing filtered"),
+                RecallItem::new("journal:2027-01-01:not-a-turn", "invalid journal"),
+            ],
+        );
+        let rendered = render_context(&view, &MemoryConfig::default(), "2027-01-01", Some(&recall))
+            .expect("render");
+        assert!(rendered.contains("<agos_recalled_memories>"));
+        assert!(rendered.contains("- [F-0001] directly relevant line two"));
+        assert!(!rendered.contains("duplicate filtered"));
+        assert!(!rendered.contains("F-9999"));
+        assert!(!rendered.contains("invalid journal"));
+        assert_eq!(
+            rendered.matches("Teal preference summary").count(),
+            1,
+            "recalled hint must not duplicate the injected full body summary"
+        );
+        assert_eq!(rendered.matches("full body sentinel").count(), 1);
+        assert_eq!(rendered.matches("## F-0001").count(), 1);
+        let rules_pos = rendered.find("<memory_rules>");
+        let recalled_pos = rendered.find("<agos_recalled_memories>").unwrap();
+        let index_pos = rendered.find("<memory_index>").unwrap();
+        assert!(recalled_pos < index_pos);
+        assert!(rules_pos.is_none());
+    }
+
+    #[test]
+    fn render_context_size_metrics_are_exact_and_aggregated() {
+        // INV-MEM-18: size observations record lines, chars, and estimated
+        // tokens per Bot and overall, with totals and maxima.
+        let measured = measure_context_size("ab\ncd\n");
+        assert_eq!(
+            measured,
+            ContextSize {
+                lines: 2,
+                chars: 6,
+                estimated_tokens: 2
+            }
+        );
+        assert_eq!(
+            ContextSize::measure("<agos_memory_context>\n</agos_memory_context>\n"),
+            ContextSize {
+                lines: 2,
+                chars: 45,
+                estimated_tokens: 12
+            }
+        );
+        let ids = DeterministicIdGenerator::new(1_700_000_000_000);
+        let bot_a = ids.next_bot_id();
+        let bot_b = ids.next_bot_id();
+        let metrics = ContextMetrics::new();
+        metrics.record(&bot_a, measured);
+        metrics.record(
+            &bot_a,
+            ContextSize {
+                lines: 10,
+                chars: 100,
+                estimated_tokens: 25,
+            },
+        );
+        metrics.record(
+            &bot_b,
+            ContextSize {
+                lines: 4,
+                chars: 40,
+                estimated_tokens: 10,
+            },
+        );
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.overall.calls, 3);
+        assert_eq!(snapshot.overall.total_lines, 16);
+        assert_eq!(snapshot.overall.total_chars, 146);
+        assert_eq!(snapshot.overall.total_estimated_tokens, 37);
+        assert_eq!(snapshot.overall.max_lines, 10);
+        assert_eq!(snapshot.overall.max_chars, 100);
+        assert_eq!(snapshot.overall.max_estimated_tokens, 25);
+        assert_eq!(snapshot.overall.avg_lines(), 16.0 / 3.0);
+        assert_eq!(snapshot.overall.avg_chars(), 146.0 / 3.0);
+        assert_eq!(snapshot.overall.avg_estimated_tokens(), 37.0 / 3.0);
+        let stats_a = snapshot.per_bot.get(&bot_a).expect("bot a");
+        assert_eq!(stats_a.calls, 2);
+        assert_eq!(stats_a.max_chars, 100);
+        let stats_b = snapshot.per_bot.get(&bot_b).expect("bot b");
+        assert_eq!(stats_b.calls, 1);
+        let mut merged = ContextMetricsSnapshot::default();
+        merged.merge(&snapshot);
+        merged.merge(&snapshot);
+        assert_eq!(merged.overall.calls, 6);
+        assert_eq!(merged.overall.total_chars, 292);
     }
 }

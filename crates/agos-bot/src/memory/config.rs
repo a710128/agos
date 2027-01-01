@@ -13,10 +13,10 @@ pub const DEFAULT_RECALL_WINDOW_CHARS: usize = 4_000;
 /// Default maximum number of recalled items accepted in one result.
 pub const DEFAULT_RECALL_MAX_ITEMS: usize = 8;
 
-/// Default injected memory context content line budget.
-pub const DEFAULT_INJECT_MAX_LINES: usize = 200;
-/// Default maximum rendered character length of one injected line.
-pub const DEFAULT_INJECT_MAX_LINE_CHARS: usize = 200;
+/// Reserved injected memory context line-budget field: 0 means no hard limit.
+pub const DEFAULT_INJECT_MAX_LINES: usize = 0;
+/// Reserved injected memory context single-line budget field: 0 means no hard limit.
+pub const DEFAULT_INJECT_MAX_LINE_CHARS: usize = 0;
 
 /// Default collector concurrency per Bot.
 pub const DEFAULT_COLLECTOR_CONCURRENCY: usize = 1;
@@ -58,9 +58,11 @@ pub struct MemoryConfig {
     pub recall_window_chars: usize,
     /// Maximum recalled items accepted from one recall result.
     pub recall_max_items: usize,
-    /// Content line budget for injected memory context.
+    /// Reserved line-budget field for future injection limiting; must be 0
+    /// in v0 (the current renderer injects full active entries with no cap).
     pub inject_max_lines: usize,
-    /// Maximum display characters for one injected memory line.
+    /// Reserved single-line budget field for future injection limiting; must
+    /// be 0 in v0 (the current renderer injects full active entries with no cap).
     pub inject_max_line_chars: usize,
     /// Collector concurrency per Bot (must be 1 in v0).
     pub collector_concurrency: usize,
@@ -148,11 +150,8 @@ impl MemoryConfig {
         if self.recall_max_items == 0 || self.recall_max_items > DEFAULT_RECALL_MAX_ITEMS {
             return fail("recall_max_items must be within 1..=8");
         }
-        if self.inject_max_lines == 0 {
-            return fail("inject_max_lines must be positive");
-        }
-        if self.inject_max_line_chars == 0 {
-            return fail("inject_max_line_chars must be positive");
+        if self.inject_max_lines != 0 || self.inject_max_line_chars != 0 {
+            return fail("inject budget fields are reserved and must be 0 (no hard limit)");
         }
         if self.collector_concurrency != 1 {
             return fail("collector_concurrency must be 1 in v0");
@@ -200,7 +199,8 @@ mod tests {
     fn defaults_and_validation_match_docs() {
         let config = MemoryConfig::default();
         assert_eq!(config.recall_timeout_ms, 10_000);
-        assert_eq!(config.inject_max_lines, 200);
+        assert_eq!(config.inject_max_lines, 0);
+        assert_eq!(config.inject_max_line_chars, 0);
         assert_eq!(config.collector_concurrency, 1);
         assert_eq!(config.tidy_window_start_hour, 3);
         assert_eq!(config.tidy_window_end_hour, 8);
@@ -211,6 +211,9 @@ mod tests {
         assert!(bad.validate().is_err());
         let mut bad = config.clone();
         bad.recall_max_items = 9;
+        assert!(bad.validate().is_err());
+        let mut bad = config.clone();
+        bad.inject_max_lines = 1;
         assert!(bad.validate().is_err());
         let mut bad = config;
         bad.tidy_window_end_hour = 2;

@@ -623,9 +623,25 @@ fn inv_mem_17_mechanical_shard_keeps_page_bounded_even_when_model_invalid() {
         .collect();
     assert_eq!(ids_found, expected, "no mechanical shard entry may be lost");
     let rendered = render_context(&view, &MemoryConfig::default(), "2027-01-02", None)
-        .expect("rendered sharded directory");
-    assert!(rendered.contains("- page:rules/part-01.md"));
-    assert!(rendered.contains("memory_read"));
+        .expect("rendered sharded entries");
+    assert_eq!(
+        rendered
+            .lines()
+            .filter(|line| line.starts_with("## R-"))
+            .count(),
+        8,
+        "all sharded active entries must be injected in full"
+    );
+    assert!(rendered.contains("Rule 1"));
+    assert!(rendered.contains("rule body 1"));
+    assert!(rendered.contains("page: rules/part-01.md"));
+    assert_eq!(
+        rendered
+            .lines()
+            .filter(|line| line.starts_with("<memory_") && line.ends_with('>'))
+            .count(),
+        2
+    );
     drop(store);
 }
 

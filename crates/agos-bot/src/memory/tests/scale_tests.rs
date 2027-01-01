@@ -180,8 +180,9 @@ fn synthetic_365_day_journal_pages_and_bounded_search_inv_mem_10_18() {
 }
 
 #[test]
-fn render_injection_bounded_with_many_active_entries_inv_mem_18() {
-    // INV-MEM-18: total line budget default 200 with exact omission counts.
+fn render_injection_full_with_many_active_entries_inv_mem_18() {
+    // INV-MEM-18: current injection has no hard cap and expands every active
+    // entry in full without omission notices.
     let fixture = Fixture::new("scale-render");
     let bot_id = fixture.bot_id();
     let msg = fixture.msg_id();
@@ -207,17 +208,27 @@ fn render_injection_bounded_with_many_active_entries_inv_mem_18() {
     );
     let config = MemoryConfig::default();
     let rendered = render_context(&view, &config, "2027-01-01", None).expect("render");
-    let rule_lines = rendered
+    let entry_headers = rendered
         .lines()
-        .filter(|line| line.starts_with("- [R-"))
+        .filter(|line| line.starts_with("## R-"))
         .count();
-    assert_eq!(rule_lines, 200);
-    assert!(rendered.contains("[R-0200]"));
-    assert!(!rendered.contains("[R-0201]"));
-    assert!(rendered.contains("rules: 100 omitted"));
+    assert_eq!(entry_headers, 300, "all active entries must be expanded");
+    assert!(rendered.contains("## R-0001"));
+    assert!(rendered.contains("## R-0200"));
+    assert!(rendered.contains("## R-0300"));
+    assert!(rendered.contains("Summary rule 300"));
+    assert!(rendered.contains("body"));
+    assert_eq!(
+        rendered
+            .lines()
+            .filter(|line| line.starts_with("<memory_") && line.ends_with('>'))
+            .count(),
+        2,
+        "only usage and rules memory sections may appear"
+    );
     let wrapped = render_context(&view, &config, "2027-01-01", None).expect("render again");
     assert_eq!(rendered, wrapped);
-    // Stored entry count is untouched by display omission.
+    // Stored entry count is untouched by rendering.
     assert_eq!(
         view.page(&PagePath::parse("rules.md").unwrap())
             .unwrap()
@@ -225,19 +236,15 @@ fn render_injection_bounded_with_many_active_entries_inv_mem_18() {
             .len(),
         300
     );
-    let small = MemoryConfig {
+    // Retained budget fields have no effect on current rendering.
+    let reserved = MemoryConfig {
         inject_max_lines: 5,
+        inject_max_line_chars: 5,
         ..MemoryConfig::default()
     };
-    let small_rendered = render_context(&view, &small, "2027-01-01", None).expect("small render");
-    assert_eq!(
-        small_rendered
-            .lines()
-            .filter(|line| line.starts_with("- [R-"))
-            .count(),
-        5
-    );
-    assert!(small_rendered.contains("rules: 295 omitted"));
+    let reserved_rendered =
+        render_context(&view, &reserved, "2027-01-01", None).expect("reserved render");
+    assert_eq!(reserved_rendered, rendered);
 }
 
 #[test]
@@ -301,13 +308,21 @@ fn mechanical_shard_safety_valve_end_to_end_inv_mem_17_8() {
     }
     assert!(child_pages >= 2);
     assert_eq!(after_ids, before_ids, "no entry may be lost");
-    // Render now uses sharded mode with generated page directory and read guidance.
+    // Render injects full active entries from every healthy shard page.
     let rendered = render_context(&store.view(), &MemoryConfig::default(), "2027-01-01", None)
         .expect("render sharded");
-    assert!(rendered.contains("page:rules/part-01.md"));
-    assert!(rendered.contains("memory_read"));
-    assert!(!rendered.contains("Summary rule"));
-    assert!(!rendered.contains("Rule 1"));
+    assert!(rendered.contains("page: rules/part-01.md"));
+    assert!(rendered.contains("## R-0001"));
+    assert!(rendered.contains("Rule 1"));
+    assert!(rendered.contains("rule body 1"));
+    assert!(rendered.contains("Rule 8"));
+    assert_eq!(
+        rendered
+            .lines()
+            .filter(|line| line.starts_with("<memory_") && line.ends_with('>'))
+            .count(),
+        2
+    );
 
     // Frozen and degraded pages are never mechanically moved.
     store

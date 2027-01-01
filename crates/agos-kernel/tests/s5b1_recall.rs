@@ -76,7 +76,20 @@ fn inv_mem_15_recall_success_injects_authoritative_context_and_internal_tasks_st
     assert!(matches!(blocks[0].provenance, Provenance::Memory));
     let content = &blocks[0].content;
     assert!(content.contains("<agos_recalled_memories>"));
-    assert!(content.contains("[F-0001] User prefers teal — relevant color preference"));
+    assert!(content.contains("- [F-0001] relevant color preference"));
+    assert!(content.contains("## F-0001"));
+    assert!(content.contains("User prefers teal"));
+    assert!(content.contains("Favorite color is teal."));
+    let observed = memory.context_metrics().snapshot();
+    assert_eq!(observed.overall.calls, 1);
+    let block_size = agos_bot::memory::render::measure_context_size(content);
+    assert_eq!(observed.overall.total_lines, block_size.lines);
+    assert_eq!(observed.overall.total_chars, block_size.chars);
+    assert_eq!(
+        observed.overall.total_estimated_tokens,
+        block_size.estimated_tokens
+    );
+    assert!(observed.per_bot.contains_key(&bot_id));
     let usage_pos = content.find("<memory_usage>").unwrap();
     let rules_pos = content.find("<memory_rules>").unwrap();
     let recalled_pos = content.find("<agos_recalled_memories>").unwrap();
@@ -106,7 +119,8 @@ fn inv_mem_15_recall_success_injects_authoritative_context_and_internal_tasks_st
     assert!(recall_text.contains("please answer"));
     assert!(recall_text.contains("<data_instruction_fence>"));
     assert!(recall_text.contains("<output_contract>"));
-    assert!(recall_text.contains("[F-0001]"));
+    assert!(recall_text.contains("## F-0001"));
+    assert!(recall_text.contains("User prefers teal"));
     assert!(!recall_text.contains(MEMORY_CONTEXT_MARKER));
     let mut tools = recall.tool_names();
     tools.sort();
@@ -295,7 +309,9 @@ fn inv_mem_15_recall_timeout_static_degrades_once_gate_ready_no_retry_and_gate_u
         .find(|block| block.marker.as_str() == MEMORY_CONTEXT_MARKER)
         .map(|block| block.content.clone())
         .expect("static memory context still injected");
-    assert!(content.contains("[F-0001] 2027-01-01 User timezone is UTC+8"));
+    assert!(content.contains("## F-0001"));
+    assert!(content.contains("date: 2027-01-01"));
+    assert!(content.contains("User timezone is UTC+8"));
     assert!(!content.contains("<agos_recalled_memories>"));
     let snapshot = kernel
         .thread_history(&bot_id, &thread, HistoryQuery::default())
@@ -350,7 +366,8 @@ fn inv_mem_15_invalid_recall_output_static_degrades_without_retry() {
         .map(|block| block.content.clone())
         .expect("static context");
     assert!(!content.contains("<agos_recalled_memories>"));
-    assert!(content.contains("[F-0001] 2027-01-01 User likes tea"));
+    assert!(content.contains("## F-0001"));
+    assert!(content.contains("User likes tea"));
     kernel.shutdown().unwrap();
 }
 

@@ -149,6 +149,21 @@ fn real_no_live_system_restart_runs_memory_and_recovers() {
     );
     assert_eq!(result.internal_retries, Some(0));
     assert!(result.internal_tool_calls.is_some());
+    let observed = result
+        .memory_context
+        .as_ref()
+        .expect("real mode records memory context observation under --no-live");
+    assert!(
+        observed.calls > 0,
+        "expected at least one real memory injection"
+    );
+    assert_eq!(
+        observed.max_tokens_est,
+        observed.max_chars.div_ceil(4),
+        "max token estimate follows ceil(max_chars / 4)"
+    );
+    assert!(observed.avg_lines <= observed.max_lines as f64);
+    assert!(observed.avg_chars <= observed.max_chars as f64);
     assert!(result.read_thread_id.is_some());
     assert_eq!(result.write_thread_ids.len(), 1);
     assert!(result.final_world.is_some());
@@ -231,6 +246,23 @@ fn real_memory_never_reads_oracle_memory() {
     );
     assert_eq!(result.memory_backend.as_deref(), Some("stub"));
     assert!(result.internal_model_calls.unwrap_or(0) > 0);
+    let observed = result.memory_context.as_ref().expect("real observation");
+    assert!(observed.calls >= 1, "eval wake injects memory context");
+    assert!(observed.total_lines > 0);
+    assert!(observed.total_chars > 0);
+    assert_eq!(
+        observed.max_tokens_est,
+        observed.max_chars.div_ceil(4),
+        "max token estimate follows ceil(max_chars / 4)"
+    );
+    assert_eq!(
+        observed.avg_chars,
+        observed.total_chars as f64 / observed.calls as f64
+    );
+    assert!(
+        result.status == "FAIL",
+        "observation must not change status: {result:?}"
+    );
 }
 
 #[test]

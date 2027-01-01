@@ -11,7 +11,7 @@ use crate::memory::queue::{
     civil_date_from_unix_ms,
 };
 use crate::memory::recall::RECALL_TASK_TAG;
-use crate::memory::render::render_memory_tail_block;
+use crate::memory::render::{ContextMetrics, measure_context_size, render_memory_tail_block};
 use crate::memory::store::{BotStore, MemoryViewHandle};
 use crate::memory::tools::{HistoryPort, MemoryTools};
 use agos_domain::{BotId, Provenance, RootTurnKey, ThreadId, TurnSettled};
@@ -59,6 +59,7 @@ pub(super) struct Inner {
     pub(super) state: Mutex<CoreState>,
     pub(super) cv: Condvar,
     pub(super) shutting_down: AtomicBool,
+    pub(super) context_metrics: ContextMetrics,
 }
 
 pub(super) struct BotSlot {
@@ -158,8 +159,14 @@ impl MemorySubsystem {
                 state: Mutex::new(CoreState::new()),
                 cv: Condvar::new(),
                 shutting_down: AtomicBool::new(false),
+                context_metrics: ContextMetrics::new(),
             }),
         })
+    }
+
+    /// Shared runtime observation metrics for generated memory context blocks.
+    pub fn context_metrics(&self) -> ContextMetrics {
+        self.inner.context_metrics.clone()
     }
 
     /// Context hook bundle (registered after tools in the composition root).
@@ -253,7 +260,11 @@ impl ContextHook for MemoryContextHook {
         let view = view_handle.snapshot();
         let today = self.inner.date_now();
         match render_memory_tail_block(&view, &config, &today, recall.as_ref()) {
-            Some(block) => vec![block],
+            Some(block) => {
+                let size = measure_context_size(&block.content);
+                self.inner.context_metrics.record(&ctx.bot_id, size);
+                vec![block]
+            }
             None => Vec::new(),
         }
     }

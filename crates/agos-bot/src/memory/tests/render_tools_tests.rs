@@ -1079,13 +1079,14 @@ fn render_order_budget_determinism_and_no_canonical_write_inv_mem_18() {
         positions.windows(2).all(|pair| pair[0] < pair[1]),
         "{positions:?}"
     );
-    assert!(rendered.contains("- [R-0001] Rule alpha"));
-    assert!(rendered.contains("directly relevant line two"));
+    assert!(rendered.contains("## R-0001"));
+    assert!(rendered.contains("Rule alpha\nbody"));
+    assert!(rendered.contains("- [R-0001] directly relevant line two"));
     assert!(!rendered.contains("R-9999"));
     assert_eq!(
         rendered.matches("R-0001").count(),
         2,
-        "rule line + recalled line"
+        "full entry header + recalled hint"
     );
     let index_section = rendered
         .split("<memory_index>")
@@ -1094,7 +1095,9 @@ fn render_order_budget_determinism_and_no_canonical_write_inv_mem_18() {
     let newer_pos = index_section.find("Fact newer").unwrap();
     let older_pos = index_section.find("Fact older").unwrap();
     assert!(newer_pos < older_pos, "facts index newest first");
-    assert!(rendered.contains("- [K-0001] 2027-01-03 Knowledge item"));
+    assert!(rendered.contains("## K-0001"));
+    assert!(rendered.contains("date: 2027-01-03"));
+    assert!(rendered.contains("Knowledge item\nbody"));
 
     // Empty store renders None; unavailable view renders None.
     let fixture_empty = Fixture::new("render-empty");
@@ -1119,9 +1122,11 @@ fn render_order_budget_determinism_and_no_canonical_write_inv_mem_18() {
     assert!(!rendered_degraded.contains("Broken fact"));
     assert!(rendered_degraded.contains("Rule alpha"));
 
-    // Multi-section budget precision: rules fill budget, recalled/index omitted.
+    // No truncation: all active entries stay injected even if reserved budget
+    // fields are non-zero on an unvalidated config object.
     let tiny = MemoryConfig {
         inject_max_lines: 1,
+        inject_max_line_chars: 1,
         ..MemoryConfig::default()
     };
     let fixture3 = Fixture::new("render-tiny");
@@ -1168,17 +1173,23 @@ fn render_order_budget_determinism_and_no_canonical_write_inv_mem_18() {
     );
     let tiny_rendered =
         render_context(&store3.view(), &tiny, "2027-01-01", Some(&recall3)).expect("tiny");
-    assert!(tiny_rendered.contains("[R-0001]"));
-    assert!(!tiny_rendered.contains("[R-0002]"));
-    assert!(tiny_rendered.contains("rules: 1 omitted"));
-    assert!(tiny_rendered.contains("recalled: 1 omitted"));
-    assert!(tiny_rendered.contains("index: 1 omitted"));
-    assert!(tiny_rendered.contains("<memory_omission>"));
+    assert!(tiny_rendered.contains("## R-0001"));
+    assert!(tiny_rendered.contains("## R-0002"));
+    assert!(tiny_rendered.contains("## F-0001"));
+    assert!(tiny_rendered.contains("- [R-0002] relevant"));
+    assert_eq!(
+        tiny_rendered
+            .lines()
+            .filter(|line| line.starts_with("<memory_") && line.ends_with('>'))
+            .count(),
+        3,
+        "only usage/rules/index memory sections may appear"
+    );
 }
 
 #[test]
-fn render_sharded_sections_include_header_directory_and_read_guidance_inv_mem_18() {
-    // INV-MEM-18: sharded kind renders root header + generated page directory + read guidance.
+fn render_sharded_sections_include_full_entry_bodies_inv_mem_18() {
+    // INV-MEM-18: sharded kind injects full active entries from shard pages.
     let fixture = Fixture::new("render-sharded");
     let bot_id = fixture.bot_id();
     let msg = fixture.msg_id();
@@ -1202,11 +1213,19 @@ fn render_sharded_sections_include_header_directory_and_read_guidance_inv_mem_18
         .expect("seed shard");
     let rendered = render_context(&store.view(), &MemoryConfig::default(), "2027-01-01", None)
         .expect("render");
-    assert!(rendered.contains("header: Custom root header"));
-    assert!(rendered.contains("- page:knowledge/topic.md (1 entries)"));
+    assert!(rendered.contains("## K-0001"));
+    assert!(rendered.contains("page: knowledge/topic.md"));
+    assert!(rendered.contains("Shard knowledge\nbody"));
     assert!(rendered.contains("memory_read"));
-    assert!(rendered.contains("page:knowledge/topic.md"));
-    assert!(!rendered.contains("Shard knowledge"));
+    assert!(!rendered.contains("- page:knowledge/topic.md"));
+    assert_eq!(
+        rendered
+            .lines()
+            .filter(|line| line.starts_with("<memory_") && line.ends_with('>'))
+            .count(),
+        2,
+        "only usage and index memory sections may appear"
+    );
     let block =
         render_memory_tail_block(&store.view(), &MemoryConfig::default(), "2027-01-01", None)
             .expect("tail block");
@@ -1218,7 +1237,7 @@ fn render_sharded_sections_include_header_directory_and_read_guidance_inv_mem_18
 
 #[test]
 fn prompt_versions_are_recorded_tokens() {
-    assert_eq!(USAGE_PROMPT_VERSION, "usage@1");
+    assert_eq!(USAGE_PROMPT_VERSION, "usage@2");
     assert_eq!(RECALL_PROMPT_VERSION, "recall@1");
     assert_eq!(COLLECT_PROMPT_VERSION, "collect@1");
     assert_eq!(TIDY_PROMPT_VERSION, "tidy@2");

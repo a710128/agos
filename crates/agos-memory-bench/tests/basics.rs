@@ -143,6 +143,7 @@ fn evalmode_skip_marks_eval_skipped_after_playback() {
     assert!(result.final_world.is_some());
     assert_eq!(result.memory_backend, None);
     assert_eq!(result.internal_model_calls, None);
+    assert!(result.memory_context.is_none());
 }
 
 #[test]

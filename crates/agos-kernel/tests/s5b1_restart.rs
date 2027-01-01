@@ -124,7 +124,8 @@ fn inv_mem_15_restart_open_root_static_degrades_and_next_user_turn_runs_gate() {
         .find(|block| block.marker.as_str() == MEMORY_CONTEXT_MARKER)
         .map(|block| block.content.clone())
         .expect("static memory context on recovered turn");
-    assert!(recovered_content.contains("[F-0001] 2027-01-01 User favorite editor is vim"));
+    assert!(recovered_content.contains("## F-0001"));
+    assert!(recovered_content.contains("User favorite editor is vim"));
     assert!(!recovered_content.contains("<agos_recalled_memories>"));
 
     // New user turn on the same thread runs the normal gate.
@@ -146,7 +147,9 @@ fn inv_mem_15_restart_open_root_static_degrades_and_next_user_turn_runs_gate() {
         .map(|block| block.content.clone())
         .expect("memory context on new turn");
     assert!(new_content.contains("<agos_recalled_memories>"));
-    assert!(new_content.contains("[F-0001] User favorite editor is vim — editor preference"));
+    assert!(new_content.contains("- [F-0001] editor preference"));
+    assert!(new_content.contains("## F-0001"));
+    assert!(new_content.contains("User favorite editor is vim"));
     assert!(
         memory.diagnostics().is_empty(),
         "{:?}",

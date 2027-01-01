@@ -29,14 +29,14 @@
 | `agos-storage` | L0 | SQLite 适配：`event_log` 唯一真相、`history_segments`、`forks`、投影表、链组合查询、恢复快照、`load_history_graph`、rebuild、段图 fail-closed 校验、全局 FIFO writer | `agos-domain`, `rusqlite` |
 | `agos-runtime-host` | L0 | 进程级宿主原语：共享执行池、全局定时线程、`SchedulerHost` 驱动循环；经注入 sink 投递调度决策；不持 thread 类型 | `agos-domain`, `agos-scheduler` |
 | `agos-kernel` | L1 | 薄编排：两阶段构造、注册表、facade、subscribe 接线、启动/恢复装配、端口实现（`ThreadHost/HookHost/BotThreadHost`）、hook 固定顺序注册、`ExtensionRuntime` 注册表、`wait_for_extension_idle`、retire/ephemeral 清理 | L0 全部 + `agos-bot` |
-| `agos-bot` | L1 | Bot 聚合/生命周期事件、`BotDirectory` 所有权树、确定性级联与重启收敛计划、memory 模块（store/journal/render/queue/recall/collect/tidy/只读工具/prompts/fs）与 `MemorySubsystem` | `agos-domain`, `agos-thread`, `agos-model`, `serde_json` |
+| `agos-bot` | L1 | Bot 聚合/生命周期事件、`BotDirectory` 所有权树、确定性级联与重启收敛计划、memory 模块（store/journal/render/queue/recall/collect/tidy/只读工具/prompts/fs/注入尺寸观测）与 `MemorySubsystem` | `agos-domain`, `agos-thread`, `agos-model`, `serde_json` |
 | `agos-protocol` | L2 | JSON-RPC 2.0 + NDJSON 编解码、方法表、错误码；无事件 DTO | `serde`, `serde_json`, `agos-domain` |
 | `agos-tools` | L2 | Tool 注册/派发/参数校验/幂等守卫/只读 ledger 端口、Job/wait/subagent 引擎与通知、waitability/工具失效注记、`ContextHook`/`LifecycleObserver`/`ExtensionRuntime` 适配；fake 仅 `test-support` feature；不接触 storage 类型/SQL | `agos-domain`, `agos-thread`, `agos-model`, `serde_json` |
 | `agos-model-rig` | L2 | 唯一接触 rig-core/tokio/HTTP 的真实驱动适配（角色/缓存/推理内容渲染、错误映射、取消、共享 tokio runtime） | `agos-model`, `rig-core`, `tokio`, `reqwest`, `futures`, `serde_json`（`reqwest` 为白名单内外部依赖，当前经 rig-core `reqwest` feature 启用共享客户端） |
 | `agos-server` | L2 | 产品组合根：构造 driver/tools/memory/storage 适配器并注入 kernel；UDS、EventHub、`config.toml`、v0 RPC、Internal 过滤、`thread.get` 组合历史 | `agos-kernel`, `agos-bot`, `agos-protocol`, `agos-tools`, `agos-model-rig`, `agos-storage`, `agos-domain`, `agos-model`, `agos-thread`, `agos-scheduler`, `agos-runtime-host`, `serde`, `serde_json`, `toml` |
 | `agos-cli` | L2 | lib=client（连接/请求/订阅/快照对账）、bin=CLI `agos` | `agos-protocol`, `agos-domain`, `serde`, `serde_json` |
 | `agos-testkit` | L2 测试 | dev-only 夹具：临时 home、mock 脚本、fake server、wait helper | `agos-protocol`, `serde_json`；仅可出现在 `[dev-dependencies]` |
-| `agos-memory-bench` | L2 测试 | test-only、`publish = false`：80 例 runner、scripted/live driver、no/naive/oracle/real、LLM judge | `agos-kernel`, `agos-model`, `agos-model-rig`, `agos-tools`, `agos-storage`, `agos-thread`, `agos-domain`, `agos-bot`, `agos-runtime-host`, `serde`, `serde_json` |
+| `agos-memory-bench` | L2 测试 | test-only、`publish = false`：80 例 runner、scripted/live driver、no/naive/oracle/real、LLM judge、非评分注入尺寸观测字段 | `agos-kernel`, `agos-model`, `agos-model-rig`, `agos-tools`, `agos-storage`, `agos-thread`, `agos-domain`, `agos-bot`, `agos-runtime-host`, `serde`, `serde_json` |
 
 - 各 crate 只声明实际需要的允许子集（`agos-memory-bench` 显式 `publish = false`、仅作第二测试组合根，不经 UDS/config；`agos-model-rig` 正常依赖仅 `agos-model` + 白名单内 `rig-core`/`tokio`/`futures`/`serde_json`，`reqwest` 由 rig-core `reqwest` feature 启用并保留为白名单外部依赖；其他 crate 禁止 rig-core/tokio/reqwest/futures）；后续切片按矩阵补依赖，绝不超出允许集合。`agos-domain` 的 `[dev-dependencies]` 仅额外允许 `serde_json`（tests/ wire 形状断言）；`agos-kernel` dev 额外允许 `agos-tools`（`test-support`）；`agos-server` dev 额外允许 `agos-tools`（`test-support` fakes）、`agos-cli`（client e2e）与 `agos-testkit`（L2 dev-only，normal 不依赖 cli/kernel 反向）；`agos-cli` dev 允许 `agos-testkit`；其余 crate dev 仅允许 `agos-testkit`，`agos-model-rig` dev/build 不额外放行外部重依赖。`agos-tools` 的 `test-support` feature 不增加依赖，仅编译测试 fake。
 - 每个 crate `src/lib.rs`/`src/main.rs` 顶部：`#![forbid(unsafe_code)]` + `//! Spec: docs/architecture/<归属>.md` + 简短模块占位；bin crate 仅占位；`agos-bot` 保留 `memory/` 目录与子模块占位。
@@ -75,6 +75,7 @@ L0: thread ─▶ domain, model            （不依赖 scheduler/storage/runtim
 | `ThreadHost`、`HookHost`、`HistorySource`、`HistorySourceError`、`ContextHook`、`ToolSource`、`LifecycleObserver`、`PreResponseGate`、`ExtensionRuntime`、`ToolSpec`、`ToolPolicy`、`TaskSpec`、`ForkOptions`、`ForkPoint`、`TaskContext`、`PreResponseCtx`、`GateDecision/GateOutcome`、`IdleStatus`、`TimerKey/TimerGuard`、`DeadlineToken`、`TaskWindow/ProjectionScope` | `agos-thread` | kernel 实现/注册；bot/tools 消费；thread 源码零 memory 术语 |
 | `BotThreadHost`（`close_thread`） | `agos-bot`（消费方定义） | kernel 实现 |
 | `MemoryConfig/MemorySubsystem` | `agos-bot` | server/bench 构造；值与校验唯一定义在 bot |
+| `ContextSize/ContextSizeStats/ContextMetrics/ContextMetricsSnapshot` | `agos-bot`（`memory::render`） | 注入尺寸观测唯一定义；测试/bench 只经公开 API 与 `MemorySubsystem::context_metrics()` 读取 |
 
 - kernel 不定义任何端口 trait；bot/tools 不依赖 kernel（依赖倒置经 trait 对象注入）。
 - 事件全部定义在 domain；扩展构造只依赖 ports；模块入口注释 `Spec: docs/architecture/<归属>.md`。

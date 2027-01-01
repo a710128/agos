@@ -36,7 +36,8 @@ pub use judge::{
 };
 pub use memory::{InternalDriver, InternalStats, MemoryMode, NAIVE_MEMORY_HEADER};
 pub use report::{
-    CaseResult, LlmJudgeSummary, RunReport, Summary, redact, render_markdown, write_reports,
+    CaseResult, LlmJudgeSummary, MemoryContextStats, RunReport, Summary, redact, render_markdown,
+    write_reports,
 };
 pub use retry::{
     DEFAULT_MAX_RETRIES, DEFAULT_RETRY_BASE_MS, DEFAULT_RETRY_JITTER_FRACTION,

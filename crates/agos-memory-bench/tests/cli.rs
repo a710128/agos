@@ -161,6 +161,16 @@ fn real_no_live_cli_dry_run_on_existing_case_succeeds() {
     assert_eq!(result["status"], "SKIPPED");
     assert_eq!(result["memory_backend"], "stub");
     assert_eq!(result["internal_retries"], 0);
+    assert!(
+        result["memory_context"]["calls"].as_u64().unwrap_or(0) > 0,
+        "real no-live report must include memory_context observation: {result}"
+    );
+    assert_eq!(
+        report["summary"]["memory_context"]["calls"],
+        result["memory_context"]["calls"]
+    );
+    let markdown = std::fs::read_to_string(out.join("report.md")).expect("report.md");
+    assert!(markdown.contains("Memory Context Observation (non-scoring)"));
     let _ = std::fs::remove_dir_all(out);
 }
 

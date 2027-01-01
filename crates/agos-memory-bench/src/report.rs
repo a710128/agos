@@ -12,6 +12,69 @@ use crate::judge::LlmJudgeResult;
 use crate::retry::{ModelErrorInfo, RetryAttemptRecord};
 use crate::tools::ToolCallLog;
 
+/// Non-scoring observation of injected `<agos_memory_context>` sizes.
+///
+/// `lines` is the line count, `chars` is the Unicode scalar count of the full
+/// rendered block (including tags), and `tokens_est = ceil(chars / 4)`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct MemoryContextStats {
+    /// Number of generated memory context blocks.
+    pub calls: u64,
+    /// Total lines across generated blocks.
+    pub total_lines: u64,
+    /// Average lines per generated block.
+    pub avg_lines: f64,
+    /// Maximum lines in one generated block.
+    pub max_lines: u64,
+    /// Total characters across generated blocks.
+    pub total_chars: u64,
+    /// Average characters per generated block.
+    pub avg_chars: f64,
+    /// Maximum characters in one generated block.
+    pub max_chars: u64,
+    /// Total estimated tokens across generated blocks.
+    pub total_tokens_est: u64,
+    /// Average estimated tokens per generated block.
+    pub avg_tokens_est: f64,
+    /// Maximum estimated tokens in one generated block.
+    pub max_tokens_est: u64,
+}
+
+impl MemoryContextStats {
+    /// Build one observation aggregate from totals and maxima.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_totals(
+        calls: u64,
+        total_lines: u64,
+        max_lines: u64,
+        total_chars: u64,
+        max_chars: u64,
+        total_tokens_est: u64,
+        max_tokens_est: u64,
+    ) -> Self {
+        Self {
+            calls,
+            total_lines,
+            avg_lines: average(total_lines, calls),
+            max_lines,
+            total_chars,
+            avg_chars: average(total_chars, calls),
+            max_chars,
+            total_tokens_est,
+            avg_tokens_est: average(total_tokens_est, calls),
+            max_tokens_est,
+        }
+    }
+}
+
+fn average(total: u64, calls: u64) -> f64 {
+    if calls == 0 {
+        0.0
+    } else {
+        total as f64 / calls as f64
+    }
+}
+
 /// One case x memory mode result.
 #[derive(Debug, Clone, Serialize)]
 pub struct CaseResult {
@@ -81,6 +144,9 @@ pub struct CaseResult {
     /// Internal background tool steps in real memory mode.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub internal_tool_steps: Option<u32>,
+    /// Non-scoring observation of injected memory context sizes (real mode).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_context: Option<MemoryContextStats>,
     /// Optional LLM rubric judge verdict (present only with `--llm-judge`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub llm_judge: Option<LlmJudgeResult>,
@@ -126,6 +192,7 @@ impl CaseResult {
             internal_retries: None,
             internal_tool_calls: None,
             internal_tool_steps: None,
+            memory_context: None,
             llm_judge: None,
         }
     }
@@ -169,6 +236,9 @@ pub struct Summary {
     pub skipped: usize,
     /// UNSUPPORTED count.
     pub unsupported: usize,
+    /// Non-scoring aggregate memory context size observation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_context: Option<MemoryContextStats>,
     /// LLM judge counts (present only when the judge was enabled).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub llm_judge: Option<LlmJudgeSummary>,
@@ -183,6 +253,8 @@ impl Summary {
         };
         let mut judge = LlmJudgeSummary::default();
         let mut judge_enabled = false;
+        let mut memory_context = MemoryContextStats::default();
+        let mut memory_context_seen = false;
         for result in results {
             match result.status.as_str() {
                 "PASS" => summary.passed += 1,
@@ -192,6 +264,23 @@ impl Summary {
                 "SKIPPED" => summary.skipped += 1,
                 "UNSUPPORTED" => summary.unsupported += 1,
                 _ => {}
+            }
+            if let Some(observed) = &result.memory_context {
+                memory_context_seen = true;
+                memory_context.calls = memory_context.calls.saturating_add(observed.calls);
+                memory_context.total_lines = memory_context
+                    .total_lines
+                    .saturating_add(observed.total_lines);
+                memory_context.max_lines = memory_context.max_lines.max(observed.max_lines);
+                memory_context.total_chars = memory_context
+                    .total_chars
+                    .saturating_add(observed.total_chars);
+                memory_context.max_chars = memory_context.max_chars.max(observed.max_chars);
+                memory_context.total_tokens_est = memory_context
+                    .total_tokens_est
+                    .saturating_add(observed.total_tokens_est);
+                memory_context.max_tokens_est =
+                    memory_context.max_tokens_est.max(observed.max_tokens_est);
             }
             if let Some(llm_judge) = &result.llm_judge {
                 judge_enabled = true;
@@ -207,6 +296,13 @@ impl Summary {
         }
         if judge_enabled {
             summary.llm_judge = Some(judge);
+        }
+        if memory_context_seen {
+            memory_context.avg_lines = average(memory_context.total_lines, memory_context.calls);
+            memory_context.avg_chars = average(memory_context.total_chars, memory_context.calls);
+            memory_context.avg_tokens_est =
+                average(memory_context.total_tokens_est, memory_context.calls);
+            summary.memory_context = Some(memory_context);
         }
         summary
     }
@@ -387,6 +483,25 @@ pub fn render_markdown(report: &RunReport) -> String {
     ));
     out.push_str(&format!("| Total | {} |\n\n", report.summary.total));
 
+    if let Some(observed) = &report.summary.memory_context {
+        out.push_str("### Memory Context Observation (non-scoring)\n\n");
+        out.push_str("Observed size of injected `<agos_memory_context>` blocks; not used for grading, status, or exit code. `lines` = line count, `chars` = Unicode scalar count (including tags), `tokens_est` = ceil(chars / 4).\n\n");
+        out.push_str("| Metric | Value |\n| --- | ---: |\n");
+        out.push_str(&format!("| Calls | {} |\n", observed.calls));
+        out.push_str(&format!(
+            "| Lines (avg / max) | {:.2} / {} |\n",
+            observed.avg_lines, observed.max_lines
+        ));
+        out.push_str(&format!(
+            "| Chars (avg / max) | {:.2} / {} |\n",
+            observed.avg_chars, observed.max_chars
+        ));
+        out.push_str(&format!(
+            "| Tokens est (avg / max) | {:.2} / {} |\n\n",
+            observed.avg_tokens_est, observed.max_tokens_est
+        ));
+    }
+
     if let Some(judge) = &report.summary.llm_judge {
         out.push_str("### LLM Judge Summary\n\n");
         out.push_str("| Judge Status | Count |\n| --- | ---: |\n");
@@ -466,6 +581,18 @@ pub fn render_markdown(report: &RunReport) -> String {
         ) {
             out.push_str(&format!(
                 "- Internal background stats: model_calls={calls}, retries={retries}, tool_calls={tools}, tool_steps={steps}\n"
+            ));
+        }
+        if let Some(observed) = &result.memory_context {
+            out.push_str(&format!(
+                "- Memory context observation (non-scoring): calls={}, avg_lines={:.2}, max_lines={}, avg_chars={:.2}, max_chars={}, avg_tokens_est={:.2}, max_tokens_est={}\n",
+                observed.calls,
+                observed.avg_lines,
+                observed.max_lines,
+                observed.avg_chars,
+                observed.max_chars,
+                observed.avg_tokens_est,
+                observed.max_tokens_est,
             ));
         }
         if let Some(error) = &result.error {
@@ -647,5 +774,59 @@ mod tests {
                 .contains("## Results")
         );
         let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn memory_context_observation_aggregates_without_changing_status() {
+        let mut first = CaseResult::early(
+            &sample_case(),
+            "real",
+            "model",
+            Status::Fail,
+            String::new(),
+            false,
+        );
+        first.memory_context = Some(MemoryContextStats::from_totals(2, 20, 12, 200, 120, 50, 30));
+        let mut second = CaseResult::early(
+            &sample_case(),
+            "real",
+            "model",
+            Status::Error,
+            "boom".to_owned(),
+            true,
+        );
+        second.memory_context = Some(MemoryContextStats::from_totals(1, 4, 4, 40, 40, 10, 10));
+        let report = RunReport::new(
+            "real".to_owned(),
+            "model".to_owned(),
+            "http://127.0.0.1".to_owned(),
+            true,
+            1,
+            5,
+            vec![first, second],
+        );
+        assert_eq!(report.summary.failed, 1);
+        assert_eq!(report.summary.errors, 1);
+        assert_eq!(report.summary.passed, 0);
+        let observed = report.summary.memory_context.as_ref().expect("aggregate");
+        assert_eq!(observed.calls, 3);
+        assert_eq!(observed.total_lines, 24);
+        assert_eq!(observed.max_lines, 12);
+        assert_eq!(observed.total_chars, 240);
+        assert_eq!(observed.max_chars, 120);
+        assert_eq!(observed.total_tokens_est, 60);
+        assert_eq!(observed.max_tokens_est, 30);
+        assert_eq!(observed.avg_lines, 8.0);
+        assert_eq!(observed.avg_chars, 80.0);
+        assert_eq!(observed.avg_tokens_est, 20.0);
+        let markdown = render_markdown(&report);
+        assert!(markdown.contains("Memory Context Observation (non-scoring)"));
+        assert!(markdown.contains("| Calls | 3 |"));
+        assert!(markdown.contains("| Lines (avg / max) | 8.00 / 12 |"));
+        assert!(markdown.contains("avg_lines=10.00, max_lines=12"));
+        let json = serde_json::to_string(&report).expect("json");
+        assert!(json.contains("\"memory_context\""));
+        assert!(json.contains("\"avg_tokens_est\""));
+        assert!(json.contains("\"max_tokens_est\""));
     }
 }

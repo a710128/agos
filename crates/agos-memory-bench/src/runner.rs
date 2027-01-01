@@ -12,6 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agos_bot::MemorySubsystem;
 use agos_bot::memory::config::MemoryConfig;
+use agos_bot::memory::render::{ContextMetrics, ContextMetricsSnapshot};
 use agos_domain::{
     BotId, ContentBlock, Delivery, DeterministicIdGenerator, EventEnvelope, EventPayload,
     HistoryQuery, IdGenerator, InboxItem, ItemType, Message, MessageSource, Provenance,
@@ -34,7 +35,7 @@ use crate::judge::{JudgeClient, LlmJudgeResult, build_judge_prompt, run_llm_judg
 use crate::memory::{
     BaselineContextHook, InternalDriver, InternalStats, MemoryBackend, MemoryMode,
 };
-use crate::report::CaseResult;
+use crate::report::{CaseResult, MemoryContextStats};
 use crate::retry::RetryPolicy;
 use crate::tools::{CaseToolWhitelist, CountingToolSource, ToolPhase, ToolState, WorldToolSource};
 
@@ -394,6 +395,8 @@ struct RunState {
     real_background: Option<Arc<dyn ModelDriver>>,
     case_tools: BTreeSet<String>,
     memory_backend_label: Option<String>,
+    memory_metrics: Option<ContextMetrics>,
+    memory_metrics_accumulated: ContextMetricsSnapshot,
     db_path: PathBuf,
     home_path: PathBuf,
     generation: u64,
@@ -457,6 +460,8 @@ impl RunState {
             real_background,
             case_tools: case.tools.iter().cloned().collect(),
             memory_backend_label,
+            memory_metrics: None,
+            memory_metrics_accumulated: ContextMetricsSnapshot::default(),
             db_path: temp.db_path(),
             home_path: temp.path.clone(),
             generation: 0,
@@ -472,6 +477,9 @@ impl RunState {
     }
 
     fn build_kernel(&mut self) -> Result<(), RunFailure> {
+        if let Some(metrics) = self.memory_metrics.take() {
+            self.memory_metrics_accumulated.merge(&metrics.snapshot());
+        }
         let storage = Storage::open(&self.db_path).map_err(|error| {
             RunFailure::failed(format!(
                 "failed to open storage {}: {error}",
@@ -518,6 +526,7 @@ impl RunState {
             .map_err(|error| {
                 RunFailure::failed(format!("memory subsystem setup failed: {error}"))
             })?;
+            self.memory_metrics = Some(subsystem.context_metrics());
             for hook in subsystem.context_hooks() {
                 context_hooks.push(hook);
             }
@@ -1052,6 +1061,24 @@ impl RunState {
                 .skipped_result("eval turn did not complete; LLM judge skipped")
         };
         let is_real = self.mode == MemoryMode::Real;
+        let memory_context = if is_real {
+            let mut snapshot = self.memory_metrics_accumulated.clone();
+            if let Some(metrics) = &self.memory_metrics {
+                snapshot.merge(&metrics.snapshot());
+            }
+            let stats = snapshot.overall;
+            Some(MemoryContextStats::from_totals(
+                stats.calls,
+                stats.total_lines,
+                stats.max_lines,
+                stats.total_chars,
+                stats.max_chars,
+                stats.total_estimated_tokens,
+                stats.max_estimated_tokens,
+            ))
+        } else {
+            None
+        };
         CaseResult {
             case_id: case.id.clone(),
             memory_type: case.memory_type.clone(),
@@ -1105,6 +1132,7 @@ impl RunState {
             } else {
                 None
             },
+            memory_context,
             llm_judge,
         }
     }
@@ -1215,6 +1243,7 @@ fn failure_result(
         internal_retries: None,
         internal_tool_calls: None,
         internal_tool_steps: None,
+        memory_context: None,
         llm_judge: config
             .judge
             .skipped_result("eval turn did not complete; LLM judge skipped"),
