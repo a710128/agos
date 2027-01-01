@@ -1,0 +1,331 @@
+//! Fork construction, capture points, and init segment publication.
+//!
+//! Spec: docs/architecture/threads.md
+
+use super::*;
+
+fn resolve_priority(point: &ForkPoint, options: &ForkOptions) -> u8 {
+    let origin_base = match options.ownership {
+        Ownership::SourceSubthread => point.source_base_priority,
+        Ownership::BotRootDetached => point.bot_base_priority,
+    };
+    let resolved = match options.priority {
+        PriorityPolicy::EqualSource => origin_base,
+        PriorityPolicy::LowFloor(floor) => floor.max(origin_base),
+        PriorityPolicy::Fixed(value) => value,
+    };
+    match options.ownership {
+        Ownership::SourceSubthread => resolved.max(point.source_base_priority),
+        Ownership::BotRootDetached => resolved,
+    }
+}
+
+impl Thread {
+    /// Construct a fork thread from a captured fork point in process-local state.
+    pub fn from_fork(
+        point: ForkPoint,
+        opts: ForkOptions,
+        env: ThreadEnv,
+    ) -> Result<Arc<Thread>, ForkError> {
+        Self::from_fork_titled(point, opts, env, None)
+    }
+
+    /// Construct a fork thread with an optional title.
+    pub fn from_fork_titled(
+        point: ForkPoint,
+        opts: ForkOptions,
+        env: ThreadEnv,
+        title: Option<String>,
+    ) -> Result<Arc<Thread>, ForkError> {
+        let thread_id = env.host.ids().next_thread_id();
+        let created_at = env.host.now();
+        let priority = resolve_priority(&point, &opts);
+        let driver = opts
+            .driver
+            .as_ref()
+            .map(Arc::clone)
+            .unwrap_or_else(|| Arc::clone(&env.driver));
+        let parent_thread_id = match opts.ownership {
+            Ownership::SourceSubthread => Some(point.source.clone()),
+            Ownership::BotRootDetached => None,
+        };
+        let mut events = Vec::new();
+        let mut messages = Vec::new();
+        events.push(EventEnvelope::for_thread(
+            point.bot.clone(),
+            thread_id.clone(),
+            created_at,
+            EventPayload::ThreadCreated(ThreadCreatedPayload {
+                title: title.clone(),
+                parent_thread_id: parent_thread_id.clone(),
+                priority,
+            }),
+        ));
+        events.push(EventEnvelope::for_thread(
+            point.bot.clone(),
+            thread_id.clone(),
+            created_at,
+            EventPayload::ThreadForked(ThreadForkedPayload {
+                source_thread_id: point.source.clone(),
+                prefix_head_segment_id: point.head.as_ref().map(|head| head.id.clone()),
+                referenced_active_jobs: point.active_jobs.clone(),
+            }),
+        ));
+        for tool in &point.open_tools {
+            let error = agos_domain::TerminalErrorRef::non_retryable(
+                Some("cancelled".to_owned()),
+                "cancelled by fork",
+            );
+            events.push(EventEnvelope::for_thread(
+                point.bot.clone(),
+                thread_id.clone(),
+                created_at,
+                EventPayload::ToolCallFailed(ToolCallFailedPayload {
+                    call_id: tool.call_id.clone(),
+                    error: error.clone(),
+                }),
+            ));
+            let message_id = env.host.ids().next_message_id();
+            let message = Message::new(
+                message_id,
+                thread_id.clone(),
+                MessageSource::Tool {
+                    name: tool.tool_name.clone(),
+                },
+                vec![ContentBlock::tool_result(
+                    tool.call_id.clone(),
+                    "cancelled by fork",
+                    true,
+                    Provenance::Tool {
+                        name: tool.tool_name.clone(),
+                    },
+                )],
+                false,
+                tool.call_id.as_str().to_owned(),
+                created_at,
+            );
+            messages.push(message.clone());
+            events.push(EventEnvelope::for_thread(
+                point.bot.clone(),
+                thread_id.clone(),
+                created_at,
+                EventPayload::MessageAppended(message),
+            ));
+        }
+        let mut history_only_turns = BTreeSet::new();
+        for turn in &point.open_turns {
+            history_only_turns.insert(turn.turn_id.clone());
+            match &turn.state {
+                OpenTurnState::Requested => {
+                    events.push(EventEnvelope::for_thread(
+                        point.bot.clone(),
+                        thread_id.clone(),
+                        created_at,
+                        EventPayload::ModelFailed(ModelFailedPayload {
+                            turn_id: turn.turn_id.clone(),
+                            trigger_message_id: turn.trigger_message_id.clone(),
+                            reply_message_id: turn.reply_message_id.clone(),
+                            error: agos_domain::TerminalErrorRef::non_retryable(
+                                Some("cancelled".to_owned()),
+                                "cancelled by fork",
+                            ),
+                        }),
+                    ));
+                }
+                OpenTurnState::RespondedUncheckpointed {
+                    consumed_message_ids,
+                } => {
+                    events.push(EventEnvelope::for_thread(
+                        point.bot.clone(),
+                        thread_id.clone(),
+                        created_at,
+                        EventPayload::StepCheckpointed(StepCheckpointedPayload {
+                            turn_id: turn.turn_id.clone(),
+                            reply_message_id: turn.reply_message_id.clone(),
+                            consumed_message_ids: consumed_message_ids.clone(),
+                        }),
+                    ));
+                }
+            }
+        }
+        if let Some(hint) = &opts.hint {
+            let message_id = env.host.ids().next_message_id();
+            let metadata = JsonValue::Object(
+                [(
+                    "notice".to_owned(),
+                    JsonValue::String("fork_hint".to_owned()),
+                )]
+                .into_iter()
+                .collect(),
+            );
+            let message = Message::from_parts(
+                message_id,
+                thread_id.clone(),
+                MessageSource::System,
+                Some(agos_domain::ItemType::Synthetic),
+                vec![ContentBlock::text(hint.text.clone(), Provenance::System)],
+                false,
+                "fork_hint",
+                Some(metadata),
+                created_at,
+            );
+            messages.push(message.clone());
+            events.push(EventEnvelope::for_thread(
+                point.bot.clone(),
+                thread_id.clone(),
+                created_at,
+                EventPayload::InboxDelivered(InboxDeliveredPayload {
+                    inbox_id: message.id.clone(),
+                    item_type: agos_domain::ItemType::Synthetic,
+                    message,
+                }),
+            ));
+        }
+        let segment_id = env.host.ids().next_segment_id();
+        let parent_segment = point.head.clone();
+        let parent_id = parent_segment.as_ref().map(|head| head.id.clone());
+        let initial_batch = ThreadEventBatch::new_durable(
+            thread_id.clone(),
+            SegmentMeta {
+                segment_id: segment_id.clone(),
+                parent_segment_id: parent_id,
+            },
+            events.clone(),
+        )
+        .expect("fork init batch is valid");
+        let segment = match parent_segment {
+            Some(parent) => HistorySegment::append_child(
+                &parent,
+                segment_id,
+                thread_id.clone(),
+                events,
+                messages,
+            ),
+            None => Arc::new(HistorySegment::new(
+                segment_id,
+                thread_id.clone(),
+                None,
+                events,
+                messages,
+            )),
+        };
+        let task_instruction = opts.hint.as_ref().map(|hint| hint.text.clone());
+        let state = ThreadState {
+            id: thread_id.clone(),
+            bot_id: point.bot.clone(),
+            title,
+            parent_thread_id,
+            base_priority: priority,
+            bot_base_priority: point.bot_base_priority,
+            durability: opts.durability,
+            ownership: opts.ownership,
+            tool_policy: opts.tool_policy,
+            model_projection: opts.model_projection,
+            task_tag: opts.task_tag,
+            budgets: opts.budgets,
+            lifecycle: LifecycleState::Active,
+            phase: ExecutionPhase::Idle,
+            chain: HistoryChain::from_head(Some(segment)),
+            inbox: InboxStore::default(),
+            pending_gate: None,
+            gate_fence: 0,
+            active: None,
+            active_tools: Vec::new(),
+            active_jobs: Vec::new(),
+            history_only_turns,
+            terminal_error: None,
+            pending_error_for_user: None,
+            error_context: None,
+            closed_notified: false,
+            task_instruction,
+            attempt_counter: 0,
+        };
+        let hooks = env.hooks;
+        Ok(Arc::new(Self {
+            id: thread_id,
+            bot_id: point.bot,
+            state: Mutex::new(state),
+            lane: Mutex::new(LaneState {
+                queue: VecDeque::new(),
+                draining: false,
+            }),
+            subscriptions: SubscriptionRegistry::new(),
+            hooks,
+            host: env.host,
+            hook_host: env.hook_host,
+            driver,
+            initial_batch: Mutex::new(Some(initial_batch)),
+        }))
+    }
+
+    /// Alias for [`Thread::from_fork`].
+    pub fn init_from_fork(
+        point: ForkPoint,
+        opts: ForkOptions,
+        env: ThreadEnv,
+    ) -> Result<Arc<Thread>, ForkError> {
+        Self::from_fork(point, opts, env)
+    }
+
+    /// Capture an immutable fork point from the current state.
+    pub fn capture_fork_point(&self) -> ForkPoint {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut open_tools = Vec::new();
+        for record in &state.active_tools {
+            open_tools.push(OpenToolSnapshot {
+                call_id: record.call_id.clone(),
+                turn_id: record.turn_id.clone(),
+                reply_message_id: record.reply_message_id.clone(),
+                provider_call_id: record.provider_call_id.clone(),
+                tool_name: record.tool_name.clone(),
+                input: record.input.clone(),
+                idempotency_key: record.idempotency_key.clone(),
+                attempt: record.attempt,
+            });
+        }
+        let mut open_turns = Vec::new();
+        if let Some(active) = &state.active {
+            match &active.current {
+                CurrentPhase::ModelInFlight { turn, .. } | CurrentPhase::RetryWait { turn, .. } => {
+                    open_turns.push(OpenTurnSnapshot {
+                        turn_id: turn.turn_id.clone(),
+                        trigger_message_id: turn.trigger_message_id.clone(),
+                        reply_message_id: turn.reply_message_id.clone(),
+                        state: OpenTurnState::Requested,
+                    });
+                }
+                CurrentPhase::ToolsRunning { turn, .. } => {
+                    open_turns.push(OpenTurnSnapshot {
+                        turn_id: turn.turn_id.clone(),
+                        trigger_message_id: turn.trigger_message_id.clone(),
+                        reply_message_id: turn.reply_message_id.clone(),
+                        state: OpenTurnState::RespondedUncheckpointed {
+                            consumed_message_ids: turn.consumed_message_ids.clone(),
+                        },
+                    });
+                }
+                CurrentPhase::BetweenSteps => {}
+            }
+        }
+        ForkPoint {
+            source: state.id.clone(),
+            bot: state.bot_id.clone(),
+            head: state.chain.head.clone(),
+            open_tools,
+            open_turns,
+            active_jobs: state.active_jobs.clone(),
+            source_base_priority: state.base_priority,
+            bot_base_priority: state.bot_base_priority,
+        }
+    }
+
+    /// Capture a fork point through the source lane.
+    pub fn capture_fork_point_via_lane(self: &Arc<Self>) -> ForkPoint {
+        let (tx, rx) = sync_channel(1);
+        self.push_lane(LaneMessage::CaptureReply { reply: tx });
+        rx.recv().expect("lane dropped capture reply")
+    }
+}

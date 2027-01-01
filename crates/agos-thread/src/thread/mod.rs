@@ -1,0 +1,1037 @@
+//! Thread state machine, lane, inbox delivery, model/tool loop, gate, settled, and fork init.
+//!
+//! Spec: docs/architecture/threads.md
+
+mod fork;
+mod inbox_gate;
+mod lifecycle;
+mod turn;
+
+use crate::history::{HistoryChain, SubscriptionRegistry};
+use crate::json_parse::parse_tool_input;
+use crate::projection::{ProjectionSnapshot, build_projection_input, tool_definitions};
+use crate::types::*;
+use agos_domain::{
+    BotId, ContentBlock, Delivery, EventEnvelope, EventPayload, ExecutionInterruptedPayload,
+    FinishReason, GateId, HistorySegment, InboxDeliveredPayload, InboxDeliveryChangedPayload,
+    InboxEnqueuedPayload, InboxItem, JobSnapshot, JsonValue, LogicalHistory, Message, MessageId,
+    MessageSource, ModelFailedPayload, ModelRequestedPayload, ModelRespondedPayload, Provenance,
+    RootTurnKey, SegmentMeta, StepCheckpointedPayload, TaskTag, ThreadCreatedPayload,
+    ThreadDeletedPayload, ThreadEventBatch, ThreadForkedPayload, ThreadId, ThreadSubscriber,
+    ThreadTerminatedPayload, Timestamp, ToolCallCompletedPayload, ToolCallFailedPayload,
+    ToolCallId, ToolCallStartedPayload, ToolCompletedStatus, TurnBlockStartedPayload,
+    TurnCompletedPayload, TurnFailedPayload, TurnId, TurnOutcome, TurnSettled, TurnStartedPayload,
+    TurnTextDeltaPayload,
+};
+use agos_model::{
+    CancellationToken, FinishReason as ModelFinishReason, ModelDriver, ModelError, ModelEvent,
+    ModelInput, ModelOptions,
+};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::{Arc, Mutex};
+
+const MAX_MODEL_RETRIES: u32 = 3;
+
+thread_local! {
+    static ACTIVE_LANES: RefCell<Vec<ThreadId>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Whether the current OS thread is executing the lane of `thread_id`.
+pub fn in_lane_of(thread_id: &ThreadId) -> bool {
+    ACTIVE_LANES.with(|lanes| lanes.borrow().iter().any(|id| id == thread_id))
+}
+
+/// Owner-provided hooks and tool sources registered on a thread.
+#[derive(Default)]
+pub struct ThreadHooks {
+    /// Context hooks invoked outside the state lock to produce tail blocks.
+    pub context_hooks: Vec<Arc<dyn ContextHook>>,
+    /// Tool sources providing specs and dispatch.
+    pub tool_sources: Vec<Arc<dyn ToolSource>>,
+    /// Lifecycle observers notified about settled turns and closes.
+    pub lifecycle_observers: Vec<Arc<dyn LifecycleObserver>>,
+    /// Pre-response gates invoked in registration order.
+    pub pre_response_gates: Vec<Arc<dyn PreResponseGate>>,
+}
+
+impl Clone for ThreadHooks {
+    fn clone(&self) -> Self {
+        Self {
+            context_hooks: self.context_hooks.clone(),
+            tool_sources: self.tool_sources.clone(),
+            lifecycle_observers: self.lifecycle_observers.clone(),
+            pre_response_gates: self.pre_response_gates.clone(),
+        }
+    }
+}
+
+/// Environment services required to construct a thread.
+pub struct ThreadEnv {
+    /// Host port.
+    pub host: Arc<dyn ThreadHost>,
+    /// Optional extension host port.
+    pub hook_host: Option<Arc<dyn HookHost>>,
+    /// Registered hooks and tool sources.
+    pub hooks: ThreadHooks,
+    /// Default model driver.
+    pub driver: Arc<dyn ModelDriver>,
+}
+
+impl ThreadEnv {
+    /// Construct an environment with no hooks/gates and a default driver.
+    pub fn new(host: Arc<dyn ThreadHost>, driver: Arc<dyn ModelDriver>) -> Self {
+        Self {
+            host,
+            hook_host: None,
+            hooks: ThreadHooks::default(),
+            driver,
+        }
+    }
+}
+
+/// Root thread construction configuration.
+pub struct ThreadConfig {
+    /// Owning Bot identifier.
+    pub bot_id: BotId,
+    /// Thread identifier.
+    pub thread_id: ThreadId,
+    /// Optional thread title.
+    pub title: Option<String>,
+    /// Optional parent thread identifier.
+    pub parent_thread_id: Option<ThreadId>,
+    /// Thread base priority (0 highest, 255 lowest).
+    pub base_priority: u8,
+    /// Bot base priority used for priority resolution snapshots.
+    pub bot_base_priority: u8,
+    /// Persistence durability.
+    pub durability: Durability,
+    /// Ownership relationship.
+    pub ownership: Ownership,
+    /// Tool policy.
+    pub tool_policy: ToolPolicy,
+    /// Model projection scope.
+    pub model_projection: ProjectionScope,
+    /// Optional task tag.
+    pub task_tag: Option<TaskTag>,
+    /// Execution budgets.
+    pub budgets: TaskBudgets,
+    /// Optional synthetic instruction hint.
+    pub hint: Option<HintSpec>,
+    /// Environment services.
+    pub env: ThreadEnv,
+}
+
+impl ThreadConfig {
+    /// Construct a root config with defaults (priority 128, Durable, Full, All tools).
+    pub fn new(
+        bot_id: BotId,
+        thread_id: ThreadId,
+        host: Arc<dyn ThreadHost>,
+        driver: Arc<dyn ModelDriver>,
+    ) -> Self {
+        Self {
+            bot_id,
+            thread_id,
+            title: None,
+            parent_thread_id: None,
+            base_priority: 128,
+            bot_base_priority: 128,
+            durability: Durability::Durable,
+            ownership: Ownership::BotRootDetached,
+            tool_policy: ToolPolicy::All,
+            model_projection: ProjectionScope::Full,
+            task_tag: None,
+            budgets: TaskBudgets::default(),
+            hint: None,
+            env: ThreadEnv::new(host, driver),
+        }
+    }
+}
+
+/// Durable lifecycle state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LifecycleState {
+    /// Thread is active.
+    Active,
+    /// Thread is terminated; no new work executes.
+    Terminated,
+    /// Thread is deleted (idempotent terminal).
+    Deleted,
+}
+
+/// Runtime execution phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExecutionPhase {
+    /// No active root turn and no pending gate.
+    Idle,
+    /// Activation is waiting for a pre-response gate completion.
+    GatePending,
+    /// A root turn is actively executing.
+    Working,
+}
+
+struct InboxRecord {
+    item: InboxItem,
+    state: InboxState,
+}
+
+enum InboxState {
+    Pending,
+    Delivered,
+    Cancelled,
+}
+
+#[derive(Default)]
+struct InboxStore {
+    entries: BTreeMap<MessageId, InboxRecord>,
+    pending_order: Vec<MessageId>,
+}
+
+impl InboxStore {
+    fn enqueue(&mut self, item: InboxItem) -> Result<(InboxItem, bool), InboxError> {
+        if let Some(existing) = self.entries.get(&item.id) {
+            if existing.item == item {
+                return Ok((existing.item.clone(), false));
+            }
+            return Err(InboxError::Conflict);
+        }
+        self.pending_order.push(item.id.clone());
+        self.entries.insert(
+            item.id.clone(),
+            InboxRecord {
+                item: item.clone(),
+                state: InboxState::Pending,
+            },
+        );
+        Ok((item, true))
+    }
+
+    fn pending_items(&self) -> Vec<InboxItem> {
+        self.pending_order
+            .iter()
+            .filter_map(|id| self.entries.get(id))
+            .filter(|record| matches!(record.state, InboxState::Pending))
+            .map(|record| record.item.clone())
+            .collect()
+    }
+
+    fn take_pending(&mut self, ids: &[MessageId]) -> Result<Vec<InboxItem>, InboxError> {
+        let mut items = Vec::new();
+        for id in ids {
+            let record = self.entries.get_mut(id).ok_or(InboxError::NotFound)?;
+            if !matches!(record.state, InboxState::Pending) {
+                return Err(InboxError::Conflict);
+            }
+            record.state = InboxState::Delivered;
+            items.push(record.item.clone());
+        }
+        self.pending_order.retain(|id| !ids.contains(id));
+        Ok(items)
+    }
+
+    fn cancel(&mut self, id: &MessageId) -> Result<(), InboxError> {
+        let Some(record) = self.entries.get_mut(id) else {
+            return Err(InboxError::Conflict);
+        };
+        if !matches!(record.state, InboxState::Pending) {
+            return Err(InboxError::Conflict);
+        }
+        record.state = InboxState::Cancelled;
+        self.pending_order.retain(|pending| pending != id);
+        Ok(())
+    }
+
+    fn set_delivery(&mut self, id: &MessageId, delivery: Delivery) -> Result<bool, InboxError> {
+        let Some(record) = self.entries.get_mut(id) else {
+            return Err(InboxError::Conflict);
+        };
+        if !matches!(record.state, InboxState::Pending) {
+            return Err(InboxError::Conflict);
+        }
+        if record.item.delivery == delivery {
+            return Ok(false);
+        }
+        record.item.delivery = delivery;
+        Ok(true)
+    }
+
+    fn delivered_or_pending_dedup(&self, dedup_key: &str) -> bool {
+        if dedup_key.is_empty() {
+            return false;
+        }
+        self.entries.values().any(|record| {
+            matches!(record.state, InboxState::Pending | InboxState::Delivered)
+                && record.item.dedup_key == dedup_key
+        })
+    }
+}
+
+struct PendingGate {
+    gate_id: GateId,
+    root: RootTurnKey,
+}
+
+#[derive(Clone)]
+struct TurnToolCall {
+    call_id: ToolCallId,
+    provider_call_id: Option<String>,
+    name: String,
+    input: JsonValue,
+    idempotency_key: String,
+    attempt: u32,
+}
+
+#[derive(Default)]
+struct ToolCallAccum {
+    provider_call_id: Option<String>,
+    name: Option<String>,
+    arguments: String,
+}
+
+struct TurnRuntime {
+    turn_id: TurnId,
+    trigger_message_id: MessageId,
+    reply_message_id: MessageId,
+    consumed_message_ids: Vec<MessageId>,
+    context_message_ids: Vec<MessageId>,
+    drive_name: String,
+    model_name: String,
+    text: String,
+    started_emitted: bool,
+    block_started: bool,
+    tool_accums: BTreeMap<u32, ToolCallAccum>,
+    tool_calls: Vec<TurnToolCall>,
+    finish_reason: Option<FinishReason>,
+    requested_committed: bool,
+    responded: bool,
+    checkpointed: bool,
+}
+
+enum CurrentPhase {
+    ModelInFlight {
+        turn: TurnRuntime,
+        attempt_serial: u64,
+        cancel: CancellationToken,
+        retries: u32,
+    },
+    RetryWait {
+        turn: TurnRuntime,
+        retries: u32,
+    },
+    ToolsRunning {
+        turn: TurnRuntime,
+        pending_calls: Vec<ToolCallId>,
+    },
+    BetweenSteps,
+}
+
+struct ActiveRoot {
+    root: RootTurnKey,
+    turn_ids: Vec<TurnId>,
+    message_ids: Vec<MessageId>,
+    tool_call_ids: Vec<ToolCallId>,
+    final_reply_message_id: Option<MessageId>,
+    started_at: Timestamp,
+    tool_steps: u32,
+    model_calls: u32,
+    consumed_for_new_turn: Vec<MessageId>,
+    current: CurrentPhase,
+}
+
+struct ThreadState {
+    id: ThreadId,
+    bot_id: BotId,
+    title: Option<String>,
+    parent_thread_id: Option<ThreadId>,
+    base_priority: u8,
+    bot_base_priority: u8,
+    durability: Durability,
+    ownership: Ownership,
+    tool_policy: ToolPolicy,
+    model_projection: ProjectionScope,
+    task_tag: Option<TaskTag>,
+    budgets: TaskBudgets,
+    lifecycle: LifecycleState,
+    phase: ExecutionPhase,
+    chain: HistoryChain,
+    inbox: InboxStore,
+    pending_gate: Option<PendingGate>,
+    gate_fence: u64,
+    active: Option<ActiveRoot>,
+    active_tools: Vec<ToolCallRecord>,
+    active_jobs: Vec<JobSnapshot>,
+    history_only_turns: BTreeSet<TurnId>,
+    terminal_error: Option<agos_domain::TerminalErrorRef>,
+    pending_error_for_user: Option<agos_domain::TerminalErrorRef>,
+    error_context: Option<(MessageId, agos_domain::TerminalErrorRef)>,
+    closed_notified: bool,
+    task_instruction: Option<String>,
+    attempt_counter: u64,
+}
+
+impl ThreadState {
+    fn task_context(&self) -> TaskContext {
+        TaskContext {
+            bot_id: self.bot_id.clone(),
+            thread_id: self.id.clone(),
+            base_priority: self.base_priority,
+            durability: self.durability,
+            ownership: self.ownership,
+            tool_policy: self.tool_policy.clone(),
+            model_projection: self.model_projection.clone(),
+            task_tag: self.task_tag.clone(),
+            budgets: self.budgets.clone(),
+        }
+    }
+}
+
+struct LaneState {
+    queue: VecDeque<LaneMessage>,
+    draining: bool,
+}
+
+enum LaneMessage {
+    Command(ThreadCommand),
+    Signal(Signal),
+    EnqueueReply {
+        item: InboxItem,
+        reply: SyncSender<Result<InboxItem, InboxError>>,
+    },
+    CancelInboxReply {
+        id: MessageId,
+        reply: SyncSender<Result<(), InboxError>>,
+    },
+    SetDeliveryReply {
+        id: MessageId,
+        delivery: Delivery,
+        reply: SyncSender<Result<(), InboxError>>,
+    },
+    CaptureReply {
+        reply: SyncSender<ForkPoint>,
+    },
+}
+
+enum Signal {
+    ModelEvent {
+        attempt_serial: u64,
+        turn_id: TurnId,
+        event: ModelEvent,
+    },
+    ModelStreamError {
+        attempt_serial: u64,
+        turn_id: TurnId,
+        error: ModelError,
+    },
+    ToolResult {
+        call_id: ToolCallId,
+        turn_id: TurnId,
+        result: Result<ToolExecution, ToolError>,
+        duration_ms: u64,
+    },
+}
+
+/// A thread with a single-flight FIFO lane and shared immutable history chain.
+pub struct Thread {
+    id: ThreadId,
+    bot_id: BotId,
+    state: Mutex<ThreadState>,
+    lane: Mutex<LaneState>,
+    subscriptions: SubscriptionRegistry,
+    hooks: ThreadHooks,
+    host: Arc<dyn ThreadHost>,
+    hook_host: Option<Arc<dyn HookHost>>,
+    driver: Arc<dyn ModelDriver>,
+    initial_batch: Mutex<Option<ThreadEventBatch>>,
+}
+
+fn resolve_tool_sources(
+    sources: &[Arc<dyn ToolSource>],
+    task_context: &TaskContext,
+) -> BTreeMap<ToolName, (Arc<dyn ToolSource>, ToolSpec)> {
+    let mut owners: BTreeMap<ToolName, (Arc<dyn ToolSource>, ToolSpec)> = BTreeMap::new();
+    for source in sources {
+        for spec in source.specs(task_context) {
+            if !task_context.tool_policy.allows(&spec.name) {
+                continue;
+            }
+            owners
+                .entry(spec.name.clone())
+                .or_insert_with(|| (Arc::clone(source), spec));
+        }
+    }
+    owners
+}
+
+fn tool_specs_list(owners: &BTreeMap<ToolName, (Arc<dyn ToolSource>, ToolSpec)>) -> Vec<ToolSpec> {
+    owners.values().map(|(_, spec)| spec.clone()).collect()
+}
+
+impl Thread {
+    /// Construct a thread with an empty chain, Active lifecycle, Idle phase, and empty inbox.
+    pub fn new(config: ThreadConfig) -> Arc<Self> {
+        let state = ThreadState {
+            id: config.thread_id.clone(),
+            bot_id: config.bot_id.clone(),
+            title: config.title,
+            parent_thread_id: config.parent_thread_id,
+            base_priority: config.base_priority,
+            bot_base_priority: config.bot_base_priority,
+            durability: config.durability,
+            ownership: config.ownership,
+            tool_policy: config.tool_policy,
+            model_projection: config.model_projection,
+            task_tag: config.task_tag,
+            budgets: config.budgets,
+            lifecycle: LifecycleState::Active,
+            phase: ExecutionPhase::Idle,
+            chain: HistoryChain::new(),
+            inbox: InboxStore::default(),
+            pending_gate: None,
+            gate_fence: 0,
+            active: None,
+            active_tools: Vec::new(),
+            active_jobs: Vec::new(),
+            history_only_turns: BTreeSet::new(),
+            terminal_error: None,
+            pending_error_for_user: None,
+            error_context: None,
+            closed_notified: false,
+            task_instruction: config.hint.as_ref().map(|hint| hint.text.clone()),
+            attempt_counter: 0,
+        };
+        let hooks = config.env.hooks;
+        Arc::new(Self {
+            id: config.thread_id,
+            bot_id: config.bot_id,
+            state: Mutex::new(state),
+            lane: Mutex::new(LaneState {
+                queue: VecDeque::new(),
+                draining: false,
+            }),
+            subscriptions: SubscriptionRegistry::new(),
+            hooks,
+            host: config.env.host,
+            hook_host: config.env.hook_host,
+            driver: config.env.driver,
+            initial_batch: Mutex::new(None),
+        })
+    }
+
+    /// Construct a root thread and seal its `thread.created` init segment.
+    pub fn new_root(config: ThreadConfig) -> Arc<Self> {
+        let thread = Self::new(config);
+        let now = thread.host.now();
+        let (title, parent, priority) = {
+            let state = thread
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                state.title.clone(),
+                state.parent_thread_id.clone(),
+                state.base_priority,
+            )
+        };
+        let event = thread.event(
+            now,
+            EventPayload::ThreadCreated(ThreadCreatedPayload {
+                title,
+                parent_thread_id: parent,
+                priority,
+            }),
+        );
+        {
+            let mut state = thread
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let batch = thread.seal_durable(&mut state, vec![event], Vec::new());
+            *thread
+                .initial_batch
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(batch);
+        }
+        thread
+    }
+
+    /// Peek the init batch if it has not been delivered or taken yet.
+    pub fn initial_batch(&self) -> Option<ThreadEventBatch> {
+        self.initial_batch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Publish the init batch exactly once to subscribers currently attached.
+    ///
+    /// S3 wiring: attach the storage subscriber first, then call this method so the
+    /// `thread.created`/`thread.forked` init segment is enqueued for persistence once.
+    pub fn publish_initial_batch(&self) -> Option<ThreadEventBatch> {
+        let batch = self.take_initial_batch()?;
+        self.publish(vec![batch.clone()]);
+        Some(batch)
+    }
+
+    /// Take the init batch without publishing it, returning it at most once.
+    pub fn take_initial_batch(&self) -> Option<ThreadEventBatch> {
+        self.initial_batch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    /// Thread identifier.
+    pub fn id(&self) -> &ThreadId {
+        &self.id
+    }
+
+    /// Owning Bot identifier.
+    pub fn bot_id(&self) -> &BotId {
+        &self.bot_id
+    }
+
+    /// Durable lifecycle state.
+    pub fn lifecycle_state(&self) -> LifecycleState {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lifecycle
+    }
+
+    /// Current runtime execution phase.
+    pub fn execution_phase(&self) -> ExecutionPhase {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .phase
+    }
+
+    /// Base priority.
+    pub fn base_priority(&self) -> u8 {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .base_priority
+    }
+
+    /// Snapshot of the task context.
+    pub fn task_context(&self) -> TaskContext {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .task_context()
+    }
+
+    /// Pending inbox items in delivery order.
+    pub fn pending_inbox(&self) -> Vec<InboxItem> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .inbox
+            .pending_items()
+    }
+
+    /// Pending gate identifier, if a gate is pending.
+    pub fn pending_gate_id(&self) -> Option<GateId> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pending_gate
+            .as_ref()
+            .map(|gate| gate.gate_id.clone())
+    }
+
+    /// Snapshot of the current chain head Arc.
+    pub fn chain_head(&self) -> Option<Arc<HistorySegment>> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .chain
+            .head
+            .clone()
+    }
+
+    /// Old-to-new logical history sharing segment Arcs.
+    pub fn logical_history(&self) -> LogicalHistory {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .chain
+            .logical_history()
+    }
+
+    /// Canonical messages with `thread_id` viewed as this thread.
+    pub fn logical_messages(&self) -> Vec<Message> {
+        let history = self.logical_history();
+        history
+            .iter_messages()
+            .map(|message| message.with_thread_id(self.id.clone()))
+            .collect()
+    }
+
+    /// Number of active tool calls.
+    pub fn active_tool_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active_tools
+            .len()
+    }
+
+    /// Number of inherited active source jobs (always zero for fork threads).
+    pub fn active_job_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active_jobs
+            .len()
+    }
+
+    /// Whether the thread state mutex can currently be acquired (diagnostics/tests).
+    pub fn state_lock_available(&self) -> bool {
+        self.state.try_lock().is_ok()
+    }
+
+    /// Whether the lane currently has no queued messages and no active drain.
+    pub fn is_lane_idle(&self) -> bool {
+        let lane = self
+            .lane
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        lane.queue.is_empty() && !lane.draining
+    }
+
+    /// Subscribe a subscriber to synchronously published batches.
+    pub fn subscribe(&self, subscriber: Arc<dyn ThreadSubscriber>) -> agos_domain::SubscriptionId {
+        let id = self.host.ids().next_subscription_id();
+        self.subscriptions.subscribe(id.clone(), subscriber)
+    }
+
+    /// Remove a subscription; returns whether it existed.
+    pub fn unsubscribe(&self, id: &agos_domain::SubscriptionId) -> bool {
+        self.subscriptions.unsubscribe(id)
+    }
+
+    /// Current subscriber count.
+    pub fn subscriber_count(&self) -> usize {
+        self.subscriptions.subscriber_count()
+    }
+
+    /// Submit a command to this thread's lane.
+    pub fn submit_command(self: &Arc<Self>, command: ThreadCommand) {
+        self.push_lane(LaneMessage::Command(command));
+    }
+
+    /// Enqueue an inbox item and wait for the lane result.
+    pub fn enqueue_inbox_sync(self: &Arc<Self>, item: InboxItem) -> Result<InboxItem, InboxError> {
+        let (tx, rx) = sync_channel(1);
+        self.push_lane(LaneMessage::EnqueueReply { item, reply: tx });
+        rx.recv().expect("lane dropped inbox reply")
+    }
+
+    /// Cancel a pending inbox item and wait for the lane result.
+    pub fn cancel_inbox_sync(self: &Arc<Self>, id: MessageId) -> Result<(), InboxError> {
+        let (tx, rx) = sync_channel(1);
+        self.push_lane(LaneMessage::CancelInboxReply { id, reply: tx });
+        rx.recv().expect("lane dropped cancel reply")
+    }
+
+    /// Change delivery mode of a pending inbox item and wait for the lane result.
+    pub fn set_delivery_sync(
+        self: &Arc<Self>,
+        id: MessageId,
+        delivery: Delivery,
+    ) -> Result<(), InboxError> {
+        let (tx, rx) = sync_channel(1);
+        self.push_lane(LaneMessage::SetDeliveryReply {
+            id,
+            delivery,
+            reply: tx,
+        });
+        rx.recv().expect("lane dropped delivery reply")
+    }
+
+    /// Deliver a gate completion outcome to the lane.
+    pub fn gate_complete(self: &Arc<Self>, gate_id: GateId, outcome: GateOutcome) {
+        self.submit_command(ThreadCommand::GateComplete { gate_id, outcome });
+    }
+
+    /// Interrupt the thread.
+    pub fn interrupt(self: &Arc<Self>) {
+        self.submit_command(ThreadCommand::Interrupt { reason: None });
+    }
+
+    /// Terminate the thread.
+    pub fn terminate(self: &Arc<Self>, reason: Option<String>) {
+        self.submit_command(ThreadCommand::Terminate { reason });
+    }
+
+    /// Delete the thread.
+    pub fn delete(self: &Arc<Self>, reason: Option<String>) {
+        self.submit_command(ThreadCommand::Delete { reason });
+    }
+
+    /// Look up whether a dedup key exists in this thread's own tail (prefix excluded).
+    pub fn own_dedup_exists(&self, dedup_key: &str) -> bool {
+        if dedup_key.is_empty() {
+            return false;
+        }
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.inbox.delivered_or_pending_dedup(dedup_key) {
+            return true;
+        }
+        let own = state.chain.own_history(&state.id);
+        own.iter_messages()
+            .any(|message| message.dedup_key == dedup_key)
+    }
+
+    fn push_lane(self: &Arc<Self>, message: LaneMessage) {
+        let should_schedule = {
+            let mut lane = self
+                .lane
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            lane.queue.push_back(message);
+            if lane.draining {
+                false
+            } else {
+                lane.draining = true;
+                true
+            }
+        };
+        if should_schedule {
+            let this = Arc::clone(self);
+            self.host.spawn_blocking(Box::new(move || {
+                this.drain_lane();
+            }));
+        }
+    }
+
+    fn push_signal(self: &Arc<Self>, signal: Signal) {
+        self.push_lane(LaneMessage::Signal(signal));
+    }
+
+    fn drain_lane(self: &Arc<Self>) {
+        ACTIVE_LANES.with(|lanes| lanes.borrow_mut().push(self.id.clone()));
+        loop {
+            let message = {
+                let mut lane = self
+                    .lane
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match lane.queue.pop_front() {
+                    Some(message) => message,
+                    None => {
+                        lane.draining = false;
+                        break;
+                    }
+                }
+            };
+            self.handle_lane_message(message);
+        }
+        ACTIVE_LANES.with(|lanes| {
+            let mut lanes = lanes.borrow_mut();
+            if let Some(index) = lanes.iter().rposition(|id| id == &self.id) {
+                lanes.remove(index);
+            }
+        });
+    }
+
+    fn handle_lane_message(self: &Arc<Self>, message: LaneMessage) {
+        match message {
+            LaneMessage::Command(command) => self.handle_command(command),
+            LaneMessage::Signal(signal) => self.handle_signal(signal),
+            LaneMessage::EnqueueReply { item, reply } => {
+                let result = self.handle_enqueue_inbox(item);
+                let _ = reply.send(result);
+            }
+            LaneMessage::CancelInboxReply { id, reply } => {
+                let result = self.handle_cancel_inbox(&id);
+                let _ = reply.send(result);
+            }
+            LaneMessage::SetDeliveryReply {
+                id,
+                delivery,
+                reply,
+            } => {
+                let result = self.handle_set_delivery(&id, delivery);
+                let _ = reply.send(result);
+            }
+            LaneMessage::CaptureReply { reply } => {
+                let point = self.capture_fork_point();
+                let _ = reply.send(point);
+            }
+        }
+    }
+
+    fn handle_command(self: &Arc<Self>, command: ThreadCommand) {
+        match command {
+            ThreadCommand::EnqueueInbox { item } => {
+                let _ = self.handle_enqueue_inbox(item);
+            }
+            ThreadCommand::Wake(input) => {
+                let _ = self.handle_enqueue_inbox(input.item);
+            }
+            ThreadCommand::Interrupt { reason } => self.handle_interrupt(reason),
+            ThreadCommand::Terminate { reason } => self.handle_terminate(reason),
+            ThreadCommand::Delete { reason } => self.handle_delete(reason),
+            ThreadCommand::GateComplete { gate_id, outcome } => {
+                self.handle_gate_complete(gate_id, outcome);
+            }
+            ThreadCommand::InboxCancel { inbox_id } => {
+                let _ = self.handle_cancel_inbox(&inbox_id);
+            }
+            ThreadCommand::InboxSetDelivery { inbox_id, delivery } => {
+                let _ = self.handle_set_delivery(&inbox_id, delivery);
+            }
+            ThreadCommand::RetryDue => self.handle_retry_due(),
+            ThreadCommand::CaptureForkPoint { reply } => {
+                let point = self.capture_fork_point();
+                let _ = reply.send(point);
+            }
+        }
+    }
+
+    fn event(&self, now: Timestamp, payload: EventPayload) -> EventEnvelope {
+        EventEnvelope::for_thread(self.bot_id.clone(), self.id.clone(), now, payload)
+    }
+
+    fn seal_durable(
+        &self,
+        state: &mut ThreadState,
+        events: Vec<EventEnvelope>,
+        messages: Vec<Message>,
+    ) -> ThreadEventBatch {
+        let parent_id = state.chain.head.as_ref().map(|head| head.id.clone());
+        state.chain.draft.events.extend(events);
+        state.chain.draft.messages.extend(messages);
+        let (draft_events, draft_messages) = state.chain.draft.take();
+        let segment_id = self.host.ids().next_segment_id();
+        let parent = state.chain.head.clone();
+        let segment = match parent {
+            Some(parent) => HistorySegment::append_child(
+                &parent,
+                segment_id.clone(),
+                self.id.clone(),
+                draft_events.clone(),
+                draft_messages,
+            ),
+            None => Arc::new(HistorySegment::new(
+                segment_id.clone(),
+                self.id.clone(),
+                None,
+                draft_events.clone(),
+                draft_messages,
+            )),
+        };
+        state.chain.head = Some(segment);
+        let meta = SegmentMeta {
+            segment_id,
+            parent_segment_id: parent_id,
+        };
+        ThreadEventBatch::new_durable(self.id.clone(), meta, draft_events)
+            .expect("durable thread batch is valid")
+    }
+
+    fn seal_volatile(&self, events: Vec<EventEnvelope>) -> Option<ThreadEventBatch> {
+        if events.is_empty() {
+            return None;
+        }
+        Some(
+            ThreadEventBatch::new_volatile(self.id.clone(), events)
+                .expect("volatile thread batch is valid"),
+        )
+    }
+
+    fn publish(&self, batches: Vec<ThreadEventBatch>) {
+        for batch in batches {
+            self.subscriptions.publish(&batch, &self.host);
+        }
+    }
+
+    fn notify_settled(&self, settled: TurnSettled) {
+        for observer in &self.hooks.lifecycle_observers {
+            observer.on_turn_settled(&settled);
+        }
+    }
+
+    fn notify_closed(&self) {
+        for observer in &self.hooks.lifecycle_observers {
+            observer.on_thread_closed(&self.bot_id, &self.id);
+        }
+    }
+
+    fn settled_from_active(
+        state: &ThreadState,
+        active: ActiveRoot,
+        outcome: TurnOutcome,
+    ) -> TurnSettled {
+        TurnSettled {
+            bot_id: state.bot_id.clone(),
+            thread_id: state.id.clone(),
+            root: active.root.clone(),
+            turn_ids: active.turn_ids,
+            trigger_message_id: active.root.trigger_message_id.clone(),
+            final_reply_message_id: active.final_reply_message_id,
+            message_ids: active.message_ids,
+            tool_call_ids: active.tool_call_ids,
+            outcome,
+            task_tag: state.task_tag.clone(),
+        }
+    }
+}
+
+// Keep helper methods that are only used by tests/other slices documented here.
+impl Thread {
+    /// Return the number of core turns currently open in the active ledger.
+    pub fn open_turn_count(&self) -> usize {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match state.active.as_ref().map(|active| &active.current) {
+            Some(CurrentPhase::ModelInFlight { .. })
+            | Some(CurrentPhase::RetryWait { .. })
+            | Some(CurrentPhase::ToolsRunning { .. }) => 1,
+            _ => 0,
+        }
+    }
+
+    /// Return the backing model driver name.
+    pub fn driver_name(&self) -> &str {
+        self.driver.driver_name()
+    }
+
+    /// Return the list of history-only turn identifiers from fork init cleanup.
+    pub fn history_only_turns(&self) -> Vec<TurnId> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.history_only_turns.iter().cloned().collect()
+    }
+
+    /// Return the optional hook host reference.
+    pub fn hook_host(&self) -> Option<&Arc<dyn HookHost>> {
+        self.hook_host.as_ref()
+    }
+
+    /// Return a logical history view from the current head.
+    pub fn history_snapshot(&self) -> LogicalHistory {
+        self.logical_history()
+    }
+
+    /// Return the last recorded terminal error reference, if any.
+    pub fn terminal_error(&self) -> Option<agos_domain::TerminalErrorRef> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .terminal_error
+            .clone()
+    }
+}

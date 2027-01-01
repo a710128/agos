@@ -81,8 +81,10 @@ L0: thread ─▶ domain, model            （不依赖 scheduler/storage/runtim
 ## 工具链与门禁
 
 - **工具链**：`rust-version = "1.97.1"`（MSRV）；`rust-toolchain.toml` 与主 CI pin Rust 1.101.0；CI 另有 MSRV job 运行 `cargo +1.97.1 check --workspace --locked`；`cargo-deny` 非阻塞；每个 crate 保留 `#![forbid(unsafe_code)]`（CI 检查）。
+- **单文件行数上限**：任何源码/测试/脚本文件（`crates/**`、`xtask/**` 的 `.rs` 与 `scripts/**` 的 `.py`，含 tests/生成代码；排除 `target/` 与 `bench/` 资产）硬上限 **2000 行**；`scripts/check_deps.py` 扫描任一文件超限即 error，`--self-test` 覆盖 2000 行边界正例与 2001 行负例，允许清单默认空且不得放行超限文件。
 - **`scripts/check_deps.py`**（`--self-test` 负例自测）：
   - 顶部声明式 LAYERS/依赖矩阵；用 `cargo metadata --no-deps` 解析真实 manifest，normal/dev/build 分开比对；反向检查 model-rig/testkit/bench 使用方与 `publish = false`。
+  - 单文件行数门禁按上述 2000 行上限扫描 crates/xtask/scripts（与源码禁词/防作弊检查同一次运行）。
   - 分 crate 源码禁词（`src/` 与 `tests/` 同规则）：`agos-thread` 禁 memory 术语/具体工具名；`agos-scheduler` 禁 IO/sleep/线程等；`agos-kernel` 禁 `agos_tools`/`agos_model_rig`/protocol import 与 memory 术语；`agos-bot` 仅 `memory/fs.rs` 允许 `std::fs`。
   - 防作弊 grep 覆盖产品源码与 prompt/非 `.rs` 资产；常驻旧概念禁词全仓（docs + crates + README/AGENTS）零残留；允许清单登记理由。
   - `--self-test` 构造违规依赖/禁词/防作弊/允许清单样例，违规必须报 error、合法样例必须通过。

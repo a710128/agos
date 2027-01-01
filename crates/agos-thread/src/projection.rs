@@ -53,6 +53,8 @@ impl ProjectionSnapshot {
 /// The thread crate intentionally does not depend on a JSON toolkit, so tool
 /// parameter schemas are projected by tools through the model layer; the
 /// stable name/description pair is passed here with a null default schema.
+// TODO(S6): convert ToolSpec.parameters (domain JsonValue) to the model JSON
+// schema here/through a model-layer helper before claiming full real-driver schema support.
 pub(crate) fn tool_definitions(specs: &[ToolSpec]) -> Vec<ToolDefinition> {
     specs
         .iter()

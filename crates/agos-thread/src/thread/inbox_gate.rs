@@ -1,0 +1,326 @@
+//! Inbox commands, activation, pre-response gates, and fence validation.
+//!
+//! Spec: docs/architecture/threads.md
+
+use super::*;
+
+impl Thread {
+    pub(super) fn handle_enqueue_inbox(
+        self: &Arc<Self>,
+        item: InboxItem,
+    ) -> Result<InboxItem, InboxError> {
+        let (stored, inserted, batch) = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.lifecycle != LifecycleState::Active {
+                return Err(InboxError::Conflict);
+            }
+            let (stored, inserted) = state.inbox.enqueue(item.clone())?;
+            if !inserted {
+                return Ok(stored);
+            }
+            let now = self.host.now();
+            let event = self.event(
+                now,
+                EventPayload::InboxEnqueued(InboxEnqueuedPayload {
+                    item: stored.clone(),
+                }),
+            );
+            let batch = self.seal_durable(&mut state, vec![event], Vec::new());
+            (stored, true, batch)
+        };
+        if inserted {
+            self.publish(vec![batch]);
+        }
+        if stored.wake {
+            self.try_start_activation(true);
+        }
+        Ok(stored)
+    }
+
+    pub(super) fn handle_cancel_inbox(self: &Arc<Self>, id: &MessageId) -> Result<(), InboxError> {
+        let batch = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.inbox.cancel(id)?;
+            let now = self.host.now();
+            let event = self.event(
+                now,
+                EventPayload::InboxCancelled(agos_domain::InboxCancelledPayload {
+                    inbox_id: id.clone(),
+                    reason: agos_domain::InboxCancelReason::User,
+                }),
+            );
+            self.seal_durable(&mut state, vec![event], Vec::new())
+        };
+        self.publish(vec![batch]);
+        Ok(())
+    }
+
+    pub(super) fn handle_set_delivery(
+        self: &Arc<Self>,
+        id: &MessageId,
+        delivery: Delivery,
+    ) -> Result<(), InboxError> {
+        let batch = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !state.inbox.set_delivery(id, delivery)? {
+                return Ok(());
+            }
+            let now = self.host.now();
+            let event = self.event(
+                now,
+                EventPayload::InboxDeliveryChanged(InboxDeliveryChangedPayload {
+                    inbox_id: id.clone(),
+                    delivery,
+                }),
+            );
+            Some(self.seal_durable(&mut state, vec![event], Vec::new()))
+        };
+        if let Some(batch) = batch {
+            self.publish(vec![batch]);
+        }
+        Ok(())
+    }
+
+    pub(super) fn try_start_activation(self: &Arc<Self>, run_gate: bool) {
+        let (ctx, gates, pending_ids) = {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.lifecycle != LifecycleState::Active
+                || state.phase == ExecutionPhase::GatePending
+                || state.pending_gate.is_some()
+                || state.active.is_some()
+            {
+                return;
+            }
+            let pending = state.inbox.pending_items();
+            if pending.is_empty() || !pending.iter().any(|item| item.wake) {
+                return;
+            }
+            let trigger = Self::select_root_batch(&pending)
+                .into_iter()
+                .next()
+                .map(|item| item.id.clone());
+            let Some(trigger) = trigger else {
+                return;
+            };
+            let root = RootTurnKey {
+                thread_id: self.id.clone(),
+                trigger_message_id: trigger,
+            };
+            let ctx = PreResponseCtx {
+                bot_id: self.bot_id.clone(),
+                thread_id: self.id.clone(),
+                root,
+                task_tag: state.task_tag.clone(),
+                now: self.host.now(),
+                pending_inbox_ids: pending.iter().map(|item| item.id.clone()).collect(),
+            };
+            (ctx, self.hooks.pre_response_gates.clone(), pending)
+        };
+        let _ = pending_ids;
+        if run_gate {
+            for gate in gates {
+                match gate.prepare_turn(&ctx, &*self.host) {
+                    GateDecision::Proceed => {}
+                    GateDecision::Pending(gate_id) => {
+                        let mut state = self
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if state.lifecycle == LifecycleState::Active
+                            && state.active.is_none()
+                            && state.pending_gate.is_none()
+                        {
+                            state.gate_fence = state.gate_fence.wrapping_add(1);
+                            state.pending_gate = Some(PendingGate {
+                                gate_id,
+                                root: ctx.root.clone(),
+                            });
+                            state.phase = ExecutionPhase::GatePending;
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+        self.activate_root_after_gate(&ctx.root);
+    }
+
+    fn select_root_batch(pending: &[InboxItem]) -> Vec<InboxItem> {
+        let mut selected: Vec<InboxItem> = pending
+            .iter()
+            .filter(|item| item.delivery == Delivery::Steer)
+            .cloned()
+            .collect();
+        if let Some(queue_item) = pending.iter().find(|item| item.delivery == Delivery::Queue) {
+            selected.push(queue_item.clone());
+        }
+        if selected.is_empty()
+            && let Some(first) = pending.first()
+        {
+            selected.push(first.clone());
+        }
+        selected
+    }
+
+    pub(super) fn select_steer_batch(pending: &[InboxItem]) -> Vec<InboxItem> {
+        pending
+            .iter()
+            .filter(|item| item.delivery == Delivery::Steer)
+            .cloned()
+            .collect()
+    }
+
+    fn activate_root_after_gate(self: &Arc<Self>, predicted_root: &RootTurnKey) {
+        let (batches, root_trigger) = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.lifecycle != LifecycleState::Active
+                || state.active.is_some()
+                || state.pending_gate.is_some()
+            {
+                return;
+            }
+            let pending = state.inbox.pending_items();
+            if pending.is_empty() {
+                return;
+            }
+            let selected = Self::select_root_batch(&pending);
+            if selected.is_empty() {
+                return;
+            }
+            let trigger_id = selected[0].id.clone();
+            let root = RootTurnKey {
+                thread_id: self.id.clone(),
+                trigger_message_id: trigger_id.clone(),
+            };
+            if &root != predicted_root {
+                return;
+            }
+            let now = self.host.now();
+            let mut events = Vec::new();
+            let mut messages = Vec::new();
+            let mut delivered_ids = Vec::new();
+            let ids: Vec<MessageId> = selected.iter().map(|item| item.id.clone()).collect();
+            let items = match state.inbox.take_pending(&ids) {
+                Ok(items) => items,
+                Err(_) => return,
+            };
+            for item in items {
+                let message = Message::from_parts(
+                    item.id.clone(),
+                    self.id.clone(),
+                    item.source.clone(),
+                    Some(item.item_type),
+                    item.content.clone(),
+                    item.wake,
+                    item.dedup_key.clone(),
+                    item.metadata.clone(),
+                    item.created_at,
+                );
+                if item.item_type == agos_domain::ItemType::User
+                    && let Some(error) = state.pending_error_for_user.take()
+                {
+                    state.error_context = Some((message.id.clone(), error));
+                }
+                messages.push(message.clone());
+                delivered_ids.push(message.id.clone());
+                events.push(self.event(
+                    now,
+                    EventPayload::InboxDelivered(InboxDeliveredPayload {
+                        inbox_id: item.id.clone(),
+                        item_type: item.item_type,
+                        message: message.clone(),
+                    }),
+                ));
+            }
+            let batch = self.seal_durable(&mut state, events, messages);
+            let active = ActiveRoot {
+                root: root.clone(),
+                turn_ids: Vec::new(),
+                message_ids: delivered_ids.clone(),
+                tool_call_ids: Vec::new(),
+                final_reply_message_id: None,
+                started_at: now,
+                tool_steps: 0,
+                model_calls: 0,
+                consumed_for_new_turn: delivered_ids,
+                current: CurrentPhase::BetweenSteps,
+            };
+            state.active = Some(active);
+            state.phase = ExecutionPhase::Working;
+            (vec![batch], root)
+        };
+        let _ = root_trigger;
+        self.publish(batches);
+        self.host.request_wake(self.id.clone());
+        self.begin_model_turn();
+    }
+
+    pub(super) fn handle_gate_complete(self: &Arc<Self>, gate_id: GateId, outcome: GateOutcome) {
+        // S1 fence: validate the gate identifier and that the reviewed root trigger is
+        // still the next root batch trigger. Cancelling or replacing the trigger while
+        // the gate is pending makes Ready stale so no unreviewed root can activate.
+        // TODO(S4): full fence coverage (persistent generation/turn identity) lands in S4.
+        let root = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(pending) = &state.pending_gate else {
+                return;
+            };
+            if pending.gate_id != gate_id {
+                return;
+            }
+            let root = pending.root.clone();
+            let pending_items = state.inbox.pending_items();
+            let actual_trigger = Self::select_root_batch(&pending_items)
+                .into_iter()
+                .next()
+                .map(|item| item.id);
+            let root_still_valid = root.thread_id == self.id
+                && actual_trigger.as_ref() == Some(&root.trigger_message_id);
+            state.pending_gate = None;
+            if state.phase == ExecutionPhase::GatePending {
+                state.phase = ExecutionPhase::Idle;
+            }
+            if state.lifecycle != LifecycleState::Active || !root_still_valid {
+                None
+            } else {
+                Some(root)
+            }
+        };
+        match outcome {
+            GateOutcome::Ready => {
+                if let Some(root) = root
+                    && self.active_is_none()
+                {
+                    self.activate_root_after_gate(&root);
+                }
+            }
+            GateOutcome::Declined | GateOutcome::Cancelled => {}
+        }
+    }
+
+    fn active_is_none(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active
+            .is_none()
+    }
+}

@@ -27,7 +27,7 @@
 - 幂等：工具调用键 `(bot_id, idempotency_key)`，同键同规范参数返回缓存结果，不同参数报 `idempotency_conflict`；`ToolIdempotencyGuard` 与只读 `HookLedgerSource` 由 server 组合根用 storage 实现适配后注入，`agos-tools` 不接触 storage 类型/SQL。
 - 工具只读服务经组合根注入适配器；memory 的只读工具是 `agos-bot` 自己的 `ToolSource`，闭包捕获 Store 快照（见 [`memory-retrieval.md`](memory-retrieval.md)）。主模型与内部任务都没有任何记忆写工具。
 - fake 工具（`fake_echo`、`fake_gate`、`fake_shell`、`fake_subagent` 等）只在 `test-support` feature 编译；生产默认工具注册表为空、不编译 fake。
-- S1 最小壳：`ToolRuntime` 是唯一 owner 映射（`BTreeMap<ToolName, entry>` + 注册序 + 重名首者诊断 `diagnostics`），`ToolSource::specs` 与 `start` 对同一映射应用 `TaskPolicy` 过滤并返回同一错误码（`tool_not_allowed`/`unknown_tool`）；`test-support`（或 crate 测试构建）提供 `fake_echo`（回显输入文本）与 `FakeGate`（`wait_entered`/`release_one`/`release_all`/`close`，统计 `max_concurrent` 供并发/取消测试）。Job/wait/subagent 语义留 S6。
+- S1 最小壳：`ToolRuntime` 是唯一 owner 映射（`BTreeMap<ToolName, entry>` + 注册序 + 重名首者诊断 `diagnostics`），`ToolSource::specs` 与 `start` 对同一映射应用 `TaskPolicy` 过滤并返回同一错误码（`tool_not_allowed`/`unknown_tool`）；`test-support`（或 crate 测试构建）提供 `fake_echo`（回显输入文本）与 `FakeGate`（`wait_entered`/`release_one`/`release_all`/`close`，统计 `max_concurrent` 供并发/取消测试）。Job/wait/subagent 语义留 S6。`ToolRuntime`/Thread 目前把 `ToolSpec.parameters: JsonValue` 以 null schema 传给 `ToolDefinition`（thread 不依赖 serde_json）；由 S6 负责在模型层做 JsonValue→模型参数 schema 转换，S6 前不得接真实驱动并宣称完整工具 schema 支持（见 `models.md`）。
 
 ## Job、wait 与 subagent
 

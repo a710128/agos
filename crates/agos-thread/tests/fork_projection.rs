@@ -5,6 +5,7 @@ mod support;
 use agos_domain::*;
 use agos_model::*;
 use agos_thread::*;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use support::*;
 
@@ -1051,4 +1052,105 @@ fn reference_counting_does_not_use_clone_counters() {
         &prefix.messages,
         &fork.chain_head().unwrap().parent.as_ref().unwrap().messages
     ));
+}
+
+#[test]
+fn init_batches_publish_exactly_once_for_s3_attach() {
+    let host =
+        TestHost::new(Arc::new(MockDriver::new(MockScript::new(vec![]))) as Arc<dyn ModelDriver>);
+    let driver = RecordingDriver::new(MockScript::new(vec![response_step("ok")]));
+    let (observer, settled_rx) = settled_observer();
+    let hooks = ThreadHooks {
+        lifecycle_observers: vec![Arc::clone(&observer) as Arc<dyn LifecycleObserver>],
+        ..ThreadHooks::default()
+    };
+    let root = make_root_with_hooks(&host, Arc::clone(&driver) as Arc<dyn ModelDriver>, hooks);
+    let (subscriber, batches_rx) = recording_subscriber();
+    root.subscribe(Arc::clone(&subscriber) as Arc<dyn ThreadSubscriber>);
+    assert!(root.initial_batch().is_some());
+    assert_eq!(subscriber.published.load(Ordering::SeqCst), 0);
+    let init = root.publish_initial_batch().expect("root init batch");
+    assert_eq!(init.thread_id, *root.id());
+    assert_eq!(init.segment.as_ref().unwrap().parent_segment_id, None);
+    assert_eq!(
+        init.segment.as_ref().unwrap().segment_id,
+        root.chain_head().unwrap().id
+    );
+    assert_eq!(init.events.len(), 1);
+    assert!(matches!(
+        init.events[0].payload,
+        EventPayload::ThreadCreated(_)
+    ));
+    assert!(init.events[0].kind.is_durable());
+    let received = recv_timeout(&batches_rx, 5000).expect("root init batch received");
+    assert_eq!(received.segment, init.segment);
+    assert_eq!(subscriber.published.load(Ordering::SeqCst), 1);
+    assert!(host.wait_tasks_idle());
+    assert_eq!(subscriber.deliveries.load(Ordering::SeqCst), 1);
+    assert!(root.publish_initial_batch().is_none());
+    assert!(root.initial_batch().is_none());
+    assert_eq!(subscriber.published.load(Ordering::SeqCst), 1);
+    assert!(root.take_initial_batch().is_none());
+
+    // Taking the batch explicitly yields it once without publishing.
+    let manual = make_root_thread(
+        &host,
+        Arc::clone(&driver) as Arc<dyn ModelDriver>,
+        ThreadHooks::default(),
+    );
+    let (manual_subscriber, _manual_rx) = recording_subscriber();
+    manual.subscribe(manual_subscriber);
+    let taken = manual.take_initial_batch().expect("taken init batch");
+    assert!(matches!(
+        taken.events[0].payload,
+        EventPayload::ThreadCreated(_)
+    ));
+    assert!(manual.publish_initial_batch().is_none());
+
+    // Fork init batch carries created/forked and is delivered once with parent head meta.
+    let item = make_item(&host, "source", Delivery::Steer, true);
+    root.enqueue_inbox_sync(item).expect("enqueue source");
+    let _ = recv_timeout(&settled_rx, 5000).expect("source settled");
+    let source_head = root.chain_head().unwrap();
+    let point = root.capture_fork_point_via_lane();
+    let fork_driver = RecordingDriver::new(MockScript::new(vec![]));
+    let fork_opts = ForkOptions {
+        hint: Some(HintSpec::new("fork-task")),
+        ..ForkOptions::default()
+    };
+    let fork_env = ThreadEnv::new(
+        host.clone(),
+        Arc::clone(&fork_driver) as Arc<dyn ModelDriver>,
+    );
+    let fork = Thread::from_fork(point, fork_opts, fork_env).expect("fork");
+    let fork_head = fork.chain_head().unwrap();
+    let fork_segments_before = fork.logical_history().segments().len();
+    let (fork_subscriber, fork_batches) = recording_subscriber();
+    fork.subscribe(Arc::clone(&fork_subscriber) as Arc<dyn ThreadSubscriber>);
+    let fork_init = fork.publish_initial_batch().expect("fork init batch");
+    assert_eq!(fork_init.thread_id, *fork.id());
+    let fork_meta = fork_init.segment.as_ref().unwrap();
+    assert_eq!(fork_meta.segment_id, fork_head.id);
+    assert_eq!(fork_meta.parent_segment_id, Some(source_head.id.clone()));
+    assert!(matches!(
+        fork_init.events[0].payload,
+        EventPayload::ThreadCreated(_)
+    ));
+    assert!(matches!(
+        fork_init.events[1].payload,
+        EventPayload::ThreadForked(_)
+    ));
+    assert_eq!(fork_init.events.len(), fork_head.events.len());
+    let fork_received = recv_timeout(&fork_batches, 5000).expect("fork init received");
+    assert_eq!(fork_received.segment, fork_init.segment);
+    assert_eq!(fork_subscriber.published.load(Ordering::SeqCst), 1);
+    assert!(host.wait_tasks_idle());
+    assert_eq!(fork_subscriber.deliveries.load(Ordering::SeqCst), 1);
+    assert!(fork.publish_initial_batch().is_none());
+    assert_eq!(fork_subscriber.published.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        fork.logical_history().segments().len(),
+        fork_segments_before
+    );
+    let _ = &host;
 }

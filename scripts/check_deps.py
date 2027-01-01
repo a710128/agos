@@ -54,6 +54,9 @@ ALLOWLIST = {
     "scripts/check_deps.py": ({"*"}, "checker defines forbidden-term patterns itself"),
     "bench/**": ({"*"}, "frozen benchmark assets are outside product scope"),
 }
+MAX_FILE_LINES = 2000
+# Path glob -> reason. Empty by default: no file may exceed the hard line limit.
+LINE_LIMIT_ALLOWLIST: dict[str, str] = {}
 SOURCE_RULES = {
     "agos-thread": (re.compile(r"\b(?:memory|remember|recall|tidy|memory_[a-z_]+|fake_[a-z_]+)\b", re.I), "agos-thread must not contain memory terms or concrete tool names"),
     "agos-scheduler": (re.compile(r"std::(?:fs|net|thread|process)\b|\bsleep\b|\bTcpStream\b|\bUdpSocket\b|\btokio\b|\brusqlite\b|Instant::now|SystemTime::now"), "agos-scheduler must stay pure (no IO/sleep/threads)"),
@@ -100,6 +103,25 @@ def check_obsolete_text(relpath: str, text: str, allowlist: dict = ALLOWLIST) ->
         match = re.search(term, text)
         if match and not _is_allowed(relpath, term, allowlist):
             errors.append(f"{relpath}: obsolete concept term {match.group(0)!r} must not remain")
+    return errors
+
+def check_file_line_limit(
+    relpath: str,
+    line_count: int,
+    allowlist: dict[str, str] = LINE_LIMIT_ALLOWLIST,
+) -> list[str]:
+    if line_count <= MAX_FILE_LINES:
+        return []
+    if any(fnmatch.fnmatch(relpath, pattern) for pattern in allowlist):
+        return []
+    return [f"{relpath}: {line_count} lines exceeds hard limit {MAX_FILE_LINES}"]
+
+def check_line_limits(base: Path, suffixes: set[str], rel_root: Path = ROOT) -> list[str]:
+    errors: list[str] = []
+    for path in _text_files(base, suffixes):
+        rel = str(path.relative_to(rel_root))
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        errors.extend(check_file_line_limit(rel, len(text.splitlines())))
     return errors
 
 def check_dependency_graph(records: dict[str, dict]) -> list[str]:
@@ -174,6 +196,9 @@ def check_repo() -> list[str]:
         if not crate_dir.is_dir():
             continue
         errors.extend(check_crate_source_dirs(crate_dir))
+    errors.extend(check_line_limits(ROOT / "crates", {".rs"}))
+    errors.extend(check_line_limits(ROOT / "xtask", {".rs"}))
+    errors.extend(check_line_limits(ROOT / "scripts", {".py"}))
     scan_files: list[Path] = []
     for item in ("docs", "crates", "xtask", "examples", ".github"):
         scan_files.extend(_text_files(ROOT / item))
@@ -237,6 +262,11 @@ def self_test() -> int:
     if check_source_text("agos-thread", "crates/agos-thread/src/lib.rs", "pub fn schedule() {}"):
         failures.append("self-test: clean thread source must pass")
     expect_error("obsolete term", check_obsolete_text("docs/x.md", "contains thread_seq field", {}))
+    if check_file_line_limit("crates/x/src/ok.rs", MAX_FILE_LINES):
+        failures.append("self-test: line limit boundary must pass")
+    expect_error("line limit negative", check_file_line_limit("crates/x/src/bad.rs", MAX_FILE_LINES + 1))
+    if check_file_line_limit("crates/x/src/ok.rs", MAX_FILE_LINES + 1, {"crates/x/src/ok.rs": "documented temporary exception"}):
+        failures.append("self-test: allowlisted line-limit file must pass")
     if check_obsolete_text("docs/x.md", "uses epoch", {"docs/x.md": ({"epoch"}, "documented exception")}):
         failures.append("self-test: allowlisted term must pass")
     with tempfile.TemporaryDirectory() as tmp:
@@ -252,6 +282,21 @@ def self_test() -> int:
         bad_test.write_text("fn f() {}\n", encoding="utf-8")
         if check_crate_source_dirs(crate_dir, rel_root):
             failures.append("self-test: clean tests source must pass")
+        boundary_file = tests_dir / "boundary.rs"
+        boundary_file.write_text("\n".join("// line" for _ in range(MAX_FILE_LINES)) + "\n", encoding="utf-8")
+        if check_line_limits(rel_root / "crates", {".rs"}, rel_root):
+            failures.append("self-test: file at line limit boundary must pass")
+        over_file = tests_dir / "over.rs"
+        over_file.write_text("\n".join("// line" for _ in range(MAX_FILE_LINES + 1)) + "\n", encoding="utf-8")
+        expect_error("line limit over rs", check_line_limits(rel_root / "crates", {".rs"}, rel_root))
+        scripts_dir = rel_root / "scripts"
+        scripts_dir.mkdir(parents=True)
+        over_py = scripts_dir / "over.py"
+        over_py.write_text("\n".join("# line" for _ in range(MAX_FILE_LINES + 1)) + "\n", encoding="utf-8")
+        expect_error("line limit over py", check_line_limits(scripts_dir, {".py"}, rel_root))
+        over_py.unlink()
+        if check_line_limits(scripts_dir, {".py"}, rel_root):
+            failures.append("self-test: clean scripts line limit must pass")
     for failure in failures:
         print(f"FAIL {failure}")
     if failures:

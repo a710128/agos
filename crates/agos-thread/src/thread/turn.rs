@@ -1,0 +1,1196 @@
+//! Model/tool turn loop, signals, retries, budgets, and streaming projection.
+//!
+//! Spec: docs/architecture/threads.md
+
+use super::*;
+
+impl Thread {
+    fn build_snapshot(
+        state: &ThreadState,
+        hooks: &ThreadHooks,
+        root: &RootTurnKey,
+        delivered_ids: Vec<MessageId>,
+    ) -> ProjectionSnapshot {
+        ProjectionSnapshot {
+            bot_id: state.bot_id.clone(),
+            thread_id: state.id.clone(),
+            root: root.clone(),
+            trigger_message_id: root.trigger_message_id.clone(),
+            task_tag: state.task_tag.clone(),
+            task_context: state.task_context(),
+            history: state.chain.logical_history(),
+            delivered_message_ids: delivered_ids,
+            scope: state.model_projection.clone(),
+            task_instruction: state.task_instruction.clone(),
+            error_context: state.error_context.clone(),
+            context_hooks: hooks.context_hooks.clone(),
+        }
+    }
+
+    pub(super) fn begin_model_turn(self: &Arc<Self>) {
+        enum BeginOutcome {
+            Settled {
+                batches: Vec<ThreadEventBatch>,
+                settled: Box<TurnSettled>,
+            },
+            StartWorker {
+                attempt_serial: u64,
+                turn_id: TurnId,
+                cancel: CancellationToken,
+                snapshot: Box<ProjectionSnapshot>,
+                driver: Arc<dyn ModelDriver>,
+            },
+        }
+        let outcome = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.lifecycle != LifecycleState::Active {
+                return;
+            }
+            let Some(mut active) = state.active.take() else {
+                return;
+            };
+            if !matches!(active.current, CurrentPhase::BetweenSteps) {
+                state.active = Some(active);
+                return;
+            }
+            let now = self.host.now();
+            let deadline_exceeded = state.budgets.deadline_ms.is_some_and(|deadline| {
+                now.as_unix_millis()
+                    .saturating_sub(active.started_at.as_unix_millis())
+                    >= deadline
+            });
+            let tool_budget_exceeded = state
+                .budgets
+                .max_tool_steps
+                .is_some_and(|limit| active.tool_steps >= limit);
+            let model_budget_exceeded = state
+                .budgets
+                .max_model_calls
+                .is_some_and(|limit| active.model_calls >= limit);
+            let budget_reason = if tool_budget_exceeded {
+                Some("tool step budget exceeded")
+            } else if model_budget_exceeded {
+                Some("model call budget exceeded")
+            } else if deadline_exceeded {
+                Some("deadline budget exceeded")
+            } else {
+                None
+            };
+            if let Some(reason) = budget_reason {
+                let turn_id = self.host.ids().next_turn_id();
+                let reply_message_id = self.host.ids().next_message_id();
+                active.turn_ids.push(turn_id.clone());
+                let trigger_message_id = active.root.trigger_message_id.clone();
+                let context_ids = state
+                    .chain
+                    .logical_history()
+                    .iter_messages()
+                    .map(|message| message.id.clone())
+                    .collect::<Vec<_>>();
+                let error = agos_domain::TerminalErrorRef::non_retryable(
+                    Some("budget_exceeded".to_owned()),
+                    reason,
+                );
+                let events = vec![
+                    self.event(
+                        now,
+                        EventPayload::ModelRequested(ModelRequestedPayload {
+                            turn_id: turn_id.clone(),
+                            trigger_message_id: trigger_message_id.clone(),
+                            reply_message_id: reply_message_id.clone(),
+                            message_ids: context_ids,
+                        }),
+                    ),
+                    self.event(
+                        now,
+                        EventPayload::ModelFailed(ModelFailedPayload {
+                            turn_id: turn_id.clone(),
+                            trigger_message_id,
+                            reply_message_id,
+                            error: error.clone(),
+                        }),
+                    ),
+                ];
+                let durable = self.seal_durable(&mut state, events, Vec::new());
+                let volatile = self
+                    .seal_volatile(vec![self.event(
+                        now,
+                        EventPayload::TurnFailed(TurnFailedPayload {
+                            turn_id,
+                            error: error.clone(),
+                        }),
+                    )])
+                    .expect("turn failed event exists");
+                let settled = Self::settled_from_active(&state, active, TurnOutcome::Failed);
+                state.phase = ExecutionPhase::Idle;
+                state.active_tools.clear();
+                state.active_jobs.clear();
+                state.terminal_error = Some(error.clone());
+                state.pending_error_for_user = Some(error);
+                BeginOutcome::Settled {
+                    batches: vec![durable, volatile],
+                    settled: Box::new(settled),
+                }
+            } else {
+                let turn_id = self.host.ids().next_turn_id();
+                let reply_message_id = self.host.ids().next_message_id();
+                let context_message_ids = state
+                    .chain
+                    .logical_history()
+                    .iter_messages()
+                    .map(|message| message.id.clone())
+                    .collect::<Vec<_>>();
+                let consumed_message_ids = active.consumed_for_new_turn.clone();
+                active.consumed_for_new_turn.clear();
+                active.turn_ids.push(turn_id.clone());
+                active.model_calls = active.model_calls.saturating_add(1);
+                let turn = TurnRuntime {
+                    turn_id: turn_id.clone(),
+                    trigger_message_id: active.root.trigger_message_id.clone(),
+                    reply_message_id,
+                    consumed_message_ids: consumed_message_ids.clone(),
+                    context_message_ids,
+                    drive_name: self.driver.driver_name().to_owned(),
+                    model_name: self.driver.model_name().to_owned(),
+                    text: String::new(),
+                    started_emitted: false,
+                    block_started: false,
+                    tool_accums: BTreeMap::new(),
+                    tool_calls: Vec::new(),
+                    finish_reason: None,
+                    requested_committed: false,
+                    responded: false,
+                    checkpointed: false,
+                };
+                state.attempt_counter = state.attempt_counter.wrapping_add(1);
+                let attempt_serial = state.attempt_counter;
+                let cancel = CancellationToken::new();
+                let root = active.root.clone();
+                let snapshot =
+                    Self::build_snapshot(&state, &self.hooks, &root, consumed_message_ids);
+                active.current = CurrentPhase::ModelInFlight {
+                    turn,
+                    attempt_serial,
+                    cancel: cancel.clone(),
+                    retries: 0,
+                };
+                state.active = Some(active);
+                BeginOutcome::StartWorker {
+                    attempt_serial,
+                    turn_id,
+                    cancel,
+                    snapshot: Box::new(snapshot),
+                    driver: Arc::clone(&self.driver),
+                }
+            }
+        };
+        match outcome {
+            BeginOutcome::Settled { batches, settled } => {
+                self.publish(batches);
+                self.notify_settled(*settled);
+                self.try_start_activation(true);
+            }
+            BeginOutcome::StartWorker {
+                attempt_serial,
+                turn_id,
+                cancel,
+                snapshot,
+                driver,
+            } => {
+                self.spawn_model_worker(attempt_serial, turn_id, cancel, *snapshot, driver);
+            }
+        }
+    }
+
+    fn spawn_model_worker(
+        self: &Arc<Self>,
+        attempt_serial: u64,
+        turn_id: TurnId,
+        cancel: CancellationToken,
+        snapshot: ProjectionSnapshot,
+        driver: Arc<dyn ModelDriver>,
+    ) {
+        let host = Arc::clone(&self.host);
+        let worker_host = Arc::clone(&host);
+        let thread = Arc::clone(self);
+        let sources = self.hooks.tool_sources.clone();
+        let thread_id = self.id.clone();
+        host.spawn_blocking(Box::new(move || {
+            let wake_ctx = snapshot.wake_ctx();
+            let mut hook_blocks = Vec::new();
+            for hook in &snapshot.context_hooks {
+                hook_blocks.extend(hook.on_wake(&wake_ctx));
+            }
+            let owners = resolve_tool_sources(&sources, &snapshot.task_context);
+            let specs = tool_specs_list(&owners);
+            let tools = tool_definitions(&specs);
+            let input: ModelInput =
+                build_projection_input(&snapshot, hook_blocks, tools, ModelOptions::new())
+                    .with_cancellation(cancel.clone());
+            match driver.stream(input) {
+                Ok(mut stream) => loop {
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    match stream.next_event() {
+                        Some(event) => {
+                            if cancel.is_cancelled() {
+                                break;
+                            }
+                            let terminal = event.is_terminal();
+                            thread.push_signal(Signal::ModelEvent {
+                                attempt_serial,
+                                turn_id: turn_id.clone(),
+                                event,
+                            });
+                            if terminal {
+                                break;
+                            }
+                        }
+                        None => {
+                            if !cancel.is_cancelled() {
+                                thread.push_signal(Signal::ModelStreamError {
+                                    attempt_serial,
+                                    turn_id: turn_id.clone(),
+                                    error: ModelError::driver(
+                                        "model stream ended without a terminal event",
+                                    ),
+                                });
+                            }
+                            break;
+                        }
+                    }
+                },
+                Err(error) => {
+                    if !cancel.is_cancelled() {
+                        thread.push_signal(Signal::ModelStreamError {
+                            attempt_serial,
+                            turn_id: turn_id.clone(),
+                            error,
+                        });
+                    }
+                }
+            }
+            worker_host.slot_released(thread_id);
+        }));
+    }
+
+    pub(super) fn handle_signal(self: &Arc<Self>, signal: Signal) {
+        match signal {
+            Signal::ModelEvent {
+                attempt_serial,
+                turn_id,
+                event,
+            } => self.handle_model_event(attempt_serial, turn_id, event),
+            Signal::ModelStreamError {
+                attempt_serial,
+                turn_id,
+                error,
+            } => self.handle_model_error(attempt_serial, turn_id, error),
+            Signal::ToolResult {
+                call_id,
+                turn_id,
+                result,
+                duration_ms,
+            } => self.handle_tool_result(call_id, turn_id, result, duration_ms),
+        }
+    }
+
+    fn handle_model_event(
+        self: &Arc<Self>,
+        attempt_serial: u64,
+        turn_id: TurnId,
+        event: ModelEvent,
+    ) {
+        match event {
+            ModelEvent::TextDelta { delta } => {
+                let (batch, update) = {
+                    let mut state = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let Some(active) = state.active.as_mut() else {
+                        return;
+                    };
+                    let CurrentPhase::ModelInFlight {
+                        turn,
+                        attempt_serial: current_serial,
+                        ..
+                    } = &mut active.current
+                    else {
+                        return;
+                    };
+                    if *current_serial != attempt_serial || turn.turn_id != turn_id {
+                        return;
+                    }
+                    let now = self.host.now();
+                    let mut events = Vec::new();
+                    let reply_id = turn.reply_message_id.clone();
+                    if !turn.started_emitted {
+                        turn.started_emitted = true;
+                        events.push(self.event(
+                            now,
+                            EventPayload::TurnStarted(TurnStartedPayload {
+                                turn_id: turn_id.clone(),
+                                trigger_message_id: turn.trigger_message_id.clone(),
+                                reply_message_id: reply_id.clone(),
+                            }),
+                        ));
+                    }
+                    if !turn.block_started {
+                        turn.block_started = true;
+                        events.push(self.event(
+                            now,
+                            EventPayload::TurnBlockStarted(TurnBlockStartedPayload {
+                                turn_id: turn_id.clone(),
+                                reply_message_id: reply_id.clone(),
+                                block_index: 0,
+                                block_type: "text".to_owned(),
+                            }),
+                        ));
+                    }
+                    turn.text.push_str(&delta);
+                    events.push(self.event(
+                        now,
+                        EventPayload::TurnTextDelta(TurnTextDeltaPayload {
+                            turn_id: turn_id.clone(),
+                            reply_message_id: reply_id,
+                            block_index: 0,
+                            delta,
+                        }),
+                    ));
+                    let batch = self.seal_volatile(events);
+                    (batch, true)
+                };
+                let _ = update;
+                if let Some(batch) = batch {
+                    self.publish(vec![batch]);
+                }
+            }
+            ModelEvent::ReasoningDelta { .. } => {}
+            ModelEvent::ToolCallDelta(delta) => {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Some(active) = state.active.as_mut() else {
+                    return;
+                };
+                let CurrentPhase::ModelInFlight {
+                    turn,
+                    attempt_serial: current_serial,
+                    ..
+                } = &mut active.current
+                else {
+                    return;
+                };
+                if *current_serial != attempt_serial || turn.turn_id != turn_id {
+                    return;
+                }
+                let entry = turn.tool_accums.entry(delta.index).or_default();
+                if let Some(call_id) = delta.call_id {
+                    entry.provider_call_id = Some(call_id);
+                }
+                if let Some(name) = delta.name {
+                    entry.name = Some(name);
+                }
+                entry.arguments.push_str(&delta.arguments_delta);
+            }
+            ModelEvent::Completed {
+                finish_reason,
+                usage: _,
+            } => {
+                self.handle_model_completed(attempt_serial, turn_id, finish_reason);
+            }
+            ModelEvent::Error(error) => {
+                self.handle_model_error(attempt_serial, turn_id, error);
+            }
+        }
+    }
+
+    fn handle_model_completed(
+        self: &Arc<Self>,
+        attempt_serial: u64,
+        turn_id: TurnId,
+        finish_reason: ModelFinishReason,
+    ) {
+        enum CompletedOutcome {
+            Settled {
+                batches: Vec<ThreadEventBatch>,
+                settled: Box<TurnSettled>,
+            },
+            StartTools {
+                batches: Vec<ThreadEventBatch>,
+            },
+        }
+        let outcome = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(mut active) = state.active.take() else {
+                return;
+            };
+            let valid = matches!(
+                &active.current,
+                CurrentPhase::ModelInFlight {
+                    turn,
+                    attempt_serial: current_serial,
+                    ..
+                } if *current_serial == attempt_serial && turn.turn_id == turn_id
+            );
+            if !valid {
+                state.active = Some(active);
+                return;
+            }
+            let CurrentPhase::ModelInFlight { mut turn, .. } =
+                std::mem::replace(&mut active.current, CurrentPhase::BetweenSteps)
+            else {
+                state.active = Some(active);
+                return;
+            };
+            let now = self.host.now();
+            let mut blocks = Vec::new();
+            if !turn.text.is_empty() {
+                blocks.push(ContentBlock::text(
+                    turn.text.clone(),
+                    Provenance::Model {
+                        driver: turn.drive_name.clone(),
+                        model: turn.model_name.clone(),
+                    },
+                ));
+            }
+            let accums = std::mem::take(&mut turn.tool_accums);
+            let mut tool_calls = Vec::new();
+            for (_, accum) in accums {
+                let Some(name) = accum.name.clone() else {
+                    continue;
+                };
+                let call_id = self.host.ids().next_tool_call_id();
+                let input = parse_tool_input(&accum.arguments);
+                let model_provenance = Provenance::Model {
+                    driver: turn.drive_name.clone(),
+                    model: turn.model_name.clone(),
+                };
+                blocks.push(ContentBlock::tool_call(
+                    call_id.clone(),
+                    name.clone(),
+                    input.clone(),
+                    model_provenance,
+                ));
+                tool_calls.push(TurnToolCall {
+                    idempotency_key: call_id.as_str().to_owned(),
+                    call_id,
+                    provider_call_id: accum.provider_call_id,
+                    name,
+                    input,
+                    attempt: 1,
+                });
+            }
+            let reply_message_id = turn.reply_message_id.clone();
+            let response_finish = map_finish_reason(finish_reason);
+            let reply = Message::from_parts(
+                reply_message_id.clone(),
+                self.id.clone(),
+                MessageSource::Model,
+                None,
+                blocks.clone(),
+                false,
+                "",
+                None,
+                now,
+            );
+            let has_tools = !tool_calls.is_empty();
+            let mut events = vec![
+                self.event(
+                    now,
+                    EventPayload::ModelRequested(ModelRequestedPayload {
+                        turn_id: turn_id.clone(),
+                        trigger_message_id: turn.trigger_message_id.clone(),
+                        reply_message_id: reply_message_id.clone(),
+                        message_ids: turn.context_message_ids.clone(),
+                    }),
+                ),
+                self.event(
+                    now,
+                    EventPayload::ModelResponded(ModelRespondedPayload {
+                        turn_id: turn_id.clone(),
+                        reply_message_id: reply_message_id.clone(),
+                        content: blocks.clone(),
+                        finish_reason: response_finish,
+                        usage: None,
+                    }),
+                ),
+                self.event(now, EventPayload::MessageAppended(reply.clone())),
+            ];
+            active.message_ids.push(reply_message_id.clone());
+            turn.requested_committed = true;
+            turn.responded = true;
+            turn.finish_reason = Some(response_finish);
+            if has_tools {
+                turn.tool_calls = tool_calls.clone();
+                let pending_calls: Vec<ToolCallId> =
+                    tool_calls.iter().map(|call| call.call_id.clone()).collect();
+                let trigger_message_id = turn.trigger_message_id.clone();
+                let started_emitted = turn.started_emitted;
+                let block_started = turn.block_started;
+                active.current = CurrentPhase::ToolsRunning {
+                    turn,
+                    pending_calls,
+                };
+                state.active = Some(active);
+                let mut volatile_events = Vec::new();
+                if !started_emitted {
+                    volatile_events.push(self.event(
+                        now,
+                        EventPayload::TurnStarted(TurnStartedPayload {
+                            turn_id: turn_id.clone(),
+                            trigger_message_id,
+                            reply_message_id: reply_message_id.clone(),
+                        }),
+                    ));
+                    if !blocks.is_empty() && !block_started {
+                        volatile_events.push(self.event(
+                            now,
+                            EventPayload::TurnBlockStarted(TurnBlockStartedPayload {
+                                turn_id: turn_id.clone(),
+                                reply_message_id: reply_message_id.clone(),
+                                block_index: 0,
+                                block_type: if has_tools {
+                                    "tool_call".to_owned()
+                                } else {
+                                    "text".to_owned()
+                                },
+                            }),
+                        ));
+                    }
+                }
+                let durable = self.seal_durable(&mut state, events, vec![reply.clone()]);
+                volatile_events.push(self.event(
+                    now,
+                    EventPayload::TurnCompleted(TurnCompletedPayload {
+                        turn_id: turn_id.clone(),
+                        reply_message_id: reply_message_id.clone(),
+                        message: reply,
+                        finish_reason: response_finish,
+                        usage: None,
+                    }),
+                ));
+                let volatile = self.seal_volatile(volatile_events);
+                let mut batches = vec![durable];
+                if let Some(volatile) = volatile {
+                    batches.push(volatile);
+                }
+                CompletedOutcome::StartTools { batches }
+            } else {
+                active.final_reply_message_id = Some(reply_message_id.clone());
+                events.push(self.event(
+                    now,
+                    EventPayload::StepCheckpointed(StepCheckpointedPayload {
+                        turn_id: turn_id.clone(),
+                        reply_message_id: reply_message_id.clone(),
+                        consumed_message_ids: turn.consumed_message_ids.clone(),
+                    }),
+                ));
+                turn.checkpointed = true;
+                let volatile = self.seal_volatile(vec![self.event(
+                    now,
+                    EventPayload::TurnCompleted(TurnCompletedPayload {
+                        turn_id: turn_id.clone(),
+                        reply_message_id: reply_message_id.clone(),
+                        message: reply.clone(),
+                        finish_reason: response_finish,
+                        usage: None,
+                    }),
+                )]);
+                let durable = self.seal_durable(&mut state, events, vec![reply]);
+                let settled = Self::settled_from_active(&state, active, TurnOutcome::Completed);
+                state.phase = ExecutionPhase::Idle;
+                state.active_tools.clear();
+                state.active_jobs.clear();
+                let mut batches = vec![durable];
+                if let Some(volatile) = volatile {
+                    batches.push(volatile);
+                }
+                CompletedOutcome::Settled {
+                    batches,
+                    settled: Box::new(settled),
+                }
+            }
+        };
+        match outcome {
+            CompletedOutcome::Settled { batches, settled } => {
+                self.publish(batches);
+                self.notify_settled(*settled);
+                self.try_start_activation(true);
+            }
+            CompletedOutcome::StartTools { batches } => {
+                self.publish(batches);
+                self.start_tools_dispatch();
+            }
+        }
+    }
+
+    fn handle_model_error(
+        self: &Arc<Self>,
+        attempt_serial: u64,
+        turn_id: TurnId,
+        error: ModelError,
+    ) {
+        enum Action {
+            Retry {
+                delay_ms: u64,
+            },
+            Settled {
+                batches: Vec<ThreadEventBatch>,
+                settled: Box<TurnSettled>,
+            },
+        }
+        let action = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(active) = state.active.as_mut() else {
+                return;
+            };
+            let CurrentPhase::ModelInFlight {
+                turn,
+                attempt_serial: current_serial,
+                retries,
+                ..
+            } = &mut active.current
+            else {
+                return;
+            };
+            if *current_serial != attempt_serial || turn.turn_id != turn_id {
+                return;
+            }
+            if error.retryable && *retries < MAX_MODEL_RETRIES {
+                *retries += 1;
+                let turn = TurnRuntime {
+                    turn_id: turn.turn_id.clone(),
+                    trigger_message_id: turn.trigger_message_id.clone(),
+                    reply_message_id: turn.reply_message_id.clone(),
+                    consumed_message_ids: turn.consumed_message_ids.clone(),
+                    context_message_ids: turn.context_message_ids.clone(),
+                    drive_name: turn.drive_name.clone(),
+                    model_name: turn.model_name.clone(),
+                    text: String::new(),
+                    started_emitted: false,
+                    block_started: false,
+                    tool_accums: BTreeMap::new(),
+                    tool_calls: Vec::new(),
+                    finish_reason: None,
+                    requested_committed: false,
+                    responded: false,
+                    checkpointed: false,
+                };
+                active.current = CurrentPhase::RetryWait {
+                    turn,
+                    retries: *retries,
+                };
+                Action::Retry {
+                    delay_ms: error.retry_after_ms.unwrap_or(0),
+                }
+            } else {
+                let now = self.host.now();
+                let error_ref = agos_domain::TerminalErrorRef::non_retryable(
+                    error.agos_code.clone(),
+                    error.message.clone(),
+                );
+                let turn_id_owned = turn.turn_id.clone();
+                let trigger_message_id = turn.trigger_message_id.clone();
+                let reply_message_id = turn.reply_message_id.clone();
+                let context_ids = turn.context_message_ids.clone();
+                let durable_events = vec![
+                    self.event(
+                        now,
+                        EventPayload::ModelRequested(ModelRequestedPayload {
+                            turn_id: turn_id_owned.clone(),
+                            trigger_message_id: trigger_message_id.clone(),
+                            reply_message_id: reply_message_id.clone(),
+                            message_ids: context_ids,
+                        }),
+                    ),
+                    self.event(
+                        now,
+                        EventPayload::ModelFailed(ModelFailedPayload {
+                            turn_id: turn_id_owned.clone(),
+                            trigger_message_id,
+                            reply_message_id,
+                            error: error_ref.clone(),
+                        }),
+                    ),
+                ];
+                let volatile_events = vec![self.event(
+                    now,
+                    EventPayload::TurnFailed(TurnFailedPayload {
+                        turn_id: turn_id_owned,
+                        error: error_ref.clone(),
+                    }),
+                )];
+                let turn = match &mut active.current {
+                    CurrentPhase::ModelInFlight { turn, .. } => turn,
+                    _ => unreachable!("validated model-in-flight phase"),
+                };
+                turn.requested_committed = true;
+                let durable = self.seal_durable(&mut state, durable_events, Vec::new());
+                let volatile = self
+                    .seal_volatile(volatile_events)
+                    .expect("turn failed event exists");
+                let active_root = state
+                    .active
+                    .take()
+                    .expect("active root exists at terminal failure");
+                let settled = Self::settled_from_active(&state, active_root, TurnOutcome::Failed);
+                state.phase = ExecutionPhase::Idle;
+                state.active_tools.clear();
+                state.active_jobs.clear();
+                state.terminal_error = Some(error_ref.clone());
+                state.pending_error_for_user = Some(error_ref);
+                Action::Settled {
+                    batches: vec![durable, volatile],
+                    settled: Box::new(settled),
+                }
+            }
+        };
+        match action {
+            Action::Retry { delay_ms } => {
+                let at = std::time::Instant::now()
+                    + std::time::Duration::from_millis(delay_ms.min(60_000));
+                self.host.schedule_retry(self.id.clone(), at);
+            }
+            Action::Settled { batches, settled } => {
+                self.publish(batches);
+                self.notify_settled(*settled);
+                self.try_start_activation(true);
+            }
+        }
+    }
+
+    pub(super) fn handle_retry_due(self: &Arc<Self>) {
+        let action = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.lifecycle != LifecycleState::Active {
+                return;
+            }
+            let Some(mut active) = state.active.take() else {
+                return;
+            };
+            let CurrentPhase::RetryWait { turn, retries } = &active.current else {
+                state.active = Some(active);
+                return;
+            };
+            let retries = *retries;
+            let mut turn = TurnRuntime {
+                turn_id: turn.turn_id.clone(),
+                trigger_message_id: turn.trigger_message_id.clone(),
+                reply_message_id: turn.reply_message_id.clone(),
+                consumed_message_ids: turn.consumed_message_ids.clone(),
+                context_message_ids: turn.context_message_ids.clone(),
+                drive_name: self.driver.driver_name().to_owned(),
+                model_name: self.driver.model_name().to_owned(),
+                text: String::new(),
+                started_emitted: false,
+                block_started: false,
+                tool_accums: BTreeMap::new(),
+                tool_calls: Vec::new(),
+                finish_reason: None,
+                requested_committed: false,
+                responded: false,
+                checkpointed: false,
+            };
+            let _ = &mut turn;
+            state.attempt_counter = state.attempt_counter.wrapping_add(1);
+            let attempt_serial = state.attempt_counter;
+            let cancel = CancellationToken::new();
+            let root = active.root.clone();
+            let consumed = turn.consumed_message_ids.clone();
+            let snapshot = Self::build_snapshot(&state, &self.hooks, &root, consumed);
+            active.model_calls = active.model_calls.saturating_add(1);
+            let turn_id = turn.turn_id.clone();
+            active.current = CurrentPhase::ModelInFlight {
+                turn,
+                attempt_serial,
+                cancel: cancel.clone(),
+                retries,
+            };
+            state.active = Some(active);
+            Some((attempt_serial, turn_id, snapshot, cancel))
+        };
+        if let Some((attempt_serial, turn_id, snapshot, cancel)) = action {
+            self.spawn_model_worker(
+                attempt_serial,
+                turn_id,
+                cancel,
+                snapshot,
+                Arc::clone(&self.driver),
+            );
+        }
+    }
+
+    fn start_tools_dispatch(self: &Arc<Self>) {
+        let plan = {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(active) = state.active.as_ref() else {
+                return;
+            };
+            let CurrentPhase::ToolsRunning { turn, .. } = &active.current else {
+                return;
+            };
+            (
+                state.task_context(),
+                turn.turn_id.clone(),
+                turn.reply_message_id.clone(),
+                turn.tool_calls.clone(),
+                self.hooks.tool_sources.clone(),
+            )
+        };
+        let (task_context, turn_id, reply_message_id, tool_calls, sources) = plan;
+        let owners = resolve_tool_sources(&sources, &task_context);
+        let now = self.host.now();
+        let (batch, dispatch) = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(active) = state.active.as_mut() else {
+                return;
+            };
+            let CurrentPhase::ToolsRunning {
+                pending_calls,
+                turn,
+            } = &mut active.current
+            else {
+                return;
+            };
+            if pending_calls.len() != tool_calls.len() {
+                return;
+            }
+            let mut events = Vec::new();
+            let mut records = Vec::new();
+            let mut dispatch = Vec::new();
+            for call in &tool_calls {
+                events.push(self.event(
+                    now,
+                    EventPayload::ToolCallStarted(ToolCallStartedPayload {
+                        call_id: call.call_id.clone(),
+                        turn_id: turn_id.clone(),
+                        reply_message_id: reply_message_id.clone(),
+                        provider_call_id: call.provider_call_id.clone(),
+                        tool_name: call.name.clone(),
+                        input: call.input.clone(),
+                        idempotency_key: call.idempotency_key.clone(),
+                        attempt: call.attempt,
+                    }),
+                ));
+                active.tool_call_ids.push(call.call_id.clone());
+                records.push(ToolCallRecord {
+                    call_id: call.call_id.clone(),
+                    turn_id: turn_id.clone(),
+                    reply_message_id: reply_message_id.clone(),
+                    provider_call_id: call.provider_call_id.clone(),
+                    tool_name: call.name.clone(),
+                    input: call.input.clone(),
+                    idempotency_key: call.idempotency_key.clone(),
+                    attempt: call.attempt,
+                    started_at: now,
+                });
+                dispatch.push(call.clone());
+            }
+            let _ = turn;
+            state.active_tools.extend(records);
+            let batch = self.seal_durable(&mut state, events, Vec::new());
+            (batch, dispatch)
+        };
+        self.publish(vec![batch]);
+        for call in dispatch {
+            let tool_name = ToolName::new(call.name.clone());
+            let allowed = task_context.tool_policy.allows(&tool_name);
+            let source = if allowed {
+                owners.get(&tool_name).map(|(source, _)| Arc::clone(source))
+            } else {
+                None
+            };
+            let request = ToolCallRequest {
+                call_id: call.call_id.clone(),
+                turn_id: turn_id.clone(),
+                reply_message_id: reply_message_id.clone(),
+                provider_call_id: call.provider_call_id.clone(),
+                tool_name: tool_name.clone(),
+                input: call.input.clone(),
+                idempotency_key: call.idempotency_key.clone(),
+                attempt: call.attempt,
+            };
+            let call_id = call.call_id.clone();
+            match source {
+                None => {
+                    let result = Err(if allowed {
+                        ToolError::new(format!("unknown tool {}", tool_name.as_str()))
+                            .with_code("unknown_tool")
+                    } else {
+                        ToolError::new(format!("tool {} is not allowed", tool_name.as_str()))
+                            .with_code("tool_not_allowed")
+                    });
+                    self.push_signal(Signal::ToolResult {
+                        call_id,
+                        turn_id: turn_id.clone(),
+                        result,
+                        duration_ms: 0,
+                    });
+                }
+                Some(source) => {
+                    let thread = Arc::clone(self);
+                    let started_at = now;
+                    let call_turn_id = turn_id.clone();
+                    let ctx = task_context.clone();
+                    self.host.spawn_blocking(Box::new(move || {
+                        let result = source.start(request, &ctx);
+                        let finished_at = thread.host.now();
+                        let duration_ms = finished_at
+                            .as_unix_millis()
+                            .saturating_sub(started_at.as_unix_millis());
+                        thread.push_signal(Signal::ToolResult {
+                            call_id,
+                            turn_id: call_turn_id,
+                            result,
+                            duration_ms,
+                        });
+                    }));
+                }
+            }
+        }
+    }
+
+    fn handle_tool_result(
+        self: &Arc<Self>,
+        call_id: ToolCallId,
+        turn_id: TurnId,
+        result: Result<ToolExecution, ToolError>,
+        duration_ms: u64,
+    ) {
+        let mut checkpoint_batches = Vec::new();
+        let (batches, all_done) = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(mut active) = state.active.take() else {
+                return;
+            };
+            let valid = matches!(
+                &active.current,
+                CurrentPhase::ToolsRunning { turn, .. } if turn.turn_id == turn_id
+            );
+            if !valid {
+                state.active = Some(active);
+                return;
+            }
+            let Some(record_index) = state
+                .active_tools
+                .iter()
+                .position(|record| record.call_id == call_id)
+            else {
+                state.active = Some(active);
+                return;
+            };
+            let record = state.active_tools.remove(record_index);
+            let now = self.host.now();
+            let (event, message_content, is_error, tool_provenance) = match result {
+                Ok(execution) => {
+                    let status = if execution.is_error {
+                        ToolCompletedStatus::Error
+                    } else {
+                        ToolCompletedStatus::Ok
+                    };
+                    (
+                        EventPayload::ToolCallCompleted(ToolCallCompletedPayload {
+                            call_id: call_id.clone(),
+                            status,
+                            result: execution.result.clone(),
+                            error: None,
+                            duration_ms,
+                        }),
+                        execution.content,
+                        execution.is_error,
+                        Provenance::Tool {
+                            name: record.tool_name.clone(),
+                        },
+                    )
+                }
+                Err(error) => {
+                    let terminal = agos_domain::TerminalErrorRef::non_retryable(
+                        error.agos_code.clone(),
+                        error.message.clone(),
+                    );
+                    (
+                        EventPayload::ToolCallFailed(ToolCallFailedPayload {
+                            call_id: call_id.clone(),
+                            error: terminal,
+                        }),
+                        error.message,
+                        true,
+                        Provenance::Tool {
+                            name: record.tool_name.clone(),
+                        },
+                    )
+                }
+            };
+            let result_message = Message::new(
+                self.host.ids().next_message_id(),
+                self.id.clone(),
+                MessageSource::Tool {
+                    name: record.tool_name.clone(),
+                },
+                vec![ContentBlock::tool_result(
+                    call_id.clone(),
+                    message_content,
+                    is_error,
+                    tool_provenance,
+                )],
+                false,
+                call_id.as_str().to_owned(),
+                now,
+            );
+            active.message_ids.push(result_message.id.clone());
+            let events = vec![
+                self.event(now, event),
+                self.event(now, EventPayload::MessageAppended(result_message.clone())),
+            ];
+            let all_done = {
+                let CurrentPhase::ToolsRunning {
+                    pending_calls,
+                    turn,
+                } = &mut active.current
+                else {
+                    unreachable!("validated tools-running phase");
+                };
+                pending_calls.retain(|pending| pending != &call_id);
+                turn.tool_calls.retain(|call| call.call_id != call_id);
+                let all_done = pending_calls.is_empty();
+                if all_done {
+                    turn.checkpointed = true;
+                }
+                all_done
+            };
+            let batch = self.seal_durable(&mut state, events, vec![result_message]);
+            if all_done {
+                let turn_id = match &active.current {
+                    CurrentPhase::ToolsRunning { turn, .. } => turn.turn_id.clone(),
+                    _ => unreachable!(),
+                };
+                let reply_id = match &active.current {
+                    CurrentPhase::ToolsRunning { turn, .. } => turn.reply_message_id.clone(),
+                    _ => unreachable!(),
+                };
+                let consumed = match &active.current {
+                    CurrentPhase::ToolsRunning { turn, .. } => turn.consumed_message_ids.clone(),
+                    _ => unreachable!(),
+                };
+                let checkpoint_event = self.event(
+                    now,
+                    EventPayload::StepCheckpointed(StepCheckpointedPayload {
+                        turn_id,
+                        reply_message_id: reply_id,
+                        consumed_message_ids: consumed,
+                    }),
+                );
+                let checkpoint_batch =
+                    self.seal_durable(&mut state, vec![checkpoint_event], Vec::new());
+                checkpoint_batches.push(checkpoint_batch);
+                active.tool_steps = active.tool_steps.saturating_add(1);
+                active.current = CurrentPhase::BetweenSteps;
+            }
+            state.active = Some(active);
+            (vec![batch], all_done)
+        };
+        self.publish(batches);
+        if all_done {
+            self.publish(checkpoint_batches);
+            self.deliver_steers_at_boundary();
+            self.begin_model_turn();
+        }
+    }
+
+    fn deliver_steers_at_boundary(self: &Arc<Self>) {
+        let batch = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.active.is_none() {
+                return;
+            }
+            let pending = state.inbox.pending_items();
+            let selected = Self::select_steer_batch(&pending);
+            if selected.is_empty() {
+                return;
+            }
+            let ids: Vec<MessageId> = selected.iter().map(|item| item.id.clone()).collect();
+            let items = match state.inbox.take_pending(&ids) {
+                Ok(items) => items,
+                Err(_) => return,
+            };
+            let now = self.host.now();
+            let mut events = Vec::new();
+            let mut messages = Vec::new();
+            let mut delivered_ids = Vec::new();
+            for item in items {
+                let message = Message::from_parts(
+                    item.id.clone(),
+                    self.id.clone(),
+                    item.source.clone(),
+                    Some(item.item_type),
+                    item.content.clone(),
+                    item.wake,
+                    item.dedup_key.clone(),
+                    item.metadata.clone(),
+                    item.created_at,
+                );
+                if item.item_type == agos_domain::ItemType::User
+                    && let Some(error) = state.pending_error_for_user.take()
+                {
+                    state.error_context = Some((message.id.clone(), error));
+                }
+                messages.push(message.clone());
+                delivered_ids.push(message.id.clone());
+                events.push(self.event(
+                    now,
+                    EventPayload::InboxDelivered(InboxDeliveredPayload {
+                        inbox_id: item.id.clone(),
+                        item_type: item.item_type,
+                        message,
+                    }),
+                ));
+            }
+            let batch = self.seal_durable(&mut state, events, messages);
+            if let Some(active) = state.active.as_mut() {
+                active.message_ids.extend(delivered_ids.clone());
+                active.consumed_for_new_turn.extend(delivered_ids);
+            }
+            batch
+        };
+        self.publish(vec![batch]);
+    }
+}
+
+fn map_finish_reason(reason: ModelFinishReason) -> FinishReason {
+    match reason {
+        ModelFinishReason::Stop => FinishReason::Stop,
+        ModelFinishReason::Length => FinishReason::Length,
+        ModelFinishReason::ToolCalls => FinishReason::ToolCalls,
+        ModelFinishReason::ContentFilter => FinishReason::ContentFilter,
+        ModelFinishReason::Error => FinishReason::Error,
+        ModelFinishReason::Unknown => FinishReason::Unknown,
+    }
+}

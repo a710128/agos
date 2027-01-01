@@ -1321,6 +1321,155 @@ fn slow_subscriber_delivery_is_async_and_single_flight() {
     assert_eq!(guard.max_concurrent, 1);
 }
 
+#[test]
+fn interrupt_records_error_context_for_next_user_projection() {
+    let driver = RecordingDriver::new(MockScript::new(vec![
+        MockStep::new(MockOutcome::error("retryable", "later", true)),
+        script_response(&["ok"]),
+    ]));
+    let host = TestHost::new(Arc::clone(&driver) as Arc<dyn ModelDriver>);
+    let (observer, settled_rx) = settled_observer();
+    let hooks = ThreadHooks {
+        lifecycle_observers: vec![Arc::clone(&observer) as Arc<dyn LifecycleObserver>],
+        ..ThreadHooks::default()
+    };
+    let thread = make_root_thread(&host, Arc::clone(&driver) as Arc<dyn ModelDriver>, hooks);
+    thread
+        .enqueue_inbox_sync(make_item(&host, "first", Delivery::Steer, true))
+        .expect("enqueue first");
+    assert!(host.wait_for_retries(1));
+    thread.interrupt();
+    let settled = recv_timeout(&settled_rx, 5000).expect("interrupt settled");
+    assert_eq!(settled.outcome, TurnOutcome::Cancelled);
+    let error = thread.terminal_error().expect("interrupted terminal error");
+    assert_eq!(error.agos_code.as_deref(), Some("interrupted"));
+    assert!(all_events(&thread).iter().any(|event| matches!(
+        &event.payload,
+        EventPayload::ExecutionInterrupted(payload) if payload.reason == "user"
+    )));
+
+    let second = make_item(&host, "second", Delivery::Steer, true);
+    thread
+        .enqueue_inbox_sync(second.clone())
+        .expect("enqueue second");
+    let settled2 = recv_timeout(&settled_rx, 5000).expect("second settled");
+    assert_eq!(settled2.outcome, TurnOutcome::Completed);
+    assert_eq!(settled2.trigger_message_id, second.id);
+    let inputs = driver.inputs();
+    assert_eq!(inputs.len(), 2);
+    assert!(inputs[1].tail_blocks().iter().any(|block| {
+        block.kind == TailBlockKind::Notice
+            && block.marker.as_str() == ERROR_CONTEXT_MARKER
+            && block.content.contains("execution interrupted")
+    }));
+}
+
+#[test]
+fn inv_thr_5_gate_fence_rejects_cancelled_trigger_on_ready() {
+    // INV-THR-5: Ready after the reviewed trigger was cancelled must not activate
+    // an unreviewed new root.
+    struct QueueGate {
+        decisions: Mutex<std::collections::VecDeque<GateDecision>>,
+    }
+    impl PreResponseGate for QueueGate {
+        fn prepare_turn(&self, _ctx: &PreResponseCtx, _host: &dyn ThreadHost) -> GateDecision {
+            self.decisions
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(GateDecision::Proceed)
+        }
+    }
+    let driver = RecordingDriver::new(MockScript::new(vec![script_response(&["never"])]));
+    let host = TestHost::new(Arc::clone(&driver) as Arc<dyn ModelDriver>);
+    let gate_id = host.ids().next_gate_id();
+    let gate = Arc::new(QueueGate {
+        decisions: Mutex::new(
+            [GateDecision::Pending(gate_id.clone())]
+                .into_iter()
+                .collect(),
+        ),
+    });
+    let hooks = ThreadHooks {
+        pre_response_gates: vec![gate as Arc<dyn PreResponseGate>],
+        ..ThreadHooks::default()
+    };
+    let thread = make_root_thread(&host, Arc::clone(&driver) as Arc<dyn ModelDriver>, hooks);
+    let original = make_item(&host, "original", Delivery::Steer, true);
+    thread
+        .enqueue_inbox_sync(original.clone())
+        .expect("enqueue original");
+    assert_eq!(thread.execution_phase(), ExecutionPhase::GatePending);
+    thread
+        .cancel_inbox_sync(original.id.clone())
+        .expect("cancel original");
+    let replacement = make_item(&host, "replacement", Delivery::Steer, true);
+    thread
+        .enqueue_inbox_sync(replacement.clone())
+        .expect("enqueue replacement");
+    thread.gate_complete(gate_id, GateOutcome::Ready);
+    let _ = thread.capture_fork_point_via_lane();
+    assert_eq!(thread.pending_gate_id(), None);
+    assert_eq!(thread.execution_phase(), ExecutionPhase::Idle);
+    assert_eq!(thread.pending_inbox().len(), 1);
+    assert_eq!(thread.pending_inbox()[0].id, replacement.id);
+    assert!(driver.inputs().is_empty());
+    assert!(host.wakes().is_empty());
+    assert!(!all_events(&thread).iter().any(|event| matches!(
+        event.payload,
+        EventPayload::ModelRequested(_) | EventPayload::TurnStarted(_)
+    )));
+}
+
+#[test]
+fn inv_thr_5_gate_fence_rejects_replaced_trigger_on_ready() {
+    // INV-THR-5: Ready after trigger batch selection changed must not activate
+    // an unreviewed new root.
+    struct QueueGate {
+        decisions: Mutex<std::collections::VecDeque<GateDecision>>,
+    }
+    impl PreResponseGate for QueueGate {
+        fn prepare_turn(&self, _ctx: &PreResponseCtx, _host: &dyn ThreadHost) -> GateDecision {
+            self.decisions
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(GateDecision::Proceed)
+        }
+    }
+    let driver = RecordingDriver::new(MockScript::new(vec![script_response(&["never"])]));
+    let host = TestHost::new(Arc::clone(&driver) as Arc<dyn ModelDriver>);
+    let gate_id = host.ids().next_gate_id();
+    let gate = Arc::new(QueueGate {
+        decisions: Mutex::new(
+            [GateDecision::Pending(gate_id.clone())]
+                .into_iter()
+                .collect(),
+        ),
+    });
+    let hooks = ThreadHooks {
+        pre_response_gates: vec![gate as Arc<dyn PreResponseGate>],
+        ..ThreadHooks::default()
+    };
+    let thread = make_root_thread(&host, Arc::clone(&driver) as Arc<dyn ModelDriver>, hooks);
+    let original = make_item(&host, "queued-trigger", Delivery::Queue, true);
+    thread
+        .enqueue_inbox_sync(original.clone())
+        .expect("enqueue original");
+    assert_eq!(thread.execution_phase(), ExecutionPhase::GatePending);
+    let steer = make_item(&host, "new-steer", Delivery::Steer, true);
+    thread
+        .enqueue_inbox_sync(steer.clone())
+        .expect("enqueue steer");
+    thread.gate_complete(gate_id, GateOutcome::Ready);
+    let _ = thread.capture_fork_point_via_lane();
+    assert_eq!(thread.pending_gate_id(), None);
+    assert_eq!(thread.execution_phase(), ExecutionPhase::Idle);
+    assert_eq!(thread.pending_inbox().len(), 2);
+    assert!(driver.inputs().is_empty());
+    assert!(host.wakes().is_empty());
+}
+
 // Small helper extension used by tests above.
 trait HostExt {
     fn wake_count(&self) -> usize;
