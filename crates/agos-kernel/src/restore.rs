@@ -179,6 +179,7 @@ fn convert_snapshot(
         thread_id: snapshot.thread_id.clone(),
         head_segment_id: snapshot.head_segment_id.clone(),
         fork: snapshot.fork.clone(),
+        cursors: snapshot.cursors.clone(),
     };
     let mut tool_calls = Vec::new();
     for tool in &snapshot.tool_calls {

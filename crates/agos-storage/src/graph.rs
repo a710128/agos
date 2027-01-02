@@ -4,6 +4,7 @@
 
 use crate::codec;
 use crate::error::StorageError;
+use crate::json;
 use crate::query::parse_stored_thread;
 use crate::view::RebuildReport;
 use agos_domain::events::EventPayload;
@@ -371,6 +372,83 @@ pub(crate) fn validate_history_graph_conn(conn: &Connection) -> Result<(), Stora
             }
         }
     }
+    // thread_cursors validation (schema + generic record payload rules).
+    {
+        let mut stmt = conn.prepare("SELECT thread_id, key, value FROM thread_cursors")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (thread_id, key, value) = row?;
+            let parsed = ThreadId::parse(&thread_id).map_err(|error| {
+                StorageError::corrupt(
+                    None,
+                    None,
+                    format!("invalid thread_cursors thread id: {error}"),
+                )
+            })?;
+            if !threads.contains_key(&thread_id) {
+                return Err(StorageError::corrupt(
+                    Some(&parsed),
+                    None,
+                    "thread_cursors row belongs to a missing thread",
+                ));
+            }
+            let value = u64::try_from(value).map_err(|_| {
+                StorageError::corrupt(Some(&parsed), None, "thread_cursors row has negative value")
+            })?;
+            agos_domain::ThreadCursorUpdatedPayload::new(key, value).map_err(|error| {
+                StorageError::corrupt(
+                    Some(&parsed),
+                    None,
+                    format!("invalid thread_cursors record: {error}"),
+                )
+            })?;
+        }
+    }
+    // Canonical stored messages: validate special block message constraints.
+    {
+        let mut stmt = conn.prepare("SELECT id, thread_id, message_json FROM messages")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (message_id, thread_id, message_json) = row?;
+            let thread = ThreadId::parse(&thread_id).ok();
+            let message = codec::decode_message(&json::parse(&message_json).map_err(|error| {
+                StorageError::corrupt(
+                    thread.as_ref(),
+                    None,
+                    format!("message {message_id} json: {error}"),
+                )
+            })?)
+            .map_err(|error| {
+                StorageError::corrupt(
+                    thread.as_ref(),
+                    None,
+                    format!("stored message {message_id} invalid: {error}"),
+                )
+            })?;
+            if message.id.as_str() != message_id {
+                return Err(StorageError::corrupt(
+                    thread.as_ref(),
+                    None,
+                    format!(
+                        "stored message id {message_id} does not match payload id {}",
+                        message.id
+                    ),
+                ));
+            }
+        }
+    }
     // Every history_segments row must have matching event_log rows covering
     // its stored first_seq..last_seq range.
     {
@@ -679,6 +757,7 @@ pub(crate) fn rebuild_in_conn(conn: &Connection) -> Result<RebuildReport, Storag
         "DELETE FROM history_segments;
          DELETE FROM forks;
          DELETE FROM threads;
+         DELETE FROM thread_cursors;
          DELETE FROM bots;
          DELETE FROM messages;
          DELETE FROM thread_history;

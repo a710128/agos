@@ -13,7 +13,7 @@ use crate::projection::{
 use agos_domain::events::{EventPayload, InboxCancelReason, ToolCompletedStatus};
 use agos_domain::{
     BotId, ContentBlock, JobStatus, JsonValue, Message, MessageId, MessageSource, Provenance,
-    SegmentId, ThreadId, Timestamp, TurnId,
+    SegmentId, ThreadId, Timestamp, TurnId, validate_special_message,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashSet;
@@ -151,6 +151,31 @@ pub(crate) fn apply_thread_event(
             ensure_thread_writable(conn, thread_id, bot_id, kind)?;
             validate_and_insert_fork(conn, seq_i64, thread_id, bot_id, payload, segment_id)?;
         }
+        EventPayload::ThreadCursorUpdated(payload) => {
+            let _ = ensure_thread_writable(conn, thread_id, bot_id, kind)?;
+            payload.validate().map_err(StorageError::InvalidEvent)?;
+            let key = payload.key.as_str();
+            let value_i64 = u64_to_i64(payload.value)?;
+            let existing: Option<i64> = conn
+                .query_row(
+                    "SELECT value FROM thread_cursors WHERE thread_id = ?1 AND key = ?2",
+                    params![thread_id.as_str(), key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(existing) = existing
+                && value_i64 < existing
+            {
+                return Err(StorageError::Conflict(format!(
+                    "thread {thread_id} value for key {key} cannot decrease from {existing} to {value_i64}"
+                )));
+            }
+            conn.execute(
+                "INSERT INTO thread_cursors (thread_id, key, value) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(thread_id, key) DO UPDATE SET value = excluded.value",
+                params![thread_id.as_str(), key, value_i64],
+            )?;
+        }
         EventPayload::ThreadTerminated(payload) => {
             let _ = ensure_thread_writable(conn, thread_id, bot_id, kind)?;
             let mut seen = HashSet::new();
@@ -192,6 +217,9 @@ pub(crate) fn apply_thread_event(
         EventPayload::InboxEnqueued(payload) => {
             let _ = ensure_thread_writable(conn, thread_id, bot_id, kind)?;
             let item = &payload.item;
+            agos_domain::validate_special_inbox_item(item).map_err(|error| {
+                StorageError::InvalidEvent(format!("invalid special block inbox item: {error}"))
+            })?;
             let dedup_key = effective_dedup_key(&item.dedup_key, item.id.as_str());
             let id_exists: Option<i64> = conn
                 .query_row(
@@ -658,11 +686,17 @@ pub(crate) fn apply_thread_event(
                     message.thread_id
                 )));
             }
-            if message.item_type.is_some() {
+            let is_special = message.content.iter().any(ContentBlock::is_special);
+            if message.item_type.is_some()
+                && !(is_special && message.item_type == Some(agos_domain::ItemType::Synthetic))
+            {
                 return Err(StorageError::InvalidEvent(
                     "message.appended non-inbox message must have item_type null".to_owned(),
                 ));
             }
+            validate_special_message(message).map_err(|error| {
+                StorageError::InvalidEvent(format!("invalid special block message: {error}"))
+            })?;
             validate_appended_message_shape(conn, thread_id, message, fork_init_segment)?;
             insert_message_row(conn, message, seq_i64, created_i64)?;
         }
@@ -1577,6 +1611,9 @@ fn insert_message_row(
     seq: i64,
     created_at: i64,
 ) -> Result<(), StorageError> {
+    validate_special_message(message).map_err(|error| {
+        StorageError::InvalidEvent(format!("invalid special block message: {error}"))
+    })?;
     let existing: Option<i64> = conn
         .query_row(
             "SELECT 1 FROM messages WHERE id = ?1",

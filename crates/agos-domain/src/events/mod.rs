@@ -35,6 +35,8 @@ pub enum EventKind {
     ThreadCreated,
     /// `thread.forked` (durable).
     ThreadForked,
+    /// `thread.cursor_updated` (durable).
+    ThreadCursorUpdated,
     /// `thread.terminated` (durable).
     ThreadTerminated,
     /// `thread.deleted` (durable).
@@ -90,11 +92,12 @@ pub enum EventKind {
 }
 
 /// All durable event kinds.
-pub const DURABLE_EVENT_KINDS: [EventKind; 24] = [
+pub const DURABLE_EVENT_KINDS: [EventKind; 25] = [
     EventKind::BotCreated,
     EventKind::BotDeleted,
     EventKind::ThreadCreated,
     EventKind::ThreadForked,
+    EventKind::ThreadCursorUpdated,
     EventKind::ThreadTerminated,
     EventKind::ThreadDeleted,
     EventKind::InboxEnqueued,
@@ -129,11 +132,12 @@ pub const VOLATILE_EVENT_KINDS: [EventKind; 6] = [
 
 impl EventKind {
     /// All event kinds in canonical declaration order.
-    pub const ALL: [EventKind; 30] = [
+    pub const ALL: [EventKind; 31] = [
         EventKind::BotCreated,
         EventKind::BotDeleted,
         EventKind::ThreadCreated,
         EventKind::ThreadForked,
+        EventKind::ThreadCursorUpdated,
         EventKind::ThreadTerminated,
         EventKind::ThreadDeleted,
         EventKind::InboxEnqueued,
@@ -169,6 +173,7 @@ impl EventKind {
             Self::BotDeleted => "bot.deleted",
             Self::ThreadCreated => "thread.created",
             Self::ThreadForked => "thread.forked",
+            Self::ThreadCursorUpdated => "thread.cursor_updated",
             Self::ThreadTerminated => "thread.terminated",
             Self::ThreadDeleted => "thread.deleted",
             Self::InboxEnqueued => "inbox.enqueued",
@@ -205,6 +210,7 @@ impl EventKind {
             "bot.deleted" => Ok(Self::BotDeleted),
             "thread.created" => Ok(Self::ThreadCreated),
             "thread.forked" => Ok(Self::ThreadForked),
+            "thread.cursor_updated" => Ok(Self::ThreadCursorUpdated),
             "thread.terminated" => Ok(Self::ThreadTerminated),
             "thread.deleted" => Ok(Self::ThreadDeleted),
             "inbox.enqueued" => Ok(Self::InboxEnqueued),
@@ -244,6 +250,7 @@ impl EventKind {
             | Self::BotDeleted
             | Self::ThreadCreated
             | Self::ThreadForked
+            | Self::ThreadCursorUpdated
             | Self::ThreadTerminated
             | Self::ThreadDeleted
             | Self::InboxEnqueued

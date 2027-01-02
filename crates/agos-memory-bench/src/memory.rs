@@ -127,6 +127,7 @@ impl MemoryBackend {
                     ContentBlock::ToolResult { content, .. } => {
                         entries.push(content.clone());
                     }
+                    ContentBlock::Special(_) => {}
                 }
             }
         }

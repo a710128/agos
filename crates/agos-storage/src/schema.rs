@@ -6,14 +6,15 @@ use crate::error::StorageError;
 use rusqlite::Connection;
 
 /// Current v0 storage schema version.
-pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_SCHEMA_VERSION: u32 = 3;
 
-const REQUIRED_TABLES: [&str; 20] = [
+const REQUIRED_TABLES: [&str; 21] = [
     "schema_meta",
     "event_log",
     "history_segments",
     "forks",
     "threads",
+    "thread_cursors",
     "bots",
     "messages",
     "thread_history",
@@ -104,6 +105,13 @@ CREATE TABLE threads (
 
 CREATE INDEX idx_threads_bot ON threads (bot_id);
 CREATE INDEX idx_threads_parent ON threads (parent_thread_id);
+
+CREATE TABLE thread_cursors (
+    thread_id TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value INTEGER NOT NULL CHECK (value >= 0),
+    PRIMARY KEY (thread_id, key)
+);
 
 CREATE TABLE bots (
     id TEXT PRIMARY KEY,

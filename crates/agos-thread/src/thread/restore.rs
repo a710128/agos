@@ -675,7 +675,7 @@ impl Thread {
                 let is_tool_message = message.content.iter().any(|block| match block {
                     ContentBlock::ToolCall { call_id, .. }
                     | ContentBlock::ToolResult { call_id, .. } => call_ids.contains(call_id),
-                    ContentBlock::Text { .. } => false,
+                    ContentBlock::Text { .. } | ContentBlock::Special(_) => false,
                 });
                 if (message.id == root_trigger
                     || reply_ids.contains(&message.id)

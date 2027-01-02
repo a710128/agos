@@ -131,12 +131,57 @@ pub struct ThreadGetParams {
 }
 
 /// Result for `v0.thread.get`: thread metadata plus combined logical history.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// Deserialization is tolerant for clients: unknown special block kinds,
+/// payload fields, or format versions are stably ignored rather than being
+/// treated as user text or failing the whole response.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ThreadGetResult {
     /// Thread projection.
     pub thread: ThreadInfo,
     /// Combined shared-prefix and own-tail messages in logical order.
     pub messages: Vec<Message>,
+}
+
+impl<'de> Deserialize<'de> for ThreadGetResult {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Raw {
+            thread: ThreadInfo,
+            #[serde(default)]
+            messages: Vec<Value>,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        let mut messages = Vec::with_capacity(raw.messages.len());
+        for value in raw.messages {
+            match serde_json::from_value::<Message>(value.clone()) {
+                Ok(message) => messages.push(message),
+                Err(error) => {
+                    let is_special_message = value
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .is_some_and(|content| {
+                            content.iter().any(|block| {
+                                block.get("type").and_then(Value::as_str) == Some("special")
+                            })
+                        });
+                    if is_special_message {
+                        // Stable ignore: unknown special block kinds/fields/versions
+                        // are not reinterpreted as user text.
+                        continue;
+                    }
+                    return Err(<D::Error as serde::de::Error>::custom(error));
+                }
+            }
+        }
+        Ok(Self {
+            thread: raw.thread,
+            messages,
+        })
+    }
 }
 
 /// Parameters for `v0.thread.send`.
@@ -174,6 +219,11 @@ impl ThreadSendParams {
     /// Deduplication key with the v0 default applied.
     pub fn resolved_dedup_key(&self) -> &str {
         self.dedup_key.as_deref().unwrap_or("")
+    }
+
+    /// Whether client-supplied content contains any special block.
+    pub fn has_special_block(&self) -> bool {
+        self.content.iter().any(ContentBlock::is_special)
     }
 }
 

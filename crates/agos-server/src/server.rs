@@ -712,6 +712,11 @@ impl RpcHandler {
     }
 
     fn thread_send(&self, params: ThreadSendParams) -> Result<Value, RpcError> {
+        if params.has_special_block() {
+            return Err(RpcError::invalid_params(
+                "v0.thread.send content must not contain special blocks",
+            ));
+        }
         self.public_thread(&params.thread_id)?;
         let dedup_key = params.resolved_dedup_key().to_owned();
         if !dedup_key.is_empty()

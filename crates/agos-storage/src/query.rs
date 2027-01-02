@@ -534,7 +534,35 @@ fn load_thread_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadRecord>
         created_at,
         created_seq,
         tombstone_reason,
+        cursors: BTreeMap::new(),
     })
+}
+
+fn load_thread_cursors(
+    conn: &Connection,
+    thread_id: &ThreadId,
+) -> Result<BTreeMap<String, u64>, StorageError> {
+    let mut stmt = conn
+        .prepare("SELECT key, value FROM thread_cursors WHERE thread_id = ?1 ORDER BY key ASC")?;
+    let rows = stmt.query_map(params![thread_id.as_str()], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+    })?;
+    let mut cursors = BTreeMap::new();
+    for row in rows {
+        let (key, value) = row?;
+        if key.is_empty() {
+            return Err(StorageError::InvalidEvent(
+                "stored thread_cursors key must not be empty".to_owned(),
+            ));
+        }
+        let value = u64::try_from(value).map_err(|_| {
+            StorageError::InvalidEvent(format!(
+                "stored thread_cursors key {key:?} has negative value {value}"
+            ))
+        })?;
+        cursors.insert(key, value);
+    }
+    Ok(cursors)
 }
 
 fn load_fork_record(
@@ -996,7 +1024,9 @@ impl Storage {
         let rows = stmt.query_map([], load_thread_record)?;
         let mut threads = Vec::new();
         for row in rows {
-            threads.push(row?);
+            let mut thread = row?;
+            thread.cursors = load_thread_cursors(&conn, &thread.thread_id)?;
+            threads.push(thread);
         }
         Ok(threads)
     }
@@ -1004,15 +1034,19 @@ impl Storage {
     /// Load one persisted Thread by identifier.
     pub fn get_thread(&self, thread_id: &ThreadId) -> Result<Option<ThreadRecord>, StorageError> {
         let conn = self.lock_conn()?;
-        conn.query_row(
-            "SELECT id, bot_id, title, parent_thread_id, priority, origin, status, head_segment_id,
-                    created_at, created_seq, tombstone_reason
-             FROM threads WHERE id = ?1",
-            params![thread_id.as_str()],
-            load_thread_record,
-        )
-        .optional()
-        .map_err(StorageError::from)
+        let mut thread: Option<ThreadRecord> = conn
+            .query_row(
+                "SELECT id, bot_id, title, parent_thread_id, priority, origin, status, head_segment_id,
+                        created_at, created_seq, tombstone_reason
+                 FROM threads WHERE id = ?1",
+                params![thread_id.as_str()],
+                load_thread_record,
+            )
+            .optional()?;
+        if let Some(thread) = &mut thread {
+            thread.cursors = load_thread_cursors(&conn, &thread.thread_id)?;
+        }
+        Ok(thread)
     }
 
     /// List stored fork records.
@@ -1253,6 +1287,7 @@ impl Storage {
             logical_terminal_error,
             interrupted_suspended,
             steer_changed_inbox_ids,
+            cursors: load_thread_cursors(&conn, thread_id)?,
         })
     }
 
@@ -1276,11 +1311,13 @@ impl Storage {
                 id: thread_id.to_string(),
             })?;
         let fork = load_fork_record(&conn, thread_id)?.map(|record| record.to_restore());
+        let cursors = load_thread_cursors(&conn, thread_id)?;
         Ok(ThreadRestoreInput {
             bot_id: thread.bot_id,
             thread_id: thread.thread_id,
             head_segment_id: thread.head_segment_id,
             fork,
+            cursors,
         })
     }
 

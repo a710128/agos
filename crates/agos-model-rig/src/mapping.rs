@@ -6,7 +6,7 @@ use crate::error::driver_error;
 use agos_model::{
     ContentBlock, FinishReason, Message, MessageSource, ModelError, ModelInput, ModelOptions,
     ProjectedRole, Provenance, SystemSection, TailBlock, ToolDefinition, projected_role,
-    render_marked_block,
+    render_marked_block, render_special_block, validate_special_message,
 };
 use rig_core::completion::{
     CachePoint, CompletionRequest, FinishReason as RigFinishReason, Message as RigMessage,
@@ -126,6 +126,13 @@ fn render_tail_block(block: &TailBlock) -> String {
 }
 
 fn message_to_rig(message: &Message) -> Result<RigMessage, ModelError> {
+    if message.content.iter().any(ContentBlock::is_special) {
+        validate_special_message(message).map_err(|error| {
+            driver_error(format!(
+                "invalid special block in canonical history: {error}"
+            ))
+        })?;
+    }
     match projected_role(&message.source, message.item_type) {
         ProjectedRole::Assistant => assistant_message_to_rig(message),
         ProjectedRole::System => system_message_to_rig(message),
@@ -138,7 +145,9 @@ fn system_message_to_rig(message: &Message) -> Result<RigMessage, ModelError> {
     for block in &message.content {
         match block {
             ContentBlock::Text { text, .. } => content.push_str(text),
-            ContentBlock::ToolCall { .. } | ContentBlock::ToolResult { .. } => {
+            ContentBlock::ToolCall { .. }
+            | ContentBlock::ToolResult { .. }
+            | ContentBlock::Special(_) => {
                 return Err(driver_error(
                     "system message projection contains non-text content",
                 ));
@@ -190,6 +199,11 @@ fn user_message_to_rig(message: &Message) -> Result<RigMessage, ModelError> {
                     arguments_text
                 )));
             }
+            ContentBlock::Special(block) => {
+                let rendered = render_special_block(block.kind, &block.payload)
+                    .map_err(|error| driver_error(format!("invalid special block: {error}")))?;
+                content.push(UserContent::text(rendered));
+            }
         }
     }
     if content.is_empty() {
@@ -224,6 +238,11 @@ fn assistant_message_to_rig(message: &Message) -> Result<RigMessage, ModelError>
             ContentBlock::ToolResult { .. } => {
                 return Err(driver_error(
                     "assistant message projection cannot contain tool result blocks",
+                ));
+            }
+            ContentBlock::Special(_) => {
+                return Err(driver_error(
+                    "assistant message projection cannot contain special blocks",
                 ));
             }
         }

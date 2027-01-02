@@ -112,6 +112,12 @@ fn sample_payloads(g: &DeterministicIdGenerator) -> Vec<(EventKind, EventPayload
             }),
         ),
         (
+            EventKind::ThreadCursorUpdated,
+            EventPayload::ThreadCursorUpdated(
+                ThreadCursorUpdatedPayload::new("last_memory_revision", 2).expect("thread value"),
+            ),
+        ),
+        (
             EventKind::ThreadTerminated,
             EventPayload::ThreadTerminated(ThreadTerminatedPayload {
                 reason: Some("stop".to_owned()),
@@ -552,6 +558,7 @@ fn inv_dom_3_durable_and_volatile_partition_all_event_kinds() {
     let durable_expected = [
         "thread.created",
         "thread.forked",
+        "thread.cursor_updated",
         "thread.terminated",
         "thread.deleted",
         "bot.created",

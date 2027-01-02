@@ -601,6 +601,9 @@ fn adapt_message_names(message: &Message, canonical_to_alias: &HashMap<String, S
             ContentBlock::ToolResult { provenance, .. } => {
                 adapt_provenance_name(provenance, canonical_to_alias);
             }
+            ContentBlock::Special(block) => {
+                adapt_provenance_name(&mut block.provenance, canonical_to_alias);
+            }
         }
     }
     adapted

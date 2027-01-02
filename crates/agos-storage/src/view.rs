@@ -93,6 +93,8 @@ pub struct ThreadRecord {
     pub created_seq: u64,
     /// Optional tombstone reason.
     pub tombstone_reason: Option<String>,
+    /// Generic extension state values keyed by opaque key.
+    pub cursors: BTreeMap<String, u64>,
 }
 
 /// Stored fork record.
@@ -470,6 +472,8 @@ pub struct ThreadRecoverySnapshot {
     pub interrupted_suspended: bool,
     /// Pending own inbox identifiers force-steered by `inbox.delivery.changed`.
     pub steer_changed_inbox_ids: Vec<MessageId>,
+    /// Generic own extension state values keyed by opaque key.
+    pub cursors: BTreeMap<String, u64>,
 }
 
 /// Result of a projection rebuild.

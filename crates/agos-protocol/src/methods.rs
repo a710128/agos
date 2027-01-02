@@ -133,7 +133,15 @@ impl Method {
             Self::BotDelete => MethodParams::BotDelete(decode(params_value, method_name)?),
             Self::ThreadCreate => MethodParams::ThreadCreate(decode(params_value, method_name)?),
             Self::ThreadGet => MethodParams::ThreadGet(decode(params_value, method_name)?),
-            Self::ThreadSend => MethodParams::ThreadSend(decode(params_value, method_name)?),
+            Self::ThreadSend => {
+                let thread_send: ThreadSendParams = decode(params_value, method_name)?;
+                if thread_send.has_special_block() {
+                    return Err(RpcError::invalid_params(
+                        "v0.thread.send content must not contain special blocks",
+                    ));
+                }
+                MethodParams::ThreadSend(thread_send)
+            }
             Self::ThreadTerminate => {
                 MethodParams::ThreadTerminate(decode(params_value, method_name)?)
             }

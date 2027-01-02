@@ -12,16 +12,17 @@ use agos_domain::events::{
     InboxCancelledPayload, InboxDeliveredPayload, InboxDeliveryChangedPayload,
     InboxEnqueuedPayload, JobBackgroundedPayload, JobCompletedPayload, JobStartedPayload,
     JobWaitConsumedPayload, ModelFailedPayload, ModelRequestedPayload, ModelRespondedPayload,
-    StepCheckpointedPayload, ThreadCreatedPayload, ThreadDeletedPayload, ThreadForkedPayload,
-    ThreadTerminatedPayload, ToolCallCompletedPayload, ToolCallFailedPayload,
-    ToolCallStartedPayload, ToolCompletedStatus, ToolProgressPayload, TurnBlockStartedPayload,
-    TurnCompletedPayload, TurnFailedPayload, TurnResumedPayload, TurnStartedPayload,
-    TurnTextDeltaPayload,
+    StepCheckpointedPayload, ThreadCreatedPayload, ThreadCursorUpdatedPayload,
+    ThreadDeletedPayload, ThreadForkedPayload, ThreadTerminatedPayload, ToolCallCompletedPayload,
+    ToolCallFailedPayload, ToolCallStartedPayload, ToolCompletedStatus, ToolProgressPayload,
+    TurnBlockStartedPayload, TurnCompletedPayload, TurnFailedPayload, TurnResumedPayload,
+    TurnStartedPayload, TurnTextDeltaPayload,
 };
 use agos_domain::{
     ContentBlock, Delivery, EventKind, EventPayload, FinishReason, InboxItem, ItemType,
     JobSnapshot, JobStatus, JobType, JsonValue, Message, MessageId, MessageSource, Provenance,
-    SegmentId, TerminalErrorRef, ThreadId, ThreadOrigin, Timestamp, ToolCallId, TurnId,
+    SegmentId, SpecialBlock, TerminalErrorRef, ThreadId, ThreadOrigin, Timestamp, ToolCallId,
+    TurnId, validate_special_inbox_item, validate_special_message,
 };
 use std::collections::BTreeMap;
 
@@ -396,6 +397,13 @@ pub(crate) fn encode_content_block(block: &ContentBlock) -> JsonValue {
             ("is_error", JsonValue::Bool(*is_error)),
             ("provenance", encode_provenance(provenance)),
         ]),
+        ContentBlock::Special(block) => {
+            let JsonValue::Object(mut map) = block.to_json_value() else {
+                unreachable!("special block encodes as object");
+            };
+            map.insert("type".to_owned(), s("special"));
+            JsonValue::Object(map)
+        }
     }
 }
 
@@ -417,6 +425,17 @@ fn decode_content_block(value: &JsonValue) -> Result<ContentBlock, StorageError>
             is_error: bool_field(value, "is_error")?,
             provenance: decode_provenance(field(value, "provenance")?)?,
         }),
+        "special" => {
+            let JsonValue::Object(mut map) = value.clone() else {
+                unreachable!("content block is object");
+            };
+            map.remove("type");
+            let block =
+                SpecialBlock::from_json_value(&JsonValue::Object(map)).map_err(|error| {
+                    StorageError::InvalidEvent(format!("invalid special block: {error}"))
+                })?;
+            Ok(ContentBlock::Special(block))
+        }
         other => Err(StorageError::InvalidEvent(format!(
             "invalid content block type {other:?}"
         ))),
@@ -460,7 +479,7 @@ pub(crate) fn encode_message(message: &Message) -> JsonValue {
 
 /// Decode a domain `Message` from JSON value.
 pub(crate) fn decode_message(value: &JsonValue) -> Result<Message, StorageError> {
-    Ok(Message {
+    let message = Message {
         id: parse_message_id(field(value, "id")?, "id")?,
         thread_id: parse_thread_field(value, "thread_id")?,
         source: decode_message_source(field(value, "source")?)?,
@@ -473,7 +492,11 @@ pub(crate) fn decode_message(value: &JsonValue) -> Result<Message, StorageError>
         dedup_key: str_field(value, "dedup_key")?,
         metadata: opt_field(value, "metadata")?.cloned(),
         created_at: timestamp_field(value, "created_at")?,
-    })
+    };
+    validate_special_message(&message).map_err(|error| {
+        StorageError::InvalidEvent(format!("invalid special block message: {error}"))
+    })?;
+    Ok(message)
 }
 
 /// Encode an `InboxItem` to JSON value.
@@ -496,7 +519,7 @@ pub(crate) fn encode_inbox_item(item: &InboxItem) -> JsonValue {
 
 /// Decode an `InboxItem` from JSON value.
 pub(crate) fn decode_inbox_item(value: &JsonValue) -> Result<InboxItem, StorageError> {
-    Ok(InboxItem {
+    let item = InboxItem {
         id: parse_message_id(field(value, "id")?, "id")?,
         item_type: parse_item_type(field(value, "type")?, "type")?,
         delivery: parse_delivery(field(value, "delivery")?, "delivery")?,
@@ -506,7 +529,11 @@ pub(crate) fn decode_inbox_item(value: &JsonValue) -> Result<InboxItem, StorageE
         dedup_key: str_field(value, "dedup_key")?,
         metadata: opt_field(value, "metadata")?.cloned(),
         created_at: timestamp_field(value, "created_at")?,
-    })
+    };
+    validate_special_inbox_item(&item).map_err(|error| {
+        StorageError::InvalidEvent(format!("invalid special block inbox item: {error}"))
+    })?;
+    Ok(item)
 }
 
 /// Encode a `TerminalErrorRef` to JSON value.
@@ -685,6 +712,10 @@ pub(crate) fn encode_payload(payload: &EventPayload) -> JsonValue {
                         .collect(),
                 ),
             ),
+        ]),
+        EventPayload::ThreadCursorUpdated(payload) => object(vec![
+            ("key", s(&payload.key)),
+            ("value", JsonValue::Unsigned(payload.value)),
         ]),
         EventPayload::ThreadTerminated(payload) => object(vec![
             ("reason", opt_s(&payload.reason)),
@@ -946,6 +977,12 @@ pub(crate) fn decode_payload(
                 .map(decode_job_snapshot)
                 .collect::<Result<Vec<_>, _>>()?,
         }),
+        EventKind::ThreadCursorUpdated => {
+            EventPayload::ThreadCursorUpdated(ThreadCursorUpdatedPayload {
+                key: str_field(value, "key")?,
+                value: u64_field(value, "value")?,
+            })
+        }
         EventKind::ThreadTerminated => EventPayload::ThreadTerminated(ThreadTerminatedPayload {
             reason: opt_str_field(value, "reason")?,
             cancelled_open_turns: decode_turn_ids(opt_array_field(value, "cancelled_open_turns")?)?,

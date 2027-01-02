@@ -675,16 +675,28 @@ fn schema_old_data_directory_is_rejected_and_new_schema_version_matches() {
         )
         .unwrap();
     }
-    let error = Storage::open(&db2)
-        .err()
-        .expect("wrong schema version rejected");
-    assert!(matches!(
-        error,
-        StorageError::UnsupportedSchema {
-            found: Some(ref found),
-            expected: CURRENT_SCHEMA_VERSION
-        } if found == "1"
-    ));
+    for old_version in ["1", "2"] {
+        let dir_old = TempDir::new();
+        let db_old = dir_old.db_path();
+        {
+            let conn = Connection::open(&db_old).unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO schema_meta (key, value) VALUES ('schema_version', '{old_version}');"
+            ))
+            .unwrap();
+        }
+        let error = Storage::open(&db_old)
+            .err()
+            .expect("wrong schema version rejected");
+        assert!(matches!(
+            error,
+            StorageError::UnsupportedSchema {
+                found: Some(ref found),
+                expected: CURRENT_SCHEMA_VERSION
+            } if found == old_version
+        ));
+    }
 
     let dir_bad = TempDir::new();
     let db_bad = dir_bad.db_path();
@@ -711,5 +723,5 @@ fn schema_old_data_directory_is_rejected_and_new_schema_version_matches() {
     let dir3 = TempDir::new();
     let storage = open_manual(&dir3.db_path(), 4);
     assert_eq!(storage.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
-    assert_eq!(CURRENT_SCHEMA_VERSION, 2);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 3);
 }

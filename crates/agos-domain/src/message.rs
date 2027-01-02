@@ -5,6 +5,7 @@
 use crate::id::{MessageId, ThreadId, ToolCallId};
 use crate::inbox::ItemType;
 use crate::json::JsonValue;
+use crate::special::SpecialBlock;
 use crate::timestamp::Timestamp;
 use serde::{Deserialize, Serialize};
 
@@ -124,6 +125,8 @@ pub enum ContentBlock {
         /// Mandatory origin metadata for this block.
         provenance: Provenance,
     },
+    /// A canonical special block (single-block message only).
+    Special(SpecialBlock),
 }
 
 impl ContentBlock {
@@ -165,12 +168,31 @@ impl ContentBlock {
         }
     }
 
+    /// Construct a special block content block.
+    pub fn special(block: SpecialBlock) -> Self {
+        Self::Special(block)
+    }
+
     /// Borrow the block's provenance.
     pub fn provenance(&self) -> &Provenance {
         match self {
             Self::Text { provenance, .. }
             | Self::ToolCall { provenance, .. }
             | Self::ToolResult { provenance, .. } => provenance,
+            Self::Special(block) => &block.provenance,
+        }
+    }
+
+    /// Whether this block is a canonical special block.
+    pub fn is_special(&self) -> bool {
+        matches!(self, Self::Special(_))
+    }
+
+    /// Borrow the special block when this is a special content block.
+    pub fn special_block(&self) -> Option<&SpecialBlock> {
+        match self {
+            Self::Special(block) => Some(block),
+            _ => None,
         }
     }
 

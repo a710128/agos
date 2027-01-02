@@ -1,0 +1,572 @@
+//! Domain tests for canonical special blocks (INV-MOD-6) and thread.cursor_updated events.
+
+use agos_domain::special::*;
+use agos_domain::*;
+use serde_json::json;
+use std::sync::Arc;
+
+fn generator() -> DeterministicIdGenerator {
+    DeterministicIdGenerator::new(1_700_000_000_000)
+}
+
+fn ids(g: &DeterministicIdGenerator) -> (BotId, ThreadId, MessageId, ToolCallId, TurnId) {
+    (
+        g.next_bot_id(),
+        g.next_thread_id(),
+        g.next_message_id(),
+        g.next_tool_call_id(),
+        g.next_turn_id(),
+    )
+}
+
+fn memory_context_payload() -> SpecialPayload {
+    SpecialPayload::MemoryContext(MemoryContextPayload {
+        body: "<memory_rules>rules</memory_rules><memory_index>F-0001</memory_index>".to_owned(),
+    })
+}
+
+fn all_payloads(g: &DeterministicIdGenerator) -> Vec<SpecialPayload> {
+    let (_, thread_id, _, call_id, turn_id) = ids(g);
+    let child_id = g.next_thread_id();
+    vec![
+        memory_context_payload(),
+        SpecialPayload::MemoryChange(MemoryChangeBlock {
+            from_revision: 1,
+            to_revision: 3,
+            tier: MemoryChangeTier::Details,
+            changes: vec![MemoryChangeEntry {
+                op: MemoryChangeOp::Added,
+                ref_id: "F-0001".to_owned(),
+                kind: "facts".to_owned(),
+                page: "facts.md".to_owned(),
+                summary: "added fact".to_owned(),
+                related: vec!["R-0001".to_owned()],
+            }],
+            pages: vec![MemoryChangePage {
+                page: "facts.md".to_owned(),
+                kind: "facts".to_owned(),
+                summary: "one page changed".to_owned(),
+            }],
+            summary: Some("summary".to_owned()),
+        }),
+        SpecialPayload::ToolPermissions(ToolPermissionsPayload {
+            allowed: vec!["memory_list".to_owned()],
+            forbidden: vec!["fake_shell".to_owned()],
+            message: "allowed tools only".to_owned(),
+        }),
+        SpecialPayload::ToolUnavailable(ToolUnavailablePayload {
+            status: ToolUnavailableStatus::Unavailable,
+            message: TOOL_UNAVAILABLE_MESSAGE.to_owned(),
+            tools: vec!["old_a".to_owned(), "old_b".to_owned()],
+        }),
+        SpecialPayload::BackgroundTaskSnapshot(BackgroundTaskSnapshotPayload {
+            source_thread_id: thread_id.clone(),
+            jobs: vec![BackgroundTaskJob {
+                job_id: call_id.clone(),
+                call_id: call_id.clone(),
+                tool_name: "fake_shell".to_owned(),
+                job_type: Some(JobType::Shell),
+                status: JobStatus::Running,
+                child_thread_id: None,
+                description: Some("job".to_owned()),
+            }],
+        }),
+        SpecialPayload::UnfinishedToolCalls(UnfinishedToolCallsPayload {
+            calls: vec![UnfinishedToolCall {
+                call_id: call_id.clone(),
+                tool_name: "fake_echo".to_owned(),
+                reason: UNFINISHED_TOOL_CALL_REASON.to_owned(),
+            }],
+        }),
+        SpecialPayload::ForkHint(ForkHintPayload {
+            source_thread_id: thread_id.clone(),
+            title: Some("forked work".to_owned()),
+            message: FORK_HINT_MESSAGE.to_owned(),
+        }),
+        SpecialPayload::RestartNotice(RestartNoticePayload {
+            attempt: 1,
+            message: RESTART_NOTICE_MESSAGE.to_owned(),
+        }),
+        SpecialPayload::ErrorContext(ErrorContextPayload {
+            agos_code: None,
+            message: "terminal failure".to_owned(),
+            retryable: false,
+        }),
+        SpecialPayload::Correction(CorrectionPayload {
+            previous_error: "invalid json".to_owned(),
+            task_ref: CorrectionTaskRef {
+                root_turn_id: turn_id.clone(),
+                thread_id: thread_id.clone(),
+                task_tag: Some(TaskTag::new("internal/collect")),
+            },
+            correction_attempt: 1,
+        }),
+        SpecialPayload::TaskInstruction(TaskInstructionPayload {
+            task_kind: TaskInstructionKind::Collect,
+            task_version: "collect@4".to_owned(),
+            body: "collect instruction body".to_owned(),
+        }),
+        SpecialPayload::SubagentPrompt(SubagentPromptPayload {
+            prompt: "do subagent work".to_owned(),
+            parent_thread_id: thread_id.clone(),
+            description: Some("subtask".to_owned()),
+        }),
+        SpecialPayload::JobNotification(JobNotificationPayload {
+            job_id: call_id.clone(),
+            call_id: call_id.clone(),
+            tool_name: "fake_shell".to_owned(),
+            status: JobNotificationStatus::Completed,
+            notice: "job_completed".to_owned(),
+            output: Some("done".to_owned()),
+            error: None,
+            timeout: Some(false),
+            truncated: Some(false),
+            child_thread_id: None,
+            description: Some("job".to_owned()),
+            restart_cancel: None,
+        }),
+        SpecialPayload::SubagentNotification(SubagentNotificationPayload {
+            child_thread_id: child_id,
+            parent_thread_id: Some(thread_id.clone()),
+            state: SubagentNotificationState::Completed,
+            description: Some("subtask".to_owned()),
+            body: "subagent result".to_owned(),
+        }),
+    ]
+}
+
+fn provenance_for(payload: &SpecialPayload) -> Provenance {
+    match payload {
+        SpecialPayload::MemoryContext(_) | SpecialPayload::MemoryChange(_) => Provenance::Memory,
+        SpecialPayload::JobNotification(_) => Provenance::Tool {
+            name: "fake_shell".to_owned(),
+        },
+        _ => Provenance::System,
+    }
+}
+
+fn source_for(payload: &SpecialPayload) -> MessageSource {
+    match payload {
+        SpecialPayload::MemoryContext(_) | SpecialPayload::MemoryChange(_) => MessageSource::Memory,
+        SpecialPayload::JobNotification(_) => MessageSource::Tool {
+            name: "fake_shell".to_owned(),
+        },
+        SpecialPayload::SubagentNotification(payload) => MessageSource::Subthread {
+            thread_id: payload.child_thread_id.clone(),
+        },
+        _ => MessageSource::System,
+    }
+}
+
+fn special_message(g: &DeterministicIdGenerator, block: SpecialBlock) -> Message {
+    let thread_id = g.next_thread_id();
+    Message::from_parts(
+        g.next_message_id(),
+        thread_id,
+        source_for(&block.payload),
+        Some(ItemType::Synthetic),
+        vec![ContentBlock::Special(block)],
+        false,
+        "special",
+        None,
+        Timestamp::from_unix_millis(10),
+    )
+}
+
+#[test]
+fn inv_mod_6_all_14_special_kinds_roundtrip_strict_wire_and_markers() {
+    // INV-MOD-6: single Special variant with closed 14-kind typed payload + stable marker.
+    let g = generator();
+    let payloads = all_payloads(&g);
+    assert_eq!(payloads.len(), SpecialKind::ALL.len());
+    let mut seen_kinds = Vec::new();
+    for payload in payloads {
+        let kind = payload.kind();
+        seen_kinds.push(kind);
+        let block = SpecialBlock::new(payload, provenance_for(&payload_for_kind(&kind)))
+            .expect("valid special block");
+        assert_eq!(block.marker, block.payload.marker());
+        let block_value = serde_json::to_value(&block).expect("serialize special block");
+        assert_eq!(block_value["kind"], json!(kind.as_str()));
+        assert_eq!(block_value["format_version"], json!(1));
+        assert_eq!(block_value["marker"], json!(block.marker));
+        let decoded: SpecialBlock =
+            serde_json::from_value(block_value.clone()).expect("deserialize special block");
+        assert_eq!(decoded, block);
+
+        let content = ContentBlock::Special(block.clone());
+        let content_value = serde_json::to_value(&content).expect("serialize content block");
+        assert_eq!(content_value["type"], json!("special"));
+        let decoded_content: ContentBlock =
+            serde_json::from_value(content_value.clone()).expect("deserialize content block");
+        assert_eq!(decoded_content, content);
+    }
+    seen_kinds.sort();
+    let mut expected = SpecialKind::ALL.to_vec();
+    expected.sort();
+    assert_eq!(seen_kinds, expected);
+}
+
+fn payload_for_kind(kind: &SpecialKind) -> SpecialPayload {
+    let g = generator();
+    let (_, thread_id, _, call_id, turn_id) = ids(&g);
+    match kind {
+        SpecialKind::MemoryContext => memory_context_payload(),
+        SpecialKind::MemoryChange => SpecialPayload::MemoryChange(MemoryChangeBlock {
+            from_revision: 0,
+            to_revision: 1,
+            tier: MemoryChangeTier::Files,
+            changes: vec![],
+            pages: vec![MemoryChangePage {
+                page: "facts.md".to_owned(),
+                kind: "facts".to_owned(),
+                summary: "changed".to_owned(),
+            }],
+            summary: None,
+        }),
+        SpecialKind::ToolPermissions => SpecialPayload::ToolPermissions(ToolPermissionsPayload {
+            allowed: vec!["a".to_owned()],
+            forbidden: vec![],
+            message: "msg".to_owned(),
+        }),
+        SpecialKind::ToolUnavailable => SpecialPayload::ToolUnavailable(ToolUnavailablePayload {
+            status: ToolUnavailableStatus::Unavailable,
+            message: TOOL_UNAVAILABLE_MESSAGE.to_owned(),
+            tools: vec!["t1".to_owned()],
+        }),
+        SpecialKind::BackgroundTaskSnapshot => {
+            SpecialPayload::BackgroundTaskSnapshot(BackgroundTaskSnapshotPayload {
+                source_thread_id: thread_id,
+                jobs: vec![BackgroundTaskJob {
+                    job_id: call_id.clone(),
+                    call_id: call_id.clone(),
+                    tool_name: "t".to_owned(),
+                    job_type: None,
+                    status: JobStatus::Running,
+                    child_thread_id: None,
+                    description: None,
+                }],
+            })
+        }
+        SpecialKind::UnfinishedToolCalls => {
+            SpecialPayload::UnfinishedToolCalls(UnfinishedToolCallsPayload {
+                calls: vec![UnfinishedToolCall {
+                    call_id: call_id.clone(),
+                    tool_name: "t".to_owned(),
+                    reason: UNFINISHED_TOOL_CALL_REASON.to_owned(),
+                }],
+            })
+        }
+        SpecialKind::ForkHint => SpecialPayload::ForkHint(ForkHintPayload {
+            source_thread_id: thread_id,
+            title: None,
+            message: FORK_HINT_MESSAGE.to_owned(),
+        }),
+        SpecialKind::RestartNotice => SpecialPayload::RestartNotice(RestartNoticePayload {
+            attempt: 1,
+            message: RESTART_NOTICE_MESSAGE.to_owned(),
+        }),
+        SpecialKind::ErrorContext => SpecialPayload::ErrorContext(ErrorContextPayload {
+            agos_code: Some("code".to_owned()),
+            message: "msg".to_owned(),
+            retryable: false,
+        }),
+        SpecialKind::Correction => SpecialPayload::Correction(CorrectionPayload {
+            previous_error: "err".to_owned(),
+            task_ref: CorrectionTaskRef {
+                root_turn_id: turn_id,
+                thread_id,
+                task_tag: None,
+            },
+            correction_attempt: 1,
+        }),
+        SpecialKind::TaskInstruction => SpecialPayload::TaskInstruction(TaskInstructionPayload {
+            task_kind: TaskInstructionKind::Recall,
+            task_version: "recall@2".to_owned(),
+            body: "instruction".to_owned(),
+        }),
+        SpecialKind::SubagentPrompt => SpecialPayload::SubagentPrompt(SubagentPromptPayload {
+            prompt: "prompt".to_owned(),
+            parent_thread_id: thread_id,
+            description: None,
+        }),
+        SpecialKind::JobNotification => SpecialPayload::JobNotification(JobNotificationPayload {
+            job_id: call_id.clone(),
+            call_id,
+            tool_name: "t".to_owned(),
+            status: JobNotificationStatus::Running,
+            notice: "job_running".to_owned(),
+            output: None,
+            error: None,
+            timeout: None,
+            truncated: None,
+            child_thread_id: None,
+            description: None,
+            restart_cancel: None,
+        }),
+        SpecialKind::SubagentNotification => {
+            SpecialPayload::SubagentNotification(SubagentNotificationPayload {
+                child_thread_id: thread_id.clone(),
+                parent_thread_id: Some(thread_id),
+                state: SubagentNotificationState::Failed,
+                description: None,
+                body: "body".to_owned(),
+            })
+        }
+    }
+}
+
+#[test]
+fn inv_mod_6_special_blocks_reject_unknown_fields_kinds_versions_and_bad_markers() {
+    // INV-MOD-6: strict server-side wire validation; unknown extra fields fail closed.
+    let g = generator();
+    let block = SpecialBlock::new(memory_context_payload(), Provenance::Memory).expect("valid");
+    let mut value = serde_json::to_value(&block).expect("json");
+
+    let mut unknown_field = value.clone();
+    unknown_field["extra"] = json!(true);
+    assert!(serde_json::from_value::<SpecialBlock>(unknown_field).is_err());
+
+    let mut unknown_kind = value.clone();
+    unknown_kind["kind"] = json!("NoSuchKind");
+    assert!(serde_json::from_value::<SpecialBlock>(unknown_kind).is_err());
+
+    let mut unknown_version = value.clone();
+    unknown_version["format_version"] = json!(2);
+    assert!(serde_json::from_value::<SpecialBlock>(unknown_version).is_err());
+
+    let mut bad_marker = value.clone();
+    bad_marker["marker"] = json!("<agos_wrong>");
+    assert!(serde_json::from_value::<SpecialBlock>(bad_marker).is_err());
+
+    let mut bad_provenance = value.clone();
+    bad_provenance["provenance"] = json!({"kind": "user"});
+    assert!(serde_json::from_value::<SpecialBlock>(bad_provenance).is_err());
+
+    let mut missing_payload_field = value.clone();
+    missing_payload_field["payload"] = json!({});
+    assert!(serde_json::from_value::<SpecialBlock>(missing_payload_field).is_err());
+
+    let mut extra_payload_field = value.clone();
+    extra_payload_field["payload"]["extra"] = json!(1);
+    assert!(serde_json::from_value::<SpecialBlock>(extra_payload_field).is_err());
+
+    let mut wrong_payload_kind = value.clone();
+    wrong_payload_kind["payload"] = json!({
+        "allowed": ["a"], "forbidden": [], "message": "m"
+    });
+    assert!(serde_json::from_value::<SpecialBlock>(wrong_payload_kind).is_err());
+
+    value["payload"]["body"] = json!("<agos_memory_context>oops</agos_memory_context>");
+    assert!(serde_json::from_value::<SpecialBlock>(value).is_err());
+
+    // Empty payload/body rejected.
+    assert!(
+        SpecialBlock::new(
+            SpecialPayload::MemoryContext(MemoryContextPayload {
+                body: String::new()
+            }),
+            Provenance::Memory
+        )
+        .is_err()
+    );
+
+    // TaskInstruction marker must match task_kind.
+    let task = SpecialBlock::new(
+        SpecialPayload::TaskInstruction(TaskInstructionPayload {
+            task_kind: TaskInstructionKind::Collect,
+            task_version: "collect@4".to_owned(),
+            body: "body".to_owned(),
+        }),
+        Provenance::System,
+    )
+    .expect("valid");
+    assert_eq!(task.marker, MEMORY_COLLECT_MARKER);
+    let mut task_value = serde_json::to_value(&task).expect("json");
+    task_value["marker"] = json!(MEMORY_RECALL_MARKER);
+    assert!(serde_json::from_value::<SpecialBlock>(task_value).is_err());
+
+    // ErrorContext retryable true and ToolUnavailable unsorted tools rejected.
+    let mut err = serde_json::to_value(
+        SpecialBlock::new(
+            SpecialPayload::ErrorContext(ErrorContextPayload {
+                agos_code: None,
+                message: "m".to_owned(),
+                retryable: false,
+            }),
+            Provenance::System,
+        )
+        .expect("valid"),
+    )
+    .expect("json");
+    err["payload"]["retryable"] = json!(true);
+    assert!(serde_json::from_value::<SpecialBlock>(err).is_err());
+
+    let tool = SpecialBlock::new(
+        SpecialPayload::ToolUnavailable(ToolUnavailablePayload {
+            status: ToolUnavailableStatus::Unavailable,
+            message: TOOL_UNAVAILABLE_MESSAGE.to_owned(),
+            tools: vec!["a".to_owned(), "b".to_owned()],
+        }),
+        Provenance::System,
+    )
+    .expect("valid");
+    let mut tool_value = serde_json::to_value(&tool).expect("json");
+    tool_value["payload"]["tools"] = json!(["b", "a"]);
+    assert!(serde_json::from_value::<SpecialBlock>(tool_value).is_err());
+
+    let _ = g;
+}
+
+#[test]
+fn inv_mod_6_special_message_constraints_and_history_text_filter() {
+    // INV-MOD-6: single block per synthetic non-assistant message; text window excludes special bodies.
+    let g = generator();
+    let block = SpecialBlock::new(memory_context_payload(), Provenance::Memory).expect("block");
+    let thread_id = g.next_thread_id();
+    let message = special_message(&g, block.clone());
+    assert!(validate_special_message(&message).is_ok());
+
+    // Mixed content rejected.
+    let mut mixed = message.clone();
+    mixed
+        .content
+        .push(ContentBlock::text("user text", Provenance::User));
+    assert!(validate_special_message(&mixed).is_err());
+
+    // Two special blocks rejected.
+    let mut two = message.clone();
+    two.content.push(ContentBlock::Special(block.clone()));
+    assert!(validate_special_message(&two).is_err());
+
+    // Non-synthetic item type rejected.
+    let mut user_item = message.clone();
+    user_item.item_type = Some(ItemType::User);
+    assert!(validate_special_message(&user_item).is_err());
+
+    // Assistant/source mismatch rejected.
+    let mut assistant = message.clone();
+    assistant.source = MessageSource::Model;
+    assert!(validate_special_message(&assistant).is_err());
+    let mut wrong_source = message.clone();
+    wrong_source.source = MessageSource::System;
+    assert!(validate_special_message(&wrong_source).is_err());
+
+    // Plain messages remain valid.
+    let plain = Message::new(
+        g.next_message_id(),
+        thread_id.clone(),
+        MessageSource::User,
+        vec![ContentBlock::text("hello", Provenance::User)],
+        true,
+        "plain",
+        Timestamp::from_unix_millis(1),
+    );
+    assert!(validate_special_message(&plain).is_ok());
+
+    // with_thread_id preserves structured special content.
+    let viewed = message.with_thread_id(g.next_thread_id());
+    assert_eq!(viewed.content, message.content);
+    assert_ne!(viewed.thread_id, message.thread_id);
+
+    // filter_history text window contains ordinary Text only; structured special remains in messages.
+    let special_msg = Message::from_parts(
+        g.next_message_id(),
+        thread_id.clone(),
+        MessageSource::Memory,
+        Some(ItemType::Synthetic),
+        vec![ContentBlock::Special(block)],
+        false,
+        "memory_context",
+        None,
+        Timestamp::from_unix_millis(2),
+    );
+    let segment = Arc::new(HistorySegment::new(
+        g.next_segment_id(),
+        thread_id.clone(),
+        None,
+        vec![],
+        vec![plain, special_msg],
+    ));
+    let history = LogicalHistory::from_segment(segment);
+    let page = filter_history(&history, &HistoryQuery::default());
+    assert_eq!(page.messages.len(), 2);
+    assert_eq!(page.text, "hello");
+    assert_eq!(page.total_chars, 5);
+    assert!(matches!(
+        page.messages[1].content[0],
+        ContentBlock::Special(_)
+    ));
+}
+
+#[test]
+fn inv_pers_12_cursor_event_wire_is_strict_and_roundtrips() {
+    // INV-PERS-12: thread.cursor_updated payload has strict key/value validation.
+    let payload = ThreadCursorUpdatedPayload::new("last_memory_revision", 7).expect("valid");
+    let value = serde_json::to_value(EventPayload::ThreadCursorUpdated(payload.clone()))
+        .expect("payload json");
+    assert_eq!(value["kind"], json!("thread.cursor_updated"));
+    assert_eq!(value["payload"]["key"], json!("last_memory_revision"));
+    assert_eq!(value["payload"]["value"], json!(7));
+    let decoded: EventPayload = serde_json::from_value(value).expect("decode payload");
+    assert_eq!(decoded, EventPayload::ThreadCursorUpdated(payload));
+
+    assert!(ThreadCursorUpdatedPayload::new("", 1).is_err());
+    assert!(ThreadCursorUpdatedPayload::new("bad key", 1).is_err());
+    assert!(
+        serde_json::from_value::<ThreadCursorUpdatedPayload>(json!({"key": "", "value": 1}))
+            .is_err()
+    );
+    assert!(
+        serde_json::from_value::<ThreadCursorUpdatedPayload>(
+            json!({"key": "last_memory_revision", "value": -1})
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<ThreadCursorUpdatedPayload>(
+            json!({"key": "last_memory_revision", "value": 1, "extra": true})
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn inv_mod_6_golden_error_and_tool_json_key_order() {
+    // INV-MOD-6: deterministic fixed JSON shapes for ErrorContext / ToolUnavailable payloads.
+    let g = generator();
+    let (_, _, _, _, _) = ids(&g);
+    let err = SpecialBlock::new(
+        SpecialPayload::ErrorContext(ErrorContextPayload {
+            agos_code: None,
+            message: "boom".to_owned(),
+            retryable: false,
+        }),
+        Provenance::System,
+    )
+    .expect("valid");
+    let value = serde_json::to_value(&err).expect("json");
+    assert_eq!(
+        value["payload"],
+        json!({"agos_code": null, "message": "boom", "retryable": false})
+    );
+
+    let tool = SpecialBlock::new(
+        SpecialPayload::ToolUnavailable(ToolUnavailablePayload {
+            status: ToolUnavailableStatus::Available,
+            message: TOOL_AVAILABLE_MESSAGE.to_owned(),
+            tools: vec!["t1".to_owned()],
+        }),
+        Provenance::System,
+    )
+    .expect("valid");
+    let value = serde_json::to_value(&tool).expect("json");
+    assert_eq!(
+        value["payload"],
+        json!({
+            "status": "available",
+            "message": TOOL_AVAILABLE_MESSAGE,
+            "tools": ["t1"]
+        })
+    );
+}

@@ -60,6 +60,66 @@ pub struct ThreadForkedPayload {
     pub referenced_active_jobs: Vec<JobSnapshot>,
 }
 
+/// `thread.cursor_updated` payload (generic extension state key/value).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ThreadCursorUpdatedPayload {
+    /// Cursor key (for example `last_memory_revision`).
+    pub key: String,
+    /// Non-negative extension value.
+    pub value: u64,
+}
+
+impl ThreadCursorUpdatedPayload {
+    /// Construct and validate a thread state update payload.
+    pub fn new(key: impl Into<String>, value: u64) -> Result<Self, String> {
+        let payload = Self {
+            key: key.into(),
+            value,
+        };
+        payload.validate()?;
+        Ok(payload)
+    }
+
+    /// Validate key syntax and value range.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.key.is_empty() {
+            return Err("thread.cursor_updated key must not be empty".to_owned());
+        }
+        if self.key.len() > 128 {
+            return Err("thread.cursor_updated key exceeds 128 bytes".to_owned());
+        }
+        if !self
+            .key
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
+        {
+            return Err("thread.cursor_updated key contains invalid characters".to_owned());
+        }
+        Ok(())
+    }
+}
+
+impl<'de> Deserialize<'de> for ThreadCursorUpdatedPayload {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Raw {
+            key: String,
+            value: u64,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        let payload = Self {
+            key: raw.key,
+            value: raw.value,
+        };
+        payload.validate().map_err(serde::de::Error::custom)?;
+        Ok(payload)
+    }
+}
+
 /// `thread.terminated` payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadTerminatedPayload {
@@ -461,6 +521,7 @@ define_event_payloads! {
     BotDeleted => (BotDeleted, "bot.deleted", BotDeletedPayload),
     ThreadCreated => (ThreadCreated, "thread.created", ThreadCreatedPayload),
     ThreadForked => (ThreadForked, "thread.forked", ThreadForkedPayload),
+    ThreadCursorUpdated => (ThreadCursorUpdated, "thread.cursor_updated", ThreadCursorUpdatedPayload),
     ThreadTerminated => (ThreadTerminated, "thread.terminated", ThreadTerminatedPayload),
     ThreadDeleted => (ThreadDeleted, "thread.deleted", ThreadDeletedPayload),
     InboxEnqueued => (InboxEnqueued, "inbox.enqueued", InboxEnqueuedPayload),

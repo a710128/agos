@@ -208,6 +208,7 @@ fn collect_message_references(message: &Message, refs: &mut Vec<ToolReference>) 
                     });
                 }
             }
+            ContentBlock::Special(_) => {}
         }
     }
 }

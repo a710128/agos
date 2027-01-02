@@ -3,7 +3,10 @@
 //! Spec: docs/architecture/models.md
 
 use crate::input::{ModelInput, ModelOptions, ToolDefinition};
-use agos_domain::{ContentBlock, ItemType, JsonValue, Message, MessageSource, Provenance};
+use agos_domain::{
+    ContentBlock, ItemType, JsonValue, Message, MessageSource, Provenance, SPECIAL_FORMAT_VERSION,
+    SpecialBlock, SpecialBlockError, SpecialKind, SpecialPayload,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::fmt;
@@ -19,12 +22,13 @@ pub fn tool_schema_from_domain(parameters: &JsonValue) -> Value {
     }
 }
 
-/// Opening tag marker for the memory context TailBlock.
-pub const MEMORY_CONTEXT_MARKER: &str = "<agos_memory_context>";
-/// Opening tag marker for the error context TailBlock.
-pub const ERROR_CONTEXT_MARKER: &str = "<agos_error_context>";
-/// Opening tag marker for the tool unavailable TailBlock.
-pub const TOOL_UNAVAILABLE_MARKER: &str = "<agos_tool_unavailable>";
+pub use agos_domain::special::{
+    BACKGROUND_TASK_SNAPSHOT_MARKER, CORRECTION_MARKER, ERROR_CONTEXT_MARKER, FORK_HINT_MARKER,
+    JOB_NOTIFICATION_MARKER, MEMORY_CHANGE_MARKER, MEMORY_COLLECT_MARKER, MEMORY_CONTEXT_MARKER,
+    MEMORY_RECALL_MARKER, MEMORY_TIDY_MARKER, RESTART_NOTICE_MARKER, SUBAGENT_NOTIFICATION_MARKER,
+    SUBAGENT_PROMPT_MARKER, TOOL_PERMISSIONS_MARKER, TOOL_UNAVAILABLE_MARKER,
+    UNFINISHED_TOOL_CALLS_MARKER,
+};
 
 /// Provider-neutral role a projected message is exposed under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -171,6 +175,62 @@ pub fn render_marked_block(marker: &str, content: &str) -> String {
     format!("{marker}\n{content}")
 }
 
+/// Render a canonical special block deterministically with its stable marker.
+///
+/// The canonical payload stores bare content (no outer marker). The renderer
+/// validates the block, serializes the bare body, and wraps it with the stable
+/// marker exactly once. Empty bodies and payloads containing the outer marker
+/// are rejected.
+pub fn render_special_block(
+    kind: SpecialKind,
+    payload: &SpecialPayload,
+) -> Result<String, SpecialBlockError> {
+    if kind != payload.kind() {
+        return Err(SpecialBlockError::new(
+            "special block kind does not match payload variant",
+        ));
+    }
+    let block = SpecialBlock {
+        kind,
+        marker: payload.marker().to_owned(),
+        provenance: Provenance::System,
+        format_version: SPECIAL_FORMAT_VERSION,
+        payload: payload.clone(),
+    };
+    block.validate()?;
+    let body = match payload {
+        SpecialPayload::MemoryContext(payload) => payload.body.clone(),
+        SpecialPayload::TaskInstruction(payload) => payload.body.clone(),
+        _ => serde_json::to_string(payload)
+            .map_err(|_| SpecialBlockError::new("special block payload could not be serialized"))?,
+    };
+    if body.is_empty() {
+        return Err(SpecialBlockError::new(
+            "special block rendered body must not be empty",
+        ));
+    }
+    let marker = payload.marker();
+    if body.contains(marker) {
+        return Err(SpecialBlockError::new(
+            "special block body must not contain its outer marker",
+        ));
+    }
+    let inner = marker
+        .strip_prefix('<')
+        .and_then(|rest| rest.strip_suffix('>'))
+        .filter(|inner| !inner.is_empty() && !inner.chars().any(char::is_whitespace));
+    match inner {
+        Some(inner) => Ok(format!("{marker}\n{body}\n</{inner}>")),
+        None => Ok(format!("{marker}\n{body}")),
+    }
+}
+
+/// Validate and render a complete [`SpecialBlock`] deterministically.
+pub fn render_special(block: &SpecialBlock) -> Result<String, SpecialBlockError> {
+    block.validate()?;
+    render_special_block(block.kind, &block.payload)
+}
+
 /// Tail block appended after canonical messages for one model request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TailBlock {
@@ -309,6 +369,14 @@ fn content_block_to_json(block: &ContentBlock) -> Value {
             "content": content,
             "is_error": is_error,
             "provenance": provenance_to_json(provenance),
+        }),
+        ContentBlock::Special(block) => json!({
+            "type": "special",
+            "kind": block.kind.as_str(),
+            "format_version": block.format_version,
+            "marker": block.marker,
+            "provenance": provenance_to_json(&block.provenance),
+            "payload": serde_json::to_value(&block.payload).unwrap_or(Value::Null),
         }),
     }
 }

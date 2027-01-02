@@ -6,7 +6,7 @@ use crate::events::{EventEnvelope, EventPayload, SegmentMeta};
 use crate::id::{BotId, MessageId, SegmentId, ThreadId, ToolCallId, TurnId};
 use crate::message::{ContentBlock, Message};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// Immutable shared history segment.
@@ -233,6 +233,8 @@ pub struct ThreadRestoreInput {
     pub head_segment_id: Option<SegmentId>,
     /// Fork metadata, if this Thread was created by a fork.
     pub fork: Option<ForkRestore>,
+    /// Generic extension cursors (including `last_memory_revision`).
+    pub cursors: BTreeMap<String, u64>,
 }
 
 fn normalize_text_char_offset(offset: usize, total: usize) -> usize {
@@ -304,7 +306,7 @@ fn turn_scoped_message_ids(history: &LogicalHistory, turn_id: &TurnId) -> BTreeS
             ContentBlock::ToolCall { call_id, .. } | ContentBlock::ToolResult { call_id, .. } => {
                 call_ids.contains(call_id)
             }
-            ContentBlock::Text { .. } => false,
+            ContentBlock::Text { .. } | ContentBlock::Special(_) => false,
         });
         if references_call {
             message_ids.insert(message.id.clone());

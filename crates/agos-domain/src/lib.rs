@@ -14,6 +14,7 @@ pub mod job;
 pub mod json;
 pub mod message;
 pub mod origin;
+pub mod special;
 pub mod timestamp;
 pub mod turn;
 
@@ -25,11 +26,11 @@ pub use events::{
     InboxDeliveryChangedPayload, InboxEnqueuedPayload, JobBackgroundedPayload, JobCompletedPayload,
     JobStartedPayload, JobWaitConsumedPayload, ModelFailedPayload, ModelRequestedPayload,
     ModelRespondedPayload, SegmentMeta, StepCheckpointedPayload, ThreadCreatedPayload,
-    ThreadDeletedPayload, ThreadEventBatch, ThreadEventDelivery, ThreadForkedPayload,
-    ThreadSubscriber, ThreadTerminatedPayload, ToolCallCompletedPayload, ToolCallFailedPayload,
-    ToolCallStartedPayload, ToolCompletedStatus, ToolProgressPayload, TurnBlockStartedPayload,
-    TurnCompletedPayload, TurnFailedPayload, TurnResumedPayload, TurnStartedPayload,
-    TurnTextDeltaPayload, VOLATILE_EVENT_KINDS,
+    ThreadCursorUpdatedPayload, ThreadDeletedPayload, ThreadEventBatch, ThreadEventDelivery,
+    ThreadForkedPayload, ThreadSubscriber, ThreadTerminatedPayload, ToolCallCompletedPayload,
+    ToolCallFailedPayload, ToolCallStartedPayload, ToolCompletedStatus, ToolProgressPayload,
+    TurnBlockStartedPayload, TurnCompletedPayload, TurnFailedPayload, TurnResumedPayload,
+    TurnStartedPayload, TurnTextDeltaPayload, VOLATILE_EVENT_KINDS,
 };
 pub use finish::{FinishReason, FinishReasonParseError};
 pub use history::{
@@ -47,5 +48,16 @@ pub use job::{JobSnapshot, JobStatus, JobType};
 pub use json::JsonValue;
 pub use message::{ContentBlock, Message, MessageSource, Provenance};
 pub use origin::ThreadOrigin;
+pub use special::{
+    BackgroundTaskJob, BackgroundTaskSnapshotPayload, CorrectionPayload, CorrectionTaskRef,
+    ErrorContextPayload, ForkHintPayload, JobNotificationPayload, JobNotificationStatus,
+    MemoryChangeBlock, MemoryChangeEntry, MemoryChangeOp, MemoryChangePage, MemoryChangeTier,
+    MemoryContextPayload, RestartNoticePayload, SPECIAL_FORMAT_VERSION, SpecialBlock,
+    SpecialBlockError, SpecialKind, SpecialPayload, SubagentNotificationPayload,
+    SubagentNotificationState, SubagentPromptPayload, TaskInstructionKind, TaskInstructionPayload,
+    ToolPermissionsPayload, ToolUnavailablePayload, ToolUnavailableStatus, UnfinishedToolCall,
+    UnfinishedToolCallsPayload, validate_special_content, validate_special_inbox_item,
+    validate_special_message,
+};
 pub use timestamp::Timestamp;
 pub use turn::{RootTurnKey, TaskTag, TurnOutcome, TurnSettled};

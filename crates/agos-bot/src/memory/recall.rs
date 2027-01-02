@@ -64,6 +64,7 @@ fn summarize_message(message: &Message) -> String {
                 };
                 parts.push(format!("{tag} {content}"));
             }
+            ContentBlock::Special(_) => {}
         }
     }
     let text = clean_single_line(&parts.join(" "));
