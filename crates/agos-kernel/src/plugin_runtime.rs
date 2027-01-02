@@ -146,6 +146,32 @@ impl ThreadPluginRuntime for Core {
         Ok(())
     }
 
+    fn has_registered_hook(
+        &self,
+        bot_id: &BotId,
+        thread_id: &agos_domain::ThreadId,
+        stage: ThreadHookStage,
+    ) -> bool {
+        let state = self
+            .plugin_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(set) = state.bots.get(bot_id) else {
+            return false;
+        };
+        if set.plugins.is_empty() {
+            return false;
+        }
+        let Some(masks) = state.thread_masks.get(&(bot_id.clone(), thread_id.clone())) else {
+            return false;
+        };
+        set.plugins.iter().any(|instance| {
+            masks
+                .get(instance.registration.plugin_id.as_str())
+                .is_some_and(|mask| mask.contains(stage))
+        })
+    }
+
     fn invoke_hook(
         &self,
         stage: ThreadHookStage,

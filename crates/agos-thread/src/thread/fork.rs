@@ -620,6 +620,8 @@ impl Thread {
             core_state,
             core_ledger,
             inherited_ledger,
+            observation_fence: None,
+            pending_observation_ledger: Vec::new(),
             recovery: None,
         };
         let hooks = env.hooks;
@@ -638,8 +640,6 @@ impl Thread {
             driver,
             initial_batch: Mutex::new(Some(initial_batch)),
             capture_waiters: std::sync::atomic::AtomicUsize::new(0),
-            pending_preview: Mutex::new(None),
-            pending_observation_ledger: Mutex::new(Vec::new()),
             pending_legacy_observers: Mutex::new(Vec::new()),
         }))
     }
@@ -653,23 +653,53 @@ impl Thread {
         Self::from_fork(point, opts, env)
     }
 
-    /// Whether an observation preview segment is currently unsealed.
-    #[doc(hidden)]
-    pub fn has_pending_preview(&self) -> bool {
-        self.pending_preview
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some()
+    /// Unified source forkability rule: no preview or sealed-unpublished
+    /// observation fence, and an explicit point must match the committed head
+    /// presence and point-identity to a committed chain segment.
+    fn ensure_forkable_locked(
+        state: &ThreadState,
+        point: Option<&ForkPoint>,
+    ) -> Result<(), HostError> {
+        if let Some(fence) = &state.observation_fence {
+            let message = match fence {
+                super::observation::ObservationFence::Preview(_) => {
+                    "cannot capture or fork while observation preview is unsealed"
+                }
+                super::observation::ObservationFence::SealedUnpublished(_) => {
+                    "cannot capture or fork while observation batch is sealed but not yet published"
+                }
+            };
+            return Err(HostError::Conflict(message.to_owned()));
+        }
+        let Some(point) = point else {
+            return Ok(());
+        };
+        let committed_head = state.chain.head.as_ref();
+        match (committed_head, point.head.as_ref()) {
+            (None, None) => Ok(()),
+            (Some(_), None) => Err(HostError::Conflict(
+                "fork point head is missing while source has a committed head".to_owned(),
+            )),
+            (None, Some(_)) => Err(HostError::Conflict(
+                "fork point head is present while source has no committed head".to_owned(),
+            )),
+            (Some(head), Some(point_head)) => {
+                if std::sync::Arc::ptr_eq(head, point_head)
+                    || Self::committed_chain_contains(state, point_head)
+                {
+                    Ok(())
+                } else {
+                    Err(HostError::Conflict(
+                        "fork point head is not a committed source segment".to_owned(),
+                    ))
+                }
+            }
+        }
     }
 
-    /// Whether `segment` is pointer-identical to a segment on the committed
-    /// source chain (rejects stale/unsealed preview head segments).
-    #[doc(hidden)]
-    pub fn has_committed_segment(&self, segment: &Arc<HistorySegment>) -> bool {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    /// Current committed head match is O(1); older/stale points walk the
+    /// committed parent chain as a bounded validation fallback.
+    fn committed_chain_contains(state: &ThreadState, segment: &Arc<HistorySegment>) -> bool {
         let mut current = state.chain.head.as_ref();
         while let Some(candidate) = current {
             if std::sync::Arc::ptr_eq(candidate, segment) {
@@ -680,31 +710,50 @@ impl Thread {
         false
     }
 
-    /// Capture a fork point only when no observation preview is unsealed.
-    ///
-    /// Observation hooks run before their terminal/delivery batch is sealed
-    /// and published; capturing an unsealed preview head would let a fork init
-    /// batch race ahead of its source segment in storage FIFO and would expose
-    /// a stale segment object. Callers must retry after the source batch commits.
+    #[doc(hidden)]
+    pub fn has_committed_segment(&self, segment: &Arc<HistorySegment>) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::committed_chain_contains(&state, segment)
+    }
+
+    /// Validate an explicit fork point against the source thread's unified
+    /// forkability rule.
+    #[doc(hidden)]
+    pub fn validate_fork_point(&self, point: &ForkPoint) -> Result<(), HostError> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::ensure_forkable_locked(&state, Some(point))
+    }
+
+    /// Capture a fork point only when no observation preview is unsealed and
+    /// no sealed observation batch is waiting for `publish`.
     pub fn try_capture_fork_point(&self) -> Result<ForkPoint, HostError> {
-        if self.has_pending_preview() {
-            return Err(HostError::Conflict(
-                "cannot capture fork point while observation preview is unsealed".to_owned(),
-            ));
-        }
-        Ok(self.capture_fork_point())
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::ensure_forkable_locked(&state, None)?;
+        Ok(self.capture_fork_point_locked(&state))
     }
 
     /// Capture an immutable fork point from the committed state.
     ///
-    /// During an observation preview only the committed head is visible; use
-    /// [`Self::try_capture_fork_point`] to reject capture explicitly while a
-    /// terminal/delivery batch is still unsealed.
+    /// Direct host actions use [`Self::try_capture_fork_point`] to reject
+    /// preview/unpublished windows; lane capture runs after publish completes.
     pub fn capture_fork_point(&self) -> ForkPoint {
         let state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.capture_fork_point_locked(&state)
+    }
+
+    fn capture_fork_point_locked(&self, state: &ThreadState) -> ForkPoint {
         let mut open_tools = Vec::new();
         for record in &state.active_tools {
             open_tools.push(OpenToolSnapshot {

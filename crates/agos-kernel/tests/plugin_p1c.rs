@@ -1,4 +1,5 @@
 #![allow(missing_docs)]
+mod plugin_p1c_b1;
 mod s5b1_common;
 mod support;
 
@@ -11,7 +12,7 @@ use agos_storage::{Storage, StorageOptions};
 use agos_thread::*;
 use s5b1_common::{BlockGate, RoutingDriver, TestReply};
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use support::*;
@@ -46,6 +47,7 @@ struct ClarityState {
     data_dir_after_gate_event: Option<ThreadLifecycleEvent>,
     b1_checks: bool,
     b1_spawned: Arc<Mutex<Vec<ThreadId>>>,
+    b1_preview_point: Arc<Mutex<Option<ForkPoint>>>,
     observation_checks: bool,
     observation_logs: Arc<Mutex<Vec<String>>>,
 }
@@ -89,6 +91,7 @@ impl ClarityState {
             data_dir_after_gate_event: None,
             b1_checks: false,
             b1_spawned: Arc::new(Mutex::new(Vec::new())),
+            b1_preview_point: Arc::new(Mutex::new(None)),
             observation_checks: false,
             observation_logs: Arc::new(Mutex::new(Vec::new())),
         }
@@ -432,6 +435,7 @@ impl BotPlugin for ClarityPlugin {
                     core_ledger: Vec::new(),
                     core_state: CoreThreadState::default(),
                 };
+                *self.state.b1_preview_point.lock().unwrap() = Some(point.clone());
                 let spec = durable_subthread_spec(&bot_id);
                 match ctx.host.spawn_task_thread_at(point, spec) {
                     Ok(child) => {
@@ -1580,6 +1584,43 @@ fn inv_plg_5_inv_plg_6_observation_host_views_use_preview_history_and_batch_ledg
     let thread = kernel
         .create_thread(&bot_id, Some("obs".to_owned()), None)
         .unwrap();
+    let host = state.host.lock().unwrap().clone().expect("host");
+    let handle = kernel.thread_handle(&thread).expect("thread handle");
+    let stop_reader = Arc::new(AtomicBool::new(false));
+    let reader_attempts = Arc::new(AtomicUsize::new(0));
+    let reader_duplicates = Arc::new(Mutex::new(Vec::new()));
+    let reader = {
+        let stop = Arc::clone(&stop_reader);
+        let attempts = Arc::clone(&reader_attempts);
+        let duplicates = Arc::clone(&reader_duplicates);
+        let host = Arc::clone(&host);
+        let thread = thread.clone();
+        std::thread::spawn(move || {
+            let has_duplicate = |records: &[CoreHookExecution]| {
+                (0..records.len()).any(|i| {
+                    (0..i).any(|j| {
+                        records[i].scope == records[j].scope
+                            && records[i].owner == records[j].owner
+                            && records[i].stage == records[j].stage
+                            && records[i].occurrence == records[j].occurrence
+                    })
+                })
+            };
+            while !stop.load(Ordering::SeqCst) {
+                if let Ok(records) = host.hook_ledger(&thread, &HookLedgerQuery::default()) {
+                    if has_duplicate(&records) {
+                        duplicates.lock().unwrap().push(format!("host:{records:?}"));
+                    }
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                }
+                let records = handle.core_ledger_for_host();
+                if has_duplicate(&records) {
+                    duplicates.lock().unwrap().push(format!("core:{records:?}"));
+                }
+                std::thread::yield_now();
+            }
+        })
+    };
     kernel
         .send(
             &thread,
@@ -1594,6 +1635,23 @@ fn inv_plg_5_inv_plg_6_observation_host_views_use_preview_history_and_batch_ledg
             .iter()
             .any(|entry| entry.starts_with("obs:turn_settled:"))
     }));
+    assert!(wait_until(Duration::from_secs(5), || {
+        host.hook_ledger(&thread, &HookLedgerQuery::default())
+            .map(|records| {
+                records
+                    .iter()
+                    .any(|record| record.stage == CoreHookStage::TurnSettled)
+            })
+            .unwrap_or(false)
+    }));
+    stop_reader.store(true, Ordering::SeqCst);
+    reader.join().unwrap();
+    assert!(reader_attempts.load(Ordering::SeqCst) > 0);
+    assert!(
+        reader_duplicates.lock().unwrap().is_empty(),
+        "concurrent host/core ledger reads must be atomic and duplicate-free: {:?}",
+        reader_duplicates.lock().unwrap()
+    );
     let settled_log = state
         .observation_logs
         .lock()

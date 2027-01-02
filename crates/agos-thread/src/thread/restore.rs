@@ -320,6 +320,8 @@ impl Thread {
                 .cloned()
                 .collect(),
             core_ledger: data.core_ledger,
+            observation_fence: None,
+            pending_observation_ledger: Vec::new(),
             recovery: Some(RecoveryInput {
                 fork: data.fork,
                 tools: data.tool_calls,
@@ -348,8 +350,6 @@ impl Thread {
             driver: config.env.driver,
             initial_batch: Mutex::new(None),
             capture_waiters: std::sync::atomic::AtomicUsize::new(0),
-            pending_preview: Mutex::new(None),
-            pending_observation_ledger: Mutex::new(Vec::new()),
             pending_legacy_observers: Mutex::new(Vec::new()),
         });
         let info = thread.info_view();

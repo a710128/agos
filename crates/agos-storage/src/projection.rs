@@ -391,7 +391,10 @@ pub(crate) fn append_thread_batch(
             existing_thread.as_ref(),
         )?;
     } else if let Some(meta) = &existing_thread {
-        let standalone_close_observation = durable.iter().all(|event| {
+        let has_non_ledger_event = durable
+            .iter()
+            .any(|event| !matches!(&event.payload, EventPayload::ThreadHookExecuted(_)));
+        let has_observation_ledger = durable.iter().any(|event| {
             matches!(
                 &event.payload,
                 EventPayload::ThreadHookExecuted(record)
@@ -399,12 +402,13 @@ pub(crate) fn append_thread_batch(
                         record.stage,
                         agos_domain::CoreHookStage::TurnSettled
                             | agos_domain::CoreHookStage::ThreadClosed
+                            | agos_domain::CoreHookStage::InboxDelivered
                     )
             )
         });
-        if standalone_close_observation {
+        if has_observation_ledger && !has_non_ledger_event {
             return Err(StorageError::InvalidEvent(format!(
-                "thread {thread_id} close-observation ledger must be merged with its terminal/delivery event batch"
+                "thread {thread_id} observation ledger must be merged with its terminal/close/delivery event batch"
             )));
         }
         if meta.bot_id != bot_id {

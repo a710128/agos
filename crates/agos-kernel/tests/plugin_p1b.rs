@@ -766,6 +766,9 @@ fn inv_plg_8_enqueue_plugin_block_owned_task_and_rejections() {
             options: ForkOptions {
                 durability: agos_thread::Durability::Ephemeral,
                 ownership: Ownership::BotRootDetached,
+                // Independent script: the owned task wakes concurrently with
+                // the main thread below and must not consume reply-1.
+                driver: Some(mock_driver(vec![script_response(&["owned-reply"])])),
                 ..ForkOptions::default()
             },
         })
@@ -780,6 +783,19 @@ fn inv_plg_8_enqueue_plugin_block_owned_task_and_rejections() {
     let owned_message = wait_for_plugin_block(&kernel, &bot_id, &owned);
     assert_eq!(owned_message.id, owned_id);
     assert_eq!(plugin_payload(&owned_message).plugin_kind, "probe.task");
+    assert!(wait_until(Duration::from_secs(5), || {
+        kernel
+            .thread_history(&bot_id, &owned, HistoryQuery::default())
+            .map(|snapshot| {
+                snapshot.page.messages.iter().any(|message| {
+                    message
+                        .content
+                        .iter()
+                        .any(|block| block.text_content() == Some("owned-reply"))
+                })
+            })
+            .unwrap_or(false)
+    }));
 
     // Unknown and cross-bot targets are rejected.
     let unknown = ids.next_thread_id();

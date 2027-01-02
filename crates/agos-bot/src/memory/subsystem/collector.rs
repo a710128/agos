@@ -291,8 +291,9 @@ impl Inner {
                 hint: None,
             },
         };
-        // Fork at the root-turn-end head captured on source settlement when
-        // available; restored/resume jobs fall back to a normal ForkFrom.
+        // Prefer a previously captured committed fork point when available;
+        // live TurnSettled capture conflicts with the unpublished observation
+        // preview and falls back to lane ForkFrom (sealed published head).
         let task_result = match job.fork_point.clone() {
             Some(point) => self.host.spawn_task_thread_at(point, spec),
             None => self.host.spawn_task_thread(spec),

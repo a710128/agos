@@ -36,6 +36,14 @@ impl ThreadPluginRuntime for BadLedgerRuntime {
     ) -> Result<(), PluginError> {
         Ok(())
     }
+    fn has_registered_hook(
+        &self,
+        _bot_id: &BotId,
+        _thread_id: &ThreadId,
+        stage: ThreadHookStage,
+    ) -> bool {
+        stage == ThreadHookStage::FirstModelRequest
+    }
     fn invoke_hook(
         &self,
         stage: ThreadHookStage,
@@ -124,6 +132,14 @@ impl ThreadPluginRuntime for DraftRuntime {
         _fork_restore: Option<ForkRestore>,
     ) -> Result<(), PluginError> {
         Ok(())
+    }
+    fn has_registered_hook(
+        &self,
+        _bot_id: &BotId,
+        _thread_id: &ThreadId,
+        stage: ThreadHookStage,
+    ) -> bool {
+        stage == ThreadHookStage::FirstModelRequest
     }
     fn invoke_hook(
         &self,

@@ -83,6 +83,21 @@ impl ThreadPluginRuntime for MatrixRuntime {
     ) -> Result<(), PluginError> {
         Ok(())
     }
+    fn has_registered_hook(
+        &self,
+        _bot_id: &BotId,
+        _thread_id: &ThreadId,
+        stage: ThreadHookStage,
+    ) -> bool {
+        matches!(
+            stage,
+            ThreadHookStage::FirstModelRequest
+                | ThreadHookStage::PreResponseGate
+                | ThreadHookStage::TurnSettled
+                | ThreadHookStage::ThreadClosed
+                | ThreadHookStage::InboxDelivered
+        )
+    }
     fn invoke_hook(
         &self,
         stage: ThreadHookStage,

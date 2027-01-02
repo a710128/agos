@@ -515,6 +515,16 @@ pub trait ThreadPluginRuntime: Send + Sync {
         fork_restore: Option<ForkRestore>,
     ) -> Result<(), PluginError>;
 
+    /// Whether any plugin currently registered for this thread has `stage`
+    /// in its hook mask. Used to avoid observation preview/fence work when
+    /// this stage has no actual observation hook.
+    fn has_registered_hook(
+        &self,
+        bot_id: &BotId,
+        thread_id: &ThreadId,
+        stage: ThreadHookStage,
+    ) -> bool;
+
     /// Invoke registered plugins for one stage in plugin order.
     fn invoke_hook(
         &self,

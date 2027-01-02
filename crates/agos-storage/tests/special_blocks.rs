@@ -217,7 +217,7 @@ fn inv_plg_6_core_ledger_and_state_atomic_projection_rebuild_and_fork_inheritanc
     let special_id = special.id.clone();
     let (root_trigger, root_events) =
         user_message_payloads(&ids, &mut clock, &thread_id, "root trigger", true);
-    let (msg_id, msg_events) =
+    let (_msg_id, msg_events) =
         user_message_payloads(&ids, &mut clock, &thread_id, "second message", false);
     let thread_init_record = CoreHookExecution::new(
         CoreHookScope::Thread,
@@ -288,9 +288,21 @@ fn inv_plg_6_core_ledger_and_state_atomic_projection_rebuild_and_fork_inheritanc
         vec![special_id.clone()],
     )
     .unwrap();
+    let delivered_id = ids.next_message_id();
+    let delivery_payloads = inbox_payloads(
+        &delivered_id,
+        &thread_id,
+        ItemType::User,
+        Delivery::Steer,
+        true,
+        MessageSource::User,
+        text_blocks("delivered message", Provenance::User),
+        None,
+        &mut clock,
+    );
     let delivered = CoreHookExecution::new(
         CoreHookScope::Message {
-            message_id: msg_id.clone(),
+            message_id: delivered_id.clone(),
         },
         CoreHookOwner::Plugin {
             plugin_id: "memory".to_owned(),
@@ -301,6 +313,9 @@ fn inv_plg_6_core_ledger_and_state_atomic_projection_rebuild_and_fork_inheritanc
         vec![],
     )
     .unwrap();
+    let mut ledger_payloads = vec![EventPayload::ThreadHookExecuted(first_model.clone())];
+    ledger_payloads.extend(delivery_payloads);
+    ledger_payloads.push(EventPayload::ThreadHookExecuted(delivered.clone()));
     append_thread_payloads(
         &storage,
         &ids,
@@ -308,10 +323,7 @@ fn inv_plg_6_core_ledger_and_state_atomic_projection_rebuild_and_fork_inheritanc
         &bot_id,
         &thread_id,
         &mut head,
-        vec![
-            EventPayload::ThreadHookExecuted(first_model.clone()),
-            EventPayload::ThreadHookExecuted(delivered.clone()),
-        ],
+        ledger_payloads,
     );
     storage.rebuild_projections().unwrap();
     let rebuilt = storage.get_thread(&thread_id).unwrap().unwrap();
@@ -599,5 +611,174 @@ fn inv_pers_12_terminated_deleted_threads_reject_standalone_close_observation_le
             step.outcome
         );
         assert_eq!(storage.counts().unwrap(), before_close);
+    }
+}
+
+#[test]
+fn inv_plg_6_inv_pers_3_inv_pers_12_active_deleted_and_inbox_delivered_reject_standalone_observation_ledger()
+ {
+    // INV-PERS-12 / INV-PLG-6 / INV-PERS-3: standalone TurnSettled/ThreadClosed/
+    // InboxDelivered observation batches are rejected on active threads and
+    // deleted Bot threads; there is no independent observation batch window.
+    #[allow(clippy::too_many_arguments)]
+    fn assert_rejected(
+        storage: &Storage,
+        ids: &DeterministicIdGenerator,
+        clock: &mut Clock,
+        bot_id: &BotId,
+        thread_id: &ThreadId,
+        parent: &SegmentId,
+        record: CoreHookExecution,
+        label: &str,
+    ) {
+        let before = storage.counts().unwrap();
+        let batch = thread_batch(
+            bot_id,
+            thread_id,
+            ids.next_segment_id(),
+            Some(parent.clone()),
+            vec![EventPayload::ThreadHookExecuted(record)],
+            clock,
+        );
+        assert_eq!(
+            storage.enqueue_thread(batch).unwrap(),
+            EnqueueOutcome::Accepted
+        );
+        let step = storage.writer_step().unwrap();
+        assert!(
+            matches!(
+                step.outcome,
+                WriteOutcome::Failed(StorageError::InvalidEvent(_))
+            ),
+            "{label} outcome={:?}",
+            step.outcome
+        );
+        assert_eq!(storage.counts().unwrap(), before);
+    }
+
+    // Active thread: standalone TurnSettled and InboxDelivered ledgers.
+    let storage = open_manual_memory(16);
+    let ids = DeterministicIdGenerator::new(1_700_000_000_000);
+    let mut clock = Clock::new();
+    let bot_id = setup_bot(&storage, &ids, &mut clock);
+    let active_thread = ids.next_thread_id();
+    let (trigger, payloads) = user_message_payloads(&ids, &mut clock, &active_thread, "root", true);
+    let head = create_thread(
+        &storage,
+        &ids,
+        &mut clock,
+        &bot_id,
+        &active_thread,
+        payloads,
+    );
+    let settled = CoreHookExecution::new(
+        CoreHookScope::RootTurn {
+            trigger_message_id: trigger.clone(),
+        },
+        CoreHookOwner::Plugin {
+            plugin_id: "probe".to_owned(),
+        },
+        CoreHookStage::TurnSettled,
+        0,
+        CoreHookOutcome::Observed,
+        vec![],
+    )
+    .unwrap();
+    assert_rejected(
+        &storage,
+        &ids,
+        &mut clock,
+        &bot_id,
+        &active_thread,
+        &head,
+        settled,
+        "active TurnSettled",
+    );
+    let delivered_thread = ids.next_thread_id();
+    let (delivered_trigger, delivered_payloads) =
+        user_message_payloads(&ids, &mut clock, &delivered_thread, "root", true);
+    let delivered_head = create_thread(
+        &storage,
+        &ids,
+        &mut clock,
+        &bot_id,
+        &delivered_thread,
+        delivered_payloads,
+    );
+    let delivered = CoreHookExecution::new(
+        CoreHookScope::Message {
+            message_id: delivered_trigger,
+        },
+        CoreHookOwner::Plugin {
+            plugin_id: "probe".to_owned(),
+        },
+        CoreHookStage::InboxDelivered,
+        0,
+        CoreHookOutcome::Observed,
+        vec![],
+    )
+    .unwrap();
+    assert_rejected(
+        &storage,
+        &ids,
+        &mut clock,
+        &bot_id,
+        &delivered_thread,
+        &delivered_head,
+        delivered,
+        "active InboxDelivered",
+    );
+
+    // Deleted Bot: standalone ThreadClosed and InboxDelivered ledgers.
+    for deliver_ledger in [false, true] {
+        let storage = open_manual_memory(16);
+        let ids = DeterministicIdGenerator::new(1_700_000_000_000);
+        let mut clock = Clock::new();
+        let bot_id = setup_bot(&storage, &ids, &mut clock);
+        let thread_id = ids.next_thread_id();
+        let (trigger, payloads) = user_message_payloads(&ids, &mut clock, &thread_id, "root", true);
+        let head = create_thread(&storage, &ids, &mut clock, &bot_id, &thread_id, payloads);
+        enqueue_bot_and_flush(&storage, bot_deleted(&bot_id, &mut clock));
+        let record = if deliver_ledger {
+            CoreHookExecution::new(
+                CoreHookScope::Message {
+                    message_id: trigger,
+                },
+                CoreHookOwner::Plugin {
+                    plugin_id: "probe".to_owned(),
+                },
+                CoreHookStage::InboxDelivered,
+                0,
+                CoreHookOutcome::Observed,
+                vec![],
+            )
+            .unwrap()
+        } else {
+            CoreHookExecution::new(
+                CoreHookScope::Thread,
+                CoreHookOwner::Plugin {
+                    plugin_id: "probe".to_owned(),
+                },
+                CoreHookStage::ThreadClosed,
+                0,
+                CoreHookOutcome::Observed,
+                vec![],
+            )
+            .unwrap()
+        };
+        assert_rejected(
+            &storage,
+            &ids,
+            &mut clock,
+            &bot_id,
+            &thread_id,
+            &head,
+            record,
+            if deliver_ledger {
+                "deleted bot InboxDelivered"
+            } else {
+                "deleted bot ThreadClosed"
+            },
+        );
     }
 }

@@ -5,6 +5,7 @@
 mod fork;
 mod inbox_gate;
 mod lifecycle;
+mod observation;
 mod restore;
 mod special;
 mod turn;
@@ -13,6 +14,7 @@ pub use restore::{
     RestoredCheckpoint, RestoredJob, RestoredToolCall, RestoredTurn, ThreadError, ThreadRestoreData,
 };
 
+pub(crate) use observation::ObservationEvent;
 pub(crate) use restore::RecoveryInput;
 
 use crate::history::{HistoryChain, SubscriptionRegistry};
@@ -49,69 +51,6 @@ use std::sync::{Arc, Mutex};
 
 thread_local! {
     static ACTIVE_LANES: RefCell<Vec<ThreadId>> = const { RefCell::new(Vec::new()) };
-}
-
-/// One observation hook invocation to be merged into a durable batch.
-#[derive(Clone)]
-pub(crate) struct ObservationEvent {
-    pub(crate) stage: ThreadHookStage,
-    pub(crate) scope: CoreHookScope,
-    pub(crate) root: Option<RootTurnKey>,
-    pub(crate) trigger: Option<MessageId>,
-    pub(crate) delivered: Vec<MessageId>,
-    pub(crate) turn_settled: Option<TurnSettled>,
-    pub(crate) trigger_messages: Vec<Message>,
-    pub(crate) legacy_observers: bool,
-}
-
-impl ObservationEvent {
-    pub(crate) fn turn_settled(settled: &TurnSettled) -> Self {
-        Self {
-            stage: ThreadHookStage::TurnSettled,
-            scope: CoreHookScope::RootTurn {
-                trigger_message_id: settled.root.trigger_message_id.clone(),
-            },
-            root: Some(settled.root.clone()),
-            trigger: Some(settled.root.trigger_message_id.clone()),
-            delivered: Vec::new(),
-            turn_settled: Some(settled.clone()),
-            trigger_messages: Vec::new(),
-            legacy_observers: true,
-        }
-    }
-
-    pub(crate) fn thread_closed() -> Self {
-        Self {
-            stage: ThreadHookStage::ThreadClosed,
-            scope: CoreHookScope::Thread,
-            root: None,
-            trigger: None,
-            delivered: Vec::new(),
-            turn_settled: None,
-            trigger_messages: Vec::new(),
-            legacy_observers: true,
-        }
-    }
-
-    pub(crate) fn inbox_delivered(inbox_id: &MessageId) -> Self {
-        Self {
-            stage: ThreadHookStage::InboxDelivered,
-            scope: CoreHookScope::Message {
-                message_id: inbox_id.clone(),
-            },
-            root: None,
-            trigger: Some(inbox_id.clone()),
-            delivered: Vec::new(),
-            turn_settled: None,
-            trigger_messages: Vec::new(),
-            legacy_observers: true,
-        }
-    }
-
-    pub(crate) fn ephemeral_plugin_only(mut self) -> Self {
-        self.legacy_observers = false;
-        self
-    }
 }
 
 /// Whether the current OS thread is executing the lane of `thread_id`.
@@ -475,6 +414,8 @@ struct ThreadState {
     core_state: CoreThreadState,
     core_ledger: Vec<CoreHookExecution>,
     inherited_ledger: Vec<CoreHookExecution>,
+    observation_fence: Option<observation::ObservationFence>,
+    pending_observation_ledger: Vec<CoreHookExecution>,
     recovery: Option<RecoveryInput>,
 }
 
@@ -603,8 +544,6 @@ pub struct Thread {
     driver: Arc<dyn ModelDriver>,
     initial_batch: Mutex<Option<ThreadEventBatch>>,
     capture_waiters: AtomicUsize,
-    pending_preview: Mutex<Option<Arc<HistorySegment>>>,
-    pending_observation_ledger: Mutex<Vec<CoreHookExecution>>,
     pending_legacy_observers: Mutex<Vec<ObservationEvent>>,
 }
 
@@ -664,6 +603,8 @@ impl Thread {
             core_state: CoreThreadState::new(),
             core_ledger: Vec::new(),
             inherited_ledger: Vec::new(),
+            observation_fence: None,
+            pending_observation_ledger: Vec::new(),
             recovery: None,
         };
         let hooks = config.env.hooks;
@@ -682,8 +623,6 @@ impl Thread {
             driver: config.env.driver,
             initial_batch: Mutex::new(None),
             capture_waiters: AtomicUsize::new(0),
-            pending_preview: Mutex::new(None),
-            pending_observation_ledger: Mutex::new(Vec::new()),
             pending_legacy_observers: Mutex::new(Vec::new()),
         })
     }
@@ -1056,46 +995,6 @@ impl Thread {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .chain
             .logical_history()
-    }
-
-    /// Internal host/plugin preview view; external readers use `logical_history`.
-    #[doc(hidden)]
-    pub fn logical_history_for_host(&self) -> LogicalHistory {
-        if let Some(preview) = self
-            .pending_preview
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-        {
-            return LogicalHistory::from_head(Some(preview));
-        }
-        self.logical_history()
-    }
-
-    /// Internal plugin-host ledger view including pending observation records.
-    #[doc(hidden)]
-    pub fn core_ledger_for_host(&self) -> Vec<CoreHookExecution> {
-        let mut records = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .core_ledger
-            .clone();
-        records.extend(
-            self.pending_observation_ledger
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .iter()
-                .cloned(),
-        );
-        records
-    }
-
-    fn set_pending_preview(&self, preview: Option<Arc<HistorySegment>>) {
-        *self
-            .pending_preview
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = preview;
     }
 
     /// Canonical messages with `thread_id` viewed as this thread.
@@ -1618,6 +1517,9 @@ impl Thread {
         for batch in batches {
             self.subscriptions.publish(&batch, &self.host);
         }
+        // Sealed observation batches remain fenced until every subscriber has
+        // synchronously received the batch (including storage FIFO enqueue).
+        self.finish_observation_publish();
         let pending = std::mem::take(
             &mut *self
                 .pending_legacy_observers
@@ -1627,249 +1529,6 @@ impl Thread {
         if !pending.is_empty() {
             self.run_legacy_observers(&pending);
         }
-    }
-
-    fn observations_enabled(&self) -> bool {
-        self.hooks.plugin_runtime.is_some() || !self.hooks.lifecycle_observers.is_empty()
-    }
-
-    fn build_observation_preview(
-        &self,
-        parent: Option<Arc<HistorySegment>>,
-        segment_id: SegmentId,
-        events: &[EventEnvelope],
-        messages: &[Message],
-    ) -> Arc<HistorySegment> {
-        match parent {
-            Some(parent) => HistorySegment::append_child(
-                &parent,
-                segment_id,
-                self.id.clone(),
-                events.to_vec(),
-                messages.to_vec(),
-            ),
-            None => Arc::new(HistorySegment::new(
-                segment_id,
-                self.id.clone(),
-                None,
-                events.to_vec(),
-                messages.to_vec(),
-            )),
-        }
-    }
-
-    fn collect_observation_records(
-        &self,
-        observation: &ObservationEvent,
-        preview: &Arc<HistorySegment>,
-        now: Timestamp,
-    ) -> Vec<CoreHookExecution> {
-        let Some(core_stage) = observation.stage.core_stage() else {
-            return Vec::new();
-        };
-        let (info, task_context, executed) = {
-            let state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (
-                state.thread_info(),
-                state.task_context(),
-                self.executed_plugin_ids(&state, &observation.scope, core_stage, 0),
-            )
-        };
-        let history = LogicalHistory::from_head(Some(Arc::clone(preview)));
-        let mut records = Vec::new();
-        {
-            if let Some(runtime) = &self.hooks.plugin_runtime {
-                let call = ThreadHookCall {
-                    stage: observation.stage,
-                    thread: &info,
-                    root: observation.root.as_ref(),
-                    trigger_message_id: observation.trigger.as_ref(),
-                    history: &history,
-                    delivered_message_ids: &observation.delivered,
-                    task_context: &task_context,
-                    occurrence: 0,
-                    executed_plugins: &executed,
-                    now,
-                    turn_settled: observation.turn_settled.as_ref(),
-                    trigger_messages: &observation.trigger_messages,
-                };
-                let results = runtime.invoke_hook(observation.stage, &call);
-                let (accepted, diagnostics) = special::accept_plugin_results(
-                    results,
-                    observation.stage,
-                    &self.id,
-                    now,
-                    self.host.ids(),
-                    &[],
-                );
-                for diagnostic in diagnostics {
-                    self.host.record_diagnostic(format!(
-                        "plugin hook proposal rejected for thread {}: {diagnostic}",
-                        self.id
-                    ));
-                }
-                for hook in accepted {
-                    match Self::build_core_ledger(
-                        observation.scope.clone(),
-                        CoreHookOwner::Plugin {
-                            plugin_id: hook.plugin_id,
-                        },
-                        core_stage,
-                        0,
-                        hook.outcome,
-                        hook.block_ids,
-                    ) {
-                        Ok(record) => records.push(record),
-                        Err(error) => self.host.record_diagnostic(format!(
-                            "thread {} core observation ledger append rejected: {error}",
-                            self.id
-                        )),
-                    }
-                }
-            }
-        }
-        records
-    }
-
-    fn run_legacy_observers(&self, observations: &[ObservationEvent]) {
-        if self.hooks.lifecycle_observers.is_empty() {
-            return;
-        }
-        for observation in observations {
-            if !observation.legacy_observers {
-                continue;
-            }
-            match observation.stage {
-                ThreadHookStage::TurnSettled => {
-                    if let Some(settled) = &observation.turn_settled {
-                        for observer in &self.hooks.lifecycle_observers {
-                            observer.on_turn_settled(settled);
-                        }
-                    }
-                }
-                ThreadHookStage::ThreadClosed => {
-                    for observer in &self.hooks.lifecycle_observers {
-                        observer.on_thread_closed(&self.bot_id, &self.id);
-                    }
-                }
-                ThreadHookStage::InboxDelivered => {
-                    if let Some(inbox_id) = &observation.trigger {
-                        for observer in &self.hooks.lifecycle_observers {
-                            observer.on_inbox_delivered(&self.bot_id, &self.id, inbox_id);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    /// Run plugin observation hooks on preview history and merge their ledger
-    /// into the same durable batch as terminal/delivery events.
-    fn complete_with_observations(
-        &self,
-        mut events: Vec<EventEnvelope>,
-        messages: Vec<Message>,
-        observations: Vec<ObservationEvent>,
-        now: Timestamp,
-    ) -> Option<ThreadEventBatch> {
-        if !self.observations_enabled() || observations.is_empty() {
-            if events.is_empty() {
-                return None;
-            }
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            return Some(self.seal_durable(&mut state, events, messages));
-        }
-        let legacy_observations: Vec<ObservationEvent> = observations
-            .iter()
-            .filter(|observation| observation.legacy_observers)
-            .cloned()
-            .collect();
-        if !legacy_observations.is_empty() && events.is_empty() {
-            // No durable batch is produced; there is no pending terminal event
-            // to hide, so legacy bridge observers can run immediately.
-            self.run_legacy_observers(&legacy_observations);
-        }
-        let segment_id = self.host.ids().next_segment_id();
-        let mut preview_events = events.clone();
-        let mut records = Vec::new();
-        let parent = {
-            let state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.chain.head.clone()
-        };
-        struct PendingPreviewGuard<'a>(&'a Thread);
-        impl Drop for PendingPreviewGuard<'_> {
-            fn drop(&mut self) {
-                self.0.set_pending_preview(None);
-                self.0
-                    .pending_observation_ledger
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clear();
-            }
-        }
-        let _preview_guard = PendingPreviewGuard(self);
-        for observation in observations {
-            let preview = self.build_observation_preview(
-                parent.clone(),
-                segment_id.clone(),
-                &preview_events,
-                &messages,
-            );
-            self.set_pending_preview(Some(Arc::clone(&preview)));
-            let stage_records = self.collect_observation_records(&observation, &preview, now);
-            for record in &stage_records {
-                preview_events
-                    .push(self.event(now, EventPayload::ThreadHookExecuted(record.clone())));
-            }
-            if !stage_records.is_empty() {
-                self.pending_observation_ledger
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .extend(stage_records.iter().cloned());
-            }
-            records.extend(stage_records);
-        }
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for record in records {
-            self.push_core_ledger_record(&mut state, &mut events, now, record);
-        }
-        if events.is_empty() {
-            drop(state);
-            self.pending_observation_ledger
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clear();
-            if !legacy_observations.is_empty() {
-                self.run_legacy_observers(&legacy_observations);
-            }
-            return None;
-        }
-        let batch = self.seal_durable_with_id(&mut state, events, messages, segment_id);
-        drop(state);
-        self.pending_observation_ledger
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
-        if !legacy_observations.is_empty() {
-            self.pending_legacy_observers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .extend(legacy_observations);
-        }
-        Some(batch)
     }
 
     fn settled_from_active(

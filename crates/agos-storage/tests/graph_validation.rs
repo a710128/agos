@@ -658,24 +658,41 @@ fn inv_pers_12_storage_rejects_ledger_append_with_unknown_target() {
         } else {
             CoreHookOutcome::Empty
         };
+        let mut payloads = vec![EventPayload::ThreadHookExecuted(
+            CoreHookExecution::new(
+                scope,
+                CoreHookOwner::Plugin {
+                    plugin_id: "memory".to_owned(),
+                },
+                stage,
+                0,
+                outcome,
+                vec![],
+            )
+            .unwrap(),
+        )];
+        if stage == CoreHookStage::InboxDelivered {
+            // Observation ledgers must be merged with a real delivery event
+            // batch; the dangling Message scope target is still rejected.
+            let valid_id = ids.next_message_id();
+            payloads.extend(inbox_payloads(
+                &valid_id,
+                &thread_id,
+                ItemType::User,
+                Delivery::Steer,
+                false,
+                MessageSource::User,
+                text_blocks("valid delivery", Provenance::User),
+                None,
+                &mut clock,
+            ));
+        }
         let batch = thread_batch(
             &bot_id,
             &thread_id,
             ids.next_segment_id(),
             Some(head.clone()),
-            vec![EventPayload::ThreadHookExecuted(
-                CoreHookExecution::new(
-                    scope,
-                    CoreHookOwner::Plugin {
-                        plugin_id: "memory".to_owned(),
-                    },
-                    stage,
-                    0,
-                    outcome,
-                    vec![],
-                )
-                .unwrap(),
-            )],
+            payloads,
             &mut clock,
         );
         assert_eq!(
@@ -816,32 +833,24 @@ fn inv_pers_12_rebuild_fails_closed_on_core_ledger_event_with_dangling_target() 
     let bot_id = setup_bot(&storage, &ids, &mut clock);
     let thread_id = ids.next_thread_id();
     let mut head = create_thread(&storage, &ids, &mut clock, &bot_id, &thread_id, vec![]);
-    let (msg_id, events) = user_message_payloads(&ids, &mut clock, &thread_id, "known", true);
+    let (msg_id, mut events) = user_message_payloads(&ids, &mut clock, &thread_id, "known", true);
+    events.push(EventPayload::ThreadHookExecuted(
+        CoreHookExecution::new(
+            CoreHookScope::Message {
+                message_id: msg_id.clone(),
+            },
+            CoreHookOwner::Plugin {
+                plugin_id: "memory".to_owned(),
+            },
+            CoreHookStage::InboxDelivered,
+            0,
+            CoreHookOutcome::Observed,
+            vec![],
+        )
+        .unwrap(),
+    ));
     append_thread_payloads(
         &storage, &ids, &mut clock, &bot_id, &thread_id, &mut head, events,
-    );
-    append_thread_payloads(
-        &storage,
-        &ids,
-        &mut clock,
-        &bot_id,
-        &thread_id,
-        &mut head,
-        vec![EventPayload::ThreadHookExecuted(
-            CoreHookExecution::new(
-                CoreHookScope::Message {
-                    message_id: msg_id.clone(),
-                },
-                CoreHookOwner::Plugin {
-                    plugin_id: "memory".to_owned(),
-                },
-                CoreHookStage::InboxDelivered,
-                0,
-                CoreHookOutcome::Observed,
-                vec![],
-            )
-            .unwrap(),
-        )],
     );
     storage.shutdown().unwrap();
     let missing = MessageId::parse("msg_018f0000-0000-7000-8000-0000000000fb").unwrap();

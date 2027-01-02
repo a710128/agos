@@ -13,8 +13,8 @@ use agos_domain::{BotId, PluginId, ThreadId, ThreadOrigin};
 use agos_model::ModelDriver;
 use agos_scheduler::SchedulerCommand;
 use agos_thread::{
-    Durability, ForkError, ForkOptions, ForkPoint, HookHost, Ownership, PriorityPolicy, TaskOrigin,
-    TaskSpec, Thread, ThreadConfig, ThreadEnv, ThreadHost, ToolPolicy,
+    Durability, ForkError, ForkOptions, ForkPoint, HookHost, HostError, Ownership, PriorityPolicy,
+    TaskOrigin, TaskSpec, Thread, ThreadConfig, ThreadEnv, ThreadHost, ToolPolicy,
 };
 use std::sync::Arc;
 
@@ -337,20 +337,13 @@ impl Core {
             let _guard = lock.lock();
             let source_meta =
                 self.validate_fork_target(&bot_id, &source_id, durability, ownership)?;
-            if let Some(source_thread) = self.registry_get(&source_id) {
-                if source_thread.has_pending_preview() {
-                    return Err(KernelError::Conflict(
-                        "fork creation is not allowed while source observation preview is unsealed"
-                            .to_owned(),
-                    ));
-                }
-                if let Some(head) = &point.head
-                    && !source_thread.has_committed_segment(head)
-                {
-                    return Err(KernelError::Conflict(
-                        "fork point head is not a committed source segment".to_owned(),
-                    ));
-                }
+            if let Some(source_thread) = self.registry_get(&source_id)
+                && let Err(error) = source_thread.validate_fork_point(&point)
+            {
+                return Err(KernelError::Conflict(match error {
+                    HostError::Conflict(message) => message,
+                    other => other.to_string(),
+                }));
             }
             (source_meta, self.bot_generation(&bot_id))
         };

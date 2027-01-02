@@ -593,10 +593,10 @@ pub enum WaitOutcome {
 pub trait HookHost: Send + Sync {
     /// Request creation of a task/fork thread; reentrant from a source lane.
     fn spawn_task_thread(&self, spec: TaskSpec) -> Result<ThreadId, HostError>;
-    /// Capture the source thread's current immutable fork point. Mounted on
-    /// the source lane settlement path so an automatic fork can start from the
-    /// exact root-turn-end head. Hosts without capture support return an error
-    /// and callers fall back to normal `spawn_task_thread`.
+    /// Capture the source thread's current committed immutable fork point.
+    /// Returns Conflict while an observation preview or its sealed batch is
+    /// unpublished; callers fall back to lane `spawn_task_thread` ForkFrom.
+    /// Hosts without capture support also return an error.
     fn capture_fork_point(&self, id: &ThreadId) -> Result<ForkPoint, HostError> {
         let _ = id;
         Err(HostError::Invalid(
