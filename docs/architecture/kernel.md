@@ -1,6 +1,6 @@
 # 内核、两阶段构造与 Bot 所有权
 
-状态：accepted（2027-01-01）
+状态：accepted（2027-01-02）
 
 ## 范围
 
@@ -73,7 +73,9 @@ let kernel = Kernel::assemble(ports, KernelHooks {
 - shutdown 顺序：置 gate 拒新（新调用 `ShuttingDown`）→ 取消在途 token/截止定时/重试与队列项 → `extensions.shutdown`（注册序）→ 线程关闭（lane interrupt、取消调度/订阅）→ **drain writer**（`Storage::shutdown`）→ 停 scheduler host/定时 → join 执行池；幂等（重复调用 `Ok`），Drop 安全，shutdown 后 facade 新调用返回 `ShuttingDown`。
 - kernel 不包含：调度策略、SQLite、工具/记忆语义、Thread 状态机、事件字段映射。
 - hook 注册语义：公字段/`with_context_hooks`/`with_tool_hooks`/`with_lifecycle_hooks`/`with_pre_response_gates`/`with_extension_runtimes` 均为 **调用序即注册序即执行序**；kernel 不插入自己的 hook（gate 调用点在 Thread 内部固定）。context hook 的顺序同时决定静态 `system_sections` 的收集顺序（按注册序透传，不重排、不合并相邻 hook）；kernel 源码不出现任何业务/记忆术语。
-- 组合根规范拼接序：**tools bundle 先注册、memory bundle 后注册**（四类 hook 一致）。context = tools → memory（`<agos_memory_context>` 恒在 TailBlock 末尾、紧邻最新输入）；tool = tools → memory 只读工具（owner 唯一映射，重名首者 + 诊断；kernel 用 composite `ToolSource` 同源生成 specs 与 dispatch）；lifecycle = tools → memory；pre-response = memory（L2 可注入测试用 gate，排后）。memory 的 `on_turn_settled` 在锁内 O(1) busy ingress 先于异步派发，不受 hook 排位影响。server 与 bench 按同一序拼接，组合测试断言 TailBlock 顺序、settled ingress、owner 映射。
+- 组合根规范拼接序：**tools bundle 先注册、memory bundle 后注册**（四类 hook 一致）。context = tools → memory（静态 `system_sections` 按注册序透传收集，memory 贡献唯一静态 usage；无动态注入位置约定）；tool = tools → memory 只读工具（owner 唯一映射，重名首者 + 诊断；kernel 用 composite `ToolSource` 同源生成 specs 与 dispatch）；lifecycle = tools → memory；pre-response = memory（L2 可注入测试用 gate，排后）。memory 的 `on_turn_settled` 在锁内 O(1) busy ingress 先于异步派发，不受 hook 排位影响。
+- **special block 提案与 lane 追加**：context hook 只读（`system_sections` 与只读 special block proposal 端口）；所有 special block 追加由 Thread lane 在固定边界（wake sync / fork init / restart recovery / trigger delivery / first model request / inbox delivery / correction）收集注册序提案、校验 kind/marker/format_version/payload/provenance/顺序/去重后，以 durable 批追加 canonical 消息（复用 `message.appended`/inbox 交付）并广播；hook/kernel 不直接写 Thread 历史；组合根不定义业务 kind 顺序（固定边界/kind 顺序由 [`threads.md`](threads.md) 与 [`models.md`](models.md) 规定，lane 强制）。组合测试需断言：server 与 bench 拼接序一致；静态 system sections 按注册序且 tools→memory 同字节；proposal 在注册序下确定性收集、lane 拒绝非法/越界/重复 proposal、合法 proposal 只在固定边界按固定序追加一次；`thread.get`/协议订阅收到状态化 `message.appended`/`inbox.delivered`。
+- **特殊 block 观测指标口径**：`MemorySubsystem::context_metrics()` 与 bench 报告按 kind 区分“新追加块次数/字节”（本 root turn/生命周期新增）与“每请求携带块数/字节”（无状态 API 每请求发送历史全部旧块+新块），并保留 `memory_context`/`memory_context_turns`/`system_prompt` 非评分字段名（语义见 [`memory-retrieval.md`](memory-retrieval.md)）；观测指标不改变 scheduler 队列/槽位/重试等待计数，不作为评分/判定/退出码，不泄漏记忆正文/路径/key。server 与 bench 按同一序拼接，组合测试断言静态 system 顺序、proposal 顺序/拒绝/追加、settled ingress、owner 映射与观测口径。
 
 ## Bot 聚合、所有权与级联
 
@@ -99,8 +101,8 @@ let kernel = Kernel::assemble(ports, KernelHooks {
 
 - **INV-KER-1**：kernel 只做接线/装配/端口实现；normal 依赖仅 L0 + bot，源码零 memory 术语、不 import `agos_tools`/`agos_model_rig`/protocol。
 - **INV-KER-2**：两阶段构造：扩展构造只依赖 ports（`HookHost`/history/fork 工厂/driver），不依赖 Kernel facade；`Kernel::assemble` 是唯一把扩展接入生命周期的入口，并有构造顺序回归测试。
-- **INV-KER-3**：hook 执行序 = 注册序 = 组合根规范序（tools → memory）；四类 hook 一致，静态 system sections 按 context hook 注册序透传收集，`<agos_memory_context>` 恒在 TailBlock 末尾。
-- **INV-KER-4**：工具单一 owner 映射（tool_name → hook，重名首者 + 诊断）；可见 tools 不因线程/任务权限或 `ToolPolicy` 过滤（源与所有 fork 场景列表/顺序/schema 一致）；`ToolPolicy` 只在派发层授权并驱动尾部 `<agos_tool_permissions>` 提示，禁止调用在 owner 执行前返回 `is_error` canonical ToolResult（无执行/副作用/Job/幂等 guard）。
+- **INV-KER-3**：hook 执行序 = 注册序 = 组合根规范序（tools → memory）；四类 hook 一致；静态 system sections 按 context hook 注册序透传收集（唯一前导 system，所有线程/fork 同字节）；special block 只读提案按注册序确定性收集，由 Thread lane 在固定边界校验并按固定 kind/边界顺序追加 canonical 消息（不得由 hook/kernel 直写，不得请求级重算），组合测试覆盖 server/bench 同序、提案拒绝与追加顺序。
+- **INV-KER-4**：工具单一 owner 映射（tool_name → hook，重名首者 + 诊断）；可见 tools 不因线程/任务权限或 `ToolPolicy` 过滤（源与所有 fork 场景列表/顺序/schema 一致）；`ToolPolicy` 只在派发层授权并驱动受限线程开头一次的 canonical `ToolPermissions` special block（fork own init 固定序/普通受限线程创建 init 或首请求前一次，后续复用不重发、不写共享前缀），禁止调用在 owner 执行前返回 `is_error` canonical ToolResult（无执行/副作用/Job/幂等 guard）。
 - **INV-KER-5**：内部任务（recall/collector/tidy）是真实 scheduler 线程，经 `TaskSpec` 申请，无私有旁路。
 - **INV-KER-6**：idle 覆盖 ingress → pending → active → retire 全阶段，无第二份线程 tracking 集合；`wait_for_extension_idle` 聚合全部 `ExtensionRuntime`。
 - **INV-BOT-1**：终止、Thread 删除与 Bot 删除无错误返回、幂等、总能收敛（不存在/已终态返回空列表、并发安全）。
@@ -112,7 +114,7 @@ let kernel = Kernel::assemble(ports, KernelHooks {
 
 - `agos-kernel`（`Spec: docs/architecture/kernel.md`）：两阶段构造、注册表、facade、端口实现、hook 装配、idle/shutdown、恢复装配；S6b 增加通用扩展 effect/取消/后台转换/投递通知端口，server 组合根按 tools → memory 注入。
 - `agos-bot`（`Spec: docs/architecture/kernel.md`）：Bot 聚合/生命周期事件、所有权树、级联与收敛计划、`BotThreadHost`；memory 模块见 [`memory-store.md`](memory-store.md)。
-- S3/S4 已落地两阶段构造、端口实现、hook 装配与恢复；S5b1 在 `agos-bot` 接入 `MemorySubsystem` 并新增通用 `HistorySource` 查询与扩展回调定时端口（kernel 源码无 memory 术语）；S5b2a tidy 复用既有 `schedule_callback/cancel_callback` 定时与 `spawn_task_thread(Fresh, Ephemeral)` 内部任务，无需 kernel/thread 语义改动；memory 语义见 [`memory-retrieval.md`](memory-retrieval.md)；S6b 在 `agos-server` 落实两阶段组合根、storage 适配器与 tools/memory hooks 装配（kernel 源码无 memory/tools 导入）。
+- S3/S4 已落地两阶段构造、端口实现、hook 装配与恢复；S5b1 在 `agos-bot` 接入 `MemorySubsystem` 并新增通用 `HistorySource` 查询与扩展回调定时端口（kernel 源码无 memory 术语）；S5b2a tidy 复用既有 `schedule_callback/cancel_callback` 定时与 `spawn_task_thread(Fresh, Ephemeral)` 内部任务，无需 kernel/thread 语义改动；memory 语义见 [`memory-retrieval.md`](memory-retrieval.md)；S6b 在 `agos-server` 落实两阶段组合根、storage 适配器与 tools/memory hooks 装配（kernel 源码无 memory/tools 导入）；S8 增加只读 special block 提案/lane 追加的组合测试、静态 system 同字节断言与 special block 新追加/携带观测口径（kernel 源码仍零 memory/tools 术语）。
 
 ## 待定问题
 

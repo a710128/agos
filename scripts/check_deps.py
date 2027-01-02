@@ -93,7 +93,7 @@ ANTI_CHEAT = re.compile(
 OBSOLETE_TERMS = [
     "thread_seq", "after_seq", "replay_complete", "epoch", "promoted_seq", "copied_from", "copied.event_count",
     "ThreadForkedCopiedPayload", "ForkIdMap", "fork_state", "referenced_jobs_from_events", "pre_retrieval",
-    "MemoryRevision", "last_memory_revision", "MemoryChangeBlock", "background_threads", "owned_threads",
+    "background_threads", "owned_threads",
     "prepare-commit", "failure_reload", "SchedulerApi", "with_memory_config", "maintainer Thread", r"\bcursor\b", r"\breplay\b",
     "memory_search_journal",
 ]
@@ -315,6 +315,8 @@ def self_test() -> int:
     if check_source_text("agos-thread", "crates/agos-thread/src/lib.rs", "pub fn schedule() {}"):
         failures.append("self-test: clean thread source must pass")
     expect_error("obsolete term", check_obsolete_text("docs/x.md", "contains thread_seq field", {}))
+    if check_obsolete_text("docs/x.md", "MemoryRevision last_memory_revision MemoryChangeBlock", {}):
+        failures.append("self-test: restored memory revision terms must be allowed")
     if check_file_line_limit("crates/x/src/ok.rs", MAX_FILE_LINES):
         failures.append("self-test: line limit boundary must pass")
     expect_error("line limit negative", check_file_line_limit("crates/x/src/bad.rs", MAX_FILE_LINES + 1))

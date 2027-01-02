@@ -3,7 +3,7 @@
 本目录是 Agos 当前设计的唯一规范来源。代码、测试与提交说明必须与本目录一致。
 本文件是维护者的操作手册：文档地图、维护规则与校验方式。
 
-当前状态：**P0 完成文档、15-crate 骨架与门禁重建**；行为实现按 [`roadmap.md`](roadmap.md) 的 S1–S7 切片推进。旧基线 `main` 的 `17b863b` 已打 tag `m2-final`。
+当前状态：**P0 完成文档、15-crate 骨架与门禁重建**；行为实现按 [`roadmap.md`](roadmap.md) 的 S1–S8 切片推进。旧基线 `main` 的 `17b863b` 已打 tag `m2-final`。
 
 ## 文档模型与权威顺序
 
@@ -12,7 +12,7 @@
 | 产品说明 | [`product.md`](product.md) | 产品假设、目标、非目标、设计原则 | 是 |
 | 术语表 | [`glossary.md`](glossary.md) | 全项目统一术语 | 是 |
 | 架构规范 | `architecture/*.md` | 当前系统行为、接口与边界 | 是 |
-| 路线图 | [`roadmap.md`](roadmap.md) | v0 范围、P0–S7 切片与验收 | 计划 |
+| 路线图 | [`roadmap.md`](roadmap.md) | v0 范围、P0–S8 切片与验收 | 计划 |
 | 模板 | [`templates/architecture.md`](templates/architecture.md) | 新增架构文档模板 | 否 |
 | 工程负责人指南 | [`ops/engineering-lead.md`](ops/engineering-lead.md) | 工程协作方式 | 否 |
 
@@ -25,17 +25,17 @@
 | 文档 | 唯一负责（canonical for） |
 |---|---|
 | [`architecture/kernel.md`](architecture/kernel.md) | L0/L1/L2 分层与最小内核、两块 L1（薄 kernel 与 bot）、两阶段构造、端口与扩展装配、hook 注册与组合根顺序、统一 idle 与停机顺序、Bot 聚合与 Thread 所有权树/级联/重启收敛 |
-| [`architecture/threads.md`](architecture/threads.md) | Thread 状态机与生命周期、串行 lane、inbox 与 delivery、turn/step、共享不可变历史段与逻辑视图、轻量 fork 与初始化、预响应 gate、富 `TurnSettled`、`ForkOptions`/`TaskSpec` 与内部任务/非 fork 形态表面、hook 执行点 |
+| [`architecture/threads.md`](architecture/threads.md) | Thread 状态机与生命周期、串行 lane、inbox 与 delivery、turn/step、共享不可变历史段与逻辑视图、轻量 fork 与初始化、预响应 gate、富 `TurnSettled`、`ForkOptions`/`TaskSpec` 与内部任务/非 fork 形态表面、只读 hook 与 lane special block 追加边界与时序 |
 | [`architecture/scheduler.md`](architecture/scheduler.md) | 纯策略调度核心、并发槽与模型池、优先级与有效优先级继承、等待边、队列与准入、重试等待、`DispatchSink`/`WakeSink`、runtime-host 驱动与全局定时线程、指标 |
 | [`architecture/persistence.md`](architecture/persistence.md) | 领域事件模型（信封/批次/payload/durable 与 volatile）、订阅契约、`event_log` 与共享段链存储 schema、同步入队与有界 FIFO writer、fail-stop degraded、投影重建、启动恢复、fork 存储 |
-| [`architecture/models.md`](architecture/models.md) | `ModelDriver` 边界、`agos-model`/`agos-model-rig` 划分、`ModelInput`/`ModelEvent`/`ModelError`/取消、Mock、投影与 `TailBlock`、归一化与指纹、真实驱动 |
-| [`architecture/tools.md`](architecture/tools.md) | `ToolSpec`/`ToolPolicy`、工具注册与单一 owner、派发与幂等、Job/wait/subagent、waitability、工具失效注记、fake 边界、只读服务适配器 |
-| [`architecture/memory-store.md`](architecture/memory-store.md) | `agos-bot` memory 模块的存储面：文件布局与格式、journal/state、单写者与原子提交、保护/版本/evidence、degraded 页、恢复与 fail-closed、`MemoryConfig`/`MemorySubsystem` |
-| [`architecture/memory-retrieval.md`](architecture/memory-retrieval.md) | 记忆启动序列与 journal 对账、recall、collector、tidy、上下文注入 `render_context`、4 个只读工具、prompt 资产与版本 |
+| [`architecture/models.md`](architecture/models.md) | `ModelDriver` 边界、`agos-model`/`agos-model-rig` 划分、`ModelInput`/`ModelEvent`/`ModelError`/取消、Mock、canonical special block 表示与投影、静态 `SystemSection`、归一化与指纹、缓存前缀、真实驱动 |
+| [`architecture/tools.md`](architecture/tools.md) | `ToolSpec`/`ToolPolicy`、工具注册与单一 owner、派发与幂等、Job/wait/subagent、waitability、工具权限/失效/后台快照/未完成调用 special block、通知、fake 边界、只读服务适配器 |
+| [`architecture/memory-store.md`](architecture/memory-store.md) | `agos-bot` memory 模块的存储面：文件布局与格式、journal/state、单写者与原子提交、保护/版本/evidence、degraded 页、Bot memory revision 与变更历史、`last_memory_revision` 语义、恢复与 fail-closed、`MemoryConfig`/`MemorySubsystem` |
+| [`architecture/memory-retrieval.md`](architecture/memory-retrieval.md) | 记忆启动序列与 journal 对账、recall、collector、tidy、`MemoryContext`/`MemoryChange` special block、任务指令/纠错 special block、4 个只读工具、special block 过滤、prompt 资产与版本 |
 | [`architecture/protocol.md`](architecture/protocol.md) | JSON-RPC 2.0 + NDJSON 线格式、v0 方法表与错误码、UDS 与 EventHub、volatile 订阅与快照对账、Internal 过滤、组合历史、client/CLI 表面 |
 | [`architecture/repository.md`](architecture/repository.md) | workspace 与 15-crate 地图、L0/L1/L2 依赖矩阵与禁止边、类型/trait 唯一定义点、工具链与 MSRV、门禁脚本/xtask/CI |
 | [`architecture/testing.md`](architecture/testing.md) | 测试布局、确定性 Mock 与夹具、INV 引用规则、崩溃/恢复/性能/防作弊验证、检查命令与验收门槛 |
-| [`roadmap.md`](roadmap.md) | v0 范围、非目标、P0–S7 切片内容与验收 |
+| [`roadmap.md`](roadmap.md) | v0 范围、非目标、P0–S8 切片内容与验收 |
 
 ## 维护规则
 

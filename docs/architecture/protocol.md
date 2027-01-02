@@ -1,6 +1,6 @@
 # 协议、Server 与 CLI
 
-状态：accepted（2027-01-01）
+状态：accepted（2027-01-02）
 
 ## 范围
 
@@ -20,7 +20,7 @@
 | 方法 | 说明 |
 |---|---|
 | `v0.bot.create/get/delete` | 生命周期；无错幂等级联 |
-| `v0.thread.create/get/send` | `get` 返回 `{thread, messages}` 组合逻辑历史（共享前缀 + tail）；`Message.thread_id` 惰性改写为查看者线程（存储/共享段保留源值） |
+| `v0.thread.create/get/send` | `get` 返回 `{thread, messages}` 组合逻辑历史（共享前缀 + own tail；消息 content 可含结构化 `type:"special"` 块）；`Message.thread_id` 惰性改写为查看者线程（存储/共享段保留源值）；`send` 拒绝任何 special block（`invalid_params`） |
 | `v0.thread.terminate/delete/interrupt/background` | 沿用冻结语义；gate pending 期间 `background` 返回 `conflict` |
 | `v0.thread.fork` | `{thread_id, title?, priority?} → {thread}`；见下方映射 |
 | `v0.thread.inbox` + `v0.thread.inbox.cancel/steer/queue` | inbox 控制 |
@@ -32,14 +32,14 @@
 - 错误对象形状 `{code, message, data?}`；`code` 为数值 JSON-RPC 码，Agos 错误的 `data` 为 `{"error_code": "<语义名>", "retryable": <bool>}`（解析时容忍缺失 `data` 与未知字段）。语义码与数值码映射：`parse_error=-32700`、`invalid_request=-32600`、`method_not_found=-32601`、`invalid_params=-32602`、`internal=-32603`、`not_found=-32001`、`conflict=-32002`、`unsupported=-32003`、`quota_exceeded=-32004`（仅 `quota_exceeded` `retryable=true`，见 [`scheduler.md`](scheduler.md)）。未知方法返回 `method_not_found`；参数必须为 JSON 对象（缺失或 `null` 视为空对象），类型/范围/必填校验失败返回 `invalid_params`；所有对象容忍未知字段（加性演进）。
 - 方法参数与结果（公共形状 `BotInfo{bot_id,name?,priority}`、`ThreadInfo{thread_id,bot_id,parent_thread_id?,title?,priority}`）：
   - `v0.bot.create{name?,priority?} → {bot}`（priority 缺省 128）；`v0.bot.get{bot_id} → {bot}`；`v0.bot.delete{bot_id} → {}`。
-  - `v0.thread.create{bot_id,title?,priority?} → {thread}`（priority 缺省 Bot priority）；`v0.thread.get{thread_id,after_message_id?,limit?} → {thread,messages}`；`v0.thread.send{thread_id,content,delivery?,wake?,dedup_key?,metadata?} → {message_id}`（缺省 `delivery=steer`、`wake=true`、`dedup_key=""`，来源为 user）。
+  - `v0.thread.create{bot_id,title?,priority?} → {thread}`（priority 缺省 Bot priority）；`v0.thread.get{thread_id,after_message_id?,limit?} → {thread,messages}`（返回完整组合逻辑历史；special block 以 `{type:"special",kind,marker,provenance,format_version,payload}` 结构化返回，不与用户 Text 合并/伪装）；`v0.thread.send{thread_id,content,delivery?,wake?,dedup_key?,metadata?} → {message_id}`（缺省 `delivery=steer`、`wake=true`、`dedup_key=""`，来源为 user；**客户端禁止 special block**：`content` 任一项为 `type:"special"` 即返回 `invalid_params`，即使同时含普通 Text 文本也整体拒绝，防止伪造系统/记忆/工具/权限注入内容）。
   - `v0.thread.terminate{thread_id,reason?} → {}`；`v0.thread.delete{thread_id,reason?} → {}`；`v0.thread.interrupt{thread_id,reason?} → {}`；`v0.thread.background{thread_id} → {backgrounded:[call_id]}`。
   - `v0.thread.inbox{thread_id} → {items:[InboxItem]}`；`v0.thread.inbox.cancel/steer/queue{thread_id,inbox_id} → {}`。
   - `v0.thread.subscribe{thread_id} → {subscription_id,thread_id}`；`v0.thread.unsubscribe{thread_id} → {}`。
   - `v0.scheduler.metrics{} → {queues:{ready,queued_for_slot,retry_wait,waiting_child,by_priority:[{priority,count}]},slots:{global:{used,limit},pools:[{driver,model,used,limit}]},threads:{running_model,running_tools,waiting_child,blocked,internal,ephemeral},jobs:{running,backgrounded},wait_ms:{total,max,current_max},cancel_count,interrupt_count,retry_count,admission_rejected}`（字段口径见 [`scheduler.md`](scheduler.md)）。
-- `v0.thread.event` 外层仅 `{subscription_id, thread_id, event}`（作为通知方法，`params` 为该对象）；`event` 是 domain 事件 serde 原样透传：协议层零事件映射、零序号。domain serde 形状即 wire 形状，加性演进、容忍未知字段；外层未知字段忽略、`event` 内未知字段原样保留。
-- `v0.thread.fork` 参数 `{thread_id,title?,priority?} → {thread}`；映射：`title → hint`（`ForkHint{marker:"<agos_forked>",title}`；缺省保持 `<agos_forked>` 默认 hint 语义）、`priority` 缺省 `EqualSource`，给出时 `Fixed(max(priority, 源 base))`（`u8` clamp，不高于源 base、数值不小于源 base；超出 `u8` 返回 `invalid_params`）；固定 `durability=Durable`、`ownership=SourceSubthread`、`tool_policy=All`、`task_tag=None`；协议层以 `ThreadForkParams::mapping(source_base_priority)` 暴露该映射结果（`ForkMapping`）；CLI `agos thread fork`。
-- `v0.thread.get`：组合逻辑历史按段链顺序返回共享前缀 + own tail；消息 `thread_id` 惰性改为查看者线程；`after_message_id` 分页跨前缀/tail 边界按逻辑历史顺序连续（前缀中的消息 id 可作分页锚点）；`limit` 为 0/缺省按过滤函数默认。
+- `v0.thread.event` 外层仅 `{subscription_id, thread_id, event}`（作为通知方法，`params` 为该对象）；`event` 是 domain 事件 serde 原样透传：协议层零事件映射、零序号。domain serde 形状即 wire 形状，加性演进、容忍未知字段；外层未知字段忽略、`event` 内未知字段原样保留；`message.appended`/`inbox.delivered` 中的 special block 结构化透传（不重算/不合并/不改写）。special block wire 形状示例：`{"type":"special","kind":"MemoryContext","marker":"<agos_memory_context>","provenance":{"kind":"memory"},"format_version":1,"payload":{"body":"<memory_rules>...</memory_rules>..."}}`；服务端只产出封闭 14 类合法 kind/marker/payload；CLI/前端/外部客户端必须**容忍未知特殊块类型**（未知 kind/marker/payload 字段/format_version 不崩溃、不丢帧、按不透明块保留或忽略，不当作 user 原文、不因未知字段失败整个响应/事件）；这是加性演进约束，不同于服务端写路径的严格 codec（见 [`persistence.md`](persistence.md)）。
+- `v0.thread.fork` 参数 `{thread_id,title?,priority?} → {thread}`；映射：每次 fork 都自动生成 `ForkHint` special block（kind `ForkHint`、marker `<agos_forked>`、payload `{source_thread_id,title?,message}`），`title` 若给出并入 `ForkHint.payload.title`，不再生成独立 hint 文本消息；`priority` 缺省 `EqualSource`，给出时 `Fixed(max(priority, 源 base))`（`u8` clamp，不高于源 base、数值不小于源 base；超出 `u8` 返回 `invalid_params`）；固定 `durability=Durable`、`ownership=SourceSubthread`、`tool_policy=All`、`task_tag=None`；协议层以 `ThreadForkParams::mapping(source_base_priority)` 暴露该映射结果（`ForkMapping`）；CLI `agos thread fork`。
+- `v0.thread.get`：组合逻辑历史按段链顺序返回共享前缀 + own tail；消息 `thread_id` 惰性改为查看者线程；special block 消息返回结构化 `type:"special"` 块（带 label/kind/marker/provenance/format_version/payload，标明来源，不并入用户正文、不伪装 user Text）；`after_message_id` 分页跨前缀/own 段边界按逻辑历史顺序连续（前缀中的消息 id 可作分页锚点）；`limit` 为 0/缺省按过滤函数默认。
 - Internal 线程（visibility 由 task_tag/durability 派生）对协议一律 `not_found`，不泄露存在性；EventHub 不挂 Internal 订阅，其事件不进协议流。
 - v0 无向前兼容：字段/方法一步到位，不做旧 DTO 可选兼容；旧数据目录拒绝启动（见 [`persistence.md`](persistence.md)）。
 
@@ -55,22 +55,23 @@
 - `agos-server` 是 L2 产品组合根：`composition.rs` 按 [`kernel.md`](kernel.md) 的两阶段序列构造 driver/tools/memory/storage 适配器并注入 kernel；`server.rs` 为 UDS 监听与纯 std 线程模型（不引入 tokio，每连接读/写线程）；`hub.rs` 为 EventHub，按 `(connection, thread)` 挂接 domain `ThreadSubscriber` 到 Thread 原始流，清理连接时退订全部订阅；`config.rs` 为 `config.toml` 严格校验的唯一读取点（未知键/越界值报错）。
 - 运行目录：`<home>/data/agos.db`、`<home>/bots/<bot_id>/memory/`、`<home>/run/agos.sock`、`<home>/run/server.lock`、`<home>/config.toml`；目录 0700、socket/数据库文件 0600；`server.lock` 独占锁先于 storage 打开，重启清理陈旧 socket；Server 前台运行、日志写 stderr。
 - `config.toml` 严格 schema：顶层 `home` 必填；`[socket]{path?,mode?}`（默认 `<home>/run/agos.sock`、`0600`）；`[models.main]` 与可选 `[models.background]`（省略回退主 driver）`kind="mock"` 可带 `script_file`，`kind="rig"` 需 `provider`/`model`/`base_url?`/`timeout_ms?`/`stream?` 与恰一 `api_key_env|api_key_file`（key 只解析到 `ModelRigConfig`，不写日志/报告/Debug，构造失败显式报错不回退 Mock）；`[scheduler]{max_concurrent_requests,max_queued_turns,retry_max_attempts,pool_workers,pool_queue_capacity?,pools:[{driver,model,limit}]}`；`[tools]{max_terminal_jobs,max_notifications,max_terminal_subagents}`；`[memory]{enabled, ...MemoryConfig 字段}` 默认值来自 `agos-bot`；`[server]{outbound_queue_capacity,max_connections?,shutdown_timeout_ms}`。示例见 `crates/agos-server/agos.example.toml`。
-- CLI 只做 Client（依赖见 [`repository.md`](repository.md)），不读 `config.toml`；全局 `--socket <path>` 或 `AGOS_SOCKET`、`--timeout-ms`；子命令覆盖 bot/thread（create/get/send/terminate/delete/interrupt/background/fork/inbox 控制）/subscribe/unsubscribe/scheduler metrics；`thread subscribe` 每行输出一个 `{subscription_id,thread_id,event}` 事件帧 NDJSON；`stdout` 输出确定性 JSON，`stderr` 输出错误，退出码 `0` 成功 / `1` 运行错误 / `2` 用法错误。
+- CLI 只做 Client（依赖见 [`repository.md`](repository.md)），不读 `config.toml`；全局 `--socket <path>` 或 `AGOS_SOCKET`、`--timeout-ms`；子命令覆盖 bot/thread（create/get/send/terminate/delete/interrupt/background/fork/inbox 控制）/subscribe/unsubscribe/scheduler metrics；`thread subscribe` 每行输出一个 `{subscription_id,thread_id,event}` 事件帧 NDJSON；`stdout` 输出确定性 JSON（special block 保留结构化字段与确定性键序，不剥离/不重排为纯文本，未知特殊块类型原样保留或稳定忽略），`stderr` 输出错误，退出码 `0` 成功 / `1` 运行错误 / `2` 用法错误。
 - `agos-model-rig` 经 server 组合根构造注入；Mock 默认可用；真实 provider 构造离线完成，网络调用仅在该 driver 被模型请求触发时发生。
 
 ## 约束
 
 - **INV-PROTO-1**：协议订阅是 volatile 实时流 + 权威快照对账；订阅与事件不含游标、重放状态或修订纪元字段，断线不续传。
-- **INV-PROTO-2**：共享前缀消息没有对应订阅事件，快照对账必须跳过这些前缀消息，不误判缺失/重复；跨前缀/tail 的 `after_message_id` 分页按逻辑历史连续。
+- **INV-PROTO-2**：共享前缀消息（含共享前缀历史 special block）没有对应订阅事件，快照对账必须跳过这些前缀消息，不误判缺失/重复；跨前缀/own 段的 `after_message_id` 分页按逻辑历史连续。
 - **INV-PROTO-3**：Internal 线程对协议一律 `not_found`（不泄露存在性）；EventHub 不挂 Internal 订阅、其事件不进协议流。
-- **INV-PROTO-4**：事件原样透传：`v0.thread.event` 外层仅 `{subscription_id, thread_id, event}`，协议层零字段映射、零序号；domain serde 形状即 wire 形状，加性演进。
+- **INV-PROTO-4**：事件原样透传：`v0.thread.event` 外层仅 `{subscription_id, thread_id, event}`，协议层零字段映射、零序号；domain serde 形状即 wire 形状（含 special block 结构化 content），加性演进。
+- **INV-PROTO-5**：special block 协议边界：`v0.thread.send` 对任何 `type:"special"` content 返回 `invalid_params` 拒绝伪造（不能由客户端注入系统/记忆/工具内容）；`v0.thread.get` 与 `v0.thread.event` 结构化透传 special block（含 kind/marker/provenance/format_version/payload，不并入用户正文、不伪装 user Text）；CLI 输出确定性 JSON；客户端/前端容忍未知特殊块类型/字段/版本（加性演进不崩溃），服务端写路径严格校验。
 
 ## 实现入口
 
 - `agos-protocol`（`Spec: docs/architecture/protocol.md`）：JSON-RPC 2.0 + NDJSON 编解码、方法表、错误码；无独立事件 DTO。
 - `agos-server`（`Spec: docs/architecture/protocol.md`）：组合根/UDS/EventHub/config/v0 路由/Internal 过滤/组合历史；依赖 kernel/bot/protocol/tools/model-rig/storage/domain/model/thread/scheduler/runtime-host/serde/serde_json/toml。
 - `agos-cli`（`Spec: docs/architecture/protocol.md`）：lib = client，bin = `agos` CLI；只依赖 protocol + domain + serde/serde_json，不依赖 kernel。
-- S6b 已实现 `agos-server` 产品组合根/UDS/EventHub/config 与 `agos-cli` client/CLI；协议、Internal 过滤、快照对账与错误码由 server/cli 测试覆盖。
+- S6b 已实现 `agos-server` 产品组合根/UDS/EventHub/config 与 `agos-cli` client/CLI；协议、Internal 过滤、快照对账与错误码由 server/cli 测试覆盖；S8 增加 special block wire codec、`thread.send` 拒绝伪造、`thread.get`/事件结构化透传、CLI 确定性 JSON、未知特殊块容忍测试与示例。
 
 ## 待定问题
 

@@ -1,6 +1,6 @@
 # 仓库结构、依赖矩阵与门禁
 
-状态：accepted（2027-01-01）
+状态：accepted（2027-01-02）
 
 ## 范围
 
@@ -22,8 +22,8 @@
 
 | crate | 层 | 职责 | normal 依赖（允许集合） |
 |---|---|---|---|
-| `agos-domain` | L0 | 领域值类型、ID（`bot_ thr_ msg_ turn_ sub_ call_ subscription_ seg_ gat_`）、消息/内容块/Inbox、**全部**事件信封/payload、订阅契约、共享不可变 `HistorySegment`/`LogicalHistory`/`filter_history`、共享 query/TaskTag/TurnSettled 等 | `serde` |
-| `agos-model` | L0 | 中性 `ModelDriver/ModelInput/ModelEvent/ModelError`/取消/确定性 Mock、投影 helper、`normalized_json`+`fingerprint` | `agos-domain`, `serde`, `serde_json` |
+| `agos-domain` | L0 | 领域值类型、ID（`bot_ thr_ msg_ turn_ sub_ call_ subscription_ seg_ gat_`）、消息/内容块/Inbox（含 `ContentBlock::Special`、`SpecialBlock`/`SpecialKind`/typed payload/marker/format_version/provenance）、**全部**事件信封/payload（含 `thread.cursor_updated`）、订阅契约、共享不可变 `HistorySegment`/`LogicalHistory`/`filter_history`、共享 query/TaskTag/TurnSettled 等 | `serde` |
+| `agos-model` | L0 | 中性 `ModelDriver/ModelInput/ModelEvent/ModelError`/取消/确定性 Mock、静态 `SystemSection`、special block 归一化/确定性渲染/投影、`normalized_json`+`fingerprint` | `agos-domain`, `serde`, `serde_json` |
 | `agos-scheduler` | L0 | 纯策略调度核心：模型槽、优先级、等待边、重试等待、队列；单线程命令循环；定义 `DispatchSink/WakeSink`；无 IO/sleep/轮询 | `agos-domain` |
 | `agos-thread` | L0 | Thread 状态机/lane/inbox/turn/step/工具循环接缝/恢复/终止/共享段链历史/轻量 fork/gate/逻辑 root turn settled；定义全部端口 trait 与任务类型 | `agos-domain`, `agos-model` |
 | `agos-storage` | L0 | SQLite 适配：`event_log` 唯一真相、`history_segments`、`forks`、投影表、链组合查询、恢复快照、`load_history_graph`、rebuild、段图 fail-closed 校验、全局 FIFO writer | `agos-domain`, `rusqlite` |
@@ -70,12 +70,13 @@ L0: thread ─▶ domain, model            （不依赖 scheduler/storage/runtim
 | 类型 / trait | 归属 crate | 说明 |
 |---|---|---|
 | 事件信封/`ThreadEventBatch`/`BotEventBatch`/`SegmentMeta`/全部 payload、ID、`TaskTag`、`JobSnapshot`、`TurnSettled`、`RootTurnKey`、`HistoryQuery/HistoryPage/HistorySnapshot`、`ThreadRestoreInput`、`HistorySegmentDto`、`HistorySegment`、`LogicalHistory`、`filter_history` | `agos-domain` | 纯数据/纯函数；storage 产 DTO、kernel 转 `Arc` 段 |
-| `ModelDriver/ModelInput/ModelEvent/SystemSection/TailBlock`（及 `ModelError`/取消） | `agos-model` | rig 适配与 thread 消费；静态 system 段与尾部 TailBlock 均请求级不写历史 |
+| `ContentBlock::Special`/`SpecialBlock`/`SpecialKind`/typed payload、`ContentBlock`/`Message`/`MessageSource`/`Provenance` | `agos-domain` | canonical special block 唯一定义点；单消息一块/不可混合/非 assistant/客户端不可发送约束由 domain 校验与 codec 执行 |
+| `ModelDriver/ModelInput/ModelEvent/SystemSection`、special block 归一化/渲染 helper、`normalized_json`/`fingerprint`（及 `ModelError`/取消） | `agos-model` | rig 适配与 thread 消费；静态 `SystemSection` 是请求级静态 system 前缀（唯一前导 system、不写历史）；special block 是 canonical 历史消息，随消息投影与指纹；二者严格区分 |
 | `DispatchSink/WakeSink/DispatchDecision` | `agos-scheduler` | 参数仅 domain `ThreadId`；kernel 注入 lane 路由闭包 |
 | `ThreadOrigin`（user/automated） | `agos-domain` | `thread.created` payload、`TurnSettled` 与 storage `threads.origin` 的通用显式线程来源；创建后不可变 |
-| `ThreadHost`、`HookHost`、`HistorySource`、`HistorySourceError`、`ContextHook`（含 `system_sections` 静态段端口）、`ToolSource`、`LifecycleObserver`、`PreResponseGate`、`ExtensionRuntime`、`ToolSpec`、`ToolPolicy`、`TaskSpec`、`ForkOptions`、`ForkPoint`、`TaskContext`、`PreResponseCtx`、`GateDecision/GateOutcome`、`IdleStatus`、`TimerKey/TimerGuard`、`DeadlineToken`、`TOOL_PERMISSION_MARKER`/`tool_permission_note`/`permission_denied_message` | `agos-thread` | kernel 实现/注册；bot/tools 消费；thread 源码零 memory 术语 |
+| `ThreadHost`、`HookHost`、`HistorySource`、`HistorySourceError`、`ContextHook`（含只读 `system_sections` 静态段端口与只读 special block proposal 端口）、`ToolSource`、`LifecycleObserver`、`PreResponseGate`、`ExtensionRuntime`、`ToolSpec`、`ToolPolicy`、`TaskSpec`、`ForkOptions`、`ForkPoint`（含源扩展游标）、`TaskContext`、`PreResponseCtx`、`GateDecision/GateOutcome`、`IdleStatus`、`TimerKey/TimerGuard`、`DeadlineToken`、`TOOL_PERMISSION_MARKER`/`tool_permission_note`/`permission_denied_message` | `agos-thread` | kernel 实现/注册；bot/tools 消费；hook 只读、lane 校验追加 special block；thread 源码零 memory 术语（`last_memory_revision` 作为通用游标 key 由扩展提供） |
 | `BotThreadHost`（`close_thread`） | `agos-bot`（消费方定义） | kernel 实现 |
-| `MemoryConfig/MemorySubsystem` | `agos-bot` | server/bench 构造；值与校验唯一定义在 bot |
+| `MemoryConfig/MemorySubsystem` | `agos-bot` | server/bench 构造；值与校验唯一定义在 bot（含 `MemoryChangeBlock` 阈值/记忆 revision/变更历史 API 与 special block payload 构造） |
 | `ContextSize/ContextSizeStats/TurnContextStats/ContextMetrics/ContextMetricsSnapshot` | `agos-bot`（`memory::render`） | 注入尺寸观测唯一出处；per-request sent、per-root-turn rendered 与 system_prompt 分开；测试/bench 只经公开 API 与 `MemorySubsystem::context_metrics()` 读取 |
 
 - kernel 不定义任何端口 trait；bot/tools 不依赖 kernel（依赖倒置经 trait 对象注入）。
@@ -108,7 +109,7 @@ L0: thread ─▶ domain, model            （不依赖 scheduler/storage/runtim
 
 - 根 `Cargo.toml`、`crates/*/Cargo.toml`、`crates/*/src/{lib,main}.rs`；`xtask/src/main.rs`（`Spec: docs/architecture/repository.md`）。
 - `scripts/check_deps.py`、`scripts/check_docs.py`、`scripts/check_docs_impact.py`；`.github/workflows/ci.yml`。
-- 业务实现按 roadmap S1–S7 落地：`agos-tools` S6a 完整库面、`agos-model-rig` S5b2 离线真实适配；S6b 已落地 `agos-server` 产品组合根/UDS/EventHub/config/v0 RPC、`agos-cli` client/CLI、`agos-testkit` 夹具与 S6 e2e；bench runner 与 S7 live 评测留后续切片。`test-support` 仅编译 `fakes` 模块、不增加依赖。
+- 业务实现按 roadmap S1–S8 落地：`agos-tools` S6a 完整库面、`agos-model-rig` S5b2 离线真实适配；S6b 已落地 `agos-server` 产品组合根/UDS/EventHub/config/v0 RPC、`agos-cli` client/CLI、`agos-testkit` 夹具与 S6 e2e；bench runner 与 S7 live 评测留后续切片；S8 在 domain/model/model-rig/thread/tools/bot/kernel/server/storage/protocol/bench 落地 special block 表示/投影/追加边界/过滤/schema/协议/缓存与 bench 适配（`bench/memory/**` 冻结），实现收尾在 `scripts/check_deps.py` 补已删除旧机制禁词与 bench 扫描。`test-support` 仅编译 `fakes` 模块、不增加依赖。
 
 ## 待定问题
 
