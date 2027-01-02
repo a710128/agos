@@ -23,8 +23,78 @@ use agos_thread::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::Duration;
+
+struct BotLifecycleState {
+    owner: Option<std::thread::ThreadId>,
+    depth: usize,
+}
+
+pub(crate) struct BotLifecycleLock {
+    state: Mutex<BotLifecycleState>,
+    cv: Condvar,
+}
+
+pub(crate) struct BotLifecycleGuard<'a> {
+    lock: &'a BotLifecycleLock,
+}
+
+impl BotLifecycleLock {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(BotLifecycleState {
+                owner: None,
+                depth: 0,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    pub(crate) fn lock(
+        &self,
+    ) -> Result<BotLifecycleGuard<'_>, std::sync::PoisonError<BotLifecycleGuard<'_>>> {
+        let current = std::thread::current().id();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            match state.owner {
+                Some(owner) if owner == current => {
+                    state.depth += 1;
+                    return Ok(BotLifecycleGuard { lock: self });
+                }
+                Some(_) => {
+                    state = self
+                        .cv
+                        .wait(state)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                None => {
+                    state.owner = Some(current);
+                    state.depth = 1;
+                    return Ok(BotLifecycleGuard { lock: self });
+                }
+            }
+        }
+    }
+}
+
+impl Drop for BotLifecycleGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .lock
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.depth = state.depth.saturating_sub(1);
+        if state.depth == 0 {
+            state.owner = None;
+            self.lock.cv.notify_all();
+        }
+    }
+}
 
 pub(crate) struct RuntimeHost {
     pub(crate) pool: Arc<ExecutionPool>,
@@ -46,7 +116,7 @@ pub(crate) struct Core {
     pub(crate) bots: Mutex<BTreeMap<BotId, BotRecord>>,
     pub(crate) thread_hooks: Mutex<Option<ThreadHooks>>,
     pub(crate) plugin_state: Mutex<PluginState>,
-    pub(crate) bot_locks: Mutex<BTreeMap<BotId, Arc<Mutex<()>>>>,
+    pub(crate) bot_locks: Mutex<BTreeMap<BotId, Arc<BotLifecycleLock>>>,
     pub(crate) plugin_data_root: OnceLock<std::path::PathBuf>,
     pub(crate) default_plugins: Mutex<Vec<BotPluginRegistration>>,
     pub(crate) lifecycle_hooks: Mutex<Vec<Arc<dyn LifecycleObserver>>>,
@@ -228,12 +298,12 @@ impl Core {
         f(storage).map_err(KernelError::Storage)
     }
 
-    pub(crate) fn bot_lifecycle_lock(&self, bot_id: &BotId) -> Arc<Mutex<()>> {
+    pub(crate) fn bot_lifecycle_lock(&self, bot_id: &BotId) -> Arc<BotLifecycleLock> {
         self.bot_locks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .entry(bot_id.clone())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .or_insert_with(|| Arc::new(BotLifecycleLock::new()))
             .clone()
     }
 

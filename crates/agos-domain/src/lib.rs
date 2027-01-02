@@ -66,14 +66,16 @@ pub use special::{
     JOB_NOTIFICATION_MARKER, JobNotificationPayload, JobNotificationStatus, MEMORY_CHANGE_MARKER,
     MEMORY_COLLECT_MARKER, MEMORY_CONTEXT_MARKER, MEMORY_RECALL_MARKER, MEMORY_TIDY_MARKER,
     MemoryChangeBlock, MemoryChangeEntry, MemoryChangeOp, MemoryChangePage, MemoryChangeTier,
-    MemoryContextPayload, RESTART_NOTICE_MARKER, RestartNoticePayload, SPECIAL_FORMAT_VERSION,
-    SUBAGENT_NOTIFICATION_MARKER, SUBAGENT_PROMPT_MARKER, SpecialBlock, SpecialBlockError,
-    SpecialKind, SpecialPayload, SubagentNotificationPayload, SubagentNotificationState,
-    SubagentPromptPayload, TOOL_PERMISSIONS_MARKER, TOOL_UNAVAILABLE_MARKER, TaskInstructionKind,
-    TaskInstructionPayload, ToolPermissionsPayload, ToolUnavailablePayload, ToolUnavailableStatus,
+    MemoryContextPayload, PLUGIN_BLOCK_MAX_BODY_BYTES, PLUGIN_BLOCK_MAX_DATA_BYTES,
+    PLUGIN_KIND_MAX_LEN, PLUGIN_MARKER_PREFIX, PluginBlockPayload, RESTART_NOTICE_MARKER,
+    RestartNoticePayload, SPECIAL_FORMAT_VERSION, SUBAGENT_NOTIFICATION_MARKER,
+    SUBAGENT_PROMPT_MARKER, SpecialBlock, SpecialBlockError, SpecialKind, SpecialPayload,
+    SubagentNotificationPayload, SubagentNotificationState, SubagentPromptPayload,
+    TOOL_PERMISSIONS_MARKER, TOOL_UNAVAILABLE_MARKER, TaskInstructionKind, TaskInstructionPayload,
+    ToolPermissionsPayload, ToolUnavailablePayload, ToolUnavailableStatus,
     UNFINISHED_TOOL_CALLS_MARKER, UnfinishedToolCall, UnfinishedToolCallsPayload,
-    sanitize_special_text, validate_special_content, validate_special_inbox_item,
-    validate_special_message,
+    derive_plugin_marker, sanitize_special_text, validate_plugin_id, validate_plugin_kind,
+    validate_special_content, validate_special_inbox_item, validate_special_message,
 };
 pub use timestamp::Timestamp;
 pub use turn::{RootTurnKey, TaskTag, TurnOutcome, TurnSettled};

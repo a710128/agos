@@ -641,3 +641,145 @@ impl Thread {
             .is_none()
     }
 }
+
+#[cfg(test)]
+mod pre_mutation_tests {
+    use super::*;
+    use crate::types::HistoryError;
+    use agos_domain::{
+        DeterministicIdGenerator, HistoryPage, HistoryQuery, IdGenerator, TerminalErrorRef,
+    };
+    use agos_model::{MockDriver, MockScript};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct NullHost {
+        ids: DeterministicIdGenerator,
+        now_ms: AtomicU64,
+    }
+
+    impl NullHost {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                ids: DeterministicIdGenerator::new(1_700_000_000_000),
+                now_ms: AtomicU64::new(1_700_000_000_000),
+            })
+        }
+    }
+
+    impl ThreadHost for NullHost {
+        fn submit_lane(&self, _thread: ThreadId, _cmd: ThreadCommand) {}
+        fn spawn_blocking(&self, _job: BoxedTask) {}
+        fn schedule_timer(&self, key: TimerKey, _at: std::time::Instant) -> TimerGuard {
+            TimerGuard::new(key)
+        }
+        fn request_wake(&self, _thread: ThreadId) {}
+        fn slot_released(&self, _thread: ThreadId) {}
+        fn begin_wait(&self, _p: ThreadId, _c: ThreadId, _call: ToolCallId) -> WaitOutcome {
+            WaitOutcome::Attached
+        }
+        fn end_wait(&self, _p: ThreadId, _c: ThreadId, _call: ToolCallId) {}
+        fn schedule_retry(&self, _thread: ThreadId, _at: std::time::Instant) {}
+        fn fork_from_point(
+            &self,
+            _point: ForkPoint,
+            _opts: ForkOptions,
+        ) -> Result<ThreadId, ForkError> {
+            Err(ForkError::SourceUnavailable)
+        }
+        fn history(&self, _q: HistoryQuery) -> Result<HistoryPage, HistoryError> {
+            Err(HistoryError::NotFound)
+        }
+        fn ids(&self) -> &dyn agos_domain::IdGenerator {
+            &self.ids
+        }
+        fn now(&self) -> Timestamp {
+            Timestamp::from_unix_millis(self.now_ms.fetch_add(1, Ordering::SeqCst))
+        }
+    }
+
+    fn invalid_thread() -> (Arc<Thread>, InboxItem, RootTurnKey) {
+        let host = NullHost::new();
+        let bot_id = host.ids.next_bot_id();
+        let thread_id = host.ids.next_thread_id();
+        let config = ThreadConfig::new(
+            bot_id,
+            thread_id.clone(),
+            host.clone(),
+            Arc::new(MockDriver::new(MockScript::new(vec![]))),
+        );
+        let thread = Thread::new_root(config);
+        let message_id = host.ids.next_message_id();
+        let item = InboxItem::new(
+            message_id.clone(),
+            ItemType::User,
+            Delivery::Steer,
+            true,
+            MessageSource::User,
+            vec![ContentBlock::text("hello", Provenance::User)],
+            "dedup",
+            host.now(),
+        );
+        let root = RootTurnKey {
+            thread_id,
+            trigger_message_id: message_id,
+        };
+        {
+            let mut state = thread.state.lock().unwrap();
+            state.inbox.enqueue(item.clone()).unwrap();
+            state.core_state.permissions = Some(CorePermissionsState {
+                allowed: vec!["dup".to_owned(), "dup".to_owned()],
+                forbidden: vec![],
+                applied: true,
+            });
+            state.pending_error_for_user = Some(TerminalErrorRef::non_retryable(
+                Some("probe".to_owned()),
+                "pending error",
+            ));
+            state.phase = ExecutionPhase::Idle;
+        }
+        (thread, item, root)
+    }
+
+    #[test]
+    fn inv_plg_6_activate_root_validation_failure_leaves_inbox_core_state_and_error() {
+        let (thread, item, root) = invalid_thread();
+        thread.activate_root_after_gate(&root);
+        let state = thread.state.lock().unwrap();
+        assert_eq!(state.inbox.pending_items().len(), 1);
+        assert_eq!(state.inbox.pending_items()[0].id, item.id);
+        assert!(state.active.is_none());
+        assert_eq!(state.chain.logical_history().iter_messages().count(), 0);
+        assert!(state.core_state.permissions.as_ref().unwrap().allowed.len() == 2);
+        assert!(state.pending_error_for_user.is_some());
+    }
+
+    #[test]
+    fn inv_plg_6_deliver_steers_validation_failure_leaves_inbox_core_state_and_error() {
+        let (thread, item, root) = invalid_thread();
+        {
+            let mut state = thread.state.lock().unwrap();
+            state.active = Some(ActiveRoot {
+                root,
+                turn_ids: Vec::new(),
+                message_ids: Vec::new(),
+                tool_call_ids: Vec::new(),
+                final_reply_message_id: None,
+                started_at: Timestamp::from_unix_millis(1),
+                tool_steps: 0,
+                model_calls: 0,
+                consumed_for_new_turn: Vec::new(),
+                request_tool_sources: Vec::new(),
+                current: CurrentPhase::BetweenSteps,
+            });
+            state.phase = ExecutionPhase::Working;
+        }
+        thread.deliver_steers_at_boundary();
+        let state = thread.state.lock().unwrap();
+        assert_eq!(state.inbox.pending_items().len(), 1);
+        assert_eq!(state.inbox.pending_items()[0].id, item.id);
+        assert!(state.active.as_ref().unwrap().message_ids.is_empty());
+        assert_eq!(state.chain.logical_history().iter_messages().count(), 0);
+        assert!(state.core_state.permissions.as_ref().unwrap().allowed.len() == 2);
+        assert!(state.pending_error_for_user.is_some());
+    }
+}

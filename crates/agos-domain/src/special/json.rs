@@ -213,6 +213,17 @@ impl SpecialPayload {
                 entries.push(("body", json_string(&payload.body)));
                 json_object(entries)
             }
+            Self::Plugin(payload) => {
+                let mut entries = vec![
+                    ("plugin_id", json_string(&payload.plugin_id)),
+                    ("plugin_kind", json_string(&payload.plugin_kind)),
+                    ("body", json_string(&payload.body)),
+                ];
+                if let Some(data) = &payload.data {
+                    entries.push(("data", data.clone()));
+                }
+                json_object(entries)
+            }
         }
     }
 }
@@ -336,6 +347,10 @@ fn encode_provenance_json(provenance: &Provenance) -> JsonValue {
             ("thread_id", json_string(thread_id.as_str())),
         ]),
         Provenance::System => json_object(vec![("kind", json_string("system"))]),
+        Provenance::Plugin { plugin_id } => json_object(vec![
+            ("kind", json_string("plugin")),
+            ("plugin_id", json_string(plugin_id)),
+        ]),
     }
 }
 
@@ -352,6 +367,7 @@ fn decode_provenance_json(value: &JsonValue) -> Result<Provenance, SpecialBlockE
         "webhook" => &["kind", "webhook_id"],
         "subthread" => &["kind", "thread_id"],
         "system" => &["kind"],
+        "plugin" => &["kind", "plugin_id"],
         other => {
             return Err(SpecialBlockError::new(format!(
                 "invalid provenance kind {other:?}"
@@ -383,6 +399,9 @@ fn decode_provenance_json(value: &JsonValue) -> Result<Provenance, SpecialBlockE
                 .map_err(|error| SpecialBlockError::new(format!("invalid thread_id: {error}")))?,
         },
         "system" => Provenance::System,
+        "plugin" => Provenance::Plugin {
+            plugin_id: object.string("plugin_id")?.to_owned(),
+        },
         _ => unreachable!(),
     })
 }
@@ -394,11 +413,12 @@ pub(super) fn validate_special_provenance(
         Provenance::Memory | Provenance::System => Ok(()),
         Provenance::Tool { name } if !name.is_empty() => Ok(()),
         Provenance::Subthread { .. } => Ok(()),
+        Provenance::Plugin { plugin_id } => validate_plugin_id(plugin_id),
         Provenance::Tool { .. } => Err(SpecialBlockError::new(
             "special block tool provenance name must not be empty",
         )),
         _ => Err(SpecialBlockError::new(
-            "special block provenance must be memory, system, tool, or subthread",
+            "special block provenance must be memory, system, tool, subthread, or plugin",
         )),
     }
 }
@@ -412,6 +432,19 @@ pub(super) fn validate_special_source(
         SpecialPayload::MemoryContext(_) | SpecialPayload::MemoryChange(_) => {
             matches!(source, MessageSource::Memory) && matches!(provenance, Provenance::Memory)
         }
+        SpecialPayload::Plugin(payload) => match (source, provenance) {
+            (
+                MessageSource::Plugin { plugin_id },
+                Provenance::Plugin {
+                    plugin_id: provenance_id,
+                },
+            ) => {
+                plugin_id == &payload.plugin_id
+                    && provenance_id == &payload.plugin_id
+                    && PluginId::new(plugin_id.clone()).is_ok()
+            }
+            _ => false,
+        },
         SpecialPayload::JobNotification(payload) => match (source, provenance) {
             (MessageSource::System, Provenance::System) => true,
             (MessageSource::Tool { name }, Provenance::Tool { name: pname }) => {
@@ -693,6 +726,27 @@ fn parse_payload(
                 state,
                 description: object.opt_string("description")?,
                 body: object.string("body")?.to_owned(),
+            })
+        }
+        SpecialKind::Plugin => {
+            let object = strict_object(
+                value,
+                "Plugin payload",
+                &["plugin_id", "plugin_kind", "body"],
+                &["data"],
+            )?;
+            let data = match object.map.get("data") {
+                Some(JsonValue::Null) => {
+                    return Err(SpecialBlockError::new("plugin block data must not be null"));
+                }
+                Some(data) => Some(data.clone()),
+                None => None,
+            };
+            SpecialPayload::Plugin(PluginBlockPayload {
+                plugin_id: object.string("plugin_id")?.to_owned(),
+                plugin_kind: object.string("plugin_kind")?.to_owned(),
+                body: object.string("body")?.to_owned(),
+                data,
             })
         }
     })

@@ -1566,7 +1566,7 @@ impl Thread {
         }
     }
 
-    fn deliver_steers_at_boundary(self: &Arc<Self>) {
+    pub(super) fn deliver_steers_at_boundary(self: &Arc<Self>) {
         let delivered = {
             let mut state = self
                 .state

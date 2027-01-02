@@ -360,6 +360,10 @@ impl Core {
         created_by_plugin: Option<PluginId>,
     ) -> Result<ThreadId, KernelError> {
         self.ensure_recovering_or_running()?;
+        let lock = self.bot_lifecycle_lock(&spec.bot_id);
+        let _guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let bot = self.bot_record(&spec.bot_id).ok_or(KernelError::NotFound)?;
         if bot.is_deleted() {
             return Err(KernelError::Conflict(format!(
@@ -434,6 +438,10 @@ impl Core {
         created_by_plugin: Option<PluginId>,
     ) -> Result<ThreadId, KernelError> {
         self.ensure_recovering_or_running()?;
+        let lock = self.bot_lifecycle_lock(&spec.bot_id);
+        let _guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let bot = self.bot_record(&spec.bot_id).ok_or(KernelError::NotFound)?;
         if bot.is_deleted() {
             return Err(KernelError::Conflict(format!(

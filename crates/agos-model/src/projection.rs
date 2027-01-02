@@ -4,8 +4,8 @@
 
 use crate::input::{ModelInput, ModelOptions, ToolDefinition};
 use agos_domain::{
-    ContentBlock, ItemType, JsonValue, Message, MessageSource, Provenance, SPECIAL_FORMAT_VERSION,
-    SpecialBlock, SpecialBlockError, SpecialKind, SpecialPayload,
+    ContentBlock, ItemType, JsonValue, Message, MessageSource, PluginBlockPayload, Provenance,
+    SPECIAL_FORMAT_VERSION, SpecialBlock, SpecialBlockError, SpecialKind, SpecialPayload,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -175,6 +175,11 @@ pub fn render_special_block(
     kind: SpecialKind,
     payload: &SpecialPayload,
 ) -> Result<String, SpecialBlockError> {
+    if kind == SpecialKind::Plugin {
+        return Err(SpecialBlockError::new(
+            "Plugin blocks must be rendered with render_plugin_block",
+        ));
+    }
     if kind != payload.kind() {
         return Err(SpecialBlockError::new(
             "special block kind does not match payload variant",
@@ -182,7 +187,7 @@ pub fn render_special_block(
     }
     let block = SpecialBlock {
         kind,
-        marker: payload.marker().to_owned(),
+        marker: payload.marker(),
         provenance: Provenance::System,
         format_version: SPECIAL_FORMAT_VERSION,
         payload: payload.clone(),
@@ -200,7 +205,7 @@ pub fn render_special_block(
         ));
     }
     let marker = payload.marker();
-    if body.contains(marker) {
+    if body.contains(&marker) {
         return Err(SpecialBlockError::new(
             "special block body must not contain its outer marker",
         ));
@@ -215,10 +220,49 @@ pub fn render_special_block(
     }
 }
 
+/// Validate and render a generic Plugin block with its deterministic marker.
+///
+/// Only the sanitized body is model-visible; `data` is never rendered.
+pub fn render_plugin_block(payload: &PluginBlockPayload) -> Result<String, SpecialBlockError> {
+    let block = SpecialBlock {
+        kind: SpecialKind::Plugin,
+        marker: payload.marker(SPECIAL_FORMAT_VERSION)?,
+        provenance: Provenance::Plugin {
+            plugin_id: payload.plugin_id.clone(),
+        },
+        format_version: SPECIAL_FORMAT_VERSION,
+        payload: SpecialPayload::Plugin(payload.clone()),
+    };
+    block.validate()?;
+    if payload.body.is_empty() {
+        return Err(SpecialBlockError::new(
+            "plugin block rendered body must not be empty",
+        ));
+    }
+    let marker = block.marker;
+    if payload.body.contains(&marker)
+        || payload.body.contains("<agos_plugin_")
+        || payload.body.contains("</agos_plugin_")
+    {
+        return Err(SpecialBlockError::new(
+            "plugin block body must not contain marker tags",
+        ));
+    }
+    let inner = marker
+        .strip_prefix('<')
+        .and_then(|rest| rest.strip_suffix('>'))
+        .filter(|inner| !inner.is_empty() && !inner.chars().any(char::is_whitespace))
+        .ok_or_else(|| SpecialBlockError::new("plugin block marker is invalid"))?;
+    Ok(format!("{marker}\n{}\n</{inner}>", payload.body))
+}
+
 /// Validate and render a complete [`SpecialBlock`] deterministically.
 pub fn render_special(block: &SpecialBlock) -> Result<String, SpecialBlockError> {
     block.validate()?;
-    render_special_block(block.kind, &block.payload)
+    match &block.payload {
+        SpecialPayload::Plugin(payload) => render_plugin_block(payload),
+        _ => render_special_block(block.kind, &block.payload),
+    }
 }
 
 /// Assemble a Full projection input from chain-order messages, tools, and options.
@@ -264,6 +308,9 @@ fn source_to_json(source: &MessageSource) -> Value {
         }
         MessageSource::Subthread { .. } => json!({"kind": "subthread"}),
         MessageSource::System => json!({"kind": "system"}),
+        MessageSource::Plugin { plugin_id } => {
+            json!({"kind": "plugin", "plugin_id": plugin_id})
+        }
     }
 }
 
@@ -282,6 +329,9 @@ fn provenance_to_json(provenance: &Provenance) -> Value {
         }
         Provenance::Subthread { .. } => json!({"kind": "subthread"}),
         Provenance::System => json!({"kind": "system"}),
+        Provenance::Plugin { plugin_id } => {
+            json!({"kind": "plugin", "plugin_id": plugin_id})
+        }
     }
 }
 

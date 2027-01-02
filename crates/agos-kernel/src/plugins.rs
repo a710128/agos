@@ -899,7 +899,9 @@ impl Core {
                 .thread_meta(thread_id)
                 .is_some_and(|meta| meta.kind.is_ephemeral());
             if ephemeral {
-                let _ = self.retire_ephemeral_id(thread_id);
+                if let Some(retired_bot) = self.retire_ephemeral_id(thread_id) {
+                    self.converge_closed_pairs(&[(thread_id.clone(), retired_bot)]);
+                }
             } else {
                 self.close_durable_thread(
                     &CloseRequest::new(thread_id.clone(), CloseOp::Delete)
@@ -1367,7 +1369,17 @@ impl Core {
         let Some(meta) = self.thread_meta(thread_id) else {
             return Vec::new();
         };
-        let set = self.plugin_set_for_bot(&meta.bot_id);
+        self.plugin_cancel_thread_work_for_bot(&meta.bot_id, thread_id, reason, wake)
+    }
+
+    pub(crate) fn plugin_cancel_thread_work_for_bot(
+        &self,
+        bot_id: &BotId,
+        thread_id: &ThreadId,
+        reason: &str,
+        wake: bool,
+    ) -> Vec<ToolCallId> {
+        let set = self.plugin_set_for_bot(bot_id);
         let mut calls = Vec::new();
         for instance in set.plugins {
             calls.extend(instance.plugin.cancel_thread_work(thread_id, reason, wake));
@@ -1375,18 +1387,14 @@ impl Core {
         calls
     }
 
-    pub(crate) fn plugin_converge_closed_threads(&self, closed: &[ThreadId]) {
-        let mut bot_ids = BTreeSet::new();
-        for thread_id in closed {
-            if let Some(meta) = self.thread_meta(thread_id) {
-                bot_ids.insert(meta.bot_id);
-            }
-        }
-        for bot_id in bot_ids {
-            let set = self.plugin_set_for_bot(&bot_id);
-            for instance in set.plugins {
-                let _ = instance.plugin.converge_closed_threads(closed);
-            }
+    pub(crate) fn plugin_converge_closed_threads_for_bot(
+        &self,
+        bot_id: &BotId,
+        closed: &[ThreadId],
+    ) {
+        let set = self.plugin_set_for_bot(bot_id);
+        for instance in set.plugins {
+            let _ = instance.plugin.converge_closed_threads(closed);
         }
     }
 }

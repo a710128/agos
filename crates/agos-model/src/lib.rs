@@ -23,11 +23,11 @@ pub use agos_domain::{
     CorrectionTaskRef, ErrorContextPayload, FinishReason, ForkHintPayload, ItemType,
     JobNotificationPayload, JobNotificationStatus, MemoryChangeBlock, MemoryChangeEntry,
     MemoryChangeOp, MemoryChangePage, MemoryChangeTier, MemoryContextPayload, Message, MessageId,
-    MessageSource, Provenance, RestartNoticePayload, SPECIAL_FORMAT_VERSION, SpecialBlock,
-    SpecialBlockError, SpecialKind, SpecialPayload, SubagentNotificationPayload,
+    MessageSource, PluginBlockPayload, Provenance, RestartNoticePayload, SPECIAL_FORMAT_VERSION,
+    SpecialBlock, SpecialBlockError, SpecialKind, SpecialPayload, SubagentNotificationPayload,
     SubagentNotificationState, SubagentPromptPayload, TaskInstructionKind, TaskInstructionPayload,
     ThreadId, Timestamp, ToolCallId, ToolPermissionsPayload, ToolUnavailablePayload,
-    ToolUnavailableStatus, UnfinishedToolCall, UnfinishedToolCallsPayload,
+    ToolUnavailableStatus, UnfinishedToolCall, UnfinishedToolCallsPayload, derive_plugin_marker,
     validate_special_content, validate_special_inbox_item, validate_special_message,
 };
 pub use cancel::CancellationToken;
@@ -38,6 +38,6 @@ pub use mock::{
 };
 pub use projection::{
     ProjectedRole, StableMarker, SystemSection, assemble_full_input, fingerprint, normalized_json,
-    projected_role, render_marked_block, render_special, render_special_block,
+    projected_role, render_marked_block, render_plugin_block, render_special, render_special_block,
     tool_schema_from_domain,
 };

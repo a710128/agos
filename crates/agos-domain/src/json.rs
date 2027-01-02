@@ -365,6 +365,65 @@ impl<'de> VariantAccess<'de> for JsonVariantAccess {
     }
 }
 
+fn write_canonical_json(value: &JsonValue, out: &mut String) {
+    match value {
+        JsonValue::Null => out.push_str("null"),
+        JsonValue::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
+        JsonValue::Integer(value) => out.push_str(&value.to_string()),
+        JsonValue::Unsigned(value) => out.push_str(&value.to_string()),
+        JsonValue::Float(value) => {
+            if value.is_finite() {
+                out.push_str(&value.to_string());
+            } else {
+                out.push_str("null");
+            }
+        }
+        JsonValue::String(value) => write_escaped_json_string(value, out),
+        JsonValue::Array(values) => {
+            out.push('[');
+            for (index, item) in values.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                write_canonical_json(item, out);
+            }
+            out.push(']');
+        }
+        JsonValue::Object(entries) => {
+            out.push('{');
+            for (index, (key, item)) in entries.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                write_escaped_json_string(key, out);
+                out.push(':');
+                write_canonical_json(item, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn write_escaped_json_string(value: &str, out: &mut String) {
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if ch <= '\u{1f}' => {
+                out.push_str(&format!("\\u{:04x}", ch as u32));
+            }
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+}
+
 impl<'de> Deserializer<'de> for JsonValue {
     type Error = de::value::Error;
 
@@ -453,6 +512,13 @@ impl<'de> Deserializer<'de> for JsonValue {
 }
 
 impl JsonValue {
+    /// Serialize this value as deterministic compact canonical JSON.
+    pub fn to_canonical_json_string(&self) -> String {
+        let mut out = String::new();
+        write_canonical_json(self, &mut out);
+        out
+    }
+
     fn kind_name(&self) -> &'static str {
         match self {
             Self::Null => "null",

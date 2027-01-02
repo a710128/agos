@@ -369,8 +369,10 @@ fn inv_thr_5_restart_root_pending_gate_ready_declined_cancelled_fence() {
             ),
             calls: std::sync::atomic::AtomicUsize::new(0),
         });
+        let (observer, settled_rx) = settled_observer();
         let hooks = ThreadHooks {
             pre_response_gates: vec![Arc::clone(&gate) as Arc<dyn PreResponseGate>],
+            lifecycle_observers: vec![Arc::clone(&observer) as Arc<dyn LifecycleObserver>],
             ..ThreadHooks::default()
         };
         let mut config = ThreadConfig::new(
@@ -422,12 +424,16 @@ fn inv_thr_5_restart_root_pending_gate_ready_declined_cancelled_fence() {
                     thread.lifecycle_state() == LifecycleState::Active
                         && thread.pending_inbox().is_empty()
                 }));
+                let settled = recv_timeout(&settled_rx, 5000).expect("restart root settled");
+                assert_eq!(settled.outcome, TurnOutcome::Completed);
+                assert_eq!(settled.root.trigger_message_id, original_trigger);
             }
             GateOutcome::Declined | GateOutcome::Cancelled => {
                 let _ = thread.capture_fork_point_via_lane();
                 assert_eq!(thread.pending_gate_id(), None);
                 assert_eq!(thread.pending_inbox().len(), 1);
                 assert!(driver.inputs().is_empty());
+                assert!(settled_rx.recv_timeout(Duration::from_millis(20)).is_err());
             }
         }
     }

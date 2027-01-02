@@ -11,6 +11,7 @@ use crate::inbox::ItemType;
 use crate::job::{JobStatus, JobType};
 use crate::json::JsonValue;
 use crate::message::{ContentBlock, Message, MessageSource, Provenance};
+use crate::plugin::PluginId;
 use crate::turn::TaskTag;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
@@ -71,11 +72,103 @@ pub const ALL_SPECIAL_MARKERS: [&str; 16] = [
     SUBAGENT_NOTIFICATION_MARKER,
 ];
 
+/// Prefix shared by every deterministic Plugin block marker.
+pub const PLUGIN_MARKER_PREFIX: &str = "<agos_plugin_";
+/// Maximum UTF-8 byte length of a Plugin block body (no hard truncation; memory
+/// full context fits comfortably).
+pub const PLUGIN_BLOCK_MAX_BODY_BYTES: usize = 1024 * 1024;
+/// Maximum canonical JSON byte length of optional Plugin block data.
+pub const PLUGIN_BLOCK_MAX_DATA_BYTES: usize = 64 * 1024;
+/// Maximum UTF-8 byte length of a `plugin_kind` token.
+pub const PLUGIN_KIND_MAX_LEN: usize = 64;
+const PLUGIN_DATA_MAX_DEPTH: usize = 64;
+
+/// Validate a documented `plugin_kind` token.
+pub fn validate_plugin_kind(value: &str) -> Result<(), SpecialBlockError> {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() || bytes.len() > PLUGIN_KIND_MAX_LEN {
+        return Err(SpecialBlockError::new(format!(
+            "plugin_kind length must be within 1..={PLUGIN_KIND_MAX_LEN}"
+        )));
+    }
+    if !bytes[0].is_ascii_lowercase() {
+        return Err(SpecialBlockError::new(
+            "plugin_kind must start with a lowercase ascii letter",
+        ));
+    }
+    if !bytes[1..].iter().all(|byte| {
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'.' | b'-')
+    }) {
+        return Err(SpecialBlockError::new(
+            "plugin_kind may only contain lowercase ascii letters, digits, '_', '.' or '-'",
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a Plugin block envelope `plugin_id` using `PluginId` rules.
+pub fn validate_plugin_id(value: &str) -> Result<(), SpecialBlockError> {
+    PluginId::new(value)
+        .map(|_| ())
+        .map_err(|error| SpecialBlockError::new(error.to_string()))
+}
+
+fn raw_plugin_marker(plugin_id: &str, plugin_kind: &str, format_version: u16) -> String {
+    format!("<agos_plugin_{plugin_id}.{plugin_kind}.v{format_version}>")
+}
+
+/// Derive the deterministic, collision-free marker for a Plugin block.
+///
+/// Format: `<agos_plugin_{plugin_id}.{plugin_kind}.v{format_version}>`.
+/// `plugin_id` cannot contain `.`, `plugin_kind` cannot contain `@`-style
+/// separators and the version is the rightmost numeric suffix, so tuples map
+/// injectively; the marker is length-bounded by the token limits.
+pub fn derive_plugin_marker(
+    plugin_id: &str,
+    plugin_kind: &str,
+    format_version: u16,
+) -> Result<String, SpecialBlockError> {
+    validate_plugin_id(plugin_id)?;
+    validate_plugin_kind(plugin_kind)?;
+    Ok(raw_plugin_marker(plugin_id, plugin_kind, format_version))
+}
+
+fn sanitize_plugin_marker_tags(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find('<') {
+        let tail = &rest[pos..];
+        let is_plugin_tag =
+            tail.starts_with(PLUGIN_MARKER_PREFIX) || tail.starts_with("</agos_plugin_");
+        if !is_plugin_tag {
+            out.push_str(&rest[..=pos]);
+            rest = &rest[pos + 1..];
+            continue;
+        }
+        out.push_str(&rest[..pos]);
+        match tail.find('>') {
+            Some(end) => {
+                out.push_str("&lt;");
+                out.push_str(&tail[1..end]);
+                out.push_str("&gt;");
+                rest = &tail[end + 1..];
+            }
+            None => {
+                out.push_str("&lt;");
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Deterministically neutralize canonical special-block markers in free text.
 ///
 /// Open and closing marker tags are rendered as HTML-escaped text so payload
 /// validation can never be tripped by user/model-controlled content and a
-/// rendered special block contains its own outer marker exactly once.
+/// rendered special block contains its own outer marker exactly once. Covers
+/// all core markers and any `<agos_plugin_...>`/`</agos_plugin_...>` tag.
 pub fn sanitize_special_text(text: &str) -> String {
     let mut out = text.to_owned();
     for marker in ALL_SPECIAL_MARKERS {
@@ -84,7 +177,7 @@ pub fn sanitize_special_text(text: &str) -> String {
         out = out.replace(marker, &format!("&lt;{inner}&gt;"));
         out = out.replace(&close, &format!("&lt;/{inner}&gt;"));
     }
-    out
+    sanitize_plugin_marker_tags(&out)
 }
 
 /// Fixed `ToolUnavailable` message for `status = unavailable`.
@@ -126,7 +219,7 @@ impl fmt::Display for SpecialBlockError {
 
 impl std::error::Error for SpecialBlockError {}
 
-/// Closed set of canonical special block kinds (14 kinds).
+/// Closed set of canonical special block kinds (core 14 kinds + Plugin envelope).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 pub enum SpecialKind {
     /// Memory context snapshot block.
@@ -171,11 +264,14 @@ pub enum SpecialKind {
     /// Subagent result notification block.
     #[serde(rename = "SubagentNotification")]
     SubagentNotification,
+    /// Generic self-contained Plugin block envelope.
+    #[serde(rename = "Plugin")]
+    Plugin,
 }
 
 impl SpecialKind {
     /// All supported special kinds in canonical order.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::MemoryContext,
         Self::MemoryChange,
         Self::ToolPermissions,
@@ -190,6 +286,7 @@ impl SpecialKind {
         Self::SubagentPrompt,
         Self::JobNotification,
         Self::SubagentNotification,
+        Self::Plugin,
     ];
 
     /// Parse the canonical PascalCase wire name.
@@ -209,6 +306,7 @@ impl SpecialKind {
             "SubagentPrompt" => Self::SubagentPrompt,
             "JobNotification" => Self::JobNotification,
             "SubagentNotification" => Self::SubagentNotification,
+            "Plugin" => Self::Plugin,
             _ => return None,
         })
     }
@@ -230,7 +328,16 @@ impl SpecialKind {
             Self::SubagentPrompt => "SubagentPrompt",
             Self::JobNotification => "JobNotification",
             Self::SubagentNotification => "SubagentNotification",
+            Self::Plugin => "Plugin",
         }
+    }
+
+    /// Whether this kind is one of the transitional core memory kinds removed in P2.
+    pub const fn is_core_memory(self) -> bool {
+        matches!(
+            self,
+            Self::MemoryContext | Self::MemoryChange | Self::TaskInstruction | Self::Correction
+        )
     }
 }
 
@@ -716,8 +823,121 @@ pub struct SubagentNotificationPayload {
     pub body: String,
 }
 
+/// Self-contained payload of a generic `SpecialKind::Plugin` block.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginBlockPayload {
+    /// Owning plugin identifier (`PluginId` rules).
+    pub plugin_id: String,
+    /// Documented plugin kind token (for example `memory.context`).
+    pub plugin_kind: String,
+    /// Sanitized non-empty model-visible body (without outer marker).
+    pub body: String,
+    /// Optional canonical structured data (no null/float, bounded by 64 KiB).
+    pub data: Option<JsonValue>,
+}
+
+impl PluginBlockPayload {
+    /// Construct and validate a Plugin block payload.
+    pub fn new(
+        plugin_id: impl Into<String>,
+        plugin_kind: impl Into<String>,
+        body: impl Into<String>,
+        data: Option<JsonValue>,
+    ) -> Result<Self, SpecialBlockError> {
+        let payload = Self {
+            plugin_id: plugin_id.into(),
+            plugin_kind: plugin_kind.into(),
+            body: body.into(),
+            data,
+        };
+        payload.validate()?;
+        Ok(payload)
+    }
+
+    /// Derive the deterministic marker for this payload at `format_version`.
+    pub fn marker(&self, format_version: u16) -> Result<String, SpecialBlockError> {
+        derive_plugin_marker(&self.plugin_id, &self.plugin_kind, format_version)
+    }
+
+    /// Strict payload validation.
+    pub fn validate(&self) -> Result<(), SpecialBlockError> {
+        validate_plugin_id(&self.plugin_id)?;
+        validate_plugin_kind(&self.plugin_kind)?;
+        if self.body.trim().is_empty() {
+            return Err(SpecialBlockError::new(
+                "plugin block body must not be empty",
+            ));
+        }
+        if self.body.len() > PLUGIN_BLOCK_MAX_BODY_BYTES {
+            return Err(SpecialBlockError::new(format!(
+                "plugin block body exceeds {PLUGIN_BLOCK_MAX_BODY_BYTES} bytes"
+            )));
+        }
+        if self.body.contains("<agos_plugin_") || self.body.contains("</agos_plugin_") {
+            return Err(SpecialBlockError::new(
+                "plugin block body must be sanitized and must not contain plugin marker tags",
+            ));
+        }
+        for marker in ALL_SPECIAL_MARKERS {
+            let inner = &marker[1..marker.len() - 1];
+            let close = format!("</{inner}>");
+            if self.body.contains(marker) || self.body.contains(&close) {
+                return Err(SpecialBlockError::new(
+                    "plugin block body must be sanitized and must not contain special marker tags",
+                ));
+            }
+        }
+        if let Some(data) = &self.data {
+            validate_plugin_data(data)?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_plugin_data(value: &JsonValue) -> Result<(), SpecialBlockError> {
+    fn walk(value: &JsonValue, depth: usize) -> Result<(), SpecialBlockError> {
+        if depth > PLUGIN_DATA_MAX_DEPTH {
+            return Err(SpecialBlockError::new(
+                "plugin block data exceeds maximum nesting depth",
+            ));
+        }
+        match value {
+            JsonValue::Null => Err(SpecialBlockError::new(
+                "plugin block data must not contain null",
+            )),
+            JsonValue::Float(_) => Err(SpecialBlockError::new(
+                "plugin block data must not contain floats",
+            )),
+            JsonValue::Bool(_)
+            | JsonValue::Integer(_)
+            | JsonValue::Unsigned(_)
+            | JsonValue::String(_) => Ok(()),
+            JsonValue::Array(values) => {
+                for item in values {
+                    walk(item, depth + 1)?;
+                }
+                Ok(())
+            }
+            JsonValue::Object(entries) => {
+                for item in entries.values() {
+                    walk(item, depth + 1)?;
+                }
+                Ok(())
+            }
+        }
+    }
+    walk(value, 0)?;
+    let size = value.to_canonical_json_string().len();
+    if size > PLUGIN_BLOCK_MAX_DATA_BYTES {
+        return Err(SpecialBlockError::new(format!(
+            "plugin block data exceeds {PLUGIN_BLOCK_MAX_DATA_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
 /// Strongly typed special block payload (one variant per kind).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum SpecialPayload {
     /// `MemoryContext`.
     MemoryContext(MemoryContextPayload),
@@ -747,6 +967,8 @@ pub enum SpecialPayload {
     JobNotification(JobNotificationPayload),
     /// `SubagentNotification`.
     SubagentNotification(SubagentNotificationPayload),
+    /// Generic `Plugin` block envelope.
+    Plugin(PluginBlockPayload),
 }
 
 impl SpecialPayload {
@@ -767,26 +989,32 @@ impl SpecialPayload {
             Self::SubagentPrompt(_) => SpecialKind::SubagentPrompt,
             Self::JobNotification(_) => SpecialKind::JobNotification,
             Self::SubagentNotification(_) => SpecialKind::SubagentNotification,
+            Self::Plugin(_) => SpecialKind::Plugin,
         }
     }
 
     /// Stable marker for this payload.
-    pub fn marker(&self) -> &'static str {
+    pub fn marker(&self) -> String {
         match self {
-            Self::MemoryContext(_) => MEMORY_CONTEXT_MARKER,
-            Self::MemoryChange(_) => MEMORY_CHANGE_MARKER,
-            Self::ToolPermissions(_) => TOOL_PERMISSIONS_MARKER,
-            Self::ToolUnavailable(_) => TOOL_UNAVAILABLE_MARKER,
-            Self::BackgroundTaskSnapshot(_) => BACKGROUND_TASK_SNAPSHOT_MARKER,
-            Self::UnfinishedToolCalls(_) => UNFINISHED_TOOL_CALLS_MARKER,
-            Self::ForkHint(_) => FORK_HINT_MARKER,
-            Self::RestartNotice(_) => RESTART_NOTICE_MARKER,
-            Self::ErrorContext(_) => ERROR_CONTEXT_MARKER,
-            Self::Correction(_) => CORRECTION_MARKER,
-            Self::TaskInstruction(payload) => payload.task_kind.marker(),
-            Self::SubagentPrompt(_) => SUBAGENT_PROMPT_MARKER,
-            Self::JobNotification(_) => JOB_NOTIFICATION_MARKER,
-            Self::SubagentNotification(_) => SUBAGENT_NOTIFICATION_MARKER,
+            Self::MemoryContext(_) => MEMORY_CONTEXT_MARKER.to_owned(),
+            Self::MemoryChange(_) => MEMORY_CHANGE_MARKER.to_owned(),
+            Self::ToolPermissions(_) => TOOL_PERMISSIONS_MARKER.to_owned(),
+            Self::ToolUnavailable(_) => TOOL_UNAVAILABLE_MARKER.to_owned(),
+            Self::BackgroundTaskSnapshot(_) => BACKGROUND_TASK_SNAPSHOT_MARKER.to_owned(),
+            Self::UnfinishedToolCalls(_) => UNFINISHED_TOOL_CALLS_MARKER.to_owned(),
+            Self::ForkHint(_) => FORK_HINT_MARKER.to_owned(),
+            Self::RestartNotice(_) => RESTART_NOTICE_MARKER.to_owned(),
+            Self::ErrorContext(_) => ERROR_CONTEXT_MARKER.to_owned(),
+            Self::Correction(_) => CORRECTION_MARKER.to_owned(),
+            Self::TaskInstruction(payload) => payload.task_kind.marker().to_owned(),
+            Self::SubagentPrompt(_) => SUBAGENT_PROMPT_MARKER.to_owned(),
+            Self::JobNotification(_) => JOB_NOTIFICATION_MARKER.to_owned(),
+            Self::SubagentNotification(_) => SUBAGENT_NOTIFICATION_MARKER.to_owned(),
+            Self::Plugin(payload) => raw_plugin_marker(
+                &payload.plugin_id,
+                &payload.plugin_kind,
+                SPECIAL_FORMAT_VERSION,
+            ),
         }
     }
 
@@ -883,6 +1111,10 @@ impl SpecialPayload {
                 payload.description = payload.description.map(|value| clean(&value));
                 payload.body = clean(&payload.body);
                 Self::SubagentNotification(payload)
+            }
+            Self::Plugin(mut payload) => {
+                payload.body = clean(&payload.body);
+                Self::Plugin(payload)
             }
         }
     }
@@ -1038,6 +1270,7 @@ impl SpecialPayload {
                 }
                 Ok(())
             }
+            Self::Plugin(payload) => payload.validate(),
         }
     }
 
@@ -1135,6 +1368,9 @@ impl SpecialPayload {
                     strings.push(description.as_str());
                 }
             }
+            Self::Plugin(payload) => {
+                strings.push(payload.body.as_str());
+            }
         }
         strings.iter().any(|value| value.contains(marker))
     }
@@ -1208,7 +1444,7 @@ fn require_non_empty(label: &str, value: &str) -> Result<(), SpecialBlockError> 
 }
 
 /// A canonical special block: one `ContentBlock::Special` value.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SpecialBlock {
     /// Special kind.
     pub kind: SpecialKind,
@@ -1227,7 +1463,7 @@ impl SpecialBlock {
     pub fn new(payload: SpecialPayload, provenance: Provenance) -> Result<Self, SpecialBlockError> {
         let block = Self {
             kind: payload.kind(),
-            marker: payload.marker().to_owned(),
+            marker: payload.marker(),
             provenance,
             format_version: SPECIAL_FORMAT_VERSION,
             payload,
@@ -1255,6 +1491,21 @@ impl SpecialBlock {
             ));
         }
         validate_special_provenance(&self.provenance)?;
+        match (&self.payload, &self.provenance) {
+            (SpecialPayload::Plugin(payload), Provenance::Plugin { plugin_id })
+                if plugin_id == &payload.plugin_id => {}
+            (SpecialPayload::Plugin(_), _) => {
+                return Err(SpecialBlockError::new(
+                    "plugin block provenance must be plugin with matching plugin_id",
+                ));
+            }
+            (_, Provenance::Plugin { .. }) => {
+                return Err(SpecialBlockError::new(
+                    "plugin provenance is only valid for Plugin blocks",
+                ));
+            }
+            _ => {}
+        }
         self.payload.validate()?;
         if self.payload.contains_marker(self.marker.as_str()) {
             return Err(SpecialBlockError::new(

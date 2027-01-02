@@ -5,8 +5,8 @@
 use crate::error::StorageError;
 use rusqlite::Connection;
 
-/// Current v0 storage schema version (P1a plugin ledger/core state schema).
-pub const CURRENT_SCHEMA_VERSION: u32 = 4;
+/// Current v0 storage schema version (P1b Plugin block envelope schema).
+pub const CURRENT_SCHEMA_VERSION: u32 = 5;
 
 const REQUIRED_TABLES: [&str; 23] = [
     "schema_meta",

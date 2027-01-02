@@ -48,7 +48,7 @@ fn inv_pers_11_special_block_roundtrip_rebuild_and_fail_closed_validation() {
     let bot_id = setup_bot(&storage, &ids, &mut clock);
     let thread_id = ids.next_thread_id();
     let mut head = create_thread(&storage, &ids, &mut clock, &bot_id, &thread_id, vec![]);
-    assert_eq!(storage.schema_version().unwrap(), 4);
+    assert_eq!(storage.schema_version().unwrap(), 5);
     assert_eq!(storage.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
 
     let special = special_memory_message(

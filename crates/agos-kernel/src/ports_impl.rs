@@ -325,6 +325,13 @@ impl HookHost for Core {
         let Some(meta) = self.thread_meta(id) else {
             return Err(HostError::NotFound);
         };
+        let lock = self.bot_lifecycle_lock(&meta.bot_id);
+        let _guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(meta) = self.thread_meta(id) else {
+            return Err(HostError::NotFound);
+        };
         if self.bot_deleted(&meta.bot_id) {
             return Err(HostError::Conflict(format!(
                 "bot {} is deleted",

@@ -305,6 +305,21 @@ impl BotPlugin for FollowPlugin {
         self.state.log(format!("shutdown:{}", ctx.reason.as_str()));
         Ok(())
     }
+    fn cancel_thread_work(
+        &self,
+        thread_id: &ThreadId,
+        reason: &str,
+        _wake: bool,
+    ) -> Vec<ToolCallId> {
+        self.state.log(format!("cancel_work:{thread_id}:{reason}"));
+        Vec::new()
+    }
+    fn converge_closed_threads(&self, closed: &[ThreadId]) -> Result<(), PluginError> {
+        for thread_id in closed {
+            self.state.log(format!("converge:{thread_id}"));
+        }
+        Ok(())
+    }
 }
 
 struct FollowTool {
@@ -608,6 +623,21 @@ fn followup_b1_once_settle_close_terminate_delete_bot_and_ephemeral_retire() {
         state2.logs_matching(&format!("hook:thread_closed:{ephemeral}")),
         1
     );
+    assert!(wait_log(&state2, &format!("converge:{ephemeral}"), 1));
+    let logs = state2.logs.lock().unwrap().clone();
+    let cancel = logs
+        .iter()
+        .position(|entry| entry.starts_with(&format!("cancel_work:{ephemeral}:")))
+        .expect("ephemeral cancel work log");
+    let closed = logs
+        .iter()
+        .position(|entry| entry == &format!("hook:thread_closed:{ephemeral}"))
+        .expect("ephemeral thread closed log");
+    let converge = logs
+        .iter()
+        .position(|entry| entry == &format!("converge:{ephemeral}"))
+        .expect("ephemeral converge log");
+    assert!(cancel < closed && closed < converge, "logs: {logs:?}");
     kernel2.shutdown().unwrap();
 }
 

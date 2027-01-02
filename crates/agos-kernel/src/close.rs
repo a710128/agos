@@ -5,9 +5,10 @@
 use crate::core::Core;
 use crate::error::KernelError;
 use agos_bot::{BotThreadHost, CloseOp, CloseRequest};
-use agos_domain::ThreadId;
+use agos_domain::{BotId, ThreadId};
 use agos_scheduler::SchedulerCommand;
 use agos_thread::LifecycleState;
+use std::collections::BTreeMap;
 
 impl Core {
     pub(crate) fn terminate_thread(
@@ -165,23 +166,24 @@ impl Core {
         };
         let mut retired = Vec::new();
         for id in ids.into_iter().rev() {
-            if self.retire_ephemeral_id(&id) {
-                retired.push(id);
+            if let Some(bot_id) = self.retire_ephemeral_id(&id) {
+                retired.push((id, bot_id));
             }
         }
         if !retired.is_empty() {
-            self.converge_closed(&retired);
+            self.converge_closed_pairs(&retired);
         }
-        retired
+        retired.into_iter().map(|(id, _)| id).collect()
     }
 
-    pub(crate) fn retire_ephemeral_id(&self, thread_id: &ThreadId) -> bool {
-        let Some(meta) = self.thread_meta(thread_id) else {
-            return false;
-        };
+    pub(crate) fn retire_ephemeral_id(&self, thread_id: &ThreadId) -> Option<BotId> {
+        let meta = self.thread_meta(thread_id)?;
         if !meta.kind.is_ephemeral() {
-            return false;
+            return None;
         }
+        // Capture the owning Bot before removing the directory node so converge
+        // and plugin mask cleanup still run for ephemeral threads.
+        let bot_id = meta.bot_id;
         // Remove the directory node first: non-leaf/unknown ephemeral nodes must
         // fail without changing thread lifecycle, active work, or subscriptions.
         let removed = {
@@ -192,45 +194,68 @@ impl Core {
             directory.remove_thread(thread_id)
         };
         if !removed {
-            return false;
+            return None;
         }
         let thread = self.registry_get(thread_id);
         if let Some(thread) = &thread {
             thread.fence_in_flight();
             thread.cancel_active_token();
+        }
+        // Cancel extension/plugin work before observation hooks so shutdown
+        // ordering matches durable closes.
+        for runtime in self.extension_runtimes() {
+            let _ = runtime.cancel_thread_work(thread_id, "thread retired", false);
+        }
+        let _ = self.plugin_cancel_thread_work_for_bot(&bot_id, thread_id, "thread retired", false);
+        self.scheduler_submit_lossy(SchedulerCommand::Cancel {
+            thread_id: thread_id.clone(),
+        });
+        if let Some(thread) = &thread {
             thread.notify_ephemeral_retired();
             for subscription in self.take_subscriptions(thread_id) {
                 thread.unsubscribe(&subscription);
             }
         }
-        for runtime in self.extension_runtimes() {
-            let _ = runtime.cancel_thread_work(thread_id, "thread retired", false);
-        }
-        let _ = self.plugin_cancel_thread_work(thread_id, "thread retired", false);
-        self.scheduler_submit_lossy(SchedulerCommand::Cancel {
-            thread_id: thread_id.clone(),
-        });
         self.registry_remove(thread_id);
-        true
+        Some(bot_id)
     }
 
     pub(crate) fn retire_thread_internal(&self, thread_id: &ThreadId) -> Result<(), KernelError> {
-        if self.retire_ephemeral_id(thread_id) {
-            self.converge_closed(std::slice::from_ref(thread_id));
+        if let Some(bot_id) = self.retire_ephemeral_id(thread_id) {
+            self.converge_closed_pairs(&[(thread_id.clone(), bot_id)]);
         }
         Ok(())
     }
 
-    fn converge_closed(&self, closed: &[ThreadId]) {
+    pub(crate) fn converge_closed_pairs(&self, closed: &[(ThreadId, BotId)]) {
+        let ids: Vec<ThreadId> = closed.iter().map(|(id, _)| id.clone()).collect();
         for runtime in self.extension_runtimes() {
-            let _ = runtime.converge_closed_threads(closed);
+            let _ = runtime.converge_closed_threads(&ids);
         }
-        self.plugin_converge_closed_threads(closed);
-        for thread_id in closed {
-            if let Some(meta) = self.thread_meta(thread_id) {
-                self.plugin_thread_closed(&meta.bot_id, thread_id);
+        let mut by_bot: BTreeMap<BotId, Vec<ThreadId>> = BTreeMap::new();
+        for (thread_id, bot_id) in closed {
+            by_bot
+                .entry(bot_id.clone())
+                .or_default()
+                .push(thread_id.clone());
+        }
+        for (bot_id, threads) in by_bot {
+            self.plugin_converge_closed_threads_for_bot(&bot_id, &threads);
+            for thread_id in &threads {
+                self.plugin_thread_closed(&bot_id, thread_id);
             }
         }
+    }
+
+    fn converge_closed(&self, closed: &[ThreadId]) {
+        let pairs: Vec<(ThreadId, BotId)> = closed
+            .iter()
+            .filter_map(|thread_id| {
+                self.thread_meta(thread_id)
+                    .map(|meta| (thread_id.clone(), meta.bot_id))
+            })
+            .collect();
+        self.converge_closed_pairs(&pairs);
     }
 }
 

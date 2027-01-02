@@ -115,6 +115,15 @@ fn payloads(g: &DeterministicIdGenerator) -> Vec<SpecialPayload> {
             description: Some("task".to_owned()),
             body: "result".to_owned(),
         }),
+        SpecialPayload::Plugin(
+            PluginBlockPayload::new(
+                "probe",
+                "probe.notice",
+                "plugin visible body",
+                Some(serde_json::from_value(json!({"kind": "probe"})).expect("json value")),
+            )
+            .expect("plugin payload"),
+        ),
     ]
 }
 
@@ -125,12 +134,18 @@ fn special_message(
 ) -> Message {
     let provenance = match &payload {
         SpecialPayload::MemoryContext(_) | SpecialPayload::MemoryChange(_) => Provenance::Memory,
+        SpecialPayload::Plugin(payload) => Provenance::Plugin {
+            plugin_id: payload.plugin_id.clone(),
+        },
         _ => Provenance::System,
     };
     let block = SpecialBlock::new(payload, provenance).expect("valid special block");
     let thread_id = g.next_thread_id();
     let source = match &block.payload {
         SpecialPayload::MemoryContext(_) | SpecialPayload::MemoryChange(_) => MessageSource::Memory,
+        SpecialPayload::Plugin(payload) => MessageSource::Plugin {
+            plugin_id: payload.plugin_id.clone(),
+        },
         _ => MessageSource::System,
     };
     Message::from_parts(
@@ -147,20 +162,38 @@ fn special_message(
 }
 
 #[test]
-fn inv_mod_6_render_all_14_kinds_marker_once_deterministic() {
-    // INV-MOD-6: all 14 special blocks render with their stable marker exactly once.
+fn inv_mod_6_render_all_14_core_and_plugin_kinds_marker_once_deterministic() {
+    // INV-MOD-6 / INV-PLG-8: all core special blocks render with their stable
+    // marker exactly once; Plugin blocks use render_plugin_block and never
+    // render data into model-visible text.
     let g = generator();
     let all = payloads(&g);
     assert_eq!(all.len(), SpecialKind::ALL.len());
     for payload in all {
         let kind = payload.kind();
-        let rendered = render_special_block(kind, &payload).expect("render");
         let marker = payload.marker();
-        assert_eq!(rendered.matches(marker).count(), 1, "kind {kind}");
-        assert!(rendered.starts_with(marker));
+        let rendered = match &payload {
+            SpecialPayload::Plugin(plugin) => {
+                let rendered = render_plugin_block(plugin).expect("render plugin");
+                assert!(rendered.contains(plugin.body.as_str()));
+                assert!(
+                    !rendered.contains("\"kind\""),
+                    "data must not render: {rendered}"
+                );
+                assert!(render_special_block(kind, &payload).is_err());
+                rendered
+            }
+            _ => render_special_block(kind, &payload).expect("render"),
+        };
+        assert_eq!(rendered.matches(&marker).count(), 1, "kind {kind}");
+        assert!(rendered.starts_with(&marker));
         assert_eq!(
             rendered,
-            render_special_block(kind, &payload).expect("render again")
+            match &payload {
+                SpecialPayload::Plugin(payload) =>
+                    render_plugin_block(payload).expect("render again"),
+                _ => render_special_block(kind, &payload).expect("render again"),
+            }
         );
         match &payload {
             SpecialPayload::MemoryContext(payload) => {
@@ -361,7 +394,7 @@ fn inv_mod_6_sanitized_special_text_renders_outer_marker_exactly_once() {
         let marker = sanitized.marker();
         let rendered = render_special_block(kind, &sanitized).expect("render sanitized");
         assert_eq!(
-            rendered.matches(marker).count(),
+            rendered.matches(&marker).count(),
             1,
             "outer marker must appear exactly once once sanitized: {rendered}"
         );

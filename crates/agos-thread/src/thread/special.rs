@@ -6,8 +6,8 @@ use crate::plugin_hooks::{
     ThreadHookStage,
 };
 use agos_domain::{
-    CoreHookOutcome, EventPayload, ItemType, SpecialBlock, SpecialBlockError, SpecialKind,
-    SpecialPayload, validate_special_message,
+    CoreHookOutcome, EventPayload, ItemType, PluginBlockPayload, SpecialBlock, SpecialBlockError,
+    SpecialKind, SpecialPayload, validate_special_message,
 };
 use std::collections::BTreeSet;
 
@@ -206,26 +206,73 @@ fn collect_core_blocks(
     }
 }
 
-fn reject_plugin_drafts(drafts: &[PluginBlockDraft], diagnostics: &mut Vec<String>) -> bool {
-    if drafts.is_empty() {
-        return false;
-    }
+#[allow(clippy::too_many_arguments)]
+fn collect_plugin_blocks(
+    drafts: Vec<PluginBlockDraft>,
+    plugin_id: &str,
+    thread_id: &ThreadId,
+    created_at: Timestamp,
+    ids: &dyn agos_domain::IdGenerator,
+    seen: &mut Vec<(MessageSource, Provenance, SpecialPayload)>,
+    messages: &mut Vec<Message>,
+    diagnostics: &mut Vec<String>,
+) {
+    let source = MessageSource::Plugin {
+        plugin_id: plugin_id.to_owned(),
+    };
+    let provenance = Provenance::Plugin {
+        plugin_id: plugin_id.to_owned(),
+    };
     for draft in drafts {
-        if draft.plugin_kind.trim().is_empty() || draft.body.trim().is_empty() {
-            diagnostics.push("plugin block draft has empty kind/body".to_owned());
-        } else {
-            diagnostics.push(format!(
-                "plugin block draft {} rejected until P1b Plugin envelope is enabled",
-                draft.plugin_kind
-            ));
+        let body = agos_domain::sanitize_special_text(&draft.body);
+        let payload = match PluginBlockPayload::new(
+            plugin_id.to_owned(),
+            draft.plugin_kind,
+            body,
+            draft.data,
+        ) {
+            Ok(payload) => payload,
+            Err(error) => {
+                diagnostics.push(format!("invalid plugin block draft: {error}"));
+                continue;
+            }
+        };
+        let special = SpecialPayload::Plugin(payload.clone());
+        if seen
+            .iter()
+            .any(|(existing_source, existing_provenance, existing_payload)| {
+                existing_source == &source
+                    && existing_provenance == &provenance
+                    && existing_payload == &special
+            })
+        {
+            continue;
+        }
+        let id = ids.next_message_id();
+        match build_special_message(
+            thread_id,
+            id,
+            source.clone(),
+            provenance.clone(),
+            special.clone(),
+            false,
+            "",
+            None,
+            created_at,
+        ) {
+            Ok(message) => {
+                seen.push((source.clone(), provenance.clone(), special));
+                messages.push(message);
+            }
+            Err(error) => diagnostics.push(error.to_string()),
         }
     }
-    true
 }
 
 #[allow(clippy::too_many_arguments)]
 fn accept_proposal_set(
     set: ProposalSet,
+    plugin_id: &str,
     allowed: &BTreeSet<SpecialKind>,
     thread_id: &ThreadId,
     created_at: Timestamp,
@@ -234,7 +281,20 @@ fn accept_proposal_set(
     messages: &mut Vec<Message>,
     diagnostics: &mut Vec<String>,
 ) -> bool {
-    reject_plugin_drafts(&set.blocks, diagnostics);
+    if let Err(error) = agos_domain::validate_plugin_id(plugin_id) {
+        diagnostics.push(format!("invalid plugin block owner: {error}"));
+        return false;
+    }
+    collect_plugin_blocks(
+        set.blocks,
+        plugin_id,
+        thread_id,
+        created_at,
+        ids,
+        seen,
+        messages,
+        diagnostics,
+    );
     collect_core_blocks(
         set.core_blocks,
         allowed,
@@ -281,6 +341,7 @@ pub(crate) fn accept_plugin_results(
         })
         .collect();
     for result in results {
+        let owner_plugin_id = result.plugin_id.clone();
         let mut messages = Vec::new();
         let mut diagnostics = Vec::new();
         let mut produced = false;
@@ -309,6 +370,7 @@ pub(crate) fn accept_plugin_results(
                 ) => {
                     produced = accept_proposal_set(
                         set,
+                        &owner_plugin_id,
                         &result.allowed_core_blocks,
                         thread_id,
                         created_at,
@@ -326,6 +388,7 @@ pub(crate) fn accept_plugin_results(
                     };
                     produced = accept_proposal_set(
                         set,
+                        &owner_plugin_id,
                         &result.allowed_core_blocks,
                         thread_id,
                         created_at,

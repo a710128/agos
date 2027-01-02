@@ -313,28 +313,35 @@ impl Kernel {
         let core = self.recovered_core()?;
         let meta = core.thread_meta(thread_id).ok_or(KernelError::NotFound)?;
         let lock = core.bot_lifecycle_lock(&meta.bot_id);
-        let _guard = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let meta = core.thread_meta(thread_id).ok_or(KernelError::NotFound)?;
-        if core.bot_deleted(&meta.bot_id) {
-            return Err(KernelError::Conflict(format!(
-                "bot {} is deleted",
-                meta.bot_id
-            )));
-        }
-        let thread = core.registry_get(thread_id).ok_or(KernelError::NotFound)?;
-        if thread.lifecycle_state() != LifecycleState::Active {
-            return Err(KernelError::Conflict(format!(
-                "thread {thread_id} is not active"
-            )));
-        }
-        let needs_admission = item.wake && thread.needs_new_turn_schedule();
-        let reserved = if needs_admission {
-            core.ensure_send_admission(thread_id)?
-        } else {
-            false
+        let (thread, reserved) = {
+            let _guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let meta = core.thread_meta(thread_id).ok_or(KernelError::NotFound)?;
+            if core.bot_deleted(&meta.bot_id) {
+                return Err(KernelError::Conflict(format!(
+                    "bot {} is deleted",
+                    meta.bot_id
+                )));
+            }
+            let thread = core.registry_get(thread_id).ok_or(KernelError::NotFound)?;
+            if thread.lifecycle_state() != LifecycleState::Active {
+                return Err(KernelError::Conflict(format!(
+                    "thread {thread_id} is not active"
+                )));
+            }
+            let needs_admission = item.wake && thread.needs_new_turn_schedule();
+            let reserved = if needs_admission {
+                core.ensure_send_admission(thread_id)?
+            } else {
+                false
+            };
+            (thread, reserved)
         };
+        // Activation runs inline on the lane and may invoke plugins that take
+        // the Bot lifecycle lock (for example spawning an owned task), so the
+        // lock is released before waiting for the lane reply. Delete-gate
+        // validation above still serializes the admission decision.
         match thread.enqueue_inbox_sync(item) {
             Ok(stored) => Ok(stored),
             Err(error) => {

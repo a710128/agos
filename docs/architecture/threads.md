@@ -133,11 +133,11 @@ pub trait ThreadHost: Send + Sync {
     fn submit_lane(&self, thread: ThreadId, cmd: ThreadCommand);
     fn spawn_blocking(&self, job: Box<dyn FnOnce() + Send>);
     fn schedule_timer(&self, key: TimerKey, at: Instant) -> TimerGuard;
-    fn request_wake(&self, thread: ThreadId);
-    fn slot_released(&self, thread: ThreadId);
+    fn request_wake(&self, thread: ThreadId); fn slot_released(&self, thread: ThreadId);
     fn begin_wait(&self, parent: ThreadId, child: ThreadId, call: ToolCallId) -> WaitOutcome;
     fn end_wait(&self, parent: ThreadId, child: ThreadId, call: ToolCallId);
     fn schedule_retry(&self, thread: ThreadId, at: Instant);
+    fn begin_tools(&self, thread: ThreadId) {} fn end_tools(&self, thread: ThreadId) {} fn record_diagnostic(&self, message: String) {}
     fn fork_from_point(&self, point: ForkPoint, opts: ForkOptions) -> Result<ThreadId, ForkError>;
     fn history(&self, q: HistoryQuery) -> Result<HistoryPage, HistoryError>;
     fn ids(&self) -> &dyn IdGenerator; fn now(&self) -> Timestamp;
@@ -193,7 +193,7 @@ pub trait HookHost: Send + Sync {
 ## 实现入口
 
 - `agos-thread`（`Spec: docs/architecture/threads.md`）：状态机/lane/inbox/turn/step/线程生命周期与 hook 调用接缝（绑定由 `agos-plugin` 注册重建，见 [`plugins.md`](plugins.md)）/HistoryChain/轻量 fork 与 init 核心 special blocks/gate/settled/核心端口 trait 定义/核心账本同批写入入口与核心状态。
-- S8 基线实现 14 类 special block；P1a 已落地核心执行账本/核心状态/插件状态隔离与 Thread 生命周期 hook 注册（核心 10 类 + 核心账本/核心状态，插件不写核心状态），P1b/P2/P3 按 [`../roadmap.md`](../roadmap.md) 继续落地 Plugin 信封与迁移，测试要点见 [`testing.md`](testing.md)。
+- S8 基线实现 14 类 special block；P1a 已落地核心执行账本/核心状态/插件状态隔离与 Thread 生命周期 hook 注册；P1b 已落地通用 `SpecialKind::Plugin` 信封全链路（plugin hook/owned task `enqueue_plugin_block`/`own_blocks`、用户/插件源与 provenance、同批块+账本+核心状态、fork/restore 共享前缀与未知旧块通用读取）；P2/P3 按 [`../roadmap.md`](../roadmap.md) 继续迁移 memory/tools，测试要点见 [`testing.md`](testing.md)。
 
 ## 待定问题
 

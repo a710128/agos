@@ -157,15 +157,49 @@ impl PluginHost for PluginHostImpl {
     fn own_blocks(
         &self,
         thread: &ThreadId,
-        _query: &OwnBlockQuery,
+        query: &OwnBlockQuery,
     ) -> Result<Vec<PluginBlockView>, HostError> {
         let core = self.core()?;
         if core.bot_deleted(&self.bot_id) {
             return Err(HostError::Conflict("bot is deleted".to_owned()));
         }
         self.check_thread_owned(&core, thread)?;
-        // Plugin block envelope lands in P1b; generic host API is stable and empty in P1a.
-        Ok(Vec::new())
+        if query.limit == Some(0) {
+            return Ok(Vec::new());
+        }
+        let history = <Core as agos_thread::HookHost>::full_history(&core, &self.bot_id, thread)?;
+        let mut views = Vec::new();
+        for message in history.iter_messages() {
+            for block in &message.content {
+                let agos_domain::ContentBlock::Special(special) = block else {
+                    continue;
+                };
+                let agos_domain::SpecialPayload::Plugin(payload) = &special.payload else {
+                    continue;
+                };
+                if payload.plugin_id != self.plugin_id.as_str() {
+                    continue;
+                }
+                if let Some(kind) = &query.plugin_kind
+                    && &payload.plugin_kind != kind
+                {
+                    continue;
+                }
+                views.push(PluginBlockView {
+                    message_id: message.id.clone(),
+                    plugin_id: self.plugin_id.clone(),
+                    plugin_kind: payload.plugin_kind.clone(),
+                    format_version: special.format_version,
+                    marker: special.marker.clone(),
+                    body: payload.body.clone(),
+                    data: payload.data.clone(),
+                });
+                if query.limit.is_some_and(|limit| views.len() >= limit) {
+                    return Ok(views);
+                }
+            }
+        }
+        Ok(views)
     }
     fn hook_ledger(
         &self,
@@ -286,7 +320,7 @@ impl PluginHost for PluginHostImpl {
         &self,
         thread: &ThreadId,
         draft: PluginBlockDraft,
-        _opts: EnqueueOptions,
+        opts: EnqueueOptions,
     ) -> Result<MessageId, HostError> {
         let core = self.core()?;
         if !core.plugin_has_capability(&self.plugin_id, agos_plugin::Capability::SpecialBlocks) {
@@ -295,6 +329,16 @@ impl PluginHost for PluginHostImpl {
             ));
         }
         self.ensure_committed()?;
+        let Some(meta) = core.thread_meta(thread) else {
+            return Err(HostError::NotFound);
+        };
+        if meta.bot_id != self.bot_id {
+            return Err(HostError::Conflict("cross-bot thread access".to_owned()));
+        }
+        let lock = core.bot_lifecycle_lock(&self.bot_id);
+        let _guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if core.bot_deleted(&self.bot_id) {
             return Err(HostError::Conflict("bot is deleted".to_owned()));
         }
@@ -307,6 +351,9 @@ impl PluginHost for PluginHostImpl {
         let Some(live) = core.registry_get(thread) else {
             return Err(HostError::NotFound);
         };
+        if live.lifecycle_state() != agos_thread::LifecycleState::Active {
+            return Err(HostError::Conflict("thread is not active".to_owned()));
+        }
         let info = live.info_view();
         let owned = info.created_by_plugin.as_ref() == Some(&self.plugin_id);
         if !owned
@@ -317,14 +364,38 @@ impl PluginHost for PluginHostImpl {
                 "enqueue_plugin_block requires an owned task thread or registered hooks".to_owned(),
             ));
         }
-        if draft.plugin_kind.trim().is_empty() || draft.body.trim().is_empty() {
-            return Err(HostError::Invalid(
-                "plugin block draft requires non-empty plugin_kind and body".to_owned(),
-            ));
-        }
-        Err(HostError::Invalid(
-            "Plugin special block envelope is reserved for P1b".to_owned(),
-        ))
+        let body = agos_domain::sanitize_special_text(&draft.body);
+        let payload = agos_domain::PluginBlockPayload::new(
+            self.plugin_id.as_str().to_owned(),
+            draft.plugin_kind,
+            body,
+            draft.data,
+        )
+        .map_err(|error| HostError::Invalid(error.to_string()))?;
+        let plugin_id = self.plugin_id.as_str().to_owned();
+        let block = agos_domain::SpecialBlock::new(
+            agos_domain::SpecialPayload::Plugin(payload),
+            agos_domain::Provenance::Plugin {
+                plugin_id: plugin_id.clone(),
+            },
+        )
+        .map_err(|error| HostError::Invalid(error.to_string()))?;
+        let id = core.ids().next_message_id();
+        let item = agos_domain::InboxItem::from_parts(
+            id.clone(),
+            agos_domain::ItemType::Synthetic,
+            opts.delivery,
+            opts.wake,
+            agos_domain::MessageSource::Plugin { plugin_id },
+            vec![agos_domain::ContentBlock::special(block)],
+            "",
+            None,
+            core.now(),
+        );
+        agos_domain::validate_special_inbox_item(&item)
+            .map_err(|error| HostError::Invalid(error.to_string()))?;
+        live.submit_command(agos_thread::ThreadCommand::EnqueueInbox { item });
+        Ok(id)
     }
     fn spawn_task_thread(&self, spec: TaskSpec) -> Result<ThreadId, HostError> {
         let core = self.core()?;

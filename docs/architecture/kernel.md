@@ -107,7 +107,7 @@ let kernel = Kernel::assemble(ports, PluginRegistry::try_from_factories(factorie
 
 - `agos-kernel`（`Spec: docs/architecture/kernel.md`）：两阶段构造、`PluginRegistry` 装配、注册表、facade、端口实现、Bot 插件注册记录/实例/generation 管理、动态注册协调、hook 注册/执行与 lane 账本写入接线、idle/shutdown、启动恢复固定顺序与失败回滚；P1a 已由 server/bench 组合根按 tools → memory 注入编译内置 `PluginFactory` 列表，过渡期内部测试仍可使用旧 `KernelHooks` 夹具，P3 删除。
 - `agos-bot`（`Spec: docs/architecture/kernel.md`）：Bot 聚合/生命周期事件、插件注册记录/实例管理、所有权树、级联与收敛计划、`BotThreadHost`；P2 后无 memory 代码/`std::fs`（memory 归 `agos-plugin-memory`）；当前 P1a 基线仍含 `agos-bot::memory`，P2 迁出。
-- S3–S8 已落地两阶段构造、端口实现、hook 装配/恢复、memory 接入、server 组合根与 S8 special blocks；P1a 已落地 `agos-plugin` 最小框架、Bot 插件注册/动态 generation、Thread 生命周期 hook 注册、核心执行账本/核心状态与薄 tools/memory 适配器，server/bench 组合根通过 `PluginRegistry` 注入；旧外部 hook 适配暂作内部测试过渡兼容，P1b/P2/P3 按 [`../roadmap.md`](../roadmap.md) 继续删除（kernel 始终零 memory/tools 术语）。
+- S3–S8 已落地两阶段构造、端口实现、hook 装配/恢复、memory 接入、server 组合根与 S8 special blocks；P1a 已落地 `agos-plugin` 最小框架、Bot 插件注册/动态 generation、Thread 生命周期 hook 注册、核心执行账本/核心状态与薄 tools/memory 适配器，server/bench 组合根通过 `PluginRegistry` 注入；P1b 已接入通用 Plugin 块提案/`enqueue_plugin_block`/`own_blocks`/未知旧块恢复与 Bot 生命周期锁（spawn/wake/delete 串行化）；旧外部 hook 适配暂作内部测试过渡兼容，P2/P3 按 [`../roadmap.md`](../roadmap.md) 继续删除（kernel 始终零 memory/tools 术语）。
 
 ## 待定问题
 

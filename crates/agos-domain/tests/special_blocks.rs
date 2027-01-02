@@ -132,7 +132,20 @@ fn all_payloads(g: &DeterministicIdGenerator) -> Vec<SpecialPayload> {
             description: Some("subtask".to_owned()),
             body: "subagent result".to_owned(),
         }),
+        SpecialPayload::Plugin(
+            PluginBlockPayload::new(
+                "probe",
+                "probe.notice",
+                "plugin body",
+                Some(json_object(json!({"count": 2, "items": ["a", "b"]}))),
+            )
+            .expect("valid plugin payload"),
+        ),
     ]
+}
+
+fn json_object(value: serde_json::Value) -> JsonValue {
+    serde_json::from_value(value).expect("domain json value")
 }
 
 fn provenance_for(payload: &SpecialPayload) -> Provenance {
@@ -140,6 +153,9 @@ fn provenance_for(payload: &SpecialPayload) -> Provenance {
         SpecialPayload::MemoryContext(_) | SpecialPayload::MemoryChange(_) => Provenance::Memory,
         SpecialPayload::JobNotification(_) => Provenance::Tool {
             name: "fake_shell".to_owned(),
+        },
+        SpecialPayload::Plugin(payload) => Provenance::Plugin {
+            plugin_id: payload.plugin_id.clone(),
         },
         _ => Provenance::System,
     }
@@ -153,6 +169,9 @@ fn source_for(payload: &SpecialPayload) -> MessageSource {
         },
         SpecialPayload::SubagentNotification(payload) => MessageSource::Subthread {
             thread_id: payload.child_thread_id.clone(),
+        },
+        SpecialPayload::Plugin(payload) => MessageSource::Plugin {
+            plugin_id: payload.plugin_id.clone(),
         },
         _ => MessageSource::System,
     }
@@ -174,16 +193,18 @@ fn special_message(g: &DeterministicIdGenerator, block: SpecialBlock) -> Message
 }
 
 #[test]
-fn inv_mod_6_all_14_special_kinds_roundtrip_strict_wire_and_markers() {
-    // INV-MOD-6: single Special variant with closed 14-kind typed payload + stable marker.
+fn inv_mod_6_core_14_plus_plugin_roundtrip_strict_wire_and_markers() {
+    // INV-MOD-6 / INV-PLG-8: single Special variant with closed core 14 kinds
+    // plus the generic Plugin envelope typed payload and deterministic marker.
     let g = generator();
     let payloads = all_payloads(&g);
     assert_eq!(payloads.len(), SpecialKind::ALL.len());
+    assert_eq!(payloads.len(), 15);
     let mut seen_kinds = Vec::new();
     for payload in payloads {
         let kind = payload.kind();
         seen_kinds.push(kind);
-        let block = SpecialBlock::new(payload, provenance_for(&payload_for_kind(&kind)))
+        let block = SpecialBlock::new(payload.clone(), provenance_for(&payload))
             .expect("valid special block");
         assert_eq!(block.marker, block.payload.marker());
         let block_value = serde_json::to_value(&block).expect("serialize special block");
@@ -205,115 +226,6 @@ fn inv_mod_6_all_14_special_kinds_roundtrip_strict_wire_and_markers() {
     let mut expected = SpecialKind::ALL.to_vec();
     expected.sort();
     assert_eq!(seen_kinds, expected);
-}
-
-fn payload_for_kind(kind: &SpecialKind) -> SpecialPayload {
-    let g = generator();
-    let (_, thread_id, _, call_id, turn_id) = ids(&g);
-    match kind {
-        SpecialKind::MemoryContext => memory_context_payload(),
-        SpecialKind::MemoryChange => SpecialPayload::MemoryChange(MemoryChangeBlock {
-            from_revision: 0,
-            to_revision: 1,
-            tier: MemoryChangeTier::Files,
-            changes: vec![],
-            pages: vec![MemoryChangePage {
-                page: "facts.md".to_owned(),
-                kind: "facts".to_owned(),
-                summary: "changed".to_owned(),
-            }],
-            summary: None,
-        }),
-        SpecialKind::ToolPermissions => SpecialPayload::ToolPermissions(ToolPermissionsPayload {
-            allowed: vec!["a".to_owned()],
-            forbidden: vec![],
-            message: "msg".to_owned(),
-        }),
-        SpecialKind::ToolUnavailable => SpecialPayload::ToolUnavailable(ToolUnavailablePayload {
-            status: ToolUnavailableStatus::Unavailable,
-            message: TOOL_UNAVAILABLE_MESSAGE.to_owned(),
-            tools: vec!["t1".to_owned()],
-        }),
-        SpecialKind::BackgroundTaskSnapshot => {
-            SpecialPayload::BackgroundTaskSnapshot(BackgroundTaskSnapshotPayload {
-                source_thread_id: thread_id,
-                jobs: vec![BackgroundTaskJob {
-                    job_id: call_id.clone(),
-                    call_id: call_id.clone(),
-                    tool_name: "t".to_owned(),
-                    job_type: None,
-                    status: JobStatus::Running,
-                    child_thread_id: None,
-                    description: None,
-                }],
-            })
-        }
-        SpecialKind::UnfinishedToolCalls => {
-            SpecialPayload::UnfinishedToolCalls(UnfinishedToolCallsPayload {
-                calls: vec![UnfinishedToolCall {
-                    call_id: call_id.clone(),
-                    tool_name: "t".to_owned(),
-                    reason: UNFINISHED_TOOL_CALL_REASON.to_owned(),
-                }],
-            })
-        }
-        SpecialKind::ForkHint => SpecialPayload::ForkHint(ForkHintPayload {
-            source_thread_id: thread_id,
-            title: None,
-            message: FORK_HINT_MESSAGE.to_owned(),
-        }),
-        SpecialKind::RestartNotice => SpecialPayload::RestartNotice(RestartNoticePayload {
-            attempt: 1,
-            message: RESTART_NOTICE_MESSAGE.to_owned(),
-        }),
-        SpecialKind::ErrorContext => SpecialPayload::ErrorContext(ErrorContextPayload {
-            agos_code: Some("code".to_owned()),
-            message: "msg".to_owned(),
-            retryable: false,
-        }),
-        SpecialKind::Correction => SpecialPayload::Correction(CorrectionPayload {
-            previous_error: "err".to_owned(),
-            task_ref: CorrectionTaskRef {
-                root_turn_id: turn_id,
-                thread_id,
-                task_tag: None,
-            },
-            correction_attempt: 1,
-        }),
-        SpecialKind::TaskInstruction => SpecialPayload::TaskInstruction(TaskInstructionPayload {
-            task_kind: TaskInstructionKind::Recall,
-            task_version: "recall@2".to_owned(),
-            body: "instruction".to_owned(),
-        }),
-        SpecialKind::SubagentPrompt => SpecialPayload::SubagentPrompt(SubagentPromptPayload {
-            prompt: "prompt".to_owned(),
-            parent_thread_id: thread_id,
-            description: None,
-        }),
-        SpecialKind::JobNotification => SpecialPayload::JobNotification(JobNotificationPayload {
-            job_id: call_id.clone(),
-            call_id,
-            tool_name: "t".to_owned(),
-            status: JobNotificationStatus::Running,
-            notice: "job_running".to_owned(),
-            output: None,
-            error: None,
-            timeout: None,
-            truncated: None,
-            child_thread_id: None,
-            description: None,
-            restart_cancel: None,
-        }),
-        SpecialKind::SubagentNotification => {
-            SpecialPayload::SubagentNotification(SubagentNotificationPayload {
-                child_thread_id: thread_id.clone(),
-                parent_thread_id: Some(thread_id),
-                state: SubagentNotificationState::Failed,
-                description: None,
-                body: "body".to_owned(),
-            })
-        }
-    }
 }
 
 #[test]

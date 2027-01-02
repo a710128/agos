@@ -679,7 +679,7 @@ fn schema_old_data_directory_is_rejected_and_new_schema_version_matches() {
         )
         .unwrap();
     }
-    for old_version in ["1", "2", "3"] {
+    for old_version in ["1", "2", "3", "4"] {
         let dir_old = TempDir::new();
         let db_old = dir_old.db_path();
         {
@@ -727,5 +727,5 @@ fn schema_old_data_directory_is_rejected_and_new_schema_version_matches() {
     let dir3 = TempDir::new();
     let storage = open_manual(&dir3.db_path(), 4);
     assert_eq!(storage.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
-    assert_eq!(CURRENT_SCHEMA_VERSION, 4);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 5);
 }

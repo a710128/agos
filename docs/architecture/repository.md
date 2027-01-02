@@ -26,7 +26,7 @@
 | `agos-model` | L0 | 中性 `ModelDriver/ModelInput/ModelEvent/ModelError`/取消/确定性 Mock、静态 `SystemSection`、核心 10 类/Plugin 信封 special block 归一化/确定性渲染/净化/投影、`normalized_json`+`fingerprint`、未知旧块容忍 | `agos-domain`, `serde`, `serde_json` |
 | `agos-scheduler` | L0 | 纯策略调度核心：模型槽、优先级、等待边、重试等待、队列；单线程命令循环；定义 `DispatchSink/WakeSink`；无 IO/sleep/轮询 | `agos-domain` |
 | `agos-thread` | L0 | Thread 状态机/lane/inbox/turn/step/线程 lifecycle hook 调用接缝/恢复/终止/共享段链历史/轻量 fork/gate/逻辑 root turn settled/核心账本同批写入入口与核心状态；定义核心端口 trait 与任务类型（无插件状态写 API） | `agos-domain`, `agos-model` |
-| `agos-storage` | L0 | SQLite 适配：`event_log` 唯一真相、`history_segments`、`forks`、投影表（`thread_hook_ledger`/`thread_core_state`/`bot_plugins`，schema 4）、链组合查询、恢复快照、`load_history_graph`、rebuild、段图/账本/Plugin 块 fail-closed 校验、全局 FIFO writer | `agos-domain`, `rusqlite` |
+| `agos-storage` | L0 | SQLite 适配：`event_log` 唯一真相、`history_segments`、`forks`、投影表（`thread_hook_ledger`/`thread_core_state`/`bot_plugins`，schema 5；严格 Plugin 块 codec/校验）、链组合查询、恢复快照、`load_history_graph`、rebuild、段图/账本/Plugin 块 fail-closed 校验、全局 FIFO writer | `agos-domain`, `rusqlite` |
 | `agos-runtime-host` | L0 | 进程级宿主原语：共享执行池、全局定时线程、`SchedulerHost` 驱动循环；经注入 sink 投递调度决策；不持 thread 类型 | `agos-domain`, `agos-scheduler` |
 | `agos-kernel` | L1 | 薄编排：两阶段构造、`PluginRegistry` 装配、注册表、facade、Bot 插件注册/实例/generation 管理、动态注册协调、subscribe 接线、启动/恢复固定顺序与失败回滚、端口实现（`ThreadHost/HookHost/BotThreadHost`）、hook/工厂顺序注册、`wait_for_extension_idle`、retire/ephemeral 清理；零 memory/工具实现术语 | L0 全部 + `agos-bot` + `agos-plugin` |
 | `agos-bot` | L1 | 目标最终职责：Bot 聚合/生命周期事件、插件注册记录与实例管理、`BotDirectory` 所有权树、确定性级联与重启收敛计划、`BotThreadHost`；P2 后无 memory 模块/`std::fs`（当前 P1a 含 memory 模块、`MemorySubsystem` 与薄 `MemoryPluginFactory` 适配器，P2 迁往 `agos-plugin-memory`） | `agos-domain`, `agos-thread`, `agos-model`, `serde_json`, `agos-plugin`；不依赖 kernel/storage/tools/scheduler/plugin-memory |
@@ -125,7 +125,7 @@ L0: thread ─▶ domain, model            （不依赖 scheduler/storage/runtim
 
 - 根 `Cargo.toml`、`crates/*/Cargo.toml`、`crates/*/src/{lib,main}.rs`；`xtask/src/main.rs`（`Spec: docs/architecture/repository.md`）。
 - `scripts/check_deps.py`、`scripts/check_docs.py`、`scripts/check_docs_impact.py`；`.github/workflows/ci.yml`。
-- 业务实现按 roadmap S1–S9 落地：`agos-tools` S6a 完整库面、`agos-model-rig` S5b2 离线真实适配；S6b 已落地 `agos-server` 产品组合根/UDS/EventHub/config/v0 RPC、`agos-cli` client/CLI、`agos-testkit` 夹具与 S6 e2e；bench runner 与 S7 live 评测留后续切片；S8 已合 main（`acd41e2`）落地 14 类 special block 表示/投影/追加边界/过滤/schema 3/协议/缓存与 bench 适配（`bench/memory/**` 冻结）；P0 文档冻结 v4 插件架构，P1a 已新增 16th crate `agos-plugin` 并接线 schema 4 核心账本/核心状态/插件注册/动态 generation/线程 lifecycle hooks 及 server/bench 薄适配器，P1b 增加 `SpecialKind::Plugin`，P2 新增 `agos-plugin-memory` 并收缩 `agos-bot`，P3 tools 插件化并清理旧外部接口，P4 恢复/fork/动态/抓包/live 验收。`test-support` 仅编译 `fakes` 模块、不增加依赖。
+- 业务实现按 roadmap S1–S9 落地：`agos-tools` S6a 完整库面、`agos-model-rig` S5b2 离线真实适配；S6b 已落地 `agos-server` 产品组合根/UDS/EventHub/config/v0 RPC、`agos-cli` client/CLI、`agos-testkit` 夹具与 S6 e2e；bench runner 与 S7 live 评测留后续切片；S8 已合 main（`acd41e2`）落地 14 类 special block 表示/投影/追加边界/过滤/schema 3/协议/缓存与 bench 适配（`bench/memory/**` 冻结）；P0 文档冻结 v4 插件架构，P1a 已新增 16th crate `agos-plugin` 并接线 schema 4 核心账本/核心状态/插件注册/动态 generation/线程 lifecycle hooks 及 server/bench 薄适配器，P1b 已落地 `SpecialKind::Plugin` 通用信封全链路（schema 5、domain/model/model-rig/storage/protocol/thread/kernel/plugin/CLI 与测试），P2 新增 `agos-plugin-memory` 并收缩 `agos-bot`，P3 tools 插件化并清理旧外部接口，P4 恢复/fork/动态/抓包/live 验收。`test-support` 仅编译 `fakes` 模块、不增加依赖。
 
 ## 待定问题
 
