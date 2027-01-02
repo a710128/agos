@@ -116,17 +116,33 @@ impl Core {
             .remove(bot_id);
     }
 
+    pub(crate) fn enqueue_bot_event_checked(
+        &self,
+        batch: agos_domain::BotEventBatch,
+    ) -> Result<(), KernelError> {
+        match self.enqueue.enqueue_bot(batch) {
+            Ok(agos_storage::EnqueueOutcome::Accepted) => Ok(()),
+            Ok(agos_storage::EnqueueOutcome::DroppedDegraded) => {
+                Err(KernelError::Storage(agos_storage::StorageError::Conflict(
+                    "bot event dropped because bot storage is degraded".to_owned(),
+                )))
+            }
+            Ok(agos_storage::EnqueueOutcome::DroppedQueueFull) => {
+                Err(KernelError::Storage(agos_storage::StorageError::Conflict(
+                    "bot event dropped because storage queue is full".to_owned(),
+                )))
+            }
+            Err(agos_storage::StorageError::Closed) => Ok(()),
+            Err(error) => Err(KernelError::Storage(error)),
+        }
+    }
+
     fn publish_bot_created(&self, record: &BotRecord) -> Result<(), KernelError> {
         let now = self.now();
         let batch = record
             .created_batch(now)
             .map_err(|error| KernelError::Batch(error.to_string()))?;
-        if let Err(error) = self.enqueue.enqueue_bot(batch)
-            && !matches!(error, agos_storage::StorageError::Closed)
-        {
-            return Err(KernelError::Storage(error));
-        }
-        Ok(())
+        self.enqueue_bot_event_checked(batch)
     }
 
     fn stage_bot(&self, record: BotRecord) -> Result<(), KernelError> {
@@ -174,6 +190,10 @@ impl Core {
         priority: Option<u8>,
     ) -> Result<ThreadId, KernelError> {
         self.ensure_recovering_or_running()?;
+        let lock = self.bot_lifecycle_lock(bot_id);
+        let _guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let bot = self.bot_record(bot_id).ok_or(KernelError::NotFound)?;
         if bot.is_deleted() {
             return Err(KernelError::Conflict(format!("bot {bot_id} is deleted")));
@@ -215,6 +235,13 @@ impl Core {
                 options.tool_policy = source_policy;
             }
         }
+        let meta = self
+            .thread_meta(&source)
+            .ok_or(KernelError::Fork(ForkError::SourceUnavailable))?;
+        let lock = self.bot_lifecycle_lock(&meta.bot_id);
+        let _guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let meta = self
             .thread_meta(&source)
             .ok_or(KernelError::Fork(ForkError::SourceUnavailable))?;
@@ -607,11 +634,7 @@ impl Core {
         let now = self.now();
         let batch = bot_deleted_batch(bot_id.clone(), reason.clone(), now)
             .map_err(|error| KernelError::Batch(error.to_string()))?;
-        if let Err(error) = self.enqueue.enqueue_bot(batch)
-            && !matches!(error, agos_storage::StorageError::Closed)
-        {
-            return Err(KernelError::Storage(error));
-        }
+        self.enqueue_bot_event_checked(batch)?;
         // Gate: reject new threads, forks, and sends for this bot immediately.
         {
             let mut directory = self

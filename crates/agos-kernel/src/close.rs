@@ -182,21 +182,8 @@ impl Core {
         if !meta.kind.is_ephemeral() {
             return false;
         }
-        if let Some(thread) = self.registry_get(thread_id) {
-            thread.fence_in_flight();
-        }
-        for runtime in self.extension_runtimes() {
-            let _ = runtime.cancel_thread_work(thread_id, "thread retired", false);
-        }
-        let _ = self.plugin_cancel_thread_work(thread_id, "thread retired", false);
-        let thread = self.registry_get(thread_id);
-        if let Some(thread) = &thread {
-            thread.cancel_active_token();
-            thread.notify_ephemeral_retired();
-            for subscription in self.take_subscriptions(thread_id) {
-                thread.unsubscribe(&subscription);
-            }
-        }
+        // Remove the directory node first: non-leaf/unknown ephemeral nodes must
+        // fail without changing thread lifecycle, active work, or subscriptions.
         let removed = {
             let mut directory = self
                 .directory
@@ -207,6 +194,19 @@ impl Core {
         if !removed {
             return false;
         }
+        let thread = self.registry_get(thread_id);
+        if let Some(thread) = &thread {
+            thread.fence_in_flight();
+            thread.cancel_active_token();
+            thread.notify_ephemeral_retired();
+            for subscription in self.take_subscriptions(thread_id) {
+                thread.unsubscribe(&subscription);
+            }
+        }
+        for runtime in self.extension_runtimes() {
+            let _ = runtime.cancel_thread_work(thread_id, "thread retired", false);
+        }
+        let _ = self.plugin_cancel_thread_work(thread_id, "thread retired", false);
         self.scheduler_submit_lossy(SchedulerCommand::Cancel {
             thread_id: thread_id.clone(),
         });

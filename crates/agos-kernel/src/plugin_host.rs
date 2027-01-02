@@ -13,9 +13,8 @@ use agos_plugin::{
     EnqueueOptions, HookLedgerQuery, OwnBlockQuery, PluginBlockDraft, PluginBlockView,
     PluginDiagnostic, PluginError, PluginErrorKind, PluginHost,
 };
-use agos_thread::plugin_hooks::ThreadVisibility;
 use agos_thread::{
-    ForkPoint, GateOutcome, HostError, OpaqueRow, Ownership, SpawnError, TaskSpec, ThreadHookMask,
+    ForkPoint, GateOutcome, HostError, OpaqueRow, SpawnError, TaskSpec, ThreadHookMask,
     ThreadInfoView, TimerKey, WakeInput,
 };
 use std::path::PathBuf;
@@ -31,6 +30,7 @@ pub(crate) struct PluginHostImpl {
     pub(crate) data_dir: PathBuf,
     pub(crate) ids: Arc<dyn IdGenerator>,
     pub(crate) committed: Arc<AtomicBool>,
+    pub(crate) instance_id: u64,
 }
 impl PluginHostImpl {
     fn core(&self) -> Result<Arc<Core>, HostError> {
@@ -67,54 +67,9 @@ impl PluginHostImpl {
         if let Some(live) = core.registry_get(thread) {
             return Ok(live.info_view());
         }
-        let record = core
-            .with_storage(|storage| storage.get_thread(thread))
-            .map_err(|error| HostError::Internal(error.to_string()))?;
-        let Some(record) = record else {
-            return Err(HostError::NotFound);
-        };
-        let fork_restore = core
-            .with_storage(|storage| storage.thread_restore_input(thread))
+        core.storage_thread_info(thread)
             .map_err(|error| HostError::Internal(error.to_string()))?
-            .fork;
-        let (task_tag, durability) = match &meta.kind {
-            agos_bot::ThreadKind::Task { tag, durability } => (tag.clone(), *durability),
-            _ => (None, agos_thread::Durability::Durable),
-        };
-        let is_internal = !(record.origin == agos_domain::ThreadOrigin::User
-            && durability == agos_thread::Durability::Durable
-            && task_tag.is_none());
-        let visibility = if is_internal {
-            ThreadVisibility::Internal
-        } else {
-            ThreadVisibility::Public
-        };
-        let ownership = if record.parent_thread_id.is_some() {
-            Ownership::SourceSubthread
-        } else {
-            Ownership::BotRootDetached
-        };
-        Ok(ThreadInfoView {
-            bot_id: record.bot_id,
-            thread_id: record.thread_id,
-            title: record.title,
-            parent: record.parent_thread_id.clone(),
-            priority: record.priority,
-            origin: record.origin,
-            durability,
-            ownership,
-            task_tag,
-            visibility,
-            fork_source: fork_restore
-                .as_ref()
-                .map(|fork| fork.source_thread_id.clone()),
-            fork_restore,
-            created_by_plugin: record.created_by_plugin,
-            active: record.status == agos_storage::ThreadStatus::Active,
-            current_root_trigger: None,
-            is_internal,
-            is_user_thread: record.origin == agos_domain::ThreadOrigin::User && !is_internal,
-        })
+            .ok_or(HostError::NotFound)
     }
     fn has_registered_hooks(&self, core: &Core, thread: &ThreadId) -> bool {
         let state = core
@@ -469,7 +424,8 @@ impl PluginHost for PluginHostImpl {
         self.ensure_committed()?;
         let weak_core = Arc::downgrade(&core);
         let bot_id = self.bot_id.clone();
-        let plugin_id = self.plugin_id.as_str().to_owned();
+        let plugin_id = self.plugin_id.clone();
+        let instance_id = self.instance_id;
         let guarded = Box::new(move || {
             let Some(core) = weak_core.upgrade() else {
                 return;
@@ -482,12 +438,8 @@ impl PluginHost for PluginHostImpl {
                 state
                     .bots
                     .get(&bot_id)
-                    .and_then(|set| {
-                        set.plugins
-                            .iter()
-                            .find(|instance| instance.registration.plugin_id.as_str() == plugin_id)
-                    })
-                    .is_some()
+                    .and_then(|set| set.find(&plugin_id))
+                    .is_some_and(|instance| instance.host.instance_id == instance_id)
             };
             if current {
                 callback();

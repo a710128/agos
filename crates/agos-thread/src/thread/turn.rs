@@ -44,7 +44,9 @@ impl Thread {
 
     /// Collect and append canonical special blocks required before the first
     /// model request of a root turn, plus core execution ledger/core state.
-    fn prepare_first_request_specials(self: &Arc<Self>) -> Option<Arc<dyn PluginRequestView>> {
+    fn prepare_first_request_specials(
+        self: &Arc<Self>,
+    ) -> Result<Option<Arc<dyn PluginRequestView>>, ThreadError> {
         let now = self.host.now();
         let preparation = {
             let state = self
@@ -52,11 +54,13 @@ impl Thread {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if state.lifecycle != LifecycleState::Active {
-                return None;
+                return Ok(None);
             }
-            let active = state.active.as_ref()?;
+            let Some(active) = state.active.as_ref() else {
+                return Ok(None);
+            };
             if !matches!(active.current, CurrentPhase::BetweenSteps) || active.model_calls != 0 {
-                return None;
+                return Ok(None);
             }
             let deadline_exceeded = state.budgets.deadline_ms.is_some_and(|deadline| {
                 now.as_unix_millis()
@@ -72,7 +76,7 @@ impl Thread {
                 .max_model_calls
                 .is_some_and(|limit| active.model_calls >= limit);
             if deadline_exceeded || tool_budget_exceeded || model_budget_exceeded {
-                return None;
+                return Ok(None);
             }
             (
                 active.root.clone(),
@@ -221,11 +225,11 @@ impl Thread {
             }
         }
         if messages.is_empty() && accepted.is_empty() && !core_state_dirty {
-            return request_view;
+            return Ok(request_view);
         }
         let mut ledger_records = Vec::with_capacity(accepted.len());
         for hook in &accepted {
-            match Self::build_core_ledger(
+            let record = Self::build_core_ledger(
                 scope.clone(),
                 CoreHookOwner::Plugin {
                     plugin_id: hook.plugin_id.clone(),
@@ -234,10 +238,8 @@ impl Thread {
                 0,
                 hook.outcome,
                 hook.block_ids.clone(),
-            ) {
-                Ok(record) => ledger_records.push(record),
-                Err(_) => return request_view,
-            }
+            )?;
+            ledger_records.push(record);
         }
         let batch = {
             let mut state = self
@@ -245,7 +247,7 @@ impl Thread {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if state.lifecycle != LifecycleState::Active {
-                return request_view;
+                return Ok(request_view);
             }
             let valid = state.active.as_ref().is_some_and(|active| {
                 matches!(active.current, CurrentPhase::BetweenSteps)
@@ -253,7 +255,7 @@ impl Thread {
                     && active.root == root
             });
             if !valid {
-                return request_view;
+                return Ok(request_view);
             }
             let mut next_core_state = state.core_state.clone();
             if let Some(permissions) = permissions_patch {
@@ -276,7 +278,11 @@ impl Thread {
             let state_payload = if core_state_dirty {
                 match ThreadCoreStateUpdatedPayload::new(next_core_state.clone()) {
                     Ok(payload) => Some(payload),
-                    Err(_) => return request_view,
+                    Err(error) => {
+                        return Err(ThreadError::new(format!(
+                            "invalid core state event: {error}"
+                        )));
+                    }
                 }
             } else {
                 None
@@ -302,11 +308,59 @@ impl Thread {
             batch
         };
         self.publish(vec![batch]);
-        request_view
+        Ok(request_view)
+    }
+
+    fn fail_before_model(self: &Arc<Self>, error: ThreadError) {
+        let prepared = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.lifecycle != LifecycleState::Active {
+                return;
+            }
+            let Some(active) = state.active.take() else {
+                return;
+            };
+            if !matches!(active.current, CurrentPhase::BetweenSteps) || active.model_calls != 0 {
+                state.active = Some(active);
+                return;
+            }
+            let terminal = agos_domain::TerminalErrorRef::non_retryable(
+                Some("core_ledger_invalid".to_owned()),
+                error.to_string(),
+            );
+            state.terminal_error = Some(terminal.clone());
+            state.pending_error_for_user = Some(terminal);
+            state.phase = ExecutionPhase::Idle;
+            state.active_tools.clear();
+            state.active_jobs.clear();
+            let now = self.host.now();
+            let event = self.event(
+                now,
+                EventPayload::ExecutionInterrupted(ExecutionInterruptedPayload {
+                    reason: "core_ledger_invalid".to_owned(),
+                }),
+            );
+            let batch = self.seal_durable(&mut state, vec![event], Vec::new());
+            let settled = Self::settled_from_active(&state, active, TurnOutcome::Failed);
+            (batch, settled)
+        };
+        self.cancel_root_deadline();
+        self.publish(vec![prepared.0]);
+        self.notify_settled(prepared.1);
+        self.try_start_activation(true);
     }
 
     pub(super) fn begin_model_turn(self: &Arc<Self>) {
-        let request_view = self.prepare_first_request_specials();
+        let request_view = match self.prepare_first_request_specials() {
+            Ok(view) => view,
+            Err(error) => {
+                self.fail_before_model(error);
+                return;
+            }
+        };
         enum BeginOutcome {
             Settled {
                 batches: Vec<ThreadEventBatch>,
@@ -1526,18 +1580,15 @@ impl Thread {
             if selected.is_empty() {
                 return;
             }
-            let ids: Vec<MessageId> = selected.iter().map(|item| item.id.clone()).collect();
-            let items = match state.inbox.take_pending(&ids) {
-                Ok(items) => items,
-                Err(_) => return,
-            };
             let now = self.host.now();
             let mut events = Vec::new();
             let mut messages = Vec::new();
             let mut delivered_ids = Vec::new();
             let mut extra_ids = Vec::new();
             let mut core_state_dirty = false;
-            for item in items {
+            let mut next_core_state = state.core_state.clone();
+            let mut next_pending_error = state.pending_error_for_user.clone();
+            for item in &selected {
                 let message = Message::from_parts(
                     item.id.clone(),
                     self.id.clone(),
@@ -1564,13 +1615,12 @@ impl Thread {
                         message: message.clone(),
                     }),
                 ));
-                if is_user && let Some(error) = state.pending_error_for_user.clone() {
-                    if state
-                        .core_state
+                if is_user && let Some(error) = next_pending_error.clone() {
+                    if next_core_state
                         .error_context_attached
                         .contains_key(&delivered_message_id)
                     {
-                        state.pending_error_for_user = None;
+                        next_pending_error = None;
                     } else {
                         match special::build_error_context_message(
                             &self.id,
@@ -1579,8 +1629,8 @@ impl Thread {
                             now,
                         ) {
                             Ok(context_message) => {
-                                state.pending_error_for_user = None;
-                                state.core_state.error_context_attached.insert(
+                                next_pending_error = None;
+                                next_core_state.error_context_attached.insert(
                                     delivered_message_id.clone(),
                                     context_message.id.clone(),
                                 );
@@ -1600,12 +1650,22 @@ impl Thread {
                     }
                 }
             }
-            if core_state_dirty
-                && self
-                    .push_core_state_event(&mut state, &mut events, now)
-                    .is_err()
-            {
+            let state_payload = if core_state_dirty {
+                match ThreadCoreStateUpdatedPayload::new(next_core_state.clone()) {
+                    Ok(payload) => Some(payload),
+                    Err(_) => return,
+                }
+            } else {
+                None
+            };
+            let ids: Vec<MessageId> = selected.iter().map(|item| item.id.clone()).collect();
+            if state.inbox.take_pending(&ids).is_err() {
                 return;
+            }
+            state.core_state = next_core_state;
+            state.pending_error_for_user = next_pending_error;
+            if let Some(payload) = state_payload {
+                events.push(self.event(now, EventPayload::ThreadCoreStateUpdated(payload)));
             }
             let batch = self.seal_durable(&mut state, events, messages);
             if let Some(active) = state.active.as_mut() {

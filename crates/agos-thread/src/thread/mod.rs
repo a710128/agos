@@ -298,6 +298,7 @@ impl InboxStore {
 struct PendingGate {
     gate_id: GateId,
     root: RootTurnKey,
+    first_item_id: MessageId,
     batch_ids: Vec<MessageId>,
 }
 
@@ -1647,19 +1648,20 @@ impl Thread {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut events = Vec::new();
             let mut messages = Vec::new();
-            if self
-                .append_accepted_plugin_hooks(
-                    &mut state,
-                    &mut events,
-                    &mut messages,
-                    now,
-                    scope,
-                    core_stage,
-                    0,
-                    accepted,
-                )
-                .is_err()
-            {
+            if let Err(error) = self.append_accepted_plugin_hooks(
+                &mut state,
+                &mut events,
+                &mut messages,
+                now,
+                scope,
+                core_stage,
+                0,
+                accepted,
+            ) {
+                self.host.record_diagnostic(format!(
+                    "thread {} core observation ledger append rejected: {error}",
+                    self.id
+                ));
                 return;
             }
             if events.is_empty() {

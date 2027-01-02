@@ -56,8 +56,8 @@ fn history_memory_change_blocks(thread: &Thread) -> Vec<MemoryChangeBlock> {
 #[test]
 fn inv_mem_22_23_wake_sync_change_block_revision_derivation_and_fork_inheritance() {
     // INV-MEM-22 / INV-MEM-23 / INV-THR-10 / INV-MEM-24: wake sync appends
-    // one MemoryChange block and advances last_memory_revision in the same
-    // durable batch before gate/recall fork; no duplicate on later wakes; new
+    // one MemoryChange block and advances its revision in the same durable
+    // batch before gate/recall fork; no duplicate on later wakes; new
     // roots and forks inherit the right core state/ledger; static usage/tools stay shared.
     let home = TempHome::new();
     let clock = Arc::new(agos_runtime_host::ManualClock::new(START_MS));

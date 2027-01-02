@@ -528,9 +528,9 @@ fn validate_fork_init_batch(
             "fork init thread {thread_id} already exists"
         )));
     }
-    if fork_index == 0 {
+    if fork_index != 1 {
         return Err(StorageError::ForkValidation(
-            "thread.forked must follow thread.created in fork init".to_owned(),
+            "fork init shape must be [thread.created, thread.forked, ...]".to_owned(),
         ));
     }
     let EventPayload::ThreadCreated(created) = &durable[0].payload else {
@@ -607,7 +607,7 @@ fn validate_fork_init_batch(
     // Fork init ledger records must stay Thread-scope and limited to inherited
     // ThreadInit plus this fork's ForkInit records; RootTurn/Message and other
     // fork-local stages are never inherited.
-    for event in durable.iter().skip(fork_index + 1) {
+    for event in durable {
         if let EventPayload::ThreadHookExecuted(record) = &event.payload {
             if !matches!(record.scope, agos_domain::CoreHookScope::Thread) {
                 return Err(StorageError::ForkValidation(

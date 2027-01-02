@@ -29,7 +29,7 @@
 ## INV 引用与测试门禁
 
 - 每个硬约束的 `INV-<领域>-<序号>` 只在其归属文档定义；测试名称或注释必须引用对应 `INV`。
-- 引用未定义 `INV` 是 error；已实现行为的 `INV` 必须有测试引用；未实现行为不得伪造测试引用。阶段完成时报告本阶段已实现 `INV` 及对应测试；未实现 `INV` 在 `--strict` 中列为 warning，v0/S7/S9 验收必须清零。P0 文档阶段新增 `INV-PLG-1..9` 尚未实现，`--strict` 允许且仅列出这些未引用 warning（不得伪造测试引用；P1a/P1b/P2/P3/P4 实现落地后必须由测试引用并清零）。
+- 引用未定义 `INV` 是 error；已实现行为的 `INV` 必须有测试引用；未实现行为不得伪造测试引用。阶段完成时报告本阶段已实现 `INV` 及对应测试；未实现 `INV` 在 `--strict` 中列为 warning，v0/S7/S9 验收必须清零。P0 文档阶段新增 `INV-PLG-1..9` 尚未实现；P1b 前 `--strict` 仅允许未实现的 `INV-PLG-8`（通用 Plugin 信封，P1b 实现后由测试引用并清零），不得伪造测试引用。
 - 不得削弱或删除已有不变量测试来让检查通过；设计变更时同步修改规范、测试与编号。
 - 测试必须覆盖崩溃/恢复、隔离与并发不变量：storage 段链/投影重建、内存 fail-stop degraded、memory 原子批/redo/撕裂行/外部修改哈希冲突、scheduler 纯策略与等待边、Thread lane 串行/跨 Thread 并行/Step 工具并行、fork 零复制/前缀 fingerprint/源追加隔离/fork-of-fork/O(active) 收尾。
 - 骨架阶段（P0）无行为实现，测试不伪造 `INV` 引用。
@@ -72,9 +72,9 @@ cargo xtask check
 - thread 并发/lane/hook 只读与 special block 边界/线程 lifecycle hooks/核心账本：`INV-THR-1`、`INV-THR-2`、`INV-THR-8`、`INV-THR-10`；生命周期/retire：`INV-THR-4`、`INV-BOT-1/3`；ThreadOrigin/静态一致：`INV-THR-9`。
 - 共享段/前缀/fork：`INV-HIST-1..6`；持久化/恢复/核心账本/核心状态/Plugin 块存储：`INV-PERS-1..12`；领域事件：`INV-DOM-1..5`。
 - 模型投影/取消/缓存前缀/special block（核心 10 类 + Plugin 信封）表示投影：`INV-MOD-1..6`；kernel 构造/生命周期/顺序/idle/权限/动态注册：`INV-KER-1..6`。
-- 插件框架/注册/生命周期/generation/hook 隔离/静态一致/无 DB 写/核心账本/插件目录/Plugin 块信封/恢复/fork/compact：`INV-PLG-1..9`（`plugins.md`）；P1–P4 测试落地后必须引用并清零 strict warning。
+- 插件框架/注册/生命周期/generation/hook 隔离/静态一致/无 DB 写/核心账本/插件目录/Plugin 块信封/恢复/fork/compact：`INV-PLG-1..9`（`plugins.md`）；P1a 已完成 `INV-PLG-1..7`/`INV-PLG-9` 测试引用；P1b 前仅 `INV-PLG-8` 允许未引用 warning，P1b/P2/P3/P4 实现后逐片清零。
 - memory 单写者/原子批/保护/degraded/recall/collector/tidy/注入/快照/revision/变更历史/无核心状态/过滤：`INV-MEM-1..24`；协议对账/Internal/透传/特殊块伪造拒绝/内部隔离：`INV-PROTO-1..5`。
-- S8 文档阶段新增的未实现 INV 在 `--strict` 中会列为未引用 warning；实现落地后必须由测试引用并清零，不得通过削弱/删除旧测试或伪造引用通过门禁。S9 P0 阶段仅 `INV-PLG-*` 允许未引用 warning；P1a/P1b/P2/P3/P4 逐片引用清零。
+- S8 文档阶段新增的未实现 INV 在 `--strict` 中会列为未引用 warning；实现落地后必须由测试引用并清零，不得通过削弱/删除旧测试或伪造引用通过门禁。S9 P0 阶段允许未引用 `INV-PLG-*`；P1a 已引用 `INV-PLG-1..7`/`INV-PLG-9`，P1b 前仅 `INV-PLG-8` 允许 warning；P1b/P2/P3/P4 逐片清零。
 
 ## 实现入口
 

@@ -297,3 +297,151 @@ fn inv_thr_6_recovery_cancellation_settles_root_turn_once() {
     assert!(settled_rx.recv_timeout(Duration::from_millis(20)).is_err());
     assert_eq!(observer.settled.lock().unwrap().len(), 1);
 }
+
+#[test]
+fn inv_thr_5_restart_root_pending_gate_ready_declined_cancelled_fence() {
+    // INV-THR-5 / INV-PLG-6: restart root gate fence compares the captured batch
+    // first item (RestartNotice id) while root identity stays effective original
+    // trigger T for ledger/settlement consistency.
+    for outcome in [
+        GateOutcome::Ready,
+        GateOutcome::Declined,
+        GateOutcome::Cancelled,
+    ] {
+        let driver = RecordingDriver::new(MockScript::new(vec![response_step("restart-answer")]));
+        let host = TestHost::new(Arc::clone(&driver) as Arc<dyn ModelDriver>);
+        let ids = DeterministicIdGenerator::new(1_700_000_000_000);
+        let thread_id = ids.next_thread_id();
+        let bot_id = ids.next_bot_id();
+        let original_trigger = ids.next_message_id();
+        let restart_notice_id = host.ids().next_message_id();
+        let gate_id = host.ids().next_gate_id();
+        let original_message = Message::from_parts(
+            original_trigger.clone(),
+            thread_id.clone(),
+            MessageSource::User,
+            Some(ItemType::User),
+            vec![ContentBlock::text("original question", Provenance::User)],
+            true,
+            "original",
+            None,
+            Timestamp::from_unix_millis(1_700_000_000_000),
+        );
+        let resumed_event = EventEnvelope::for_thread(
+            bot_id.clone(),
+            thread_id.clone(),
+            Timestamp::from_unix_millis(1_700_000_000_001),
+            EventPayload::TurnResumed(TurnResumedPayload {
+                trigger_message_id: original_trigger.clone(),
+                attempt: 1,
+            }),
+        );
+        let head = Arc::new(HistorySegment::new(
+            ids.next_segment_id(),
+            thread_id.clone(),
+            None,
+            Arc::from([resumed_event]),
+            Arc::from([original_message]),
+        ));
+        let notice_block = SpecialBlock::new(
+            SpecialPayload::RestartNotice(RestartNoticePayload {
+                attempt: 1,
+                message: RESTART_NOTICE_MESSAGE.to_owned(),
+            }),
+            Provenance::System,
+        )
+        .unwrap();
+        let restart_item = InboxItem::new(
+            restart_notice_id.clone(),
+            ItemType::Synthetic,
+            Delivery::Steer,
+            true,
+            MessageSource::System,
+            vec![ContentBlock::special(notice_block)],
+            restart_notice_id.as_str(),
+            host.now(),
+        );
+        let gate = Arc::new(QueueGate {
+            decisions: Mutex::new(
+                [GateDecision::Pending(gate_id.clone())]
+                    .into_iter()
+                    .collect(),
+            ),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let hooks = ThreadHooks {
+            pre_response_gates: vec![Arc::clone(&gate) as Arc<dyn PreResponseGate>],
+            ..ThreadHooks::default()
+        };
+        let mut config = ThreadConfig::new(
+            bot_id,
+            thread_id.clone(),
+            host.clone(),
+            Arc::clone(&driver) as Arc<dyn ModelDriver>,
+        );
+        config.env.hooks = hooks;
+        let data = ThreadRestoreData {
+            status: Some(LifecycleState::Active),
+            head: Some(head),
+            fork: None,
+            pending_inbox: vec![restart_item],
+            tool_calls: vec![],
+            jobs: vec![],
+            turns: vec![],
+            checkpoints: vec![],
+            resume_counts: BTreeMap::new(),
+            terminal_error: None,
+            terminal_error_target: None,
+            interrupted_suspended: false,
+            steer_changed_inbox_ids: vec![],
+            auto_resume: true,
+            core_state: CoreThreadState::new(),
+            core_ledger: vec![],
+        };
+        let thread = Thread::restore(config, data).expect("restore restart root");
+        host.register(thread.clone());
+        thread.resume_recovered_work();
+        assert_eq!(thread.pending_gate_id(), Some(gate_id.clone()));
+        thread.gate_complete(gate_id, outcome);
+        match outcome {
+            GateOutcome::Ready => {
+                assert!(wait_until_test(Duration::from_secs(5), || {
+                    driver.inputs().iter().any(|input| {
+                        input.messages().iter().any(|message| {
+                            message.id == original_trigger
+                                || message
+                                    .content
+                                    .iter()
+                                    .any(|block| block.text_content() == Some("original question"))
+                        })
+                    })
+                }));
+                assert_eq!(thread.pending_gate_id(), None);
+                assert!(thread.pending_inbox().is_empty());
+                assert!(wait_until_test(Duration::from_secs(5), || {
+                    thread.lifecycle_state() == LifecycleState::Active
+                        && thread.pending_inbox().is_empty()
+                }));
+            }
+            GateOutcome::Declined | GateOutcome::Cancelled => {
+                let _ = thread.capture_fork_point_via_lane();
+                assert_eq!(thread.pending_gate_id(), None);
+                assert_eq!(thread.pending_inbox().len(), 1);
+                assert!(driver.inputs().is_empty());
+            }
+        }
+    }
+}
+
+fn wait_until_test<F: FnMut() -> bool>(timeout: Duration, mut predicate: F) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if predicate() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}

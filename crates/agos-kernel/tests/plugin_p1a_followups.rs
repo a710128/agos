@@ -6,7 +6,8 @@ use agos_domain::*;
 use agos_kernel::*;
 use agos_model::*;
 use agos_plugin::*;
-use agos_runtime_host::ManualClock;
+use agos_runtime_host::{HostClock, ManualClock};
+use agos_storage::{Storage, StorageOptions};
 use agos_thread::*;
 use s5b1_common::{BlockGate, RoutingDriver, TestReply};
 use std::collections::BTreeSet;
@@ -37,6 +38,9 @@ struct FollowState {
     specs_calls: Arc<AtomicUsize>,
     tool_starts: Arc<AtomicUsize>,
     host: Arc<Mutex<Option<Arc<dyn PluginHost>>>>,
+    panic_tool_source: Arc<AtomicBool>,
+    precommit_guard: Arc<AtomicBool>,
+    precommit_guard_results: Arc<Mutex<Vec<bool>>>,
 }
 
 impl FollowState {
@@ -73,6 +77,9 @@ impl FollowState {
             specs_calls: Arc::new(AtomicUsize::new(0)),
             tool_starts: Arc::new(AtomicUsize::new(0)),
             host: Arc::new(Mutex::new(None)),
+            panic_tool_source: Arc::new(AtomicBool::new(false)),
+            precommit_guard: Arc::new(AtomicBool::new(false)),
+            precommit_guard_results: Arc::new(Mutex::new(Vec::new())),
         }
     }
     fn log(&self, entry: impl Into<String>) {
@@ -102,6 +109,38 @@ impl PluginFactory for FollowFactory {
     fn open(&self, ctx: PluginOpenCtx) -> Result<Arc<dyn BotPlugin>, PluginOpenError> {
         self.state.log(format!("open:{}", ctx.mode.as_str()));
         *self.state.host.lock().unwrap() = Some(Arc::clone(&ctx.host));
+        if self.state.precommit_guard.load(Ordering::SeqCst) {
+            let dummy = ThreadId::parse("thr_018f0000-0000-7000-8000-000000000001")
+                .expect("dummy thread id");
+            let mut results = self.state.precommit_guard_results.lock().unwrap();
+            results.push(
+                ctx.host
+                    .register_thread_hooks(&dummy, ThreadHookMask::default())
+                    .is_err(),
+            );
+            let spec = TaskSpec {
+                bot_id: ctx.bot_id.clone(),
+                title: "precommit".to_owned(),
+                origin: TaskOrigin::Fresh,
+                options: ForkOptions {
+                    origin: ThreadOrigin::Automated,
+                    durability: agos_thread::Durability::Ephemeral,
+                    ownership: Ownership::BotRootDetached,
+                    priority: PriorityPolicy::EqualSource,
+                    driver: None,
+                    tool_policy: ToolPolicy::All,
+                    task_tag: None,
+                    budgets: TaskBudgets::default(),
+                    hint: None,
+                },
+            };
+            results.push(ctx.host.spawn_task_thread(spec).is_err());
+            results.push(
+                ctx.host
+                    .schedule_callback(Timestamp::from_unix_millis(1), Box::new(|| {}))
+                    .is_err(),
+            );
+        }
         Ok(Arc::new(FollowPlugin {
             state: self.state.clone(),
         }))
@@ -142,6 +181,9 @@ impl BotPlugin for FollowPlugin {
         )]
     }
     fn tool_source(&self) -> Option<Arc<dyn ToolSource>> {
+        if self.state.panic_tool_source.load(Ordering::SeqCst) {
+            panic!("planned tool_source panic");
+        }
         self.state.tool_enabled.load(Ordering::SeqCst).then(|| {
             Arc::new(FollowTool {
                 state: self.state.clone(),
@@ -345,6 +387,54 @@ fn assemble(
         .with_default_plugins(defaults);
     let registry = PluginRegistry::try_from_factories(factories).expect("registry");
     Kernel::assemble(ports, registry).expect("assemble")
+}
+
+fn try_assemble(
+    db: &TempDb,
+    driver: Arc<dyn ModelDriver>,
+    clock: &Arc<ManualClock>,
+    ids: &Arc<DeterministicIdGenerator>,
+    factories: Vec<Arc<dyn PluginFactory>>,
+    defaults: Vec<BotPluginRegistration>,
+) -> Result<Kernel, KernelError> {
+    let ports = new_ports(&db.path, driver, clock, ids, RuntimeHostConfig::default())
+        .with_plugin_data_root(db.dir.clone())
+        .with_default_plugins(defaults);
+    let registry = PluginRegistry::try_from_factories(factories).expect("registry");
+    Kernel::assemble(ports, registry)
+}
+
+fn assemble_paused(
+    db: &TempDb,
+    driver: Arc<dyn ModelDriver>,
+    clock: &Arc<ManualClock>,
+    ids: &Arc<DeterministicIdGenerator>,
+    factories: Vec<Arc<dyn PluginFactory>>,
+    defaults: Vec<BotPluginRegistration>,
+    queue_capacity: usize,
+) -> Kernel {
+    let storage = Storage::open_with_options(
+        &db.path,
+        StorageOptions {
+            queue_capacity,
+            manual_writer: false,
+        },
+    )
+    .expect("open paused storage");
+    storage.pause_writer();
+    let clock_trait: Arc<dyn HostClock> = Arc::clone(clock) as Arc<dyn HostClock>;
+    let ids_trait: Arc<dyn IdGenerator> = Arc::clone(ids) as Arc<dyn IdGenerator>;
+    let ports = KernelPorts::new(
+        storage,
+        driver,
+        clock_trait,
+        ids_trait,
+        RuntimeHostConfig::default(),
+    )
+    .with_plugin_data_root(db.dir.clone())
+    .with_default_plugins(defaults);
+    let registry = PluginRegistry::try_from_factories(factories).expect("registry");
+    Kernel::assemble(ports, registry).expect("assemble paused")
 }
 
 fn wait_log(state: &FollowState, needle: &str, count: usize) -> bool {
@@ -840,6 +930,14 @@ fn followup_s6_source_context_panic_mismatch_and_lifecycle_failure() {
     assert!(fork2_ledger.iter().any(|record| {
         record.stage == CoreHookStage::ForkInit && record.scope == CoreHookScope::Thread
     }));
+    let fork1_point = kernel.thread_handle(&fork).unwrap().capture_fork_point();
+    assert!(!fork1_point.core_ledger.is_empty());
+    assert!(
+        fork1_point
+            .core_ledger
+            .iter()
+            .all(|record| record.stage == CoreHookStage::ThreadInit)
+    );
 
     // Hook panic is isolated and records Failed once; model still answers.
     *state.panic_hook.lock().unwrap() = Some(ThreadHookStage::FirstModelRequest);
@@ -951,6 +1049,7 @@ fn followup_s3_host_deleted_cross_bot_and_own_ledger_scope() {
     let host_a = state_a.host.lock().unwrap().clone().expect("host a");
     let host_b = state_b.host.lock().unwrap().clone().expect("host b");
     let bot_b = kernel.create_bot(None, None).unwrap();
+    let host_b_bot_b = state_b.host.lock().unwrap().clone().expect("host b bot b");
     let thread_a = kernel
         .create_thread(&bot_a, Some("a".to_owned()), None)
         .unwrap();
@@ -981,6 +1080,12 @@ fn followup_s3_host_deleted_cross_bot_and_own_ledger_scope() {
             .register_thread_hooks(&thread_b, ThreadHookMask::default())
             .is_err()
     );
+    assert!(host_b_bot_b.thread_info(&thread_a).is_err());
+    assert!(
+        host_b_bot_b
+            .register_thread_hooks(&thread_a, ThreadHookMask::default())
+            .is_err()
+    );
     let ledger_a = host_a
         .hook_ledger(&thread_a, &HookLedgerQuery::default())
         .unwrap();
@@ -1005,5 +1110,416 @@ fn followup_s3_host_deleted_cross_bot_and_own_ledger_scope() {
     assert!(host_a.list_threads().is_err());
     assert!(host_a.thread_info(&thread_a).is_err());
     assert!(host_a.data_dir().is_err());
+    kernel.delete_bot(&bot_b, Some("bye2".to_owned())).unwrap();
+    assert!(host_b_bot_b.list_threads().is_err());
+    assert!(host_b_bot_b.data_dir().is_err());
     kernel.shutdown().unwrap();
+}
+
+#[test]
+fn followup_s2_precommit_guard_cached_marker_and_open_validation_cleanup() {
+    // INV-PLG-2 / INV-PLG-4: pre-commit host mutations are rejected, marker checks
+    // use cached sections, and post-open validation/tool_source panic shuts down.
+    let db = TempDb::new();
+    let clock = manual_clock();
+    let ids = deterministic_ids();
+    let guard_state = FollowState::new("probe");
+    guard_state.precommit_guard.store(true, Ordering::SeqCst);
+    let kernel = assemble(
+        &db,
+        mock_driver(vec![]),
+        &clock,
+        &ids,
+        vec![Arc::new(FollowFactory {
+            state: guard_state.clone(),
+        })],
+        vec![registration("probe")],
+    );
+    kernel.create_bot(None, None).unwrap();
+    let results = guard_state.precommit_guard_results.lock().unwrap().clone();
+    assert_eq!(results, vec![true, true, true]);
+    kernel.shutdown().unwrap();
+
+    // Registering a second plugin does not re-invoke existing plugin callbacks.
+    let db2 = TempDb::new();
+    let state1 = FollowState::new("probe");
+    state1.changing_sections.store(true, Ordering::SeqCst);
+    let state2 = FollowState::new("probe2");
+    state2.changing_sections.store(true, Ordering::SeqCst);
+    let kernel2 = assemble(
+        &db2,
+        mock_driver(vec![]),
+        &clock,
+        &ids,
+        vec![
+            Arc::new(FollowFactory {
+                state: state1.clone(),
+            }),
+            Arc::new(FollowFactory {
+                state: state2.clone(),
+            }),
+        ],
+        vec![registration("probe")],
+    );
+    let bot_id = kernel2.create_bot(None, None).unwrap();
+    assert_eq!(state1.sections_calls.load(Ordering::SeqCst), 1);
+    kernel2
+        .register_bot_plugin(&bot_id, registration("probe2"))
+        .unwrap();
+    assert_eq!(
+        state1.sections_calls.load(Ordering::SeqCst),
+        1,
+        "existing plugin system_sections callback must not run during duplicate marker validation"
+    );
+    assert_eq!(state2.sections_calls.load(Ordering::SeqCst), 1);
+    kernel2.shutdown().unwrap();
+
+    // Post-open static validation failure shuts the opened plugin down.
+    let db3 = TempDb::new();
+    let mut bad = FollowState::new("bad");
+    bad.manifest = PluginManifest::new(
+        PluginId::new("bad").unwrap(),
+        PluginVersion::new(1, 0, 0),
+        BTreeSet::new(),
+        BTreeSet::new(),
+    );
+    let kernel3 = assemble(
+        &db3,
+        mock_driver(vec![]),
+        &clock,
+        &ids,
+        vec![Arc::new(FollowFactory { state: bad.clone() })],
+        vec![registration("bad")],
+    );
+    assert!(kernel3.create_bot(None, None).is_err());
+    assert!(bad.logs_matching("shutdown:plugin_unregistered") >= 1);
+    assert!(kernel3.list_bots().unwrap().is_empty());
+    kernel3.shutdown().unwrap();
+
+    // tool_source panic is isolated, rolls back and shuts the plugin down.
+    let db4 = TempDb::new();
+    let panic_state = FollowState::new("probe");
+    panic_state.tool_enabled.store(true, Ordering::SeqCst);
+    panic_state.panic_tool_source.store(true, Ordering::SeqCst);
+    let kernel4 = assemble(
+        &db4,
+        mock_driver(vec![]),
+        &clock,
+        &ids,
+        vec![Arc::new(FollowFactory {
+            state: panic_state.clone(),
+        })],
+        vec![registration("probe")],
+    );
+    assert!(kernel4.create_bot(None, None).is_err());
+    assert!(panic_state.logs_matching("shutdown:plugin_unregistered") >= 1);
+    assert!(kernel4.list_bots().unwrap().is_empty());
+    kernel4.shutdown().unwrap();
+}
+
+#[test]
+fn followup_s1_non_leaf_ephemeral_retire_is_noop_preserving_state() {
+    // INV-THR-4 / INV-PLG-6: retiring a non-leaf ephemeral node fails without
+    // changing lifecycle, active state, or subscriptions.
+    let db = TempDb::new();
+    let clock = manual_clock();
+    let ids = deterministic_ids();
+    let kernel = assemble(
+        &db,
+        mock_driver(vec![]),
+        &clock,
+        &ids,
+        Vec::new(),
+        Vec::new(),
+    );
+    let bot_id = kernel.create_bot(None, None).unwrap();
+    let parent = kernel
+        .hook_host()
+        .spawn_task_thread(TaskSpec {
+            bot_id: bot_id.clone(),
+            title: "parent".to_owned(),
+            origin: TaskOrigin::Fresh,
+            options: ForkOptions {
+                durability: agos_thread::Durability::Ephemeral,
+                ownership: Ownership::BotRootDetached,
+                ..ForkOptions::default()
+            },
+        })
+        .unwrap();
+    let child = kernel
+        .hook_host()
+        .spawn_task_thread(TaskSpec {
+            bot_id,
+            title: "child".to_owned(),
+            origin: TaskOrigin::ForkFrom {
+                source: parent.clone(),
+            },
+            options: ForkOptions {
+                origin: ThreadOrigin::Automated,
+                durability: agos_thread::Durability::Ephemeral,
+                ownership: Ownership::SourceSubthread,
+                ..ForkOptions::default()
+            },
+        })
+        .unwrap();
+    kernel.hook_host().retire_thread(&parent).unwrap();
+    let parent_handle = kernel
+        .thread_handle(&parent)
+        .expect("parent still registered");
+    assert_eq!(parent_handle.lifecycle_state(), LifecycleState::Active);
+    assert!(kernel.get_thread(&child).is_ok());
+    kernel.hook_host().retire_thread(&child).unwrap();
+    assert!(kernel.thread_handle(&child).is_none());
+    kernel.hook_host().retire_thread(&parent).unwrap();
+    assert!(kernel.thread_handle(&parent).is_none());
+    kernel.shutdown().unwrap();
+}
+
+#[test]
+fn followup_s4_dropped_bot_event_rolls_back_create_register_unregister_delete() {
+    // INV-PLG-2 / INV-KER-2: dropped bot event enqueues are errors and roll back
+    // memory state instead of committing without persistence.
+    let clock = manual_clock();
+    let ids = deterministic_ids();
+
+    // Create dropped: second bot.created is dropped due to full paused queue.
+    let db_create = TempDb::new();
+    let kernel_create = assemble_paused(
+        &db_create,
+        mock_driver(vec![]),
+        &clock,
+        &ids,
+        Vec::new(),
+        Vec::new(),
+        1,
+    );
+    kernel_create.create_bot(None, None).unwrap();
+    assert!(kernel_create.create_bot(None, None).is_err());
+    assert_eq!(kernel_create.list_bots().unwrap().len(), 1);
+
+    // Register dropped: bot.created fills the single queue slot.
+    let db_register = TempDb::new();
+    let reg_state = FollowState::new("probe");
+    let kernel_register = assemble_paused(
+        &db_register,
+        mock_driver(vec![]),
+        &clock,
+        &ids,
+        vec![Arc::new(FollowFactory {
+            state: reg_state.clone(),
+        })],
+        Vec::new(),
+        1,
+    );
+    let bot_register = kernel_register.create_bot(None, None).unwrap();
+    assert!(
+        kernel_register
+            .register_bot_plugin(&bot_register, registration("probe"))
+            .is_err()
+    );
+    assert!(
+        kernel_register
+            .bot_plugin_list(&bot_register)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(reg_state.logs_matching("shutdown:plugin_unregistered") >= 1);
+
+    // Unregister dropped: bot.created + plugin_registered fill capacity 2.
+    let db_unregister = TempDb::new();
+    let unreg_state = FollowState::new("probe");
+    let kernel_unregister = assemble_paused(
+        &db_unregister,
+        mock_driver(vec![]),
+        &clock,
+        &ids,
+        vec![Arc::new(FollowFactory {
+            state: unreg_state.clone(),
+        })],
+        Vec::new(),
+        2,
+    );
+    let bot_unreg = kernel_unregister.create_bot(None, None).unwrap();
+    kernel_unregister
+        .register_bot_plugin(&bot_unreg, registration("probe"))
+        .unwrap();
+    assert!(
+        kernel_unregister
+            .unregister_bot_plugin(&bot_unreg, &PluginId::new("probe").unwrap())
+            .is_err()
+    );
+    assert_eq!(
+        kernel_unregister.bot_plugin_list(&bot_unreg).unwrap().len(),
+        1
+    );
+    assert_eq!(unreg_state.logs_matching("shutdown:plugin_unregistered"), 0);
+
+    // Delete dropped: bot.created + thread init fill capacity 2.
+    let db_delete = TempDb::new();
+    let kernel_delete = assemble_paused(
+        &db_delete,
+        mock_driver(vec![]),
+        &clock,
+        &ids,
+        Vec::new(),
+        Vec::new(),
+        2,
+    );
+    let bot_delete = kernel_delete.create_bot(None, None).unwrap();
+    let _thread = kernel_delete
+        .create_thread(&bot_delete, Some("t".to_owned()), None)
+        .unwrap();
+    assert!(kernel_delete.delete_bot(&bot_delete, None).is_err());
+    assert!(!kernel_delete.get_bot(&bot_delete).unwrap().is_deleted());
+    assert!(
+        !kernel_delete
+            .create_thread(&bot_delete, Some("still-live".to_owned()), None)
+            .is_err()
+    );
+}
+
+#[test]
+fn followup_s6_restoring_failure_and_panic_rollback_closes_plugins() {
+    // INV-PLG-2 / INV-KER-2: Restoring lifecycle failure or panic fails closed,
+    // shuts opened plugin instances, and never marks recovery done.
+    for panic in [false, true] {
+        let db = TempDb::new();
+        let clock = manual_clock();
+        let ids = deterministic_ids();
+        let base_state = FollowState::new("probe");
+        let kernel = assemble(
+            &db,
+            mock_driver(vec![]),
+            &clock,
+            &ids,
+            vec![Arc::new(FollowFactory {
+                state: base_state.clone(),
+            })],
+            vec![registration("probe")],
+        );
+        let bot_id = kernel.create_bot(None, None).unwrap();
+        let _thread = kernel
+            .create_thread(&bot_id, Some("restore".to_owned()), None)
+            .unwrap();
+        kernel.flush_storage().unwrap();
+        kernel.shutdown().unwrap();
+        drop(kernel);
+
+        let state = FollowState::new("probe");
+        if panic {
+            *state.panic_lifecycle.lock().unwrap() = Some(ThreadLifecycleEvent::Restoring);
+        } else {
+            *state.fail_lifecycle.lock().unwrap() = Some(ThreadLifecycleEvent::Restoring);
+        }
+        let result = try_assemble(
+            &db,
+            mock_driver(vec![]),
+            &clock,
+            &ids,
+            vec![Arc::new(FollowFactory {
+                state: state.clone(),
+            })],
+            Vec::new(),
+        );
+        assert!(
+            result.is_err(),
+            "restoring panic={panic} must fail assembly"
+        );
+        assert!(state.logs_matching("shutdown:service_shutdown") >= 1);
+    }
+}
+
+#[test]
+fn followup_s6_concurrent_register_delete_and_unregister_delete_serialize() {
+    // INV-PLG-2: per-Bot lifecycle lock serializes register/unregister/delete.
+    let clock = manual_clock();
+    let ids = deterministic_ids();
+    let db = TempDb::new();
+    let entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let blocker = Arc::new(BlockingFactory {
+        manifest: PluginManifest::new(
+            PluginId::new("blocker").unwrap(),
+            PluginVersion::new(1, 0, 0),
+            BTreeSet::from([Capability::SystemPrompt]),
+            BTreeSet::new(),
+        ),
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    });
+    let kernel = Arc::new(assemble(
+        &db,
+        mock_driver(vec![]),
+        &clock,
+        &ids,
+        vec![blocker],
+        Vec::new(),
+    ));
+    let bot_id = kernel.create_bot(None, None).unwrap();
+    let k1 = Arc::clone(&kernel);
+    let bot1 = bot_id.clone();
+    let reg = std::thread::spawn(move || k1.register_bot_plugin(&bot1, registration("blocker")));
+    {
+        let (lock, cv) = &*entered;
+        let mut guard = lock.lock().unwrap();
+        while !*guard {
+            guard = cv.wait(guard).unwrap();
+        }
+    }
+    let (tx, rx) = mpsc::channel();
+    let k2 = Arc::clone(&kernel);
+    let bot2 = bot_id.clone();
+    let del = std::thread::spawn(move || {
+        let result = k2.delete_bot(&bot2, Some("concurrent".to_owned()));
+        let _ = tx.send(result.is_ok());
+    });
+    assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+    {
+        let (lock, cv) = &*release;
+        let mut guard = lock.lock().unwrap();
+        *guard = true;
+        cv.notify_all();
+    }
+    reg.join().unwrap().unwrap();
+    assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+    del.join().unwrap();
+    assert!(kernel.get_bot(&bot_id).unwrap().is_deleted());
+    assert!(kernel.bot_plugin_list(&bot_id).is_err());
+    kernel.shutdown().unwrap();
+
+    // Concurrent unregister/delete both converge under the same Bot lock.
+    let db2 = TempDb::new();
+    let state1 = FollowState::new("probe");
+    let state2 = FollowState::new("probe2");
+    let kernel2 = Arc::new(assemble(
+        &db2,
+        mock_driver(vec![]),
+        &clock,
+        &ids,
+        vec![
+            Arc::new(FollowFactory {
+                state: state1.clone(),
+            }),
+            Arc::new(FollowFactory {
+                state: state2.clone(),
+            }),
+        ],
+        vec![registration("probe"), registration("probe2")],
+    ));
+    let bot2 = kernel2.create_bot(None, None).unwrap();
+    let k3 = Arc::clone(&kernel2);
+    let bot3 = bot2.clone();
+    let unregister = std::thread::spawn(move || {
+        k3.unregister_bot_plugin(&bot3, &PluginId::new("probe2").unwrap())
+    });
+    let k4 = Arc::clone(&kernel2);
+    let bot4 = bot2.clone();
+    let delete = std::thread::spawn(move || k4.delete_bot(&bot4, None));
+    let unregister_result = unregister.join().unwrap();
+    delete.join().unwrap().unwrap();
+    assert!(
+        unregister_result.is_ok() || matches!(unregister_result, Err(KernelError::Conflict(_)))
+    );
+    assert!(kernel2.get_bot(&bot2).unwrap().is_deleted());
+    kernel2.shutdown().unwrap();
 }

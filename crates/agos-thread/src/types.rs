@@ -563,6 +563,10 @@ pub trait ThreadHost: Send + Sync {
     fn end_tools(&self, thread: ThreadId) {
         let _ = thread;
     }
+    /// Record a non-fatal core diagnostic (for example observer ledger rejection).
+    fn record_diagnostic(&self, message: String) {
+        let _ = message;
+    }
     /// Create a fork thread outside the source lane.
     fn fork_from_point(&self, point: ForkPoint, opts: ForkOptions) -> Result<ThreadId, ForkError>;
     /// Query history through the host.

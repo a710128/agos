@@ -2,10 +2,13 @@
 mod s5b1_common;
 
 use agos_bot::memory::config::MemoryConfig;
+use agos_bot::{MemoryPluginFactory, default_memory_registration};
 use agos_domain::*;
 use agos_kernel::*;
 use agos_model::*;
+use agos_plugin::{PluginFactory, PluginRegistry};
 use agos_thread::*;
+use agos_tools::ToolsPluginFactory;
 use s5b1_common::*;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -602,13 +605,15 @@ fn inv_mem_20_subagent_child_fork_is_automated_and_skips_main_memory() {
     let thread_host = ports.thread_host();
     let now = ports.now();
     let history: Arc<dyn HistorySource> = Arc::new(ports.history_port());
-    let memory = agos_bot::MemorySubsystem::new(
-        MemoryConfig::default(),
-        home.dir.clone(),
-        hook_host.clone(),
-        history,
-    )
-    .expect("memory");
+    let memory = Arc::new(
+        agos_bot::MemorySubsystem::new(
+            MemoryConfig::default(),
+            home.dir.clone(),
+            hook_host.clone(),
+            history,
+        )
+        .expect("memory"),
+    );
     let mut runtime = agos_tools::ToolRuntime::new();
     runtime.set_id_generator(Arc::clone(&ids) as Arc<dyn IdGenerator>);
     runtime.set_now(now);
@@ -620,22 +625,23 @@ fn inv_mem_20_subagent_child_fork_is_automated_and_skips_main_memory() {
     assert!(agos_tools::fakes::register_fake_echo(&mut runtime));
     assert!(agos_tools::register_subagent_tool(&mut runtime));
     let tools = Arc::new(runtime);
-    let mut context_hooks: Vec<Arc<dyn ContextHook>> =
-        vec![Arc::clone(&tools) as Arc<dyn ContextHook>];
-    context_hooks.extend(memory.context_hooks());
-    let mut tool_hooks: Vec<Arc<dyn ToolSource>> = vec![Arc::clone(&tools) as Arc<dyn ToolSource>];
-    tool_hooks.extend(memory.tool_hooks());
-    let mut lifecycle_hooks: Vec<Arc<dyn LifecycleObserver>> =
-        vec![Arc::clone(&tools) as Arc<dyn LifecycleObserver>];
-    lifecycle_hooks.extend(memory.lifecycle_hooks());
-    let hooks = KernelHooks {
-        context_hooks,
-        tool_hooks,
-        lifecycle_hooks,
-        pre_response_gates: memory.pre_response_gate(),
-        extension_runtimes: vec![memory.runtime()],
-    };
-    let kernel = Kernel::assemble(ports, hooks).expect("assemble");
+    let factories: Vec<Arc<dyn PluginFactory>> = vec![
+        ToolsPluginFactory::shared(Arc::clone(&tools)),
+        MemoryPluginFactory::shared(Arc::clone(&memory)),
+    ];
+    let defaults = vec![
+        BotPluginRegistration::new(
+            PluginId::new("tools").expect("tools id"),
+            PluginVersion::new(1, 0, 0),
+            JsonValue::Object(Default::default()),
+        ),
+        default_memory_registration(),
+    ];
+    let ports = ports
+        .with_plugin_data_root(home.dir.clone())
+        .with_default_plugins(defaults);
+    let registry = PluginRegistry::try_from_factories(factories).expect("registry");
+    let kernel = Kernel::assemble(ports, registry).expect("assemble");
     kernel.create_bot(None, None).unwrap();
     let root = kernel
         .create_thread(&bot_id, Some("parent".to_owned()), None)

@@ -69,7 +69,7 @@ impl Thread {
             Ownership::BotRootDetached => None,
         };
         let fork_history = LogicalHistory::from_head(point.head.clone());
-        let mut inherited_ledger: Vec<CoreHookExecution> = point
+        let inherited_ledger: Vec<CoreHookExecution> = point
             .core_ledger
             .iter()
             .filter(|record| {
@@ -442,6 +442,7 @@ impl Thread {
         let core_fixed_block_ids: Vec<MessageId> =
             messages.iter().map(|message| message.id.clone()).collect();
         // 6. Plugin ForkInit hooks (registered via Forking lifecycle).
+        let mut core_ledger: Vec<CoreHookExecution> = inherited_ledger.clone();
         let mut plugin_ledger_records: Vec<CoreHookExecution> = Vec::new();
         if let Some(runtime) = &env.hooks.plugin_runtime {
             let executed = BTreeSet::new();
@@ -514,7 +515,7 @@ impl Thread {
                 created_at,
                 EventPayload::ThreadHookExecuted(record.clone()),
             ));
-            inherited_ledger.push(record);
+            core_ledger.push(record);
         }
         for record in plugin_ledger_records {
             events.push(EventEnvelope::for_thread(
@@ -523,7 +524,7 @@ impl Thread {
                 created_at,
                 EventPayload::ThreadHookExecuted(record.clone()),
             ));
-            inherited_ledger.push(record);
+            core_ledger.push(record);
         }
         if core_state_dirty {
             let payload = ThreadCoreStateUpdatedPayload::new(core_state.clone())
@@ -595,7 +596,7 @@ impl Thread {
             stop_fenced: false,
             attempt_counter: 0,
             core_state,
-            core_ledger: inherited_ledger.clone(),
+            core_ledger,
             inherited_ledger,
             recovery: None,
         };

@@ -312,6 +312,11 @@ impl Kernel {
     pub fn send(&self, thread_id: &ThreadId, item: InboxItem) -> Result<InboxItem, KernelError> {
         let core = self.recovered_core()?;
         let meta = core.thread_meta(thread_id).ok_or(KernelError::NotFound)?;
+        let lock = core.bot_lifecycle_lock(&meta.bot_id);
+        let _guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let meta = core.thread_meta(thread_id).ok_or(KernelError::NotFound)?;
         if core.bot_deleted(&meta.bot_id) {
             return Err(KernelError::Conflict(format!(
                 "bot {} is deleted",

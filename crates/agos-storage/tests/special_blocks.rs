@@ -452,3 +452,137 @@ fn inv_plg_6_core_ledger_and_state_atomic_projection_rebuild_and_fork_inheritanc
     );
     storage.load_history_graph().unwrap();
 }
+
+#[test]
+fn inv_pers_12_terminated_deleted_threads_accept_only_close_observation_ledger() {
+    // INV-PERS-12 / INV-PLG-6: terminated/deleted threads reject ordinary ledger
+    // appends but still accept TurnSettled/ThreadClosed close-observation batches.
+    for deleted in [false, true] {
+        let storage = open_manual_memory(32);
+        let ids = DeterministicIdGenerator::new(1_700_000_000_000);
+        let mut clock = Clock::new();
+        let bot_id = setup_bot(&storage, &ids, &mut clock);
+
+        let rejected_thread = ids.next_thread_id();
+        let (trigger, payloads) =
+            user_message_payloads(&ids, &mut clock, &rejected_thread, "root", true);
+        let mut head = create_thread(
+            &storage,
+            &ids,
+            &mut clock,
+            &bot_id,
+            &rejected_thread,
+            payloads,
+        );
+        append_thread_payloads(
+            &storage,
+            &ids,
+            &mut clock,
+            &bot_id,
+            &rejected_thread,
+            &mut head,
+            if deleted {
+                vec![EventPayload::ThreadDeleted(ThreadDeletedPayload {
+                    reason: Some("deleted".to_owned()),
+                })]
+            } else {
+                vec![EventPayload::ThreadTerminated(ThreadTerminatedPayload {
+                    reason: Some("terminated".to_owned()),
+                    cancelled_open_turns: Vec::new(),
+                })]
+            },
+        );
+        let before = storage.counts().unwrap();
+        let ordinary = CoreHookExecution::new(
+            CoreHookScope::RootTurn {
+                trigger_message_id: trigger.clone(),
+            },
+            CoreHookOwner::Plugin {
+                plugin_id: "probe".to_owned(),
+            },
+            CoreHookStage::FirstModelRequest,
+            0,
+            CoreHookOutcome::Empty,
+            vec![],
+        )
+        .unwrap();
+        let segment = ids.next_segment_id();
+        let batch = thread_batch(
+            &bot_id,
+            &rejected_thread,
+            segment,
+            Some(head.clone()),
+            vec![EventPayload::ThreadHookExecuted(ordinary)],
+            &mut clock,
+        );
+        assert_eq!(
+            storage.enqueue_thread(batch).unwrap(),
+            EnqueueOutcome::Accepted
+        );
+        let step = storage.writer_step().unwrap();
+        assert!(
+            matches!(
+                step.outcome,
+                WriteOutcome::Failed(StorageError::Conflict(_))
+            ),
+            "status={} outcome={:?}",
+            if deleted { "deleted" } else { "terminated" },
+            step.outcome
+        );
+        assert_eq!(storage.counts().unwrap(), before);
+
+        // Close observation on a fresh same-status thread is accepted.
+        let close_thread = ids.next_thread_id();
+        let (_trigger2, payloads2) =
+            user_message_payloads(&ids, &mut clock, &close_thread, "root2", true);
+        let mut close_head = create_thread(
+            &storage,
+            &ids,
+            &mut clock,
+            &bot_id,
+            &close_thread,
+            payloads2,
+        );
+        append_thread_payloads(
+            &storage,
+            &ids,
+            &mut clock,
+            &bot_id,
+            &close_thread,
+            &mut close_head,
+            if deleted {
+                vec![EventPayload::ThreadDeleted(ThreadDeletedPayload {
+                    reason: Some("deleted".to_owned()),
+                })]
+            } else {
+                vec![EventPayload::ThreadTerminated(ThreadTerminatedPayload {
+                    reason: Some("terminated".to_owned()),
+                    cancelled_open_turns: Vec::new(),
+                })]
+            },
+        );
+        let mut closed = CoreHookExecution::new(
+            CoreHookScope::Thread,
+            CoreHookOwner::Plugin {
+                plugin_id: "probe".to_owned(),
+            },
+            CoreHookStage::ThreadClosed,
+            0,
+            CoreHookOutcome::Observed,
+            vec![],
+        )
+        .unwrap();
+        closed.block_ids.clear();
+        append_thread_payloads(
+            &storage,
+            &ids,
+            &mut clock,
+            &bot_id,
+            &close_thread,
+            &mut close_head,
+            vec![EventPayload::ThreadHookExecuted(closed.clone())],
+        );
+        let record = storage.get_thread(&close_thread).unwrap().unwrap();
+        assert!(record.core_ledger.contains(&closed));
+    }
+}

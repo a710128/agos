@@ -136,7 +136,15 @@ impl TimerService {
     }
 
     /// Wake the timer thread to re-evaluate the clock after a manual advance.
+    ///
+    /// The state lock is held across notify so a timer loop that read the old
+    /// clock cannot miss the wake before entering wait_timeout.
     pub fn notify_time_changed(&self) {
+        let _state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         self.shared.wake.notify_all();
     }
 

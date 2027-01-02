@@ -786,6 +786,47 @@ fn inv_pers_3_append_validation_rejects_bad_fork_and_normal_parents_with_zero_ro
     ));
     assert!(storage.get_thread(&bad_local_thread).unwrap().is_none());
 
+    // Fork init ledger records inserted before thread.forked are rejected too:
+    // the fork init shape must be [thread.created, thread.forked, ...].
+    let (bad_pre_thread, _, mut bad_pre_batch) = fork_init_batch(
+        &ids,
+        &mut clock,
+        &bot_a,
+        &source_id,
+        Some(source_head.clone()),
+        false,
+        |_, _, _| Vec::new(),
+    );
+    let bad_pre_record = CoreHookExecution::new(
+        CoreHookScope::RootTurn {
+            trigger_message_id: ids.next_message_id(),
+        },
+        CoreHookOwner::Plugin {
+            plugin_id: "probe".to_owned(),
+        },
+        CoreHookStage::FirstModelRequest,
+        0,
+        CoreHookOutcome::Empty,
+        vec![],
+    )
+    .unwrap();
+    bad_pre_batch.events.insert(
+        1,
+        EventEnvelope::for_thread(
+            bot_a.clone(),
+            bad_pre_thread.clone(),
+            Timestamp::from_unix_millis(1),
+            EventPayload::ThreadHookExecuted(bad_pre_record),
+        ),
+    );
+    storage.enqueue_thread(bad_pre_batch).unwrap();
+    let step = storage.writer_step().unwrap();
+    assert!(matches!(
+        step.outcome,
+        WriteOutcome::Failed(StorageError::ForkValidation(_))
+    ));
+    assert!(storage.get_thread(&bad_pre_thread).unwrap().is_none());
+
     // 5. normal batch with wrong parent rejected and rolls back whole batch.
     let mismatch_thread = ids.next_thread_id();
     let (_, mismatch_initial) =

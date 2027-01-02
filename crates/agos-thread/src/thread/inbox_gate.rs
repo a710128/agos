@@ -376,9 +376,14 @@ impl Thread {
                 && state.pending_gate.is_none()
             {
                 state.gate_fence = state.gate_fence.wrapping_add(1);
+                let first_item_id = batch_ids
+                    .first()
+                    .cloned()
+                    .expect("selected trigger batch is non-empty");
                 state.pending_gate = Some(PendingGate {
                     gate_id,
                     root: ctx.root.clone(),
+                    first_item_id,
                     batch_ids,
                 });
                 state.phase = ExecutionPhase::GatePending;
@@ -399,9 +404,14 @@ impl Thread {
                             && state.pending_gate.is_none()
                         {
                             state.gate_fence = state.gate_fence.wrapping_add(1);
+                            let first_item_id = batch_ids
+                                .first()
+                                .cloned()
+                                .expect("selected trigger batch is non-empty");
                             state.pending_gate = Some(PendingGate {
                                 gate_id,
                                 root: ctx.root.clone(),
+                                first_item_id,
                                 batch_ids,
                             });
                             state.phase = ExecutionPhase::GatePending;
@@ -469,12 +479,9 @@ impl Thread {
             let mut delivered_ids = Vec::new();
             let mut active_message_ids = Vec::new();
             let mut core_state_dirty = false;
-            let ids: Vec<MessageId> = selected.iter().map(|item| item.id.clone()).collect();
-            let items = match state.inbox.take_pending(&ids) {
-                Ok(items) => items,
-                Err(_) => return,
-            };
-            for item in items {
+            let mut next_core_state = state.core_state.clone();
+            let mut next_pending_error = state.pending_error_for_user.clone();
+            for item in &selected {
                 let message = Message::from_parts(
                     item.id.clone(),
                     self.id.clone(),
@@ -501,13 +508,12 @@ impl Thread {
                         message: message.clone(),
                     }),
                 ));
-                if is_user && let Some(error) = state.pending_error_for_user.clone() {
-                    if state
-                        .core_state
+                if is_user && let Some(error) = next_pending_error.clone() {
+                    if next_core_state
                         .error_context_attached
                         .contains_key(&message.id)
                     {
-                        state.pending_error_for_user = None;
+                        next_pending_error = None;
                     } else {
                         match special::build_error_context_message(
                             &self.id,
@@ -516,9 +522,8 @@ impl Thread {
                             now,
                         ) {
                             Ok(context_message) => {
-                                state.pending_error_for_user = None;
-                                state
-                                    .core_state
+                                next_pending_error = None;
+                                next_core_state
                                     .error_context_attached
                                     .insert(message.id.clone(), context_message.id.clone());
                                 core_state_dirty = true;
@@ -537,12 +542,22 @@ impl Thread {
                     }
                 }
             }
-            if core_state_dirty
-                && self
-                    .push_core_state_event(&mut state, &mut events, now)
-                    .is_err()
-            {
+            let state_payload = if core_state_dirty {
+                match ThreadCoreStateUpdatedPayload::new(next_core_state.clone()) {
+                    Ok(payload) => Some(payload),
+                    Err(_) => return,
+                }
+            } else {
+                None
+            };
+            let ids: Vec<MessageId> = selected.iter().map(|item| item.id.clone()).collect();
+            if state.inbox.take_pending(&ids).is_err() {
                 return;
+            }
+            state.core_state = next_core_state;
+            state.pending_error_for_user = next_pending_error;
+            if let Some(payload) = state_payload {
+                events.push(self.event(now, EventPayload::ThreadCoreStateUpdated(payload)));
             }
             let batch = self.seal_durable(&mut state, events, messages);
             let active = ActiveRoot {
@@ -588,12 +603,13 @@ impl Thread {
             }
             let root = pending.root.clone();
             let expected_batch = pending.batch_ids.clone();
+            let first_item_id = pending.first_item_id.clone();
             let pending_items = state.inbox.pending_items();
             let selected = Self::select_root_batch(&pending_items);
             let actual_batch: Vec<MessageId> =
                 selected.iter().map(|item| item.id.clone()).collect();
             let root_still_valid = root.thread_id == self.id
-                && actual_batch.first() == Some(&root.trigger_message_id)
+                && actual_batch.first() == Some(&first_item_id)
                 && actual_batch == expected_batch;
             state.pending_gate = None;
             if state.phase == ExecutionPhase::GatePending {

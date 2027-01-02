@@ -28,6 +28,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+type PluginOpenValidation = (Vec<SystemSection>, Option<Arc<dyn ToolSource>>);
 
 struct DegradedPlugin {
     manifest: PluginManifest,
@@ -158,6 +161,8 @@ impl PluginState {
         self.diagnostics.push(diagnostic);
     }
 }
+static NEXT_PLUGIN_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
 struct MaskRegistrar {
     mask: ThreadHookMask,
 }
@@ -277,6 +282,7 @@ impl Core {
             data_dir: self.plugin_data_dir(bot_id, &registration.plugin_id),
             ids: Arc::clone(&self.ids),
             committed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            instance_id: NEXT_PLUGIN_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
         })
     }
     #[allow(clippy::too_many_arguments)]
@@ -341,60 +347,93 @@ impl Core {
                 }));
             }
         };
-        // Static contributions and capability validation.
-        let sections =
-            catch_unwind(AssertUnwindSafe(|| plugin.system_sections())).map_err(|_| {
-                KernelError::Plugin(PluginError::new(
-                    PluginErrorKind::OpenFailed,
-                    "system_sections panicked",
-                ))
-            })?;
-        if !sections.is_empty()
-            && !manifest
-                .capabilities
-                .contains(&agos_plugin::Capability::SystemPrompt)
-        {
-            return Err(KernelError::Plugin(PluginError::invalid_config(
-                "plugin contributed system_sections without SystemPrompt capability",
-            )));
-        }
-        let mut existing_markers = BTreeSet::new();
-        for existing in &existing_set.plugins {
-            for section in existing.plugin.system_sections() {
-                existing_markers.insert(section.marker.as_str().to_owned());
-            }
-        }
-        let mut own_markers = BTreeSet::new();
-        for section in &sections {
-            let marker = section.marker.as_str().to_owned();
-            if !own_markers.insert(marker.clone()) || existing_markers.contains(&marker) {
-                return Err(KernelError::Plugin(PluginError::invalid_config(format!(
-                    "duplicate static system section marker {marker}"
-                ))));
-            }
-            if section.content.trim().is_empty() {
+        // Static contributions and capability validation. Any failure after
+        // open must shut the already-opened plugin down (releasing business
+        // business resources) before returning the error.
+        let validation = (|| -> Result<PluginOpenValidation, KernelError> {
+            let sections =
+                catch_unwind(AssertUnwindSafe(|| plugin.system_sections())).map_err(|_| {
+                    KernelError::Plugin(PluginError::new(
+                        PluginErrorKind::OpenFailed,
+                        "system_sections panicked",
+                    ))
+                })?;
+            if !sections.is_empty()
+                && !manifest
+                    .capabilities
+                    .contains(&agos_plugin::Capability::SystemPrompt)
+            {
                 return Err(KernelError::Plugin(PluginError::invalid_config(
-                    "static system section content must not be empty",
+                    "plugin contributed system_sections without SystemPrompt capability",
                 )));
             }
+            let mut existing_markers = BTreeSet::new();
+            for existing in &existing_set.plugins {
+                for section in &existing.sections {
+                    existing_markers.insert(section.marker.as_str().to_owned());
+                }
+            }
+            let mut own_markers = BTreeSet::new();
+            for section in &sections {
+                let marker = section.marker.as_str().to_owned();
+                if !own_markers.insert(marker.clone()) || existing_markers.contains(&marker) {
+                    return Err(KernelError::Plugin(PluginError::invalid_config(format!(
+                        "duplicate static system section marker {marker}"
+                    ))));
+                }
+                if section.content.trim().is_empty() {
+                    return Err(KernelError::Plugin(PluginError::invalid_config(
+                        "static system section content must not be empty",
+                    )));
+                }
+            }
+            let tool_source =
+                catch_unwind(AssertUnwindSafe(|| plugin.tool_source())).map_err(|_| {
+                    KernelError::Plugin(PluginError::new(
+                        PluginErrorKind::OpenFailed,
+                        "tool_source panicked",
+                    ))
+                })?;
+            if tool_source.is_some()
+                && !manifest
+                    .capabilities
+                    .contains(&agos_plugin::Capability::ToolProvider)
+            {
+                return Err(KernelError::Plugin(PluginError::invalid_config(
+                    "plugin contributed tool_source without ToolProvider capability",
+                )));
+            }
+            Ok((sections, tool_source))
+        })();
+        match validation {
+            Ok((sections, tool_source)) => Ok(Arc::new(BotPluginInstance {
+                registration,
+                plugin,
+                host,
+                sections,
+                tool_source,
+            })),
+            Err(error) => {
+                self.shutdown_uncommitted_plugin(bot_id, &plugin, &host);
+                Err(error)
+            }
         }
-        let tool_source = plugin.tool_source();
-        if tool_source.is_some()
-            && !manifest
-                .capabilities
-                .contains(&agos_plugin::Capability::ToolProvider)
-        {
-            return Err(KernelError::Plugin(PluginError::invalid_config(
-                "plugin contributed tool_source without ToolProvider capability",
-            )));
-        }
-        Ok(Arc::new(BotPluginInstance {
-            registration,
-            plugin,
-            host,
-            sections,
-            tool_source,
-        }))
+    }
+
+    fn shutdown_uncommitted_plugin(
+        &self,
+        bot_id: &BotId,
+        plugin: &Arc<dyn BotPlugin>,
+        host: &Arc<PluginHostImpl>,
+    ) {
+        host.committed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let ctx = ShutdownCtx {
+            bot_id: bot_id.clone(),
+            host: Arc::clone(host) as Arc<dyn PluginHost>,
+            reason: ShutdownReason::PluginUnregistered,
+        };
+        let _ = catch_unwind(AssertUnwindSafe(|| plugin.shutdown(&ctx)));
     }
     pub(crate) fn open_bot_plugins_create(
         self: &Arc<Self>,
@@ -1012,10 +1051,7 @@ impl Core {
         );
         let enqueue_result = BotEventBatch::new(bot_id.clone(), vec![event_result])
             .map_err(|error| KernelError::Batch(error.to_string()))
-            .and_then(|batch| match self.enqueue.enqueue_bot(batch) {
-                Ok(_) | Err(agos_storage::StorageError::Closed) => Ok(()),
-                Err(error) => Err(KernelError::Storage(error)),
-            });
+            .and_then(|batch| self.enqueue_bot_event_checked(batch));
         if let Err(error) = enqueue_result {
             self.cleanup_plugin_resources(
                 bot_id,
@@ -1158,11 +1194,7 @@ impl Core {
         );
         let batch = BotEventBatch::new(bot_id.clone(), vec![event])
             .map_err(|error| KernelError::Batch(error.to_string()))?;
-        if let Err(error) = self.enqueue.enqueue_bot(batch)
-            && !matches!(error, agos_storage::StorageError::Closed)
-        {
-            return Err(KernelError::Storage(error));
-        }
+        self.enqueue_bot_event_checked(batch)?;
         // Cleanup before state removal so the plugin set is still discoverable.
         self.cleanup_plugin_resources(bot_id, plugin_id, "plugin unregistered");
         {
