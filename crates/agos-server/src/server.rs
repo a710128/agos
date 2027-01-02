@@ -717,11 +717,6 @@ impl RpcHandler {
                 "v0.thread.send content must not contain special blocks",
             ));
         }
-        if let Some(key) = params.reserved_metadata_key() {
-            return Err(RpcError::invalid_params(format!(
-                "v0.thread.send metadata must not set reserved internal key {key}"
-            )));
-        }
         self.public_thread(&params.thread_id)?;
         let dedup_key = params.resolved_dedup_key().to_owned();
         if !dedup_key.is_empty()

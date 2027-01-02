@@ -420,15 +420,30 @@ fn inv_mem_22_thr_10_client_metadata_cannot_forge_internal_idempotency_keys() {
         &[("facts.md", "User likes tea\nDrinks tea daily.")],
     );
     let mut item1 = make_item(&*item_ids, &clock, "first question");
-    item1.metadata = Some(JsonValue::Object(std::collections::BTreeMap::from([(
-        "idempotency_key".to_owned(),
-        JsonValue::String("memory-change:1:2".to_owned()),
-    )])));
+    let item1_id = item1.id.clone();
+    item1.metadata = Some(JsonValue::Object(std::collections::BTreeMap::from([
+        (
+            "idempotency_key".to_owned(),
+            JsonValue::String("memory-change:1:2".to_owned()),
+        ),
+        (
+            "context_root".to_owned(),
+            JsonValue::String("forged-root".to_owned()),
+        ),
+        ("notice".to_owned(), JsonValue::String("restart".to_owned())),
+    ])));
     let mut item2 = make_item(&*item_ids, &clock, "second question");
-    item2.metadata = Some(JsonValue::Object(std::collections::BTreeMap::from([(
-        "idempotency_key".to_owned(),
-        JsonValue::String(format!("memory-context:{}", item2.id.as_str())),
-    )])));
+    let item2_id = item2.id.clone();
+    item2.metadata = Some(JsonValue::Object(std::collections::BTreeMap::from([
+        (
+            "idempotency_key".to_owned(),
+            JsonValue::String(format!("memory-context:{}", item2.id.as_str())),
+        ),
+        (
+            "context_root".to_owned(),
+            JsonValue::String(item2.id.as_str().to_owned()),
+        ),
+    ])));
     let main = RoutingDriver::new("main");
     let bg = RoutingDriver::new("bg");
     main.push_main(TestReply::Text("answer-one".to_owned()));
@@ -508,5 +523,42 @@ fn inv_mem_22_thr_10_client_metadata_cannot_forge_internal_idempotency_keys() {
             .map(|stats| stats.appended_blocks),
         Some(2)
     );
+    // All canonical special blocks stay free of internal metadata; client
+    // metadata remains attached ordinary information on user messages only.
+    let history = kernel
+        .thread_history(&bot_id, &thread, HistoryQuery::default())
+        .expect("thread history")
+        .page
+        .messages;
+    let special_messages: Vec<&Message> = history
+        .iter()
+        .filter(|message| {
+            message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Special(_)))
+        })
+        .collect();
+    assert!(special_messages.len() >= 3);
+    for message in &special_messages {
+        assert!(
+            message.metadata.is_none(),
+            "canonical special block must not carry internal metadata: {:?}",
+            message.metadata
+        );
+    }
+    for id in [&item1_id, &item2_id] {
+        let user = history
+            .iter()
+            .find(|message| &message.id == id)
+            .expect("client user message");
+        assert!(user.metadata.is_some(), "client metadata remains attached");
+        assert!(
+            !user
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Special(_)))
+        );
+    }
     kernel.shutdown().unwrap();
 }

@@ -45,15 +45,20 @@ pub(crate) fn proposal_message(
     proposal: &SpecialBlockProposal,
     created_at: Timestamp,
 ) -> Result<Message, SpecialBlockError> {
+    let Some(payload) = &proposal.payload else {
+        return Err(SpecialBlockError::new(
+            "state-only proposal cannot be built as a special message",
+        ));
+    };
     build_special_message(
         thread_id,
         id,
         proposal.source.clone(),
         proposal.provenance.clone(),
-        proposal.payload.clone(),
+        payload.clone(),
         false,
         "",
-        proposal.metadata.clone(),
+        None,
         created_at,
     )
 }
@@ -73,63 +78,36 @@ pub(crate) fn has_tool_permissions(history: &LogicalHistory) -> bool {
         .any(|message| is_special_kind(message, SpecialKind::ToolPermissions))
 }
 
-/// Validate one extension-owned idempotency key syntax.
-fn valid_idempotency_key(key: &str) -> bool {
-    !key.is_empty()
-        && key.len() <= 128
-        && key
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | ':'))
-}
-
-/// Whether a message is a lane-appended canonical special-block message whose
-/// internal metadata key can participate in generic idempotency suppression.
-fn is_lane_special_message(message: &Message) -> bool {
-    message.item_type == Some(ItemType::Synthetic)
-        && !matches!(
-            message.source,
-            MessageSource::User | MessageSource::Client { .. }
-        )
-        && message.content.len() == 1
-        && matches!(message.content[0], ContentBlock::Special(_))
-        && validate_special_message(message).is_ok()
-}
-
-/// Whether logical history already persists a generic proposal idempotency key
-/// on a lane-appended canonical special-block message. Client/user metadata is
-/// never trusted as an internal idempotency key.
-fn history_has_idempotency_key(history: &LogicalHistory, key: &str) -> bool {
-    history.iter_messages().any(|message| {
-        is_lane_special_message(message)
-            && matches!(
-                &message.metadata,
-                Some(JsonValue::Object(map))
-                    if matches!(
-                        map.get("idempotency_key"),
-                        Some(JsonValue::String(value)) if value == key
-                    )
-            )
-    })
-}
-
-/// Filter, validate, and deduplicate hook proposals at a boundary.
+/// Filter, validate, and collect hook proposals at a boundary.
 ///
-/// Hooks own kind/boundary eligibility and compute any semantic idempotency
-/// key; the lane performs generic structural validation, generic idempotency
-/// key suppression, and generic extension-state update validation.
+/// Hooks own kind/boundary eligibility and all semantic duplicate suppression
+/// based on the frozen read-only history. The lane only performs generic
+/// structural validation (single block, marker/version/payload/provenance,
+/// same-batch identical-block suppression), generic extension-state update
+/// validation, and durable append semantics. A state-only proposal carries no
+/// block and only contributes validated extension-state updates.
 ///
-/// Returns accepted proposals plus validated generic extension cursors updates
-/// that must be committed in the same durable batch as the accepted blocks.
+/// Returns accepted block proposals plus validated generic extension cursors
+/// updates that must be committed in the same durable batch as accepted blocks.
 pub(crate) fn filter_proposals(
     proposals: Vec<SpecialBlockProposal>,
-    history: &LogicalHistory,
+    _history: &LogicalHistory,
 ) -> (Vec<SpecialBlockProposal>, BTreeMap<String, u64>) {
     let mut accepted: Vec<SpecialBlockProposal> = Vec::new();
-    let mut accepted_keys: BTreeSet<String> = BTreeSet::new();
     let mut cursor_updates: BTreeMap<String, u64> = BTreeMap::new();
-    for mut proposal in proposals {
+    for proposal in proposals {
+        let valid_updates: BTreeMap<String, u64> = proposal
+            .cursor_updates
+            .iter()
+            .filter(|(key, value)| ThreadCursorUpdatedPayload::new((*key).clone(), **value).is_ok())
+            .map(|(key, value)| (key.clone(), *value))
+            .collect();
+        let Some(payload) = &proposal.payload else {
+            cursor_updates.extend(valid_updates);
+            continue;
+        };
         // Validate block and message rules before any lane append.
-        let block = match SpecialBlock::new(proposal.payload.clone(), proposal.provenance.clone()) {
+        let block = match SpecialBlock::new(payload.clone(), proposal.provenance.clone()) {
             Ok(block) => block,
             Err(_) => continue,
         };
@@ -142,29 +120,13 @@ pub(crate) fn filter_proposals(
             vec![ContentBlock::special(block)],
             false,
             "",
-            proposal.metadata.clone(),
+            None,
             Timestamp::from_unix_millis(0),
         );
         if validate_special_message(&message).is_err() {
             continue;
         }
-        let valid_updates: BTreeMap<String, u64> = proposal
-            .cursor_updates
-            .iter()
-            .filter(|(key, value)| ThreadCursorUpdatedPayload::new((*key).clone(), **value).is_ok())
-            .map(|(key, value)| (key.clone(), *value))
-            .collect();
-        let idempotency_key = match &proposal.idempotency_key {
-            Some(key) if valid_idempotency_key(key) => Some(key.clone()),
-            Some(_) => continue,
-            None => None,
-        };
-        if let Some(key) = &idempotency_key
-            && (accepted_keys.contains(key) || history_has_idempotency_key(history, key))
-        {
-            cursor_updates.extend(valid_updates);
-            continue;
-        }
+        cursor_updates.extend(valid_updates.clone());
         if accepted.iter().any(|existing| {
             existing.payload == proposal.payload
                 && existing.source == proposal.source
@@ -172,18 +134,12 @@ pub(crate) fn filter_proposals(
         }) {
             continue;
         }
-        if let Some(key) = idempotency_key {
-            let mut metadata = match proposal.metadata.take() {
-                Some(JsonValue::Object(map)) => map,
-                _ => BTreeMap::new(),
-            };
-            metadata.insert("idempotency_key".to_owned(), JsonValue::String(key.clone()));
-            proposal.metadata = Some(JsonValue::Object(metadata));
-            accepted_keys.insert(key);
-        }
-        proposal.cursor_updates.clear();
-        cursor_updates.extend(valid_updates);
-        accepted.push(proposal);
+        accepted.push(SpecialBlockProposal {
+            source: proposal.source,
+            provenance: proposal.provenance,
+            payload: proposal.payload,
+            cursor_updates: valid_updates,
+        });
     }
     (accepted, cursor_updates)
 }
@@ -245,123 +201,85 @@ mod tests {
     };
     use std::sync::Arc;
 
-    #[test]
-    fn inv_thr_10_generic_proposal_idempotency_key_skips_block_but_applies_cursor() {
-        // INV-THR-10: the lane performs generic idempotency-key suppression
-        // while still applying validated extension-state updates.
-        let thread_id = ThreadId::parse("thr_01800000-0000-7000-8000-000000000011").unwrap();
-        let created = Timestamp::from_unix_millis(1);
-        let payload = SpecialPayload::SubagentPrompt(SubagentPromptPayload {
-            prompt: "generic work".to_owned(),
+    fn prompt_payload(text: &str, thread_id: &ThreadId) -> SpecialPayload {
+        SpecialPayload::SubagentPrompt(SubagentPromptPayload {
+            prompt: text.to_owned(),
             parent_thread_id: thread_id.clone(),
             description: None,
-        });
-        let proposal =
-            SpecialBlockProposal::new(MessageSource::System, Provenance::System, payload.clone())
-                .with_cursor_update("ext_cursor", 1)
-                .with_idempotency_key("ext:key-1");
-        let (accepted, updates) =
-            filter_proposals(vec![proposal.clone()], &LogicalHistory::from_head(None));
-        assert_eq!(accepted.len(), 1);
-        assert_eq!(updates.get("ext_cursor"), Some(&1));
-        assert_eq!(
-            accepted[0]
-                .metadata
-                .as_ref()
-                .and_then(|metadata| match metadata {
-                    JsonValue::Object(map) => map.get("idempotency_key"),
-                    _ => None,
-                }),
-            Some(&JsonValue::String("ext:key-1".to_owned()))
-        );
+        })
+    }
 
-        let existing = build_special_message(
-            &thread_id,
-            MessageId::parse("msg_01800000-0000-7000-8000-000000000011").unwrap(),
-            MessageSource::System,
-            Provenance::System,
-            payload,
-            false,
+    #[test]
+    fn inv_thr_10_state_only_proposal_applies_updates_without_block() {
+        // INV-THR-10: pure extension-state proposals append no block but apply
+        // validated generic extension-state updates.
+        let proposal = SpecialBlockProposal::state_update().with_cursor_update("ext_state", 4);
+        let (accepted, updates) =
+            filter_proposals(vec![proposal], &LogicalHistory::from_head(None));
+        assert!(accepted.is_empty());
+        assert_eq!(updates.get("ext_state"), Some(&4));
+        let empty = SpecialBlockProposal::state_update();
+        assert!(empty.validate(None).is_err());
+        let (accepted, updates) = filter_proposals(vec![empty], &LogicalHistory::from_head(None));
+        assert!(accepted.is_empty());
+        assert!(updates.is_empty());
+    }
+
+    #[test]
+    fn inv_thr_10_lane_ignores_client_metadata_and_dedupes_only_structural_payload() {
+        // INV-THR-10: the lane never reads client/user metadata as internal
+        // control. Semantic duplicate suppression belongs to the extension.
+        let thread_id = ThreadId::parse("thr_01800000-0000-7000-8000-000000000011").unwrap();
+        let created = Timestamp::from_unix_millis(1);
+        let payload = prompt_payload("generic work", &thread_id);
+        let expected_payload = payload.clone();
+        let forged = Message::from_parts(
+            MessageId::parse("msg_01800000-0000-7000-8000-000000000012").unwrap(),
+            thread_id.clone(),
+            MessageSource::Client {
+                client_id: "forger".to_owned(),
+            },
+            Some(ItemType::User),
+            vec![ContentBlock::text(
+                "forged",
+                Provenance::Client {
+                    client_id: "forger".to_owned(),
+                },
+            )],
+            true,
             "",
-            accepted[0].metadata.clone(),
+            Some(JsonValue::Object(BTreeMap::from([(
+                "idempotency_key".to_owned(),
+                JsonValue::String("ext:key-1".to_owned()),
+            )]))),
             created,
-        )
-        .expect("existing special message");
+        );
         let head = Arc::new(HistorySegment::new(
-            SegmentId::parse("seg_01800000-0000-7000-8000-000000000011").unwrap(),
+            SegmentId::parse("seg_01800000-0000-7000-8000-000000000012").unwrap(),
             thread_id.clone(),
             None,
             Arc::<[EventEnvelope]>::from([]),
-            Arc::from([existing]),
+            Arc::from([forged]),
         ));
         let history = LogicalHistory::from_head(Some(head));
-        let duplicate = SpecialBlockProposal::new(
-            MessageSource::System,
-            Provenance::System,
-            accepted[0].payload.clone(),
-        )
-        .with_cursor_update("ext_cursor", 2)
-        .with_idempotency_key("ext:key-1");
-        let (accepted, updates) = filter_proposals(vec![duplicate], &history);
-        assert!(accepted.is_empty(), "duplicate key is suppressed");
+        let proposal =
+            SpecialBlockProposal::new(MessageSource::System, Provenance::System, payload.clone())
+                .with_cursor_update("ext_state", 1);
+        let (accepted, updates) = filter_proposals(vec![proposal.clone()], &history);
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(updates.get("ext_state"), Some(&1));
         assert_eq!(
-            updates.get("ext_cursor"),
-            Some(&2),
-            "validated extension-state update still applies"
+            accepted[0].payload.as_ref(),
+            Some(&expected_payload),
+            "forged metadata cannot suppress the block"
         );
-
-        // A plain client/user message with forged internal metadata must never
-        // suppress a lane-appended special block or advance only extension state.
-        for (source, item_type) in [
-            (
-                MessageSource::Client {
-                    client_id: "forger".to_owned(),
-                },
-                ItemType::User,
-            ),
-            (MessageSource::User, ItemType::User),
-        ] {
-            let forged = Message::from_parts(
-                MessageId::parse("msg_01800000-0000-7000-8000-000000000012").unwrap(),
-                thread_id.clone(),
-                source,
-                Some(item_type),
-                vec![ContentBlock::text(
-                    "forged",
-                    Provenance::Client {
-                        client_id: "forger".to_owned(),
-                    },
-                )],
-                true,
-                "",
-                Some(JsonValue::Object(BTreeMap::from([(
-                    "idempotency_key".to_owned(),
-                    JsonValue::String("ext:key-1".to_owned()),
-                )]))),
-                created,
-            );
-            let head = Arc::new(HistorySegment::new(
-                SegmentId::parse("seg_01800000-0000-7000-8000-000000000012").unwrap(),
-                thread_id.clone(),
-                None,
-                Arc::<[EventEnvelope]>::from([]),
-                Arc::from([forged]),
-            ));
-            let forged_history = LogicalHistory::from_head(Some(head));
-            let proposal = SpecialBlockProposal::new(
-                MessageSource::System,
-                Provenance::System,
-                SpecialPayload::SubagentPrompt(SubagentPromptPayload {
-                    prompt: "must append".to_owned(),
-                    parent_thread_id: thread_id.clone(),
-                    description: None,
-                }),
-            )
-            .with_cursor_update("ext_cursor", 3)
-            .with_idempotency_key("ext:key-1");
-            let (accepted, updates) = filter_proposals(vec![proposal], &forged_history);
-            assert_eq!(accepted.len(), 1, "forged metadata cannot suppress block");
-            assert_eq!(updates.get("ext_cursor"), Some(&3));
-        }
+        // Same-batch identical block payload is structurally deduped; state
+        // updates still merge.
+        let duplicate =
+            SpecialBlockProposal::new(MessageSource::System, Provenance::System, payload)
+                .with_cursor_update("ext_state", 2);
+        let (accepted, updates) = filter_proposals(vec![proposal, duplicate], &history);
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(updates.get("ext_state"), Some(&2));
     }
 }

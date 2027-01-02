@@ -1136,72 +1136,74 @@ pub enum SpecialBoundary {
     FirstModelRequest,
 }
 
-/// Semantic special-block proposal produced by a read-only hook.
+/// Semantic special-block or extension-state proposal produced by a read-only hook.
 ///
-/// The proposal carries only the canonical block semantics (source, provenance,
-/// validated payload, optional metadata, generic extension-state updates, and an
-/// optional extension-owned idempotency key). The Thread lane builds IDs,
-/// validates structure, applies generic idempotency/extension-state semantics, and
-/// appends the canonical message in a durable batch; hooks own kind/boundary
-/// eligibility and never write Thread state, history, messages, or events.
+/// The proposal carries only canonical block semantics (source, provenance,
+/// validated payload) and/or generic extension-state updates. Semantic duplicate
+/// suppression belongs to the extension hook, which inspects the frozen
+/// read-only history; the Thread lane validates structure and extension-state
+/// updates, then appends any accepted canonical block and applies updates in one
+/// durable batch. Hooks own kind/boundary eligibility and never write Thread
+/// state, history, messages, or events.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpecialBlockProposal {
     /// Canonical message source matching the special kind.
     pub source: MessageSource,
     /// Canonical block provenance matching the special kind.
     pub provenance: Provenance,
-    /// Strongly typed special payload.
-    pub payload: SpecialPayload,
-    /// Optional non-projected message metadata.
-    pub metadata: Option<JsonValue>,
-    /// Generic extension cursors updates committed atomically with the block.
+    /// Strongly typed special payload; `None` is a pure extension-state update
+    /// proposal that appends no block.
+    pub payload: Option<SpecialPayload>,
+    /// Generic extension cursors updates committed atomically with the proposal.
     pub cursor_updates: BTreeMap<String, u64>,
-    /// Optional extension-owned idempotency key persisted as internal message
-    /// metadata so the lane can apply generic duplicate suppression.
-    pub idempotency_key: Option<String>,
 }
 
 impl SpecialBlockProposal {
-    /// Construct a proposal from source, provenance, and typed payload.
+    /// Construct a block proposal from source, provenance, and typed payload.
     pub fn new(source: MessageSource, provenance: Provenance, payload: SpecialPayload) -> Self {
         Self {
             source,
             provenance,
-            payload,
-            metadata: None,
+            payload: Some(payload),
             cursor_updates: BTreeMap::new(),
-            idempotency_key: None,
         }
     }
 
-    /// Attach optional non-projected message metadata.
-    pub fn with_metadata(mut self, metadata: JsonValue) -> Self {
-        self.metadata = Some(metadata);
-        self
+    /// Construct a pure extension-state update proposal (no special block).
+    pub fn state_update() -> Self {
+        Self {
+            source: MessageSource::System,
+            provenance: Provenance::System,
+            payload: None,
+            cursor_updates: BTreeMap::new(),
+        }
     }
 
-    /// Attach one generic extension cursors update committed with the block.
+    /// Attach one generic extension cursors update committed with the proposal.
     pub fn with_cursor_update(mut self, key: impl Into<String>, value: u64) -> Self {
         self.cursor_updates.insert(key.into(), value);
         self
     }
 
-    /// Attach an extension-owned generic idempotency key for lane deduplication.
-    pub fn with_idempotency_key(mut self, key: impl Into<String>) -> Self {
-        self.idempotency_key = Some(key.into());
-        self
-    }
-
-    /// Validate the proposal as one canonical special block message.
+    /// Validate the proposal as one canonical special block message or a
+    /// non-empty generic extension-state update.
     pub fn validate(
         &self,
         item_type: Option<agos_domain::ItemType>,
     ) -> Result<(), SpecialBlockError> {
+        let Some(payload) = &self.payload else {
+            if self.cursor_updates.is_empty() {
+                return Err(SpecialBlockError::new(
+                    "state-only proposal must carry at least one generic extension-state update",
+                ));
+            }
+            return Ok(());
+        };
         agos_domain::validate_special_content(
             &self.source,
             item_type,
             &[ContentBlock::special(agos_domain::SpecialBlock::new(
-                self.payload.clone(),
+                payload.clone(),
                 self.provenance.clone(),
             )?)],
         )

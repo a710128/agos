@@ -299,32 +299,28 @@ fn inv_proto_5_thread_inbox_tolerates_unknown_special_items() {
 }
 
 #[test]
-fn inv_proto_5_thread_send_rejects_reserved_internal_metadata_keys() {
-    // INV-PROTO-5 / INV-THR-10: clients cannot forge internal lane metadata
-    // controls via v0.thread.send metadata.
+fn inv_proto_5_thread_send_metadata_is_attached_information_not_control() {
+    // INV-PROTO-5 / INV-THR-10: client metadata is ordinary attached
+    // information; protocol keeps arbitrary keys (including names that used to
+    // be mistaken for internal controls) and never interprets them.
     let thread_id = thread_id();
-    for key in RESERVED_CLIENT_METADATA_KEYS {
+    for key in ["idempotency_key", "context_root", "notice", "trace_id"] {
         let mut metadata = serde_json::Map::new();
-        metadata.insert(key.to_owned(), json!("forged"));
+        metadata.insert(key.to_owned(), json!("client-value"));
         let params = json!({
             "thread_id": thread_id,
             "content": [ContentBlock::text("hello", Provenance::User)],
             "metadata": Value::Object(metadata)
         });
-        let error = Method::parse_call("v0.thread.send", Some(&params))
-            .expect_err("reserved metadata key rejected");
-        assert_eq!(error.error_code(), Some(ErrorCode::InvalidParams));
-        assert!(
-            error.message.contains(key),
-            "error should name rejected key {key}: {}",
-            error.message
-        );
+        let parsed = Method::parse_call("v0.thread.send", Some(&params))
+            .expect("ordinary client metadata accepted");
+        match parsed.params {
+            MethodParams::ThreadSend(params) => {
+                let metadata = params.metadata.expect("metadata attached");
+                let value = serde_json::to_value(metadata).expect("metadata json");
+                assert_eq!(value.get(key), Some(&json!("client-value")));
+            }
+            other => panic!("expected thread.send params, got {other:?}"),
+        }
     }
-    // Non-reserved client metadata stays allowed.
-    let ok = json!({
-        "thread_id": thread_id,
-        "content": [ContentBlock::text("hello", Provenance::User)],
-        "metadata": {"trace_id": "abc"}
-    });
-    assert!(Method::parse_call("v0.thread.send", Some(&ok)).is_ok());
 }

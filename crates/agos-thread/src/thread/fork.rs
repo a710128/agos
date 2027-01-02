@@ -339,12 +339,15 @@ impl Thread {
             }
             let (accepted, _) = special::filter_proposals(proposals, &fork_history);
             for proposal in accepted {
+                let Some(payload) = proposal.payload else {
+                    continue;
+                };
                 append_special(
-                    proposal.payload,
+                    payload,
                     proposal.source,
                     proposal.provenance,
                     "",
-                    proposal.metadata,
+                    None,
                     false,
                 )?;
             }

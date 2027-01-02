@@ -227,7 +227,9 @@ fn wake_sync_selects_details_files_invalidated_and_advances_cursor_inv_mem_22() 
         proposals[0].cursor_updates.get("last_memory_revision"),
         Some(&1)
     );
-    let SpecialPayload::MemoryChange(block) = &proposals[0].payload else {
+    let SpecialPayload::MemoryChange(block) =
+        proposals[0].payload.as_ref().expect("MemoryChange payload")
+    else {
         panic!("expected MemoryChange payload");
     };
     assert_eq!(block.from_revision, 0);
@@ -249,7 +251,9 @@ fn wake_sync_selects_details_files_invalidated_and_advances_cursor_inv_mem_22() 
         proposals[0].cursor_updates.get("last_memory_revision"),
         Some(&1)
     );
-    let SpecialPayload::MemoryChange(block) = &proposals[0].payload else {
+    let SpecialPayload::MemoryChange(block) =
+        proposals[0].payload.as_ref().expect("MemoryChange payload")
+    else {
         panic!("expected MemoryChange payload");
     };
     assert_eq!(block.tier, agos_domain::MemoryChangeTier::Files);
@@ -269,7 +273,9 @@ fn wake_sync_selects_details_files_invalidated_and_advances_cursor_inv_mem_22() 
         proposals[0].cursor_updates.get("last_memory_revision"),
         Some(&1)
     );
-    let SpecialPayload::MemoryChange(block) = &proposals[0].payload else {
+    let SpecialPayload::MemoryChange(block) =
+        proposals[0].payload.as_ref().expect("MemoryChange payload")
+    else {
         panic!("expected MemoryChange payload");
     };
     assert_eq!(block.tier, agos_domain::MemoryChangeTier::Invalidated);
@@ -417,13 +423,9 @@ fn inv_thr_10_inv_mem_22_memory_change_summary_with_marker_does_not_stall_wake_s
         proposals[0].cursor_updates.get("last_memory_revision"),
         Some(&1)
     );
-    assert!(
-        proposals[0]
-            .idempotency_key
-            .as_deref()
-            .is_some_and(|key| key.starts_with("memory-change:"))
-    );
-    let SpecialPayload::MemoryChange(block) = &proposals[0].payload else {
+    let SpecialPayload::MemoryChange(block) =
+        proposals[0].payload.as_ref().expect("MemoryChange payload")
+    else {
         panic!("expected MemoryChange payload");
     };
     assert!(!block.changes.is_empty());
@@ -437,7 +439,7 @@ fn inv_thr_10_inv_mem_22_memory_change_summary_with_marker_does_not_stall_wake_s
             .all(|change| !change.summary.contains("<agos_memory_change>"))
     );
     let block = agos_domain::SpecialBlock::new(
-        proposals[0].payload.clone(),
+        proposals[0].payload.clone().expect("MemoryChange payload"),
         proposals[0].provenance.clone(),
     )
     .expect("proposal validates");
@@ -520,7 +522,9 @@ fn inv_mem_18_inv_mem_20_inv_thr_10_memory_context_marker_body_reused_across_roo
     );
     assert_eq!(proposals1.len(), 1);
     let proposal = &proposals1[0];
-    let SpecialPayload::MemoryContext(payload) = &proposal.payload else {
+    let SpecialPayload::MemoryContext(payload) =
+        proposal.payload.as_ref().expect("MemoryContext payload")
+    else {
         panic!("expected MemoryContext payload");
     };
     for marker in agos_domain::ALL_SPECIAL_MARKERS {
@@ -532,13 +536,29 @@ fn inv_mem_18_inv_mem_20_inv_thr_10_memory_context_marker_body_reused_across_roo
         assert!(!payload.body.contains(&format!("</{inner}>")));
     }
     assert!(payload.body.contains("&lt;agos_memory_recall&gt;"));
-    assert_eq!(
-        proposal.idempotency_key.as_deref(),
-        Some(format!("memory-context:{}", trigger1.as_str()).as_str())
+    let block = agos_domain::SpecialBlock::new(
+        proposal.payload.clone().expect("MemoryContext payload"),
+        proposal.provenance.clone(),
+    )
+    .expect("cleaned payload validates");
+    let trigger_message = agos_domain::Message::from_parts(
+        trigger1.clone(),
+        thread_id.clone(),
+        agos_domain::MessageSource::Client {
+            client_id: "test".to_owned(),
+        },
+        Some(ItemType::User),
+        vec![agos_domain::ContentBlock::text(
+            "trigger",
+            agos_domain::Provenance::Client {
+                client_id: "test".to_owned(),
+            },
+        )],
+        true,
+        "",
+        None,
+        Timestamp::from_unix_millis(1_700_000_000_150),
     );
-    let block =
-        agos_domain::SpecialBlock::new(proposal.payload.clone(), proposal.provenance.clone())
-            .expect("cleaned payload validates");
     let message = agos_domain::Message::from_parts(
         ctx_ids.next_message_id(),
         thread_id.clone(),
@@ -547,18 +567,19 @@ fn inv_mem_18_inv_mem_20_inv_thr_10_memory_context_marker_body_reused_across_roo
         vec![agos_domain::ContentBlock::special(block)],
         false,
         "",
-        Some(agos_domain::JsonValue::Object(BTreeMap::from([(
-            "idempotency_key".to_owned(),
-            agos_domain::JsonValue::String(format!("memory-context:{}", trigger1.as_str())),
-        )]))),
+        None,
         Timestamp::from_unix_millis(1_700_000_000_200),
+    );
+    assert!(
+        message.metadata.is_none(),
+        "MemoryContext must not write internal metadata keys"
     );
     let head = Arc::new(agos_domain::HistorySegment::new(
         ctx_ids.next_segment_id(),
         thread_id.clone(),
         None,
         Arc::<[agos_domain::EventEnvelope]>::from([]),
-        Arc::from([message]),
+        Arc::from([trigger_message, message]),
     ));
     let history_with_context = LogicalHistory::from_head(Some(head));
 
@@ -575,8 +596,9 @@ fn inv_mem_18_inv_mem_20_inv_thr_10_memory_context_marker_body_reused_across_roo
     drop(setup.memory);
 
     // Mutate memory after the first root appended its block, then simulate a
-    // same-root restart with a fresh extension instance: the persisted root
-    // idempotency key still suppresses a duplicate block.
+    // same-root restart with a fresh extension instance: the existing
+    // MemoryContext block after the root trigger suppresses a duplicate block
+    // from read-only history order alone (no metadata key).
     let mut store2 = BotStore::open_with_config(
         setup.home.path(),
         &setup.bot_id,
@@ -623,6 +645,67 @@ fn inv_mem_18_inv_mem_20_inv_thr_10_memory_context_marker_body_reused_across_roo
     assert!(
         proposals_restart.is_empty(),
         "same root restart must not append a duplicate MemoryContext block"
+    );
+}
+
+#[test]
+fn inv_mem_22_inv_thr_10_memory_change_existing_interval_skips_block_and_advances_state() {
+    // INV-MEM-22 / INV-THR-10: the extension scans canonical MemoryChange
+    // blocks from readonly history; an existing (from,to) interval suppresses
+    // a duplicate block, and a lagging thread state only proposes advancing to
+    // that block's to_revision. No metadata key is involved.
+    let setup = Setup::new("wake-existing-change", MemoryConfig::default(), 2, true);
+    let hook = setup.memory.context_hooks().remove(0);
+    let ctx = setup.wake_ctx(ThreadOrigin::User, Some(0));
+    let first = hook.special_proposals(&ctx, SpecialBoundary::WakeSync);
+    assert_eq!(first.len(), 1);
+    let SpecialPayload::MemoryChange(block) =
+        first[0].payload.as_ref().expect("MemoryChange payload")
+    else {
+        panic!("expected MemoryChange");
+    };
+    assert_eq!((block.from_revision, block.to_revision), (0, 1));
+    let canonical = agos_domain::SpecialBlock::new(
+        first[0].payload.clone().expect("payload"),
+        first[0].provenance.clone(),
+    )
+    .expect("canonical block");
+    let ids = DeterministicIdGenerator::new(1_700_000_000_300);
+    let message = agos_domain::Message::from_parts(
+        ids.next_message_id(),
+        ctx.thread_id.clone(),
+        first[0].source.clone(),
+        Some(ItemType::Synthetic),
+        vec![agos_domain::ContentBlock::special(canonical)],
+        false,
+        "",
+        None,
+        Timestamp::from_unix_millis(1_700_000_000_200),
+    );
+    assert!(message.metadata.is_none());
+    let head = Arc::new(agos_domain::HistorySegment::new(
+        ids.next_segment_id(),
+        ctx.thread_id.clone(),
+        None,
+        Arc::<[agos_domain::EventEnvelope]>::from([]),
+        Arc::from([message]),
+    ));
+    let mut lagging = setup.wake_ctx(ThreadOrigin::User, Some(0));
+    lagging.history = LogicalHistory::from_head(Some(head));
+    let proposals = hook.special_proposals(&lagging, SpecialBoundary::WakeSync);
+    assert_eq!(proposals.len(), 1);
+    assert!(
+        proposals[0].payload.is_none(),
+        "existing MemoryChange interval must not append another block"
+    );
+    assert_eq!(
+        proposals[0].cursor_updates.get("last_memory_revision"),
+        Some(&1)
+    );
+    let caught_up = setup.wake_ctx(ThreadOrigin::User, Some(1));
+    assert!(
+        hook.special_proposals(&caught_up, SpecialBoundary::WakeSync)
+            .is_empty()
     );
 }
 

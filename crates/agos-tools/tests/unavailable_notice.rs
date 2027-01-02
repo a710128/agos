@@ -354,8 +354,19 @@ fn inv_dom_4_context_hook_proposes_special_block_from_current_registry_only() {
     assert_eq!(proposals.len(), 1);
     assert_eq!(proposals[0].source, MessageSource::System);
     assert_eq!(proposals[0].provenance, Provenance::System);
-    assert_eq!(proposals[0].payload.kind(), SpecialKind::ToolUnavailable);
-    match &proposals[0].payload {
+    assert_eq!(
+        proposals[0]
+            .payload
+            .as_ref()
+            .expect("ToolUnavailable payload")
+            .kind(),
+        SpecialKind::ToolUnavailable
+    );
+    match proposals[0]
+        .payload
+        .as_ref()
+        .expect("ToolUnavailable payload")
+    {
         SpecialPayload::ToolUnavailable(payload) => {
             assert_eq!(payload.status, ToolUnavailableStatus::Unavailable);
             assert_eq!(

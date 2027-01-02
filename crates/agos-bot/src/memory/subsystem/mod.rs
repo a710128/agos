@@ -18,7 +18,7 @@ use crate::memory::render::{
 use crate::memory::store::{BotStore, MemoryViewHandle};
 use crate::memory::tools::{HistoryPort, MemoryTools};
 use agos_domain::{
-    BotId, ContentBlock, JsonValue, MemoryContextPayload, MessageSource, Provenance, RootTurnKey,
+    BotId, ContentBlock, ItemType, MemoryContextPayload, MessageSource, Provenance, RootTurnKey,
     SpecialKind, SpecialPayload, ThreadId, ThreadOrigin, TurnSettled,
 };
 use agos_model::{SystemSection, render_marked_block, render_special, render_special_block};
@@ -373,28 +373,50 @@ impl MemoryContextHook {
         }
     }
 
-    fn context_idempotency_key(ctx: &agos_thread::WakeCtx) -> String {
-        format!(
-            "memory-context:{}",
-            Self::effective_root_trigger(ctx).as_str()
-        )
+    fn root_turn_has_context(ctx: &agos_thread::WakeCtx) -> bool {
+        let trigger = Self::effective_root_trigger(ctx);
+        let mut after_trigger = false;
+        for message in ctx.history.iter_messages() {
+            if message.id == trigger {
+                after_trigger = true;
+            }
+            if after_trigger
+                && message.item_type == Some(ItemType::Synthetic)
+                && message.content.len() == 1
+                && matches!(
+                    &message.content[0],
+                    ContentBlock::Special(special) if special.kind == SpecialKind::MemoryContext
+                )
+            {
+                return true;
+            }
+        }
+        false
     }
 
-    fn context_bound_to_root(ctx: &agos_thread::WakeCtx, key: &str) -> bool {
-        ctx.history.iter_messages().any(|message| {
-            let is_context = message.content.iter().any(|block| match block {
-                ContentBlock::Special(special) => special.kind == SpecialKind::MemoryContext,
-                _ => false,
-            });
-            is_context
-                && matches!(
-                    &message.metadata,
-                    Some(JsonValue::Object(map))
-                        if matches!(
-                            map.get("idempotency_key"),
-                            Some(JsonValue::String(value)) if value == key
-                        )
-                )
+    fn existing_change_to_revision(
+        history: &agos_domain::LogicalHistory,
+        from: u64,
+        to: u64,
+    ) -> Option<u64> {
+        history.iter_messages().find_map(|message| {
+            if message.item_type != Some(ItemType::Synthetic) || message.content.len() != 1 {
+                return None;
+            }
+            let [ContentBlock::Special(special)] = message.content.as_slice() else {
+                return None;
+            };
+            if special.kind != SpecialKind::MemoryChange {
+                return None;
+            }
+            match &special.payload {
+                SpecialPayload::MemoryChange(block)
+                    if block.from_revision == from && block.to_revision == to =>
+                {
+                    Some(block.to_revision)
+                }
+                _ => None,
+            }
         })
     }
 }
@@ -431,6 +453,15 @@ impl MemoryContextHook {
         if current <= from {
             return Vec::new();
         }
+        // Extension owns semantic dedupe: if the exact canonical MemoryChange
+        // interval already exists in readonly history, only advance the
+        // extension state to that block's to_revision without appending.
+        if let Some(to_revision) = Self::existing_change_to_revision(&ctx.history, from, current) {
+            return vec![
+                SpecialBlockProposal::state_update()
+                    .with_cursor_update("last_memory_revision", to_revision),
+            ];
+        }
         let Some(block) = view.memory_change_block(&self.inner.config, from, current) else {
             return Vec::new();
         };
@@ -444,8 +475,7 @@ impl MemoryContextHook {
         }
         vec![
             SpecialBlockProposal::new(MessageSource::Memory, Provenance::Memory, payload)
-                .with_cursor_update("last_memory_revision", current)
-                .with_idempotency_key(format!("memory-change:{from}:{current}")),
+                .with_cursor_update("last_memory_revision", current),
         ]
     }
 }
@@ -472,10 +502,7 @@ impl ContextHook for MemoryContextHook {
             return Vec::new();
         };
         let latest = Self::latest_context_body(&ctx.history);
-        let idempotency_key = Self::context_idempotency_key(ctx);
-        if latest.is_some_and(|previous| previous == body)
-            || Self::context_bound_to_root(ctx, &idempotency_key)
-        {
+        if latest.is_some_and(|previous| previous == body) || Self::root_turn_has_context(ctx) {
             self.inner.context_metrics.record_turn_reuse(&ctx.bot_id);
             return Vec::new();
         }
@@ -489,10 +516,11 @@ impl ContextHook for MemoryContextHook {
                 rendered.len() as u64,
             );
         }
-        vec![
-            SpecialBlockProposal::new(MessageSource::Memory, Provenance::Memory, payload)
-                .with_idempotency_key(idempotency_key),
-        ]
+        vec![SpecialBlockProposal::new(
+            MessageSource::Memory,
+            Provenance::Memory,
+            payload,
+        )]
     }
 
     fn system_sections(&self, ctx: &agos_thread::WakeCtx) -> Vec<SystemSection> {
