@@ -235,8 +235,28 @@ fn real_no_live_system_restart_runs_memory_and_recovers() {
         .collect();
     assert_eq!(bot_dirs.len(), 1, "one runtime bot home");
     let memory = bot_dirs[0].join("memory");
-    for name in ["rules.md", "facts.md", "knowledge.md", "state.json"] {
+    for name in [
+        "rules.md",
+        "facts.md",
+        "knowledge.md",
+        "state.json",
+        "changes.jsonl",
+    ] {
         assert!(memory.join(name).is_file(), "missing {name} in {memory:?}");
+    }
+    let state = std::fs::read_to_string(memory.join("state.json")).expect("state");
+    assert!(state.contains("\"schema_version\":2"), "{state}");
+    let changes = std::fs::read_to_string(memory.join("changes.jsonl")).expect("changes");
+    assert!(!changes.is_empty(), "collector must append change history");
+    for line in changes.lines() {
+        let value: serde_json::Value = serde_json::from_str(line).expect("change line json");
+        assert_eq!(value["schema_version"].as_u64(), Some(1));
+        assert!(value["revision"].as_u64().unwrap_or(0) >= 1);
+        assert_eq!(
+            value["content_digest"].as_str().map(str::len),
+            Some(16),
+            "{value}"
+        );
     }
     let facts = std::fs::read_to_string(memory.join("facts.md")).expect("facts page");
     assert!(

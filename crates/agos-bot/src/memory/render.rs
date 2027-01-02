@@ -159,6 +159,12 @@ pub struct TurnContextStats {
     pub turns: u64,
     /// Non-empty rendered dynamic context blocks.
     pub renders: u64,
+    /// Actual newly appended canonical blocks.
+    pub appends: u64,
+    /// Root turns reusing the latest existing block.
+    pub reused: u64,
+    /// Model requests carrying at least one historical block.
+    pub sent_calls: u64,
     /// Total lines across rendered blocks.
     pub total_lines: u64,
     /// Total characters across rendered blocks.
@@ -190,10 +196,28 @@ impl TurnContextStats {
         }
     }
 
+    /// Record one newly appended block for this Bot.
+    pub fn record_append(&mut self) {
+        self.appends = self.appends.saturating_add(1);
+    }
+
+    /// Record one reused latest block for this Bot.
+    pub fn record_reuse(&mut self) {
+        self.reused = self.reused.saturating_add(1);
+    }
+
+    /// Record one request carrying historical blocks.
+    pub fn record_sent(&mut self) {
+        self.sent_calls = self.sent_calls.saturating_add(1);
+    }
+
     /// Merge another aggregate into this one.
     pub fn merge(&mut self, other: &Self) {
         self.turns = self.turns.saturating_add(other.turns);
         self.renders = self.renders.saturating_add(other.renders);
+        self.appends = self.appends.saturating_add(other.appends);
+        self.reused = self.reused.saturating_add(other.reused);
+        self.sent_calls = self.sent_calls.saturating_add(other.sent_calls);
         self.total_lines = self.total_lines.saturating_add(other.total_lines);
         self.total_chars = self.total_chars.saturating_add(other.total_chars);
         self.total_estimated_tokens = self
@@ -235,20 +259,59 @@ fn ratio(total: u64, calls: u64) -> f64 {
 /// `system_prompt`/`per_bot_system_prompt` observe the static usage system
 /// section sent per model request. `turn_context`/`per_bot_turn_context`
 /// observe per-root-turn materialization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SpecialBlockStats {
+    /// Newly appended blocks of one kind.
+    pub appended_blocks: u64,
+    /// Total bytes of newly appended blocks of one kind.
+    pub appended_bytes: u64,
+    /// Requests carrying a block of one kind.
+    pub carried_blocks: u64,
+    /// Total bytes of blocks carried across requests.
+    pub carried_bytes: u64,
+}
+
+impl SpecialBlockStats {
+    /// Record one newly appended block size.
+    pub fn record_appended(&mut self, bytes: u64) {
+        self.appended_blocks = self.appended_blocks.saturating_add(1);
+        self.appended_bytes = self.appended_bytes.saturating_add(bytes);
+    }
+
+    /// Record one block carried by one request.
+    pub fn record_carried(&mut self, bytes: u64) {
+        self.carried_blocks = self.carried_blocks.saturating_add(1);
+        self.carried_bytes = self.carried_bytes.saturating_add(bytes);
+    }
+
+    /// Merge another observation aggregate.
+    pub fn merge(&mut self, other: &Self) {
+        self.appended_blocks = self.appended_blocks.saturating_add(other.appended_blocks);
+        self.appended_bytes = self.appended_bytes.saturating_add(other.appended_bytes);
+        self.carried_blocks = self.carried_blocks.saturating_add(other.carried_blocks);
+        self.carried_bytes = self.carried_bytes.saturating_add(other.carried_bytes);
+    }
+}
+
+/// Snapshot of memory context and special-block size observations.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ContextMetricsSnapshot {
-    /// Per-request sent dynamic memory context blocks.
+    /// Per-request carried historical dynamic memory context blocks.
     pub overall: ContextSizeStats,
-    /// Per-request sent dynamic memory context blocks per Bot.
+    /// Per-request carried historical dynamic memory context blocks per Bot.
     pub per_bot: BTreeMap<BotId, ContextSizeStats>,
     /// Per-request sent static memory usage system sections.
     pub system_prompt: ContextSizeStats,
     /// Per-request sent static memory usage system sections per Bot.
     pub per_bot_system_prompt: BTreeMap<BotId, ContextSizeStats>,
-    /// Per-root-turn rendered dynamic memory context blocks.
+    /// Per-root-turn materialization/append/reuse/carry observations.
     pub turn_context: TurnContextStats,
-    /// Per-root-turn rendered dynamic memory context blocks per Bot.
+    /// Per-root-turn observations per Bot.
     pub per_bot_turn_context: BTreeMap<BotId, TurnContextStats>,
+    /// Non-scoring special block observations by kind.
+    pub special_blocks: BTreeMap<String, SpecialBlockStats>,
+    /// Non-scoring special block observations by Bot then kind.
+    pub per_bot_special_blocks: BTreeMap<BotId, BTreeMap<String, SpecialBlockStats>>,
 }
 
 impl ContextMetricsSnapshot {
@@ -271,6 +334,21 @@ impl ContextMetricsSnapshot {
                 .entry(bot_id.clone())
                 .or_default()
                 .merge(stats);
+        }
+        for (kind, stats) in &other.special_blocks {
+            self.special_blocks
+                .entry(kind.clone())
+                .or_default()
+                .merge(stats);
+        }
+        for (bot_id, kinds) in &other.per_bot_special_blocks {
+            let target = self
+                .per_bot_special_blocks
+                .entry(bot_id.clone())
+                .or_default();
+            for (kind, stats) in kinds {
+                target.entry(kind.clone()).or_default().merge(stats);
+            }
         }
     }
 }
@@ -318,6 +396,73 @@ impl ContextMetrics {
             .entry(bot_id.clone())
             .or_default()
             .record_turn(rendered_size);
+    }
+
+    /// Record one actual newly appended dynamic context block.
+    pub fn record_turn_append(&self, bot_id: &BotId) {
+        let mut snapshot = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        snapshot.turn_context.record_append();
+        snapshot
+            .per_bot_turn_context
+            .entry(bot_id.clone())
+            .or_default()
+            .record_append();
+    }
+
+    /// Record one root turn reusing the latest existing block.
+    pub fn record_turn_reuse(&self, bot_id: &BotId) {
+        let mut snapshot = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        snapshot.turn_context.record_reuse();
+        snapshot
+            .per_bot_turn_context
+            .entry(bot_id.clone())
+            .or_default()
+            .record_reuse();
+    }
+
+    /// Record one model request carrying historical blocks.
+    pub fn record_turn_sent(&self, bot_id: &BotId) {
+        let mut snapshot = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        snapshot.turn_context.record_sent();
+        snapshot
+            .per_bot_turn_context
+            .entry(bot_id.clone())
+            .or_default()
+            .record_sent();
+    }
+
+    /// Record one newly appended special block by canonical kind name.
+    pub fn record_special_appended(&self, bot_id: &BotId, kind: &str, bytes: u64) {
+        let mut snapshot = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        snapshot
+            .special_blocks
+            .entry(kind.to_owned())
+            .or_default()
+            .record_appended(bytes);
+        snapshot
+            .per_bot_special_blocks
+            .entry(bot_id.clone())
+            .or_default()
+            .entry(kind.to_owned())
+            .or_default()
+            .record_appended(bytes);
+    }
+
+    /// Record one special block carried by one request.
+    pub fn record_special_carried(&self, bot_id: &BotId, kind: &str, bytes: u64) {
+        let mut snapshot = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        snapshot
+            .special_blocks
+            .entry(kind.to_owned())
+            .or_default()
+            .record_carried(bytes);
+        snapshot
+            .per_bot_special_blocks
+            .entry(bot_id.clone())
+            .or_default()
+            .entry(kind.to_owned())
+            .or_default()
+            .record_carried(bytes);
     }
 
     /// Clone the current aggregate snapshot.
@@ -617,7 +762,7 @@ mod tests {
     };
     use crate::memory::fs as memio;
     use crate::memory::model::EntryOrigin;
-    use crate::memory::state::MEMORY_SCHEMA_VERSION;
+    use crate::memory::state::JOURNAL_SCHEMA_VERSION;
     use crate::memory::store::BotStore;
     use agos_domain::{BotId, DeterministicIdGenerator, IdGenerator, RootTurnKey, ThreadId};
     use std::sync::Arc;
@@ -631,7 +776,7 @@ mod tests {
 
     fn sample_journal(ids: &DeterministicIdGenerator) -> crate::memory::journal::JournalLine {
         crate::memory::journal::JournalLine {
-            schema_version: MEMORY_SCHEMA_VERSION,
+            schema_version: JOURNAL_SCHEMA_VERSION,
             date: "2027-01-01".to_owned(),
             ts_ms: 1_700_000_000_000,
             thread_id: ids.next_thread_id(),
@@ -1012,9 +1157,15 @@ mod tests {
         metrics.record_turn(&bot, None);
         metrics.record_turn(&bot, Some(rendered));
         metrics.record_turn(&bot, Some(rendered));
+        metrics.record_turn_append(&bot);
+        metrics.record_turn_reuse(&bot);
         // Two model requests in one root turn sent the same rendered block.
         metrics.record(&bot, rendered);
         metrics.record(&bot, rendered);
+        metrics.record_turn_sent(&bot);
+        metrics.record_turn_sent(&bot);
+        metrics.record_special_appended(&bot, "MemoryChange", 120);
+        metrics.record_special_carried(&bot, "MemoryChange", 120);
         metrics.record_system_prompt(
             &bot,
             ContextSize {
@@ -1026,6 +1177,9 @@ mod tests {
         let snapshot = metrics.snapshot();
         assert_eq!(snapshot.turn_context.turns, 3);
         assert_eq!(snapshot.turn_context.renders, 2);
+        assert_eq!(snapshot.turn_context.appends, 1);
+        assert_eq!(snapshot.turn_context.reused, 1);
+        assert_eq!(snapshot.turn_context.sent_calls, 2);
         assert_eq!(snapshot.turn_context.total_chars, 400);
         assert_eq!(snapshot.turn_context.max_chars, 200);
         assert_eq!(snapshot.turn_context.avg_chars(), 200.0);
@@ -1036,13 +1190,32 @@ mod tests {
         let per_bot_turn = snapshot.per_bot_turn_context.get(&bot).unwrap();
         assert_eq!(per_bot_turn.turns, 3);
         assert_eq!(per_bot_turn.renders, 2);
+        assert_eq!(per_bot_turn.appends, 1);
+        assert_eq!(per_bot_turn.reused, 1);
+        assert_eq!(per_bot_turn.sent_calls, 2);
+        let special = snapshot.special_blocks.get("MemoryChange").unwrap();
+        assert_eq!(special.appended_blocks, 1);
+        assert_eq!(special.appended_bytes, 120);
+        assert_eq!(special.carried_blocks, 1);
+        assert_eq!(special.carried_bytes, 120);
         assert_eq!(snapshot.per_bot_system_prompt.get(&bot).unwrap().calls, 1);
         let mut merged = ContextMetricsSnapshot::default();
         merged.merge(&snapshot);
         merged.merge(&snapshot);
         assert_eq!(merged.turn_context.turns, 6);
         assert_eq!(merged.turn_context.renders, 4);
+        assert_eq!(merged.turn_context.appends, 2);
+        assert_eq!(merged.turn_context.reused, 2);
+        assert_eq!(merged.turn_context.sent_calls, 4);
         assert_eq!(merged.system_prompt.calls, 2);
         assert_eq!(merged.overall.calls, 4);
+        assert_eq!(
+            merged
+                .special_blocks
+                .get("MemoryChange")
+                .unwrap()
+                .carried_bytes,
+            240
+        );
     }
 }

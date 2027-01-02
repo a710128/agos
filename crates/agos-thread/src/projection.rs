@@ -22,6 +22,7 @@ pub(crate) struct ProjectionSnapshot {
     pub(crate) task_context: TaskContext,
     pub(crate) history: LogicalHistory,
     pub(crate) delivered_message_ids: Vec<MessageId>,
+    pub(crate) cursors: std::collections::BTreeMap<String, u64>,
     pub(crate) context_hooks: Vec<Arc<dyn crate::types::ContextHook>>,
 }
 
@@ -36,6 +37,7 @@ impl ProjectionSnapshot {
             task_context: self.task_context.clone(),
             history: self.history.clone(),
             delivered_message_ids: self.delivered_message_ids.clone(),
+            cursors: self.cursors.clone(),
         }
     }
 }

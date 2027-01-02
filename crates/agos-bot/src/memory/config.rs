@@ -43,6 +43,14 @@ pub const DEFAULT_TIDY_SHARD_SOFT_LINES: usize = 200;
 pub const DEFAULT_SHARD_HARD_BYTES: usize = 256 * 1024;
 /// Hard mechanical shard line threshold.
 pub const DEFAULT_SHARD_HARD_LINES: usize = 2_000;
+/// Default maximum detailed change entries in a `MemoryChangeBlock`.
+pub const DEFAULT_CHANGE_BLOCK_DETAIL_MAX_ENTRIES: usize = 32;
+/// Default maximum logical pages in a `MemoryChangeBlock` files tier.
+pub const DEFAULT_CHANGE_BLOCK_FILE_LIST_MAX_PAGES: usize = 32;
+/// Default maximum rendered bytes of a `MemoryChangeBlock`.
+pub const DEFAULT_CHANGE_BLOCK_MAX_BYTES: usize = 8_192;
+/// Default maximum characters of one change summary.
+pub const DEFAULT_CHANGE_BLOCK_SUMMARY_MAX_CHARS: usize = 160;
 
 /// Configuration for the memory subsystem.
 ///
@@ -88,6 +96,14 @@ pub struct MemoryConfig {
     pub shard_hard_bytes: usize,
     /// Mechanical shard hard line threshold.
     pub shard_hard_lines: usize,
+    /// Maximum detailed entries in a `MemoryChangeBlock`.
+    pub change_block_detail_max_entries: usize,
+    /// Maximum logical pages in a `MemoryChangeBlock` files tier.
+    pub change_block_file_list_max_pages: usize,
+    /// Maximum rendered bytes of one `MemoryChangeBlock`.
+    pub change_block_max_bytes: usize,
+    /// Maximum characters of one change summary.
+    pub change_block_summary_max_chars: usize,
 }
 
 impl Default for MemoryConfig {
@@ -111,6 +127,10 @@ impl Default for MemoryConfig {
             tidy_shard_soft_lines: DEFAULT_TIDY_SHARD_SOFT_LINES,
             shard_hard_bytes: DEFAULT_SHARD_HARD_BYTES,
             shard_hard_lines: DEFAULT_SHARD_HARD_LINES,
+            change_block_detail_max_entries: DEFAULT_CHANGE_BLOCK_DETAIL_MAX_ENTRIES,
+            change_block_file_list_max_pages: DEFAULT_CHANGE_BLOCK_FILE_LIST_MAX_PAGES,
+            change_block_max_bytes: DEFAULT_CHANGE_BLOCK_MAX_BYTES,
+            change_block_summary_max_chars: DEFAULT_CHANGE_BLOCK_SUMMARY_MAX_CHARS,
         }
     }
 }
@@ -184,6 +204,13 @@ impl MemoryConfig {
         if self.shard_hard_bytes == 0 || self.shard_hard_lines == 0 {
             return fail("shard hard thresholds must be positive");
         }
+        if self.change_block_detail_max_entries == 0
+            || self.change_block_file_list_max_pages == 0
+            || self.change_block_max_bytes == 0
+            || self.change_block_summary_max_chars == 0
+        {
+            return fail("change block thresholds must be positive");
+        }
         Ok(())
     }
 }
@@ -204,6 +231,10 @@ mod tests {
         assert_eq!(config.collector_concurrency, 1);
         assert_eq!(config.tidy_window_start_hour, 3);
         assert_eq!(config.tidy_window_end_hour, 8);
+        assert_eq!(config.change_block_detail_max_entries, 32);
+        assert_eq!(config.change_block_file_list_max_pages, 32);
+        assert_eq!(config.change_block_max_bytes, 8_192);
+        assert_eq!(config.change_block_summary_max_chars, 160);
         assert!(config.validate().is_ok());
 
         let mut bad = config.clone();
@@ -215,8 +246,18 @@ mod tests {
         let mut bad = config.clone();
         bad.inject_max_lines = 1;
         assert!(bad.validate().is_err());
-        let mut bad = config;
+        let mut bad = config.clone();
         bad.tidy_window_end_hour = 2;
         assert!(bad.validate().is_err());
+        for field in ["detail", "pages", "bytes", "summary"] {
+            let mut bad = config.clone();
+            match field {
+                "detail" => bad.change_block_detail_max_entries = 0,
+                "pages" => bad.change_block_file_list_max_pages = 0,
+                "bytes" => bad.change_block_max_bytes = 0,
+                _ => bad.change_block_summary_max_chars = 0,
+            }
+            assert!(bad.validate().is_err(), "{field}");
+        }
     }
 }

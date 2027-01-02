@@ -208,12 +208,14 @@ fn static_section_hook(
         fn special_proposals(
             &self,
             _ctx: &WakeCtx,
-            _boundary: SpecialBoundary,
+            boundary: SpecialBoundary,
         ) -> Vec<SpecialBlockProposal> {
-            self.log
-                .lock()
-                .unwrap()
-                .push(format!("proposals:{}", self.marker));
+            if boundary == SpecialBoundary::FirstModelRequest {
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push(format!("proposals:{}", self.marker));
+            }
             Vec::new()
         }
         fn system_sections(&self, _ctx: &WakeCtx) -> Vec<SystemSection> {

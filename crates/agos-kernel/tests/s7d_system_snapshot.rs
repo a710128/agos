@@ -166,9 +166,11 @@ fn inv_mem_20_turn_snapshot_freezes_across_tool_continuation_and_refreshes_next_
     assert_eq!(metrics.turn_context.turns, 2, "reader + writer root turns");
     assert_eq!(metrics.turn_context.renders, 2);
     assert_eq!(
-        metrics.overall.calls, 3,
-        "three model requests carried context"
+        metrics.overall.calls, 5,
+        "per-request carried context includes internal forks inheriting shared prefixes"
     );
+    assert_eq!(metrics.turn_context.appends, 2);
+    assert_eq!(metrics.turn_context.sent_calls, 5);
     assert_eq!(
         metrics.system_prompt.calls, 7,
         "three main requests plus four internal fork requests carry static usage"
@@ -195,7 +197,10 @@ fn inv_mem_20_turn_snapshot_freezes_across_tool_continuation_and_refreshes_next_
     let metrics = memory.context_metrics().snapshot();
     assert_eq!(metrics.turn_context.turns, 3);
     assert_eq!(metrics.turn_context.renders, 3);
-    assert_eq!(metrics.overall.calls, 4);
+    assert_eq!(metrics.overall.calls, 8);
+    assert_eq!(metrics.turn_context.turns, 3);
+    assert_eq!(metrics.turn_context.renders, 3);
+    assert_eq!(metrics.turn_context.sent_calls, 8);
     assert_eq!(
         metrics.system_prompt.calls, 10,
         "next root turn requests plus internal forks also carry static usage"

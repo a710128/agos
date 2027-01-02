@@ -9,7 +9,7 @@ use agos_domain::{
     SpecialPayload, TaskTag, ThreadId, ThreadOrigin, Timestamp, ToolCallId, TurnId, TurnSettled,
 };
 use agos_model::{ModelDriver, SystemSection};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -432,6 +432,8 @@ pub struct ForkPoint {
     pub source_base_priority: u8,
     /// Bot base priority used for detached priority resolution.
     pub bot_base_priority: u8,
+    /// Generic extension cursors inherited from the source thread.
+    pub cursors: BTreeMap<String, u64>,
 }
 
 impl fmt::Debug for ForkPoint {
@@ -445,6 +447,7 @@ impl fmt::Debug for ForkPoint {
             .field("active_jobs", &self.active_jobs.len())
             .field("source_base_priority", &self.source_base_priority)
             .field("bot_base_priority", &self.bot_base_priority)
+            .field("cursors", &self.cursors)
             .finish()
     }
 }
@@ -1100,6 +1103,8 @@ pub struct WakeCtx {
     pub history: LogicalHistory,
     /// Inbox message identifiers delivered for this projection step.
     pub delivered_message_ids: Vec<MessageId>,
+    /// Read-only snapshot of generic extension cursors owned by the thread.
+    pub cursors: BTreeMap<String, u64>,
 }
 
 impl fmt::Debug for WakeCtx {
@@ -1112,6 +1117,7 @@ impl fmt::Debug for WakeCtx {
             .field("task_tag", &self.task_tag)
             .field("segments", &self.history.segments().len())
             .field("delivered_message_ids", &self.delivered_message_ids)
+            .field("cursors", &self.cursors)
             .finish()
     }
 }
@@ -1123,6 +1129,8 @@ pub enum SpecialBoundary {
     ForkInit,
     /// Restart recovery after cleanup and before resuming an open root turn.
     RestartRecovery,
+    /// Wake trigger before pre-response gates, task forks, and trigger delivery.
+    WakeSync,
     /// Gate Ready trigger delivery before the first model request of a root turn.
     FirstModelRequest,
 }
@@ -1143,6 +1151,8 @@ pub struct SpecialBlockProposal {
     pub payload: SpecialPayload,
     /// Optional non-projected message metadata.
     pub metadata: Option<JsonValue>,
+    /// Generic extension cursors updates committed atomically with the block.
+    pub cursor_updates: BTreeMap<String, u64>,
 }
 
 impl SpecialBlockProposal {
@@ -1153,12 +1163,19 @@ impl SpecialBlockProposal {
             provenance,
             payload,
             metadata: None,
+            cursor_updates: BTreeMap::new(),
         }
     }
 
     /// Attach optional non-projected message metadata.
     pub fn with_metadata(mut self, metadata: JsonValue) -> Self {
         self.metadata = Some(metadata);
+        self
+    }
+
+    /// Attach one generic extension cursors update committed with the block.
+    pub fn with_cursor_update(mut self, key: impl Into<String>, value: u64) -> Self {
+        self.cursor_updates.insert(key.into(), value);
         self
     }
 
@@ -1198,6 +1215,12 @@ pub trait ContextHook: Send + Sync {
     fn system_sections(&self, ctx: &WakeCtx) -> Vec<SystemSection> {
         let _ = ctx;
         Vec::new()
+    }
+
+    /// Optionally contribute initial generic extension cursors for a new root thread.
+    fn initial_cursors(&self, ctx: &TaskContext) -> BTreeMap<String, u64> {
+        let _ = ctx;
+        BTreeMap::new()
     }
 }
 

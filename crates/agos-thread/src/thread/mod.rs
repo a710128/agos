@@ -28,11 +28,12 @@ use agos_domain::{
     InboxEnqueuedPayload, InboxItem, ItemType, JobSnapshot, JsonValue, LogicalHistory, Message,
     MessageId, MessageSource, ModelFailedPayload, ModelRequestedPayload, ModelRespondedPayload,
     Provenance, RootTurnKey, SegmentMeta, SpecialKind, SpecialPayload, StepCheckpointedPayload,
-    TaskTag, ThreadCreatedPayload, ThreadDeletedPayload, ThreadEventBatch, ThreadForkedPayload,
-    ThreadId, ThreadOrigin, ThreadSubscriber, ThreadTerminatedPayload, Timestamp,
-    ToolCallCompletedPayload, ToolCallFailedPayload, ToolCallId, ToolCallStartedPayload,
-    ToolCompletedStatus, TurnBlockStartedPayload, TurnCompletedPayload, TurnFailedPayload, TurnId,
-    TurnOutcome, TurnSettled, TurnStartedPayload, TurnTextDeltaPayload,
+    TaskTag, ThreadCreatedPayload, ThreadCursorUpdatedPayload, ThreadDeletedPayload,
+    ThreadEventBatch, ThreadForkedPayload, ThreadId, ThreadOrigin, ThreadSubscriber,
+    ThreadTerminatedPayload, Timestamp, ToolCallCompletedPayload, ToolCallFailedPayload,
+    ToolCallId, ToolCallStartedPayload, ToolCompletedStatus, TurnBlockStartedPayload,
+    TurnCompletedPayload, TurnFailedPayload, TurnId, TurnOutcome, TurnSettled, TurnStartedPayload,
+    TurnTextDeltaPayload,
 };
 use agos_model::{
     CancellationToken, FinishReason as ModelFinishReason, ModelDriver, ModelError, ModelEvent,
@@ -395,6 +396,7 @@ struct ThreadState {
     closed_notified: bool,
     stop_fenced: bool,
     attempt_counter: u64,
+    cursors: BTreeMap<String, u64>,
     recovery: Option<RecoveryInput>,
 }
 
@@ -539,6 +541,7 @@ impl Thread {
             closed_notified: false,
             stop_fenced: false,
             attempt_counter: 0,
+            cursors: BTreeMap::new(),
             recovery: None,
         };
         let hooks = config.env.hooks;
@@ -566,7 +569,7 @@ impl Thread {
     pub fn new_root(config: ThreadConfig) -> Arc<Self> {
         let thread = Self::new(config);
         let now = thread.host.now();
-        let (title, parent, priority, origin, task_context, tool_policy) = {
+        let (title, parent, priority, origin, task_context, tool_policy, context_hooks) = {
             let state = thread
                 .state
                 .lock()
@@ -578,8 +581,17 @@ impl Thread {
                 state.origin,
                 state.task_context(),
                 state.tool_policy.clone(),
+                thread.hooks.context_hooks.clone(),
             )
         };
+        let mut initial_cursors = BTreeMap::new();
+        for hook in &context_hooks {
+            for (key, value) in hook.initial_cursors(&task_context) {
+                if ThreadCursorUpdatedPayload::new(key.clone(), value).is_ok() {
+                    initial_cursors.insert(key, value);
+                }
+            }
+        }
         let mut events = vec![thread.event(
             now,
             EventPayload::ThreadCreated(ThreadCreatedPayload {
@@ -589,6 +601,11 @@ impl Thread {
                 origin,
             }),
         )];
+        for (key, value) in &initial_cursors {
+            if let Ok(payload) = ThreadCursorUpdatedPayload::new(key.clone(), *value) {
+                events.push(thread.event(now, EventPayload::ThreadCursorUpdated(payload)));
+            }
+        }
         let mut messages = Vec::new();
         if !matches!(tool_policy, ToolPolicy::All) {
             let owners = resolve_tool_sources(&thread.hooks.tool_sources, &task_context);
@@ -615,6 +632,7 @@ impl Thread {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.cursors = initial_cursors;
             let batch = thread.seal_durable(&mut state, events, messages);
             *thread
                 .initial_batch
@@ -691,6 +709,25 @@ impl Thread {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .base_priority
+    }
+
+    /// Snapshot of generic extension cursors owned by this thread.
+    pub fn cursors(&self) -> BTreeMap<String, u64> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cursors
+            .clone()
+    }
+
+    /// Read one generic extension cursors value.
+    pub fn cursor_value(&self, key: &str) -> Option<u64> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cursors
+            .get(key)
+            .copied()
     }
 
     /// Snapshot of the task context.

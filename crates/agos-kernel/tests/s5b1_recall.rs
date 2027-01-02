@@ -85,18 +85,22 @@ fn inv_mem_15_recall_success_injects_authoritative_context_and_internal_tasks_st
     assert!(content.contains("Favorite color is teal."));
     assert!(!content.contains(MEMORY_CONTEXT_MARKER));
     let observed = memory.context_metrics().snapshot();
-    assert_eq!(observed.overall.calls, 1);
+    // Carried per-request semantics: main request plus the collector fork request
+    // that inherits the shared prefix MemoryContext block.
+    assert_eq!(observed.overall.calls, 2);
     let rendered = special_rendered(input, SpecialKind::MemoryContext);
     assert_eq!(rendered.len(), 1);
     let block_size = agos_bot::memory::render::measure_context_size(&rendered[0]);
-    assert_eq!(observed.overall.total_lines, block_size.lines);
-    assert_eq!(observed.overall.total_chars, block_size.chars);
+    assert_eq!(observed.overall.total_lines, block_size.lines * 2);
+    assert_eq!(observed.overall.total_chars, block_size.chars * 2);
     assert_eq!(
         observed.overall.total_estimated_tokens,
-        block_size.estimated_tokens
+        block_size.estimated_tokens * 2
     );
     assert_eq!(observed.turn_context.turns, 1);
     assert_eq!(observed.turn_context.renders, 1);
+    assert_eq!(observed.turn_context.appends, 1);
+    assert_eq!(observed.turn_context.sent_calls, 2);
     assert_eq!(observed.turn_context.total_chars, block_size.chars);
     assert_eq!(observed.system_prompt.calls, 3);
     assert!(observed.system_prompt.total_chars > 0);

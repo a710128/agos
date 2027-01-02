@@ -4,7 +4,7 @@
 
 use crate::memory::fs as memio;
 use crate::memory::model::{is_valid_date, is_valid_evidence_ref};
-use crate::memory::state::MEMORY_SCHEMA_VERSION;
+use crate::memory::state::JOURNAL_SCHEMA_VERSION;
 use agos_domain::{MessageId, ThreadId, ToolCallId, TurnId, TurnOutcome};
 use serde_json::{Map, Value, json};
 use std::path::Path;
@@ -48,9 +48,9 @@ pub struct JournalLine {
 impl JournalLine {
     /// Validate line fields and schema version.
     pub fn validate(&self) -> Result<(), JournalError> {
-        if self.schema_version != MEMORY_SCHEMA_VERSION {
+        if self.schema_version != JOURNAL_SCHEMA_VERSION {
             return Err(JournalError::SchemaVersionMismatch {
-                expected: MEMORY_SCHEMA_VERSION,
+                expected: JOURNAL_SCHEMA_VERSION,
                 found: self.schema_version,
             });
         }
@@ -160,9 +160,9 @@ impl JournalLine {
                 .ok_or_else(|| JournalError::Corrupt("invalid schema_version".to_owned()))?,
             _ => return Err(JournalError::Corrupt("invalid schema_version".to_owned())),
         };
-        if schema_version != MEMORY_SCHEMA_VERSION {
+        if schema_version != JOURNAL_SCHEMA_VERSION {
             return Err(JournalError::SchemaVersionMismatch {
-                expected: MEMORY_SCHEMA_VERSION,
+                expected: JOURNAL_SCHEMA_VERSION,
                 found: schema_version,
             });
         }
@@ -483,7 +483,7 @@ mod tests {
 
     fn sample_line(ids: &DeterministicIdGenerator, date: &str, summary: &str) -> JournalLine {
         JournalLine {
-            schema_version: MEMORY_SCHEMA_VERSION,
+            schema_version: JOURNAL_SCHEMA_VERSION,
             date: date.to_owned(),
             ts_ms: 1_700_000_000_000,
             thread_id: ids.next_thread_id(),

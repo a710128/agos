@@ -7,7 +7,7 @@ use crate::memory::config::MemoryConfig;
 use crate::memory::fs as memio;
 use crate::memory::journal::JournalLine;
 use crate::memory::model::{EntryOrigin, PagePath};
-use crate::memory::state::MEMORY_SCHEMA_VERSION;
+use crate::memory::state::JOURNAL_SCHEMA_VERSION;
 use crate::memory::store::{BotStore, MemoryView};
 use agos_domain::{
     BotId, DeterministicIdGenerator, IdGenerator, RootTurnKey, ThreadId, TurnOutcome,
@@ -106,7 +106,7 @@ pub fn open_store(
 
 pub fn sample_journal(ids: &DeterministicIdGenerator, date: &str) -> JournalLine {
     JournalLine {
-        schema_version: MEMORY_SCHEMA_VERSION,
+        schema_version: JOURNAL_SCHEMA_VERSION,
         date: date.to_owned(),
         ts_ms: 1_700_000_000_000,
         thread_id: ids.next_thread_id(),

@@ -1068,6 +1068,7 @@ fn waitability_change_does_not_migrate_or_cancel_existing_job_and_no_notice() {
         task_context: task(&owner),
         history,
         delivered_message_ids: Vec::new(),
+        cursors: std::collections::BTreeMap::new(),
     };
     assert!(
         runtime

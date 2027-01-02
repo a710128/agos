@@ -118,6 +118,8 @@ pub struct ThreadRestoreData {
     pub steer_changed_inbox_ids: Vec<MessageId>,
     /// Whether this thread is eligible for top-level automatic turn resume.
     pub auto_resume: bool,
+    /// Generic extension cursors restored from storage.
+    pub cursors: BTreeMap<String, u64>,
 }
 
 /// Thread restore/recover error.
@@ -234,6 +236,7 @@ impl Thread {
             closed_notified: status != LifecycleState::Active,
             stop_fenced: false,
             attempt_counter: 0,
+            cursors: data.cursors,
             recovery: Some(RecoveryInput {
                 fork: data.fork,
                 tools: data.tool_calls,
@@ -556,18 +559,25 @@ impl Thread {
                 task_context,
                 history: logical_history.clone(),
                 delivered_message_ids: Vec::new(),
+                cursors: self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .cursors
+                    .clone(),
             };
             let mut proposals = Vec::new();
             for hook in &self.hooks.context_hooks {
                 proposals
                     .extend(hook.special_proposals(&wake_ctx, SpecialBoundary::RestartRecovery));
             }
-            for proposal in special::filter_proposals(
+            let (accepted, cursor_updates) = special::filter_proposals(
                 proposals,
                 SpecialBoundary::RestartRecovery,
                 &logical_history,
                 &trigger,
-            ) {
+            );
+            for proposal in accepted {
                 if let Ok(message) = special::proposal_message(
                     &self.id,
                     self.host.ids().next_message_id(),
@@ -577,6 +587,24 @@ impl Thread {
                     cleanup_events
                         .push(self.event(now, EventPayload::MessageAppended(message.clone())));
                     cleanup_messages.push(message);
+                }
+            }
+            for (key, value) in cursor_updates {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if state
+                    .cursors
+                    .get(&key)
+                    .is_some_and(|current| value <= *current)
+                {
+                    continue;
+                }
+                if let Ok(payload) = ThreadCursorUpdatedPayload::new(key.clone(), value) {
+                    state.cursors.insert(key, value);
+                    cleanup_events
+                        .push(self.event(now, EventPayload::ThreadCursorUpdated(payload)));
                 }
             }
         }

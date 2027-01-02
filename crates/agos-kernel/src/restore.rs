@@ -278,6 +278,7 @@ fn convert_snapshot(
         interrupted_suspended: snapshot.interrupted_suspended,
         steer_changed_inbox_ids: snapshot.steer_changed_inbox_ids,
         auto_resume,
+        cursors: snapshot.cursors.clone(),
     };
     Ok((data, snapshot.fork, restore_input))
 }

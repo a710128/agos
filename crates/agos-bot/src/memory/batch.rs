@@ -2,6 +2,7 @@
 //!
 //! Spec: docs/architecture/memory-store.md
 
+use crate::memory::changes::{self, ChangeHints, ChangeOp, ChangeRecord};
 use crate::memory::config::MemoryConfig;
 use crate::memory::fs as memio;
 use crate::memory::journal::{JournalError, JournalLine, journal_rel_path};
@@ -207,7 +208,7 @@ impl Batch {
     }
 }
 
-/// Pure planning model: current pages, state, and evidence resolver.
+/// Pure planning model: current pages, state, evidence resolver, and config.
 pub struct MemoryModel<'a> {
     /// Bot namespace.
     pub bot_id: &'a BotId,
@@ -217,6 +218,8 @@ pub struct MemoryModel<'a> {
     pub state: &'a State,
     /// Injected evidence resolver.
     pub resolver: &'a dyn EvidenceResolver,
+    /// Memory configuration (change summary bounds).
+    pub config: &'a MemoryConfig,
 }
 
 /// Planned journal append bytes.
@@ -230,7 +233,16 @@ pub struct PlannedJournal {
     pub line_bytes: Vec<u8>,
 }
 
-/// Result of pure batch planning: pages to write, next state, journal bytes, warnings.
+/// Planned append of one change-history line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedChange {
+    /// Validated logical change record.
+    pub record: ChangeRecord,
+    /// Encoded JSONL line bytes.
+    pub line_bytes: Vec<u8>,
+}
+
+/// Result of pure batch planning: pages to write, next state, journal bytes, changes, warnings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlannedBatch {
     /// Warnings for skipped ops and degraded redirects.
@@ -241,6 +253,8 @@ pub struct PlannedBatch {
     pub pages: BTreeMap<PagePath, Page>,
     /// Optional planned journal append.
     pub journal: Option<PlannedJournal>,
+    /// Optional planned change-history append (present iff revision advances).
+    pub changes: Option<PlannedChange>,
 }
 
 /// Pure batch validation failure.
@@ -515,12 +529,14 @@ pub fn plan_batch(model: &MemoryModel<'_>, batch: &Batch) -> Result<PlannedBatch
     };
     State {
         schema_version: MEMORY_SCHEMA_VERSION,
+        revision: model.state.revision,
         next_ids: next_ids.clone(),
         pending: pending.clone(),
         tidy: tidy.clone(),
     }
     .validate()?;
 
+    let mut change_hints = ChangeHints::default();
     let initial_ids: BTreeSet<EntryId> = pages
         .values()
         .flat_map(|page| page.entries.iter().map(|entry| entry.id))
@@ -632,6 +648,9 @@ pub fn plan_batch(model: &MemoryModel<'_>, batch: &Batch) -> Result<PlannedBatch
                 );
                 validate_entry_fields(&new_entry).map_err(PlanError::InvalidEntry)?;
                 page_mut(&mut pages, &path).entries.push(new_entry);
+                change_hints
+                    .new_refs
+                    .insert(new_id.to_string(), ChangeOp::Updated);
                 for item in &draft.evidence {
                     existing_evidence.insert(item.clone());
                 }
@@ -725,6 +744,9 @@ pub fn plan_batch(model: &MemoryModel<'_>, batch: &Batch) -> Result<PlannedBatch
                 );
                 validate_entry_fields(&new_entry).map_err(PlanError::InvalidEntry)?;
                 page_mut(&mut pages, &target_path).entries.push(new_entry);
+                change_hints
+                    .new_refs
+                    .insert(new_id.to_string(), ChangeOp::Merged);
                 for item in &draft.evidence {
                     existing_evidence.insert(item.clone());
                 }
@@ -840,6 +862,13 @@ pub fn plan_batch(model: &MemoryModel<'_>, batch: &Batch) -> Result<PlannedBatch
                 if &path == target {
                     continue;
                 }
+                change_hints.moves.push(changes::MoveHint {
+                    ref_id: entry.id.to_string(),
+                    kind: entry.id.kind.dir_name().to_owned(),
+                    from: path.as_str().to_owned(),
+                    target: target.as_str().to_owned(),
+                    summary: entry.summary().to_owned(),
+                });
                 remove_entry_from_page(page_mut(&mut pages, &path), *id);
                 page_mut(&mut pages, target).entries.push(entry);
             }
@@ -915,14 +944,6 @@ pub fn plan_batch(model: &MemoryModel<'_>, batch: &Batch) -> Result<PlannedBatch
         }
     }
     raise_next_ids_from_pages(&pages, &mut next_ids);
-    let state = State {
-        schema_version: MEMORY_SCHEMA_VERSION,
-        next_ids,
-        pending,
-        tidy,
-    };
-    state.validate()?;
-
     let mut changed_pages = BTreeMap::new();
     for (path, page) in &pages {
         let changed = match model.pages.get(path) {
@@ -934,12 +955,76 @@ pub fn plan_batch(model: &MemoryModel<'_>, batch: &Batch) -> Result<PlannedBatch
         }
     }
 
+    let record_date = derive_record_date(model, batch, &pages);
+    let summary_max_chars = model.config.change_block_summary_max_chars;
+    let (next_revision, planned_changes) = match changes::diff_change_record(
+        model.pages,
+        &pages,
+        &change_hints,
+        changes::actor_for_batch(batch.actor),
+        record_date,
+        model.state.revision.saturating_add(1),
+        summary_max_chars,
+    ) {
+        Some((record, line_bytes)) => (
+            model.state.revision.saturating_add(1),
+            Some(PlannedChange { record, line_bytes }),
+        ),
+        None => (model.state.revision, None),
+    };
+    let state = State {
+        schema_version: MEMORY_SCHEMA_VERSION,
+        revision: next_revision,
+        next_ids,
+        pending,
+        tidy,
+    };
+    state.validate()?;
+
     Ok(PlannedBatch {
         warnings,
         state,
         pages: changed_pages,
         journal: journal_plan,
+        changes: planned_changes,
     })
+}
+
+fn derive_record_date(
+    model: &MemoryModel<'_>,
+    batch: &Batch,
+    pages: &BTreeMap<PagePath, Arc<Page>>,
+) -> String {
+    if let Some(journal) = &batch.journal
+        && is_valid_date(&journal.date)
+    {
+        return journal.date.clone();
+    }
+    if let Some(run) = batch
+        .state
+        .tidy
+        .as_ref()
+        .and_then(|tidy| tidy.run.as_ref())
+        .filter(|run| is_valid_date(&run.target_date))
+    {
+        return run.target_date.clone();
+    }
+    if let Some(run) = &model.state.tidy.run
+        && is_valid_date(&run.target_date)
+    {
+        return run.target_date.clone();
+    }
+    let mut latest: Option<&str> = None;
+    for page in pages.values() {
+        for entry in &page.entries {
+            if is_valid_date(&entry.date)
+                && latest.is_none_or(|current| entry.date.as_str() > current)
+            {
+                latest = Some(entry.date.as_str());
+            }
+        }
+    }
+    latest.unwrap_or("1970-01-01").to_owned()
 }
 
 fn allocate_new_id(

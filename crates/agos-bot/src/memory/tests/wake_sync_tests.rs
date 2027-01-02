@@ -1,0 +1,367 @@
+//! Wake-sync hook tests for `MemoryChangeBlock` tiers, skip paths, and cursor updates.
+//!
+//! Spec: docs/architecture/memory-store.md, docs/architecture/memory-retrieval.md
+//! Invariants: INV-MEM-22, INV-MEM-23, INV-MEM-24.
+
+use crate::memory::batch::{Batch, BatchActor, EntryDraft, MemoryOp};
+use crate::memory::config::MemoryConfig;
+use crate::memory::fs as memio;
+use crate::memory::model::{EntryOrigin, PagePath};
+use crate::memory::store::{BotStore, memory_root_for};
+use crate::memory::subsystem::MemorySubsystem;
+use agos_domain::{
+    BotId, Delivery, DeterministicIdGenerator, HistoryQuery, HistorySnapshot, IdGenerator,
+    ItemType, LogicalHistory, MessageId, MessageSource, Provenance, RootTurnKey, SpecialPayload,
+    ThreadId, ThreadOrigin, Timestamp, TurnSettled,
+};
+use agos_model::{MockDriver, MockScript, ModelDriver};
+use agos_thread::{
+    BoxedTask, DeadlineToken, ExtError, ForkPoint, GateOutcome, HistorySource, HistorySourceError,
+    HookHost, HostError, SpawnError, SpecialBlockProposal, SpecialBoundary, TaskSpec, TimerKey,
+};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+struct StubHost {
+    ids: DeterministicIdGenerator,
+    driver: Arc<dyn ModelDriver>,
+}
+impl StubHost {
+    fn new() -> Self {
+        Self {
+            ids: DeterministicIdGenerator::new(1_700_000_000_000),
+            driver: Arc::new(MockDriver::new(MockScript::new(Vec::new()))),
+        }
+    }
+}
+impl HookHost for StubHost {
+    fn spawn_task_thread(&self, _spec: TaskSpec) -> Result<ThreadId, HostError> {
+        Err(HostError::Invalid("stub".to_owned()))
+    }
+    fn wake_thread(&self, _id: &ThreadId, _input: agos_thread::WakeInput) -> Result<(), HostError> {
+        Err(HostError::Invalid("stub".to_owned()))
+    }
+    fn interrupt_thread(&self, _id: &ThreadId) -> Result<bool, HostError> {
+        Ok(false)
+    }
+    fn retire_thread(&self, _id: &ThreadId) -> Result<(), HostError> {
+        Ok(())
+    }
+    fn complete_turn_gate(
+        &self,
+        _id: &ThreadId,
+        _g: &agos_domain::GateId,
+        _o: GateOutcome,
+    ) -> Result<(), HostError> {
+        Ok(())
+    }
+    fn thread_history(
+        &self,
+        _bot: &BotId,
+        _id: &ThreadId,
+        _q: HistoryQuery,
+    ) -> Result<HistorySnapshot, HostError> {
+        Err(HostError::NotFound)
+    }
+    fn background_driver(&self) -> Arc<dyn ModelDriver> {
+        Arc::clone(&self.driver)
+    }
+    fn schedule_deadline(&self, _t: DeadlineToken, _at: Timestamp) -> Result<(), HostError> {
+        Ok(())
+    }
+    fn cancel_deadline(&self, _t: &DeadlineToken) -> Result<(), HostError> {
+        Ok(())
+    }
+    fn spawn_blocking(&self, _f: BoxedTask) -> Result<(), SpawnError> {
+        Ok(())
+    }
+    fn now(&self) -> Timestamp {
+        Timestamp::from_unix_millis(1_700_000_000_000)
+    }
+    fn ids(&self) -> &dyn IdGenerator {
+        &self.ids
+    }
+}
+
+struct StubHistory;
+impl HistorySource for StubHistory {
+    fn thread_history(
+        &self,
+        _bot_id: &BotId,
+        _thread_id: &ThreadId,
+    ) -> Result<LogicalHistory, HistorySourceError> {
+        Err(HistorySourceError::Unavailable("stub".to_owned()))
+    }
+    fn settled_turns(&self, _bot_id: &BotId) -> Result<Vec<TurnSettled>, HistorySourceError> {
+        Ok(Vec::new())
+    }
+}
+
+struct Setup {
+    home: memio::TempHome,
+    host: Arc<StubHost>,
+    memory: MemorySubsystem,
+    bot_id: BotId,
+}
+impl Setup {
+    fn new(tag: &str, config: MemoryConfig, entries: usize, pre_open: bool) -> Self {
+        let home = memio::TempHome::new(tag);
+        let ids = DeterministicIdGenerator::new(1_700_000_000_000);
+        let bot_id = ids.next_bot_id();
+        let msg = ids.next_message_id().to_string();
+        let mut store = BotStore::open_with_config(
+            home.path(),
+            &bot_id,
+            Arc::new(AcceptAllResolver),
+            config.clone(),
+        )
+        .expect("seed store");
+        let mut ops = Vec::new();
+        if entries >= 1 {
+            ops.push(MemoryOp::AddEntry {
+                target: PagePath::parse("facts.md").unwrap(),
+                draft: EntryDraft::new(
+                    "2027-01-01",
+                    EntryOrigin::Collect,
+                    vec![msg.clone()],
+                    "Fact one\nbody secret sentinel",
+                ),
+            });
+        }
+        if entries >= 2 {
+            ops.push(MemoryOp::AddEntry {
+                target: PagePath::parse("knowledge.md").unwrap(),
+                draft: EntryDraft::new(
+                    "2027-01-01",
+                    EntryOrigin::Collect,
+                    vec![msg.clone()],
+                    "Knowledge one\nbody secret sentinel",
+                ),
+            });
+        }
+        if !ops.is_empty() {
+            store
+                .commit(Batch::new(BatchActor::Collector).with_ops(ops))
+                .expect("seed commit");
+        }
+        drop(store);
+        let host = Arc::new(StubHost::new());
+        let memory = MemorySubsystem::new(
+            config,
+            home.path().to_path_buf(),
+            Arc::clone(&host) as Arc<dyn HookHost>,
+            Arc::new(StubHistory),
+        )
+        .expect("subsystem");
+        if pre_open {
+            memory.runtime().bot_created(&bot_id).expect("open bot");
+        }
+        Self {
+            home,
+            host,
+            memory,
+            bot_id,
+        }
+    }
+
+    fn wake_ctx(&self, origin: ThreadOrigin, last_revision: Option<u64>) -> agos_thread::WakeCtx {
+        let ids = DeterministicIdGenerator::new(1_700_000_000_000);
+        let thread_id = ids.next_thread_id();
+        let trigger = ids.next_message_id();
+        let mut cursors = BTreeMap::new();
+        if let Some(value) = last_revision {
+            cursors.insert("last_memory_revision".to_owned(), value);
+        }
+        agos_thread::WakeCtx {
+            bot_id: self.bot_id.clone(),
+            thread_id: thread_id.clone(),
+            root: RootTurnKey {
+                thread_id,
+                trigger_message_id: trigger.clone(),
+            },
+            trigger_message_id: trigger,
+            task_tag: None,
+            task_context: agos_thread::TaskContext {
+                bot_id: self.bot_id.clone(),
+                thread_id: ids.next_thread_id(),
+                origin,
+                base_priority: 128,
+                durability: agos_thread::Durability::Durable,
+                ownership: agos_thread::Ownership::BotRootDetached,
+                tool_policy: agos_thread::ToolPolicy::All,
+                task_tag: None,
+                budgets: agos_thread::TaskBudgets::default(),
+            },
+            history: LogicalHistory::from_head(None),
+            delivered_message_ids: Vec::new(),
+            cursors,
+        }
+    }
+}
+
+struct AcceptAllResolver;
+impl crate::memory::batch::EvidenceResolver for AcceptAllResolver {
+    fn resolve(&self, _bot_id: &BotId, _evidence: &str) -> crate::memory::batch::EvidenceSource {
+        crate::memory::batch::EvidenceSource::UserOrClient
+    }
+}
+
+fn wake_proposals(
+    setup: &Setup,
+    origin: ThreadOrigin,
+    last_revision: Option<u64>,
+) -> Vec<SpecialBlockProposal> {
+    let hook = setup.memory.context_hooks().remove(0);
+    let ctx = setup.wake_ctx(origin, last_revision);
+    hook.special_proposals(&ctx, SpecialBoundary::WakeSync)
+}
+
+#[test]
+fn wake_sync_selects_details_files_invalidated_and_advances_cursor_inv_mem_22() {
+    // INV-MEM-22: three tiers are selected deterministically from config
+    // thresholds; every tier still carries the generic cursor advance.
+    let details = Setup::new("wake-details", MemoryConfig::default(), 2, true);
+    let proposals = wake_proposals(&details, ThreadOrigin::User, Some(0));
+    assert_eq!(proposals.len(), 1);
+    assert_eq!(
+        proposals[0].cursor_updates.get("last_memory_revision"),
+        Some(&1)
+    );
+    let SpecialPayload::MemoryChange(block) = &proposals[0].payload else {
+        panic!("expected MemoryChange payload");
+    };
+    assert_eq!(block.from_revision, 0);
+    assert_eq!(block.to_revision, 1);
+    assert_eq!(block.tier, agos_domain::MemoryChangeTier::Details);
+    assert_eq!(block.changes.len(), 2);
+    let debug = format!("{block:?}");
+    assert!(!debug.contains("body secret sentinel"));
+    assert!(!debug.contains(&details.home.path().to_string_lossy().into_owned()));
+
+    let files_config = MemoryConfig {
+        change_block_detail_max_entries: 1,
+        ..MemoryConfig::default()
+    };
+    let files = Setup::new("wake-files", files_config, 2, true);
+    let proposals = wake_proposals(&files, ThreadOrigin::User, Some(0));
+    assert_eq!(proposals.len(), 1);
+    assert_eq!(
+        proposals[0].cursor_updates.get("last_memory_revision"),
+        Some(&1)
+    );
+    let SpecialPayload::MemoryChange(block) = &proposals[0].payload else {
+        panic!("expected MemoryChange payload");
+    };
+    assert_eq!(block.tier, agos_domain::MemoryChangeTier::Files);
+    assert_eq!(block.pages.len(), 2);
+    assert!(block.changes.is_empty());
+    assert!(block.pages.iter().all(|page| !page.summary.is_empty()));
+
+    let invalid_config = MemoryConfig {
+        change_block_detail_max_entries: 1,
+        change_block_file_list_max_pages: 1,
+        ..MemoryConfig::default()
+    };
+    let invalid = Setup::new("wake-invalid", invalid_config, 2, true);
+    let proposals = wake_proposals(&invalid, ThreadOrigin::User, Some(0));
+    assert_eq!(proposals.len(), 1);
+    assert_eq!(
+        proposals[0].cursor_updates.get("last_memory_revision"),
+        Some(&1)
+    );
+    let SpecialPayload::MemoryChange(block) = &proposals[0].payload else {
+        panic!("expected MemoryChange payload");
+    };
+    assert_eq!(block.tier, agos_domain::MemoryChangeTier::Invalidated);
+    assert!(block.changes.is_empty());
+    assert!(block.pages.is_empty());
+    assert!(block.summary.is_some());
+
+    // No lag and empty store produce no block and no cursor update.
+    assert!(wake_proposals(&details, ThreadOrigin::User, Some(1)).is_empty());
+    let empty = Setup::new("wake-empty", MemoryConfig::default(), 0, true);
+    assert!(wake_proposals(&empty, ThreadOrigin::User, Some(0)).is_empty());
+}
+
+#[test]
+fn wake_sync_skips_automated_unavailable_and_read_only_inv_mem_22_23() {
+    // INV-MEM-22 / INV-MEM-23: Automated threads never sync; unavailable and
+    // read-only stores skip without advancing cursors and retry next wake.
+    let setup = Setup::new("wake-skip", MemoryConfig::default(), 2, false);
+    let hook = setup.memory.context_hooks().remove(0);
+    let task_ctx = setup.wake_ctx(ThreadOrigin::User, Some(0)).task_context;
+    // Store slot unavailable: no initial cursors and no wake-sync proposal.
+    assert!(hook.initial_cursors(&task_ctx).is_empty());
+    let user_ctx = setup.wake_ctx(ThreadOrigin::User, Some(0));
+    assert!(
+        hook.special_proposals(&user_ctx, SpecialBoundary::WakeSync)
+            .is_empty()
+    );
+    // Opening the bot later lets the next wake retry and produce the block.
+    setup
+        .memory
+        .runtime()
+        .bot_created(&setup.bot_id)
+        .expect("open");
+    let proposals = hook.special_proposals(&user_ctx, SpecialBoundary::WakeSync);
+    assert_eq!(proposals.len(), 1);
+    assert_eq!(
+        proposals[0].cursor_updates.get("last_memory_revision"),
+        Some(&1)
+    );
+    assert_eq!(
+        hook.initial_cursors(&task_ctx).get("last_memory_revision"),
+        Some(&1)
+    );
+    // Automated thread still gets initial cursor value but never wake sync.
+    let automated_ctx = setup.wake_ctx(ThreadOrigin::Automated, Some(0));
+    assert!(
+        hook.special_proposals(&automated_ctx, SpecialBoundary::WakeSync)
+            .is_empty()
+    );
+
+    // Read-only store (corrupt tx fail-closed) skips sync and does not advance.
+    let read_only = Setup::new("wake-readonly", MemoryConfig::default(), 1, false);
+    let root = memory_root_for(read_only.home.path(), &read_only.bot_id);
+    memio::abs_write(&root.join(".tx/tx.json"), b"{not a tx");
+    read_only
+        .memory
+        .runtime()
+        .bot_created(&read_only.bot_id)
+        .expect("open readonly");
+    let hook = read_only.memory.context_hooks().remove(0);
+    let ctx = read_only.wake_ctx(ThreadOrigin::User, Some(0));
+    assert_eq!(
+        hook.initial_cursors(&ctx.task_context)
+            .get("last_memory_revision"),
+        Some(&1),
+        "read-only store still exposes its persisted revision for initial cursors"
+    );
+    assert!(
+        hook.special_proposals(&ctx, SpecialBoundary::WakeSync)
+            .is_empty(),
+        "read-only store must skip wake sync"
+    );
+    let _ = (
+        &setup.host,
+        MessageId::parse("msg_01800000-0000-7000-8000-000000000000").unwrap(),
+        ItemType::Synthetic,
+        Delivery::Steer,
+        MessageSource::System,
+        Provenance::System,
+        ExtError::new("x"),
+        GateOutcome::Cancelled,
+        ForkPoint {
+            source: setup.wake_ctx(ThreadOrigin::User, None).thread_id,
+            bot: setup.bot_id.clone(),
+            head: None,
+            open_tools: Vec::new(),
+            open_turns: Vec::new(),
+            active_jobs: Vec::new(),
+            source_base_priority: 128,
+            bot_base_priority: 128,
+            cursors: BTreeMap::new(),
+        },
+        TimerKey::new(1),
+    );
+}

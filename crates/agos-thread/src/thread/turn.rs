@@ -20,6 +20,7 @@ impl Thread {
             task_context: state.task_context(),
             history: state.chain.logical_history(),
             delivered_message_ids: delivered_ids,
+            cursors: state.cursors.clone(),
             context_hooks: hooks.context_hooks.clone(),
         }
     }
@@ -65,12 +66,15 @@ impl Thread {
                 state.chain.logical_history(),
                 state.task_context(),
                 state.tool_policy.clone(),
+                state.cursors.clone(),
                 self.hooks.context_hooks.clone(),
                 self.hooks.tool_sources.clone(),
             )
         };
-        let (root, delivered_ids, history, task_context, tool_policy, hooks, sources) = preparation;
+        let (root, delivered_ids, history, task_context, tool_policy, cursors, hooks, sources) =
+            preparation;
         let mut messages = Vec::new();
+        let mut boundary_cursor_updates = BTreeMap::new();
         if !matches!(tool_policy, ToolPolicy::All) && !special::has_tool_permissions(&history) {
             let owners = resolve_tool_sources(&sources, &task_context);
             let names: Vec<&str> = owners.keys().map(|name| name.as_str()).collect();
@@ -118,6 +122,7 @@ impl Thread {
                 task_context,
                 history: history.clone(),
                 delivered_message_ids: delivered_ids,
+                cursors,
             };
             let allow_context = task_context_is_user_chat(&wake_ctx.task_context);
             let mut proposals = Vec::new();
@@ -128,12 +133,13 @@ impl Thread {
             if !allow_context {
                 proposals.retain(|proposal| proposal.payload.kind() != SpecialKind::MemoryContext);
             }
-            for proposal in special::filter_proposals(
+            let (accepted, cursor_updates) = special::filter_proposals(
                 proposals,
                 SpecialBoundary::FirstModelRequest,
                 &history,
                 &effective_root_trigger,
-            ) {
+            );
+            for proposal in accepted {
                 if let Ok(message) = special::proposal_message(
                     &self.id,
                     self.host.ids().next_message_id(),
@@ -143,8 +149,9 @@ impl Thread {
                     messages.push(message);
                 }
             }
+            boundary_cursor_updates = cursor_updates;
         }
-        if messages.is_empty() {
+        if messages.is_empty() && boundary_cursor_updates.is_empty() {
             return;
         }
         let batch = {
@@ -163,10 +170,23 @@ impl Thread {
             if !valid {
                 return;
             }
-            let events = messages
+            let mut events: Vec<EventEnvelope> = messages
                 .iter()
                 .map(|message| self.event(now, EventPayload::MessageAppended(message.clone())))
                 .collect();
+            for (key, value) in &boundary_cursor_updates {
+                if state
+                    .cursors
+                    .get(key)
+                    .is_some_and(|current| *value <= *current)
+                {
+                    continue;
+                }
+                if let Ok(payload) = ThreadCursorUpdatedPayload::new(key.clone(), *value) {
+                    state.cursors.insert(key.clone(), *value);
+                    events.push(self.event(now, EventPayload::ThreadCursorUpdated(payload)));
+                }
+            }
             let batch = self.seal_durable(&mut state, events, messages.clone());
             if let Some(active) = state.active.as_mut() {
                 active

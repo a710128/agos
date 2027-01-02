@@ -1222,9 +1222,10 @@ fn user_fork_cache_prefix_system_tools_shared_history_invariant_inv_mod_5() {
         "new canonical memory block bytes differ after shared history"
     );
 
-    // Fork follow-up and fork-of-fork share fork1's 11-message history prefix.
+    // Fork follow-up and fork-of-fork share fork1's history prefix, including
+    // the wake-sync MemoryChange and MemoryContext blocks appended in fork1's own tail.
     let shared11 =
-        assert_full_shared_prefix_invariant(&inputs[6], &inputs[7], 11, "<agos_memory_usage>");
+        assert_full_shared_prefix_invariant(&inputs[6], &inputs[7], 12, "<agos_memory_usage>");
     assert!(shared11.total_bytes() > shared5.total_bytes());
 
     // The fork's first/follow/third requests all keep the source 5-message shared prefix.

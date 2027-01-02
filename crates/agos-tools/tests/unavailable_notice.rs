@@ -331,6 +331,7 @@ fn inv_dom_4_context_hook_proposes_special_block_from_current_registry_only() {
         },
         history: history.clone(),
         delivered_message_ids: Vec::new(),
+        cursors: std::collections::BTreeMap::new(),
     };
     assert!(
         runtime

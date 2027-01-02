@@ -9,7 +9,7 @@ use crate::memory::model::{
     EntryId, EntryKind, EntryOrigin, PagePath, is_valid_date, is_valid_evidence_ref,
 };
 use crate::memory::prompts::{COLLECT_PROMPT, COLLECT_PROMPT_VERSION};
-use crate::memory::state::{MEMORY_SCHEMA_VERSION, PendingManifest, PendingMessage, PendingRole};
+use crate::memory::state::{JOURNAL_SCHEMA_VERSION, PendingManifest, PendingMessage, PendingRole};
 use agos_domain::{
     ContentBlock, EventPayload, LogicalHistory, Message, MessageId, MessageSource, RootTurnKey,
     TaskTag, ThreadId, ToolCallId, TurnId, TurnOutcome, TurnSettled,
@@ -561,7 +561,7 @@ pub fn build_batch(
     evidence.sort();
     evidence.dedup();
     let journal = JournalLine {
-        schema_version: MEMORY_SCHEMA_VERSION,
+        schema_version: JOURNAL_SCHEMA_VERSION,
         date: manifest.date.clone(),
         ts_ms,
         thread_id: manifest.thread_id.clone(),

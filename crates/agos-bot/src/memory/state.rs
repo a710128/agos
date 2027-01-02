@@ -7,8 +7,10 @@ use agos_domain::{MessageId, ThreadId, ToolCallId, TurnId};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 
-/// Memory schema version for `state.json` and journal lines.
-pub const MEMORY_SCHEMA_VERSION: u32 = 1;
+/// Memory schema version for `state.json` and redo transaction records.
+pub const MEMORY_SCHEMA_VERSION: u32 = 2;
+/// Journal line schema version.
+pub const JOURNAL_SCHEMA_VERSION: u32 = 1;
 
 /// Monotonic next identifier numbers per entry kind.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -623,6 +625,8 @@ impl TidyState {
 pub struct State {
     /// Schema version.
     pub schema_version: u32,
+    /// Monotonic Bot memory revision (0 for a new store).
+    pub revision: u64,
     /// Next entry identifier counters.
     pub next_ids: NextIds,
     /// Pending collector manifests.
@@ -635,6 +639,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             schema_version: MEMORY_SCHEMA_VERSION,
+            revision: 0,
             next_ids: NextIds::default(),
             pending: Vec::new(),
             tidy: TidyState::default(),
@@ -672,7 +677,7 @@ impl State {
         let object = strict_object(
             &value,
             "state",
-            &["schema_version", "next_ids", "pending", "tidy"],
+            &["schema_version", "revision", "next_ids", "pending", "tidy"],
         )?;
         let schema_version = match object.get("schema_version") {
             Some(Value::Number(number)) => number
@@ -687,6 +692,10 @@ impl State {
                 found: schema_version,
             });
         }
+        let revision = object
+            .get("revision")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| StateError::Corrupt("invalid revision".to_owned()))?;
         let next_object = match object.get("next_ids") {
             Some(Value::Object(map)) => map,
             _ => return Err(StateError::Corrupt("invalid next_ids".to_owned())),
@@ -716,6 +725,7 @@ impl State {
         };
         let state = Self {
             schema_version,
+            revision,
             next_ids,
             pending,
             tidy,
@@ -728,6 +738,7 @@ impl State {
     pub fn to_json_string(&self) -> String {
         let value = json!({
             "schema_version": self.schema_version,
+            "revision": self.revision,
             "next_ids": {
                 "R": self.next_ids.rules,
                 "F": self.next_ids.facts,
@@ -762,7 +773,7 @@ impl std::fmt::Display for StateError {
             Self::Corrupt(message) => write!(f, "corrupt memory state: {message}"),
             Self::SchemaVersionMismatch { expected, found } => write!(
                 f,
-                "memory schema_version mismatch: expected {expected}, found {found}"
+                "memory schema_version mismatch: expected {expected}, found {found}; create a new memory store"
             ),
         }
     }
@@ -843,6 +854,7 @@ mod tests {
         let ids = DeterministicIdGenerator::new(1_700_000_000_000);
         let state = State {
             schema_version: MEMORY_SCHEMA_VERSION,
+            revision: 7,
             next_ids: NextIds {
                 rules: 4,
                 facts: 2,
@@ -882,7 +894,7 @@ mod tests {
         let parsed = State::from_json_str(&text).expect("parse state");
         assert_eq!(parsed, state);
 
-        let mismatch = text.replace("\"schema_version\":1", "\"schema_version\":2");
+        let mismatch = text.replace("\"schema_version\":2", "\"schema_version\":1");
         assert!(matches!(
             State::from_json_str(&mismatch),
             Err(StateError::SchemaVersionMismatch { .. })

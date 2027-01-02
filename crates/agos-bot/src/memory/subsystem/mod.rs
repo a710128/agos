@@ -333,6 +333,124 @@ impl MemoryContextHook {
             && !ctx.task_context.is_internal()
             && ctx.task_tag.is_none()
     }
+
+    fn latest_context_body(history: &agos_domain::LogicalHistory) -> Option<&str> {
+        history
+            .iter_messages()
+            .filter_map(|message| {
+                message.content.iter().rev().find_map(|block| match block {
+                    ContentBlock::Special(special)
+                        if special.kind == SpecialKind::MemoryContext =>
+                    {
+                        match &special.payload {
+                            SpecialPayload::MemoryContext(payload) => Some(payload.body.as_str()),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                })
+            })
+            .last()
+    }
+
+    fn effective_root_trigger(ctx: &agos_thread::WakeCtx) -> agos_domain::MessageId {
+        let trigger_is_restart = ctx.history.iter_messages().any(|message| {
+            message.id == ctx.root.trigger_message_id
+                && message.content.iter().any(|block| match block {
+                    ContentBlock::Special(special) => special.kind == SpecialKind::RestartNotice,
+                    _ => false,
+                })
+        });
+        if trigger_is_restart {
+            ctx.history
+                .iter_events()
+                .filter_map(|event| match &event.payload {
+                    agos_domain::EventPayload::TurnResumed(payload) => {
+                        Some(payload.trigger_message_id.clone())
+                    }
+                    _ => None,
+                })
+                .last()
+                .unwrap_or_else(|| ctx.root.trigger_message_id.clone())
+        } else {
+            ctx.root.trigger_message_id.clone()
+        }
+    }
+
+    fn context_bound_to_root(ctx: &agos_thread::WakeCtx) -> bool {
+        let expected = Self::effective_root_trigger(ctx);
+        ctx.history.iter_messages().any(|message| {
+            let is_context = message.content.iter().any(|block| match block {
+                ContentBlock::Special(special) => special.kind == SpecialKind::MemoryContext,
+                _ => false,
+            });
+            is_context
+                && matches!(
+                    &message.metadata,
+                    Some(JsonValue::Object(map))
+                        if matches!(
+                            map.get("context_root"),
+                            Some(JsonValue::String(value)) if value == expected.as_str()
+                        )
+                )
+        })
+    }
+}
+
+impl MemoryContextHook {
+    fn wake_sync_proposals(&self, ctx: &agos_thread::WakeCtx) -> Vec<SpecialBlockProposal> {
+        if !Self::is_user_chat(ctx) {
+            return Vec::new();
+        }
+        let view_handle = {
+            let state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.shutting_down {
+                return Vec::new();
+            }
+            match state.bots.get(&ctx.bot_id) {
+                Some(slot) if !slot.deleted => slot.view.clone(),
+                _ => return Vec::new(),
+            }
+        };
+        let view = view_handle.snapshot();
+        if !view.is_writable() {
+            return Vec::new();
+        }
+        let current = view.revision();
+        let from = ctx
+            .cursors
+            .get("last_memory_revision")
+            .copied()
+            .unwrap_or(0);
+        if current <= from {
+            return Vec::new();
+        }
+        let Some(block) = view.memory_change_block(&self.inner.config, from, current) else {
+            return Vec::new();
+        };
+        if let Ok(rendered) = render_special_block(
+            SpecialKind::MemoryChange,
+            &SpecialPayload::MemoryChange(block.clone()),
+        ) {
+            self.inner.context_metrics.record_special_appended(
+                &ctx.bot_id,
+                SpecialKind::MemoryChange.as_str(),
+                rendered.len() as u64,
+            );
+        }
+        vec![
+            SpecialBlockProposal::new(
+                MessageSource::Memory,
+                Provenance::Memory,
+                SpecialPayload::MemoryChange(block),
+            )
+            .with_cursor_update("last_memory_revision", current),
+        ]
+    }
 }
 
 impl ContextHook for MemoryContextHook {
@@ -341,6 +459,9 @@ impl ContextHook for MemoryContextHook {
         ctx: &agos_thread::WakeCtx,
         boundary: SpecialBoundary,
     ) -> Vec<SpecialBlockProposal> {
+        if boundary == SpecialBoundary::WakeSync {
+            return self.wake_sync_proposals(ctx);
+        }
         if boundary != SpecialBoundary::FirstModelRequest || !Self::is_user_chat(ctx) {
             return Vec::new();
         }
@@ -348,17 +469,37 @@ impl ContextHook for MemoryContextHook {
             return Vec::new();
         };
         let Some(body) = snapshot.content else {
+            if Self::latest_context_body(&ctx.history).is_some() {
+                self.inner.context_metrics.record_turn_reuse(&ctx.bot_id);
+            }
             return Vec::new();
         };
+        let latest = Self::latest_context_body(&ctx.history);
+        if latest.is_some_and(|previous| previous == body) || Self::context_bound_to_root(ctx) {
+            self.inner.context_metrics.record_turn_reuse(&ctx.bot_id);
+            return Vec::new();
+        }
+        self.inner.context_metrics.record_turn_append(&ctx.bot_id);
+        let payload = MemoryContextPayload { body };
+        if let Ok(rendered) = render_special_block(
+            SpecialKind::MemoryContext,
+            &SpecialPayload::MemoryContext(payload.clone()),
+        ) {
+            self.inner.context_metrics.record_special_appended(
+                &ctx.bot_id,
+                SpecialKind::MemoryContext.as_str(),
+                rendered.len() as u64,
+            );
+        }
         let metadata = JsonValue::Object(BTreeMap::from([(
             "context_root".to_owned(),
-            JsonValue::String(ctx.root.trigger_message_id.as_str().to_owned()),
+            JsonValue::String(Self::effective_root_trigger(ctx).as_str().to_owned()),
         )]));
         vec![
             SpecialBlockProposal::new(
                 MessageSource::Memory,
                 Provenance::Memory,
-                SpecialPayload::MemoryContext(MemoryContextPayload { body }),
+                SpecialPayload::MemoryContext(payload),
             )
             .with_metadata(metadata),
         ]
@@ -382,16 +523,22 @@ impl ContextHook for MemoryContextHook {
                 _ => return Vec::new(),
             }
         }
-        // Overall observation: one record per User-origin main chat model
-        // request carrying one or more historical canonical MemoryContext blocks.
-        if Self::is_user_chat(ctx) {
-            let mut carried: Option<ContextSize> = None;
-            for message in ctx.history.iter_messages() {
-                for block in &message.content {
-                    if let ContentBlock::Special(special) = block
-                        && special.kind == SpecialKind::MemoryContext
-                        && let Ok(rendered) = render_special(special)
-                    {
+        // Per-request observation: every model request carrying historical
+        // canonical special blocks reports carried block stats; MemoryContext
+        // blocks aggregate into the overall carried memory-context size.
+        let mut carried: Option<ContextSize> = None;
+        for message in ctx.history.iter_messages() {
+            for block in &message.content {
+                if let ContentBlock::Special(special) = block
+                    && let Ok(rendered) = render_special(special)
+                {
+                    let bytes = rendered.len() as u64;
+                    self.inner.context_metrics.record_special_carried(
+                        &ctx.bot_id,
+                        special.kind.as_str(),
+                        bytes,
+                    );
+                    if special.kind == SpecialKind::MemoryContext {
                         let size = measure_context_size(&rendered);
                         match &mut carried {
                             Some(total) => {
@@ -405,9 +552,10 @@ impl ContextHook for MemoryContextHook {
                     }
                 }
             }
-            if let Some(size) = carried {
-                self.inner.context_metrics.record(&ctx.bot_id, size);
-            }
+        }
+        if let Some(size) = carried {
+            self.inner.context_metrics.record(&ctx.bot_id, size);
+            self.inner.context_metrics.record_turn_sent(&ctx.bot_id);
         }
         // Static usage is identical for every Thread whenever memory is
         // enabled (including empty-memory turns) so provider system prefix
@@ -422,6 +570,25 @@ impl ContextHook for MemoryContextHook {
             USAGE_SYSTEM_MARKER,
             content,
         )]
+    }
+
+    fn initial_cursors(&self, ctx: &TaskContext) -> BTreeMap<String, u64> {
+        let state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.shutting_down {
+            return BTreeMap::new();
+        }
+        let Some(slot) = state.bots.get(&ctx.bot_id) else {
+            return BTreeMap::new();
+        };
+        if slot.deleted {
+            return BTreeMap::new();
+        }
+        let view = slot.view.snapshot();
+        BTreeMap::from([("last_memory_revision".to_owned(), view.revision())])
     }
 }
 

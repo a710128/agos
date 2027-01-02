@@ -6,6 +6,7 @@
 #![allow(dead_code)]
 
 pub mod batch;
+pub mod changes;
 mod collect;
 pub mod config;
 mod evidence;

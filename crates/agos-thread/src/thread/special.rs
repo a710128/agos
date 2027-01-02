@@ -5,7 +5,7 @@
 use super::*;
 use agos_domain::{
     ItemType, SpecialBlock, SpecialBlockError, SpecialKind, SpecialPayload,
-    validate_special_message,
+    ThreadCursorUpdatedPayload, validate_special_message,
 };
 use std::collections::BTreeMap;
 
@@ -64,6 +64,7 @@ pub(crate) fn boundary_allows(boundary: SpecialBoundary, kind: SpecialKind) -> b
         SpecialBoundary::ForkInit | SpecialBoundary::RestartRecovery => {
             kind == SpecialKind::ToolUnavailable
         }
+        SpecialBoundary::WakeSync => kind == SpecialKind::MemoryChange,
         SpecialBoundary::FirstModelRequest => {
             matches!(
                 kind,
@@ -125,14 +126,32 @@ pub(crate) fn has_tool_permissions(history: &LogicalHistory) -> bool {
         .any(|message| is_special_kind(message, SpecialKind::ToolPermissions))
 }
 
+/// Whether logical history already carries a change block with the same revision interval.
+fn has_change_interval(history: &LogicalHistory, from: u64, to: u64) -> bool {
+    history.iter_messages().any(|message| {
+        message.content.iter().any(|block| match block {
+            ContentBlock::Special(special) => matches!(
+                &special.payload,
+                SpecialPayload::MemoryChange(payload)
+                    if payload.from_revision == from && payload.to_revision == to
+            ),
+            _ => false,
+        })
+    })
+}
+
 /// Filter, validate, and deduplicate hook proposals for one boundary.
+///
+/// Returns accepted proposals plus validated generic extension cursors updates
+/// that must be committed in the same durable batch as the accepted blocks.
 pub(crate) fn filter_proposals(
     proposals: Vec<SpecialBlockProposal>,
     boundary: SpecialBoundary,
     history: &LogicalHistory,
     root_trigger: &MessageId,
-) -> Vec<SpecialBlockProposal> {
+) -> (Vec<SpecialBlockProposal>, BTreeMap<String, u64>) {
     let mut accepted: Vec<SpecialBlockProposal> = Vec::new();
+    let mut cursor_updates: BTreeMap<String, u64> = BTreeMap::new();
     for mut proposal in proposals {
         let kind = proposal.payload.kind();
         if !boundary_allows(boundary, kind) {
@@ -157,6 +176,21 @@ pub(crate) fn filter_proposals(
         );
         if validate_special_message(&message).is_err() {
             continue;
+        }
+        let valid_updates: BTreeMap<String, u64> = proposal
+            .cursor_updates
+            .iter()
+            .filter(|(key, value)| ThreadCursorUpdatedPayload::new((*key).clone(), **value).is_ok())
+            .map(|(key, value)| (key.clone(), *value))
+            .collect();
+        if kind == SpecialKind::MemoryChange {
+            let SpecialPayload::MemoryChange(payload) = &proposal.payload else {
+                continue;
+            };
+            if has_change_interval(history, payload.from_revision, payload.to_revision) {
+                cursor_updates.extend(valid_updates);
+                continue;
+            }
         }
         if kind == SpecialKind::MemoryContext {
             let SpecialPayload::MemoryContext(payload) = &proposal.payload else {
@@ -185,9 +219,11 @@ pub(crate) fn filter_proposals(
         }) {
             continue;
         }
+        proposal.cursor_updates.clear();
+        cursor_updates.extend(valid_updates);
         accepted.push(proposal);
     }
-    accepted
+    (accepted, cursor_updates)
 }
 
 pub(crate) fn placeholder_id() -> MessageId {

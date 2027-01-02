@@ -749,7 +749,7 @@ fn next_ids_monotonic_manual_edit_and_state_corrupt_inv_mem_6_9() {
     drop(store);
     let state_path = root_dir.join("state.json");
     let state_text = String::from_utf8(memio::abs_read(&state_path).unwrap()).unwrap();
-    let mismatch = state_text.replace("\"schema_version\":1", "\"schema_version\":2");
+    let mismatch = state_text.replace("\"schema_version\":2", "\"schema_version\":1");
     memio::abs_write(&state_path, mismatch.as_bytes());
     let err = BotStore::open(fixture.home.path(), &bot_id, resolver.clone()).unwrap_err();
     assert!(matches!(err, StoreError::SchemaVersionMismatch { .. }));
@@ -833,6 +833,7 @@ fn single_lock_plan_zero_disk_and_atomic_batch_inv_mem_1_2_3() {
         pages: view_snapshot.pages(),
         state: store.state(),
         resolver: resolver.as_ref(),
+        config: &MemoryConfig::default(),
     };
     assert!(plan_batch(&model, &bad_batch).is_err());
 

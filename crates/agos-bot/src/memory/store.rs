@@ -6,6 +6,7 @@ use crate::memory::batch::{
     Batch, BatchActor, EntryDraft, EvidenceResolver, EvidenceSource, MemoryModel, MemoryOp,
     PlanError, PlannedBatch, mechanical_shard_ops, plan_batch,
 };
+use crate::memory::changes::{self, CHANGES_FILE, ChangeActor, ChangeRecord, LoadedHistory};
 use crate::memory::config::MemoryConfig;
 use crate::memory::fs as memio;
 
@@ -57,6 +58,8 @@ pub enum StoreError {
     ExternalModification(String),
     /// A journal file has an incomplete trailing line.
     TornJournal(String),
+    /// The change-history file has an incomplete trailing line.
+    TornChanges(String),
     /// The same root turn identity already exists in journal.
     DuplicateJournal(String),
     /// State parse or validation error.
@@ -78,7 +81,7 @@ impl std::fmt::Display for StoreError {
             Self::CorruptStore(message) => write!(f, "corrupt memory store: {message}"),
             Self::SchemaVersionMismatch { expected, found } => write!(
                 f,
-                "memory schema_version mismatch: expected {expected}, found {found}"
+                "memory schema_version mismatch: expected {expected}, found {found}; create a new memory store"
             ),
             Self::ReadOnly(message) => write!(f, "memory store is read-only: {message}"),
             Self::Plan(error) => write!(f, "{error}"),
@@ -86,6 +89,7 @@ impl std::fmt::Display for StoreError {
                 write!(f, "external modification detected for {path}")
             }
             Self::TornJournal(path) => write!(f, "torn journal trailing line: {path}"),
+            Self::TornChanges(path) => write!(f, "torn change-history trailing line: {path}"),
             Self::DuplicateJournal(id) => write!(f, "duplicate journal root turn {id}"),
             Self::State(error) => write!(f, "{error}"),
             Self::Journal(error) => write!(f, "{error}"),
@@ -120,6 +124,8 @@ pub enum FaultPoint {
     AfterRename(usize),
     /// During journal append: only half of the journal line bytes are written.
     DuringJournalHalfLine,
+    /// During change-history append: only half of the change line bytes are written.
+    DuringChangeHalfLine,
     /// After the full journal line is appended and fsynced, before deleting tx.
     BeforeDeleteTx,
     /// After tx deletion and cleanup completed (disk is fully committed).
@@ -131,6 +137,11 @@ pub enum FaultPoint {
 pub struct MemoryView {
     bot_id: BotId,
     available: bool,
+    writable: bool,
+    revision: u64,
+    change_records: Arc<Vec<ChangeRecord>>,
+    history_continuous: bool,
+    digest_matches: bool,
     pages: BTreeMap<PagePath, Arc<Page>>,
     archive_pages: BTreeSet<PagePath>,
     diagnostics: Vec<String>,
@@ -143,6 +154,11 @@ impl MemoryView {
         Self {
             bot_id,
             available: false,
+            writable: false,
+            revision: 0,
+            change_records: Arc::new(Vec::new()),
+            history_continuous: false,
+            digest_matches: false,
             pages: BTreeMap::new(),
             archive_pages: BTreeSet::new(),
             diagnostics: vec!["store_unavailable".to_owned()],
@@ -150,8 +166,14 @@ impl MemoryView {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new(
         bot_id: BotId,
+        revision: u64,
+        change_records: Vec<ChangeRecord>,
+        history_continuous: bool,
+        digest_matches: bool,
+        writable: bool,
         pages: BTreeMap<PagePath, Arc<Page>>,
         archive_pages: BTreeSet<PagePath>,
         diagnostics: Vec<String>,
@@ -160,6 +182,11 @@ impl MemoryView {
         Self {
             bot_id,
             available: true,
+            writable,
+            revision,
+            change_records: Arc::new(change_records),
+            history_continuous,
+            digest_matches,
             pages,
             archive_pages,
             diagnostics,
@@ -175,6 +202,52 @@ impl MemoryView {
     /// Whether the snapshot is backed by a usable store.
     pub fn is_available(&self) -> bool {
         self.available
+    }
+
+    /// Whether the snapshot comes from a writable store (not fail-closed read-only).
+    pub fn is_writable(&self) -> bool {
+        self.available && self.writable
+    }
+
+    /// Current Bot memory revision represented by this snapshot.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Loaded logical change records (contiguous valid prefix when continuous).
+    pub fn change_records(&self) -> &[ChangeRecord] {
+        &self.change_records
+    }
+
+    /// Whether change history parsed contiguously; intervals crossing gaps still invalidate.
+    pub fn history_continuous(&self) -> bool {
+        self.history_continuous
+    }
+
+    /// Whether the latest change record digest matches current logical content.
+    pub fn history_digest_matches(&self) -> bool {
+        self.digest_matches
+    }
+
+    /// Build a `MemoryChangeBlock` for `(from_revision, to_revision]`.
+    pub fn memory_change_block(
+        &self,
+        config: &MemoryConfig,
+        from_revision: u64,
+        to_revision: u64,
+    ) -> Option<agos_domain::MemoryChangeBlock> {
+        if !self.available || !self.writable {
+            return None;
+        }
+        changes::build_memory_change_block(
+            &self.change_records,
+            self.history_continuous,
+            self.digest_matches,
+            self.revision,
+            config,
+            from_revision,
+            to_revision,
+        )
     }
 
     /// Active pages in deterministic path order (includes degraded pages).
@@ -283,6 +356,10 @@ pub struct CommitReport {
     pub written_pages: Vec<PagePath>,
     /// Whether a journal line was appended.
     pub journal_appended: bool,
+    /// Whether a change-history line was appended (revision advanced).
+    pub change_appended: bool,
+    /// Bot memory revision after this commit.
+    pub revision: u64,
 }
 
 /// Single-writer per-bot memory store holding the exclusive file lock.
@@ -301,6 +378,9 @@ pub struct BotStore {
     fault: Option<FaultPoint>,
     view_handle: MemoryViewHandle,
     journal_index: Option<BTreeMap<String, String>>,
+    change_records: Vec<ChangeRecord>,
+    history_continuous: bool,
+    history_digest_matches: bool,
     config: MemoryConfig,
 }
 
@@ -406,11 +486,17 @@ impl BotStore {
             page_files.extend(memio::list_files_recursive(&memory_root, kind)?);
         }
         let journal_dates = journal::list_journal_dates(&memory_root)?;
-        let fresh = !any_root && !has_state && page_files.is_empty() && journal_dates.is_empty();
+        let has_changes = memio::file_len(&memory_root, CHANGES_FILE)?.is_some();
+        let fresh = !any_root
+            && !has_state
+            && page_files.is_empty()
+            && journal_dates.is_empty()
+            && !has_changes;
         if fresh {
             memio::write_new_file(&memory_root, "rules.md", b"# Rules\n")?;
             memio::write_new_file(&memory_root, "facts.md", b"# Facts\n")?;
             memio::write_new_file(&memory_root, "knowledge.md", b"# Knowledge\n")?;
+            memio::write_new_file(&memory_root, CHANGES_FILE, b"")?;
             let initial_state = State::default();
             memio::write_new_file(
                 &memory_root,
@@ -431,6 +517,10 @@ impl BotStore {
             if memio::truncate_incomplete_last_line(&memory_root, &rel)? {
                 diagnostics.push(format!("journal_torn_truncated: {date}"));
             }
+        }
+        // Change-history trailing torn line without tx: truncate and diagnose.
+        if memio::truncate_incomplete_last_line(&memory_root, CHANGES_FILE)? {
+            diagnostics.push("changes_torn_truncated".to_owned());
         }
         // Existing day files get raw-byte hash baselines so runtime external
         // modifications are detected even before this instance appends to them.
@@ -542,6 +632,214 @@ impl BotStore {
             state.tidy.watermark = journal::latest_journal_date(&memory_root)?;
             state.tidy.run = None;
         }
+
+        // 9. Load and validate change history; reconcile offline hand edits or
+        // conservatively advance a gap revision on corrupt/missing state/history.
+        let loaded = changes::load_history(&memory_root)?;
+        if let Some(error) = &loaded.error {
+            diagnostics.push(format!("changes.corrupt: {error}"));
+        }
+        let summary_max_chars = config.change_block_summary_max_chars;
+        let current_digest = changes::content_digest_with_limit(&pages, summary_max_chars);
+        let recovery_date = record_date_for_root(&memory_root, &pages);
+        let mut records = loaded.records.clone();
+        let mut continuous = loaded.continuous && loaded.error.is_none();
+        if continuous
+            && !records.is_empty()
+            && !changes::validate_history_digests(&records, summary_max_chars)
+        {
+            diagnostics.push("changes.corrupt: content_digest mismatch".to_owned());
+            continuous = false;
+        }
+        let mut digest_matches = false;
+        let mut history_after_gap = false;
+
+        if state_reset {
+            let last_rev = records.last().map(|record| record.revision).unwrap_or(0);
+            let new_revision = if continuous {
+                last_rev.saturating_add(1)
+            } else {
+                last_rev
+                    .max(
+                        loaded
+                            .last_line
+                            .as_ref()
+                            .map(|record| record.revision)
+                            .unwrap_or(0),
+                    )
+                    .saturating_add(1)
+            };
+            let record = changes::gap_record(
+                new_revision,
+                ChangeActor::User,
+                recovery_date.clone(),
+                current_digest.clone(),
+                summary_max_chars,
+                "memory state unavailable or corrupt",
+            );
+            append_change_record_at_open(&memory_root, &record)?;
+            if continuous {
+                records.push(record);
+                history_after_gap = true;
+                digest_matches = true;
+            }
+            state.revision = new_revision;
+            changed = true;
+            diagnostics.push(format!("changes_gap: revision {new_revision}"));
+        } else if !has_changes && state.revision > 0 {
+            continuous = false;
+        }
+
+        if !state_reset {
+            if continuous {
+                let last_rev = records.last().map(|record| record.revision).unwrap_or(0);
+                if last_rev > state.revision {
+                    let last_digest = records.last().map(|record| record.content_digest.as_str());
+                    if last_digest == Some(current_digest.as_str()) {
+                        state.revision = last_rev;
+                        changed = true;
+                        digest_matches = true;
+                        diagnostics.push(format!("state.revision_rolled_forward: {last_rev}"));
+                    } else {
+                        let new_revision = last_rev.saturating_add(1);
+                        let record = changes::gap_record(
+                            new_revision,
+                            ChangeActor::User,
+                            recovery_date.clone(),
+                            current_digest.clone(),
+                            summary_max_chars,
+                            "change history digest mismatch",
+                        );
+                        append_change_record_at_open(&memory_root, &record)?;
+                        records.push(record);
+                        history_after_gap = true;
+                        state.revision = new_revision;
+                        changed = true;
+                        digest_matches = true;
+                        diagnostics.push(format!("changes_gap: revision {new_revision}"));
+                    }
+                } else if last_rev < state.revision {
+                    continuous = false;
+                } else if records.is_empty() {
+                    // Revision 0: only an offline edit that changes the logical
+                    // index (for example hand-authored entries/headers) reconciles.
+                    if let Some(expected) = changes::fold_logical_index(&records, summary_max_chars)
+                    {
+                        let current_index =
+                            changes::logical_index_from_pages(&pages, summary_max_chars);
+                        if current_index != expected {
+                            let new_revision = 1_u64;
+                            if let Some(record) = changes::reconciliation_record(
+                                &expected,
+                                &current_index,
+                                ChangeActor::User,
+                                recovery_date.clone(),
+                                new_revision,
+                                current_digest.clone(),
+                                summary_max_chars,
+                            ) {
+                                append_change_record_at_open(&memory_root, &record)?;
+                                records.push(record);
+                                state.revision = new_revision;
+                                changed = true;
+                                diagnostics
+                                    .push(format!("changes_reconciled: revision {new_revision}"));
+                            }
+                        }
+                    }
+                    digest_matches = true;
+                } else {
+                    let last_record = records.last().expect("record checked");
+                    if last_record.content_digest == current_digest {
+                        digest_matches = true;
+                    } else {
+                        let expected = changes::fold_logical_index(&records, summary_max_chars);
+                        let new_revision = state.revision.saturating_add(1);
+                        let record = match expected {
+                            Some(expected) => {
+                                let current_index =
+                                    changes::logical_index_from_pages(&pages, summary_max_chars);
+                                changes::reconciliation_record(
+                                    &expected,
+                                    &current_index,
+                                    ChangeActor::User,
+                                    recovery_date.clone(),
+                                    new_revision,
+                                    current_digest.clone(),
+                                    summary_max_chars,
+                                )
+                                .unwrap_or_else(|| {
+                                    changes::gap_record(
+                                        new_revision,
+                                        ChangeActor::User,
+                                        recovery_date.clone(),
+                                        current_digest.clone(),
+                                        summary_max_chars,
+                                        "offline content change has no logical index diff",
+                                    )
+                                })
+                            }
+                            None => changes::gap_record(
+                                new_revision,
+                                ChangeActor::User,
+                                recovery_date.clone(),
+                                current_digest.clone(),
+                                summary_max_chars,
+                                "change history not safely foldable",
+                            ),
+                        };
+                        let is_gap = record.is_gap();
+                        append_change_record_at_open(&memory_root, &record)?;
+                        records.push(record);
+                        state.revision = new_revision;
+                        changed = true;
+                        digest_matches = true;
+                        history_after_gap = is_gap;
+                        diagnostics.push(if is_gap {
+                            format!("changes_gap: revision {new_revision}")
+                        } else {
+                            format!("changes_reconciled: revision {new_revision}")
+                        });
+                    }
+                }
+            }
+            if !continuous {
+                let stabilized = loaded.last_line.as_ref().is_some_and(|record| {
+                    record.is_gap()
+                        && record.revision == state.revision
+                        && record.content_digest == current_digest
+                });
+                if !stabilized {
+                    let max_rev = records
+                        .last()
+                        .map(|record| record.revision)
+                        .unwrap_or(0)
+                        .max(
+                            loaded
+                                .last_line
+                                .as_ref()
+                                .map(|record| record.revision)
+                                .unwrap_or(0),
+                        );
+                    let new_revision = state.revision.max(max_rev).saturating_add(1);
+                    let record = changes::gap_record(
+                        new_revision,
+                        ChangeActor::User,
+                        recovery_date.clone(),
+                        current_digest.clone(),
+                        summary_max_chars,
+                        "change history missing or corrupt",
+                    );
+                    append_change_record_at_open(&memory_root, &record)?;
+                    state.revision = new_revision;
+                    changed = true;
+                    diagnostics.push(format!("changes_gap: revision {new_revision}"));
+                }
+                digest_matches = false;
+                history_after_gap = true;
+            }
+        }
+
         if changed || !has_state {
             memio::write_replace_existing(
                 &memory_root,
@@ -555,9 +853,22 @@ impl BotStore {
             STATE_FILE.to_owned(),
             Some(memio::content_hash(&state_bytes)),
         );
+        let changes_bytes = memio::read_bytes(&memory_root, CHANGES_FILE)?;
+        baseline.insert(
+            CHANGES_FILE.to_owned(),
+            changes_bytes
+                .as_ref()
+                .map(|bytes| memio::content_hash(bytes)),
+        );
+        let _ = (history_after_gap, &loaded);
 
         let view = Arc::new(MemoryView::new(
             bot_id.clone(),
+            state.revision,
+            records.clone(),
+            continuous,
+            digest_matches,
+            true,
             pages.clone(),
             archive_paths.clone(),
             diagnostics.clone(),
@@ -579,6 +890,9 @@ impl BotStore {
             fault: None,
             view_handle,
             journal_index: None,
+            change_records: records,
+            history_continuous: continuous,
+            history_digest_matches: digest_matches,
             config,
         })
     }
@@ -591,11 +905,25 @@ impl BotStore {
         diagnostics: Vec<String>,
         config: MemoryConfig,
     ) -> Result<Self, StoreError> {
-        let state = memio::read_text(&memory_root, STATE_FILE)
-            .ok()
-            .flatten()
-            .and_then(|text| State::from_json_str(&text).ok())
-            .unwrap_or_default();
+        let existing_state = memio::read_text(&memory_root, STATE_FILE).ok().flatten();
+        let state = match existing_state {
+            Some(text) => match State::from_json_str(&text) {
+                Ok(state) => state,
+                Err(StateError::SchemaVersionMismatch { expected, found }) => {
+                    return Err(StoreError::SchemaVersionMismatch { expected, found });
+                }
+                Err(_) => State::default(),
+            },
+            None => State::default(),
+        };
+        let loaded = changes::load_history(&memory_root).unwrap_or_else(|_| LoadedHistory {
+            continuous: false,
+            ..LoadedHistory::default()
+        });
+        let records = loaded.records.clone();
+        let revision = state
+            .revision
+            .max(records.last().map(|record| record.revision).unwrap_or(0));
         let mut pages = BTreeMap::new();
         for root_path in ["rules.md", "facts.md", "knowledge.md"] {
             let Ok(path) = PagePath::parse(root_path) else {
@@ -617,6 +945,11 @@ impl BotStore {
         }
         let view = Arc::new(MemoryView::new(
             bot_id.clone(),
+            revision,
+            records.clone(),
+            false,
+            false,
+            false,
             pages.clone(),
             archive_paths.clone(),
             diagnostics.clone(),
@@ -638,6 +971,9 @@ impl BotStore {
             fault: None,
             view_handle,
             journal_index: None,
+            change_records: records,
+            history_continuous: false,
+            history_digest_matches: false,
             config,
         })
     }
@@ -832,6 +1168,7 @@ impl BotStore {
                 pages: &model_pages,
                 state: &self.state,
                 resolver: self.resolver.as_ref(),
+                config: &self.config,
             };
             let planned = plan_batch(&model, &batch).map_err(StoreError::Plan)?;
             return self.commit_planned(planned);
@@ -844,6 +1181,7 @@ impl BotStore {
                     pages: &model_pages,
                     state: &self.state,
                     resolver: self.resolver.as_ref(),
+                    config: &self.config,
                 };
                 plan_batch(&model, &augmented).map_err(StoreError::Plan)?
             };
@@ -866,6 +1204,7 @@ impl BotStore {
             pages: &model_pages,
             state: &self.state,
             resolver: self.resolver.as_ref(),
+            config: &self.config,
         };
         let planned = plan_batch(&model, &augmented).map_err(StoreError::Plan)?;
         self.commit_planned(planned)
@@ -880,6 +1219,7 @@ impl BotStore {
             pages: &model_pages,
             state: &self.state,
             resolver: self.resolver.as_ref(),
+            config: &self.config,
         };
         plan_batch(&model, batch).map_err(StoreError::Plan)
     }
@@ -894,10 +1234,11 @@ impl BotStore {
             STATE_FILE.to_owned(),
             planned.state.to_json_string().into_bytes(),
         );
-        // Preflight external-modification checks.
+        // Preflight external-modification checks (including change history).
         for rel in files.keys() {
             self.check_baseline(rel)?;
         }
+        self.check_baseline(CHANGES_FILE)?;
         let journal_preflight = if let Some(planned_journal) = &planned.journal {
             let rel = &planned_journal.rel_path;
             let current_opt = memio::read_bytes(&self.memory_root, rel)?;
@@ -936,6 +1277,43 @@ impl BotStore {
         } else {
             None
         };
+        let changes_preflight = if let Some(planned_change) = &planned.changes {
+            if planned_change.record.revision != self.state.revision.saturating_add(1)
+                || planned_change.record.from_revision != self.state.revision
+            {
+                return Err(StoreError::CorruptStore(
+                    "planned change revision does not follow current revision".to_owned(),
+                ));
+            }
+            let rel = CHANGES_FILE;
+            let current_opt = memio::read_bytes(&self.memory_root, rel)?;
+            match self.baseline.get(rel) {
+                Some(Some(expected)) => {
+                    let Some(bytes) = &current_opt else {
+                        return Err(StoreError::ExternalModification(rel.to_owned()));
+                    };
+                    if memio::content_hash(bytes) != *expected {
+                        return Err(StoreError::ExternalModification(rel.to_owned()));
+                    }
+                }
+                Some(None) | None => {
+                    if current_opt.is_some() {
+                        return Err(StoreError::ExternalModification(rel.to_owned()));
+                    }
+                }
+            }
+            let current = current_opt.unwrap_or_default();
+            if !current.is_empty() && current.last() != Some(&b'\n') {
+                return Err(StoreError::TornChanges(rel.to_owned()));
+            }
+            let base_hash = memio::content_hash(&current);
+            let line_bytes = planned_change.line_bytes.len() as u64;
+            let mut new_full = current.clone();
+            new_full.extend_from_slice(&planned_change.line_bytes);
+            Some((rel.to_owned(), current, base_hash, line_bytes, new_full))
+        } else {
+            None
+        };
 
         let mut tx_files: BTreeMap<String, TxFile> = BTreeMap::new();
         for (rel, bytes) in &files {
@@ -955,7 +1333,18 @@ impl BotStore {
             journal_preflight
                 .as_ref()
                 .map(
-                    |(rel, current, base_hash, line_bytes, _new_full)| TxJournal {
+                    |(rel, current, base_hash, line_bytes, _new_full)| TxStream {
+                        path: rel.clone(),
+                        base_len: current.len() as u64,
+                        base_hash: base_hash.clone(),
+                        line_bytes: *line_bytes,
+                    },
+                );
+        let tx_changes =
+            changes_preflight
+                .as_ref()
+                .map(
+                    |(rel, current, base_hash, line_bytes, _new_full)| TxStream {
                         path: rel.clone(),
                         base_len: current.len() as u64,
                         base_hash: base_hash.clone(),
@@ -966,8 +1355,9 @@ impl BotStore {
             schema_version: MEMORY_SCHEMA_VERSION,
             files: tx_files,
             journal: tx_journal,
+            changes: tx_changes,
         };
-        let _ = journal_preflight;
+        let _ = (&journal_preflight, &changes_preflight);
 
         // Step 1: write same-directory `.new` files (0600, fsync file + parent).
         for (rel, bytes) in &files {
@@ -977,6 +1367,10 @@ impl BotStore {
         if let Some(planned_journal) = &planned.journal {
             let new_rel = format!("{}.new", planned_journal.rel_path);
             memio::write_new_file(&self.memory_root, &new_rel, &planned_journal.line_bytes)?;
+        }
+        if let Some(planned_change) = &planned.changes {
+            let new_rel = format!("{CHANGES_FILE}.new");
+            memio::write_new_file(&self.memory_root, &new_rel, &planned_change.line_bytes)?;
         }
         self.inject(FaultPoint::AfterNewFiles)?;
 
@@ -1022,11 +1416,42 @@ impl BotStore {
             journal_result = Some((tx_journal.path.clone(), std::mem::take(&mut full)));
             let _ = planned_journal;
         }
+        // Step 4b: append change-history line bytes.
+        let mut changes_result: Option<(String, Vec<u8>)> = None;
+        if let Some(tx_changes) = &tx.changes {
+            let new_rel = format!("{}.new", tx_changes.path);
+            let line_bytes = memio::read_bytes(&self.memory_root, &new_rel)?
+                .ok_or_else(|| StoreError::CorruptStore(format!("missing {new_rel}")))?;
+            if line_bytes.len() as u64 != tx_changes.line_bytes {
+                return Err(StoreError::CorruptStore(
+                    "change temporary byte count mismatch".to_owned(),
+                ));
+            }
+            if memio::file_len(&self.memory_root, &tx_changes.path)?.is_none() {
+                memio::write_new_file(&self.memory_root, &tx_changes.path, &[])?;
+            }
+            if self.fault == Some(FaultPoint::DuringChangeHalfLine) {
+                self.fault = None;
+                self.poisoned = true;
+                let half = line_bytes.len() / 2;
+                if half > 0 {
+                    memio::append_bytes(&self.memory_root, &tx_changes.path, &line_bytes[..half])?;
+                }
+                return Err(StoreError::InjectedCrash(FaultPoint::DuringChangeHalfLine));
+            }
+            memio::append_bytes(&self.memory_root, &tx_changes.path, &line_bytes)?;
+            let mut full =
+                memio::read_bytes(&self.memory_root, &tx_changes.path)?.unwrap_or_default();
+            changes_result = Some((tx_changes.path.clone(), std::mem::take(&mut full)));
+        }
         self.inject(FaultPoint::BeforeDeleteTx)?;
 
-        // Step 5: cleanup journal temp, fsync, delete tx.
+        // Step 5: cleanup journal/change temp, fsync, delete tx.
         if let Some(tx_journal) = &tx.journal {
             memio::remove_file_if_exists(&self.memory_root, &format!("{}.new", tx_journal.path))?;
+        }
+        if let Some(tx_changes) = &tx.changes {
+            memio::remove_file_if_exists(&self.memory_root, &format!("{}.new", tx_changes.path))?;
         }
         memio::remove_file_if_exists(&self.memory_root, TX_FILE)?;
         memio::fsync_dir(&self.memory_root, TX_DIR)?;
@@ -1055,6 +1480,14 @@ impl BotStore {
             self.baseline
                 .insert(journal_rel, Some(memio::content_hash(&full_bytes)));
         }
+        if let Some((changes_rel, full_bytes)) = changes_result {
+            self.baseline
+                .insert(changes_rel, Some(memio::content_hash(&full_bytes)));
+        }
+        if let Some(planned_change) = &planned.changes {
+            self.change_records.push(planned_change.record.clone());
+            self.history_digest_matches = true;
+        }
         if let Some(planned_journal) = &planned.journal
             && let Some(index) = &mut self.journal_index
         {
@@ -1065,6 +1498,11 @@ impl BotStore {
         }
         let view = Arc::new(MemoryView::new(
             self.bot_id.clone(),
+            self.state.revision,
+            self.change_records.clone(),
+            self.history_continuous,
+            self.history_digest_matches,
+            true,
             self.pages.clone(),
             self.archive_paths(),
             self.diagnostics.clone(),
@@ -1075,6 +1513,8 @@ impl BotStore {
             warnings: planned.warnings,
             written_pages,
             journal_appended: planned.journal.is_some(),
+            change_appended: planned.changes.is_some(),
+            revision: self.state.revision,
         })
     }
 
@@ -1162,7 +1602,7 @@ struct TxFile {
 }
 
 #[derive(Debug, Clone)]
-struct TxJournal {
+struct TxStream {
     path: String,
     base_len: u64,
     base_hash: String,
@@ -1173,7 +1613,8 @@ struct TxJournal {
 struct TxRecord {
     schema_version: u32,
     files: BTreeMap<String, TxFile>,
-    journal: Option<TxJournal>,
+    journal: Option<TxStream>,
+    changes: Option<TxStream>,
 }
 
 impl TxRecord {
@@ -1191,18 +1632,23 @@ impl TxRecord {
                 )
             })
             .collect::<Map<String, Value>>();
-        let journal = self.journal.as_ref().map(|journal| {
-            json!({
-                "path": journal.path,
-                "base_len": journal.base_len,
-                "base_hash": journal.base_hash,
-                "line_bytes": journal.line_bytes,
+        let stream_json = |stream: &Option<TxStream>| {
+            stream.as_ref().map(|stream| {
+                json!({
+                    "path": stream.path,
+                    "base_len": stream.base_len,
+                    "base_hash": stream.base_hash,
+                    "line_bytes": stream.line_bytes,
+                })
             })
-        });
+        };
+        let journal = stream_json(&self.journal);
+        let changes = stream_json(&self.changes);
         let value = json!({
             "schema_version": self.schema_version,
             "files": files,
             "journal": journal,
+            "changes": changes,
         });
         serde_json::to_string(&value).expect("tx JSON serialization")
     }
@@ -1212,13 +1658,16 @@ impl TxRecord {
         let Value::Object(object) = value else {
             return Err("tx must be an object".to_owned());
         };
-        for key in ["schema_version", "files", "journal"] {
+        for key in ["schema_version", "files", "journal", "changes"] {
             if !object.contains_key(key) {
                 return Err(format!("missing tx field {key}"));
             }
         }
         for key in object.keys() {
-            if !matches!(key.as_str(), "schema_version" | "files" | "journal") {
+            if !matches!(
+                key.as_str(),
+                "schema_version" | "files" | "journal" | "changes"
+            ) {
                 return Err(format!("unknown tx field {key:?}"));
             }
         }
@@ -1259,48 +1708,61 @@ impl TxRecord {
             };
             files.insert(path.clone(), TxFile { old_hash, new_hash });
         }
-        let journal = match object.get("journal").expect("checked") {
-            Value::Null => None,
-            Value::Object(journal_object) => {
-                for key in journal_object.keys() {
-                    if !matches!(
-                        key.as_str(),
-                        "path" | "base_len" | "base_hash" | "line_bytes"
-                    ) {
-                        return Err(format!("unknown tx journal field {key:?}"));
-                    }
-                }
-                let path = match journal_object.get("path") {
-                    Some(Value::String(text)) => text.clone(),
-                    _ => return Err("invalid tx journal path".to_owned()),
-                };
-                validate_journal_rel(&path)?;
-                let base_len = journal_object
-                    .get("base_len")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| "invalid tx journal base_len".to_owned())?;
-                let base_hash = match journal_object.get("base_hash") {
-                    Some(Value::String(text)) => text.clone(),
-                    _ => return Err("invalid tx journal base_hash".to_owned()),
-                };
-                let line_bytes = journal_object
-                    .get("line_bytes")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| "invalid tx journal line_bytes".to_owned())?;
-                Some(TxJournal {
-                    path,
-                    base_len,
-                    base_hash,
-                    line_bytes,
-                })
-            }
-            _ => return Err("tx journal must be object or null".to_owned()),
-        };
+        let journal = parse_tx_stream(object.get("journal").expect("checked"), "journal")?;
+        if let Some(stream) = &journal {
+            validate_journal_rel(&stream.path)?;
+        }
+        let changes = parse_tx_stream(object.get("changes").expect("checked"), "changes")?;
+        if let Some(stream) = &changes
+            && stream.path != CHANGES_FILE
+        {
+            return Err("tx changes path must equal changes.jsonl".to_owned());
+        }
         Ok(Self {
             schema_version,
             files,
             journal,
+            changes,
         })
+    }
+}
+
+fn parse_tx_stream(value: &Value, label: &str) -> Result<Option<TxStream>, String> {
+    match value {
+        Value::Null => Ok(None),
+        Value::Object(stream_object) => {
+            for key in stream_object.keys() {
+                if !matches!(
+                    key.as_str(),
+                    "path" | "base_len" | "base_hash" | "line_bytes"
+                ) {
+                    return Err(format!("unknown tx {label} field {key:?}"));
+                }
+            }
+            let path = match stream_object.get("path") {
+                Some(Value::String(text)) => text.clone(),
+                _ => return Err(format!("invalid tx {label} path")),
+            };
+            let base_len = stream_object
+                .get("base_len")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| format!("invalid tx {label} base_len"))?;
+            let base_hash = match stream_object.get("base_hash") {
+                Some(Value::String(text)) => text.clone(),
+                _ => return Err(format!("invalid tx {label} base_hash")),
+            };
+            let line_bytes = stream_object
+                .get("line_bytes")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| format!("invalid tx {label} line_bytes"))?;
+            Ok(Some(TxStream {
+                path,
+                base_len,
+                base_hash,
+                line_bytes,
+            }))
+        }
+        _ => Err(format!("tx {label} must be object or null")),
     }
 }
 
@@ -1359,101 +1821,146 @@ fn recover_tx(memory_root: &Path, tx: &TxRecord) -> Result<(), Vec<String>> {
         memio::rename_file(memory_root, &new_rel, rel).map_err(|error| map_err(rel, error))?;
     }
     if let Some(journal) = &tx.journal {
-        let current = memio::read_bytes(memory_root, &journal.path)
-            .map_err(|error| map_err(&journal.path, error))?
-            .unwrap_or_default();
-        let len = current.len() as u64;
-        if len < journal.base_len {
-            return Err(vec![format!(
-                "journal shorter than tx base_len for {}; fail-closed",
-                journal.path
-            )]);
-        }
-        let prefix = &current[..journal.base_len as usize];
-        if memio::content_hash(prefix) != journal.base_hash {
-            return Err(vec![format!(
-                "journal base hash mismatch for {}; fail-closed",
-                journal.path
-            )]);
-        }
-        let new_rel = format!("{}.new", journal.path);
-        let expected = match memio::read_bytes(memory_root, &new_rel) {
-            Ok(Some(bytes)) => {
-                if bytes.len() as u64 != journal.line_bytes {
-                    return Err(vec![format!(
-                        "journal temporary byte count mismatch for {}; fail-closed",
-                        journal.path
-                    )]);
-                }
-                Some(bytes)
-            }
-            Ok(None) => None,
-            Err(error) => return Err(map_err(&new_rel, error)),
-        };
-        let suffix = &current[journal.base_len as usize..];
-        if len == journal.base_len {
-            let Some(expected) = expected else {
-                return Err(vec![format!(
-                    "missing journal .new during recovery for {}; fail-closed",
-                    journal.path
-                )]);
-            };
-            if memio::file_len(memory_root, &journal.path)
-                .map_err(|error| map_err(&journal.path, error))?
-                .is_none()
-            {
-                memio::write_new_file(memory_root, &journal.path, &expected)
-                    .map_err(|error| map_err(&journal.path, error))?;
-            } else {
-                memio::append_bytes(memory_root, &journal.path, &expected)
-                    .map_err(|error| map_err(&journal.path, error))?;
-            }
-        } else {
-            let suffix_len = (len - journal.base_len) as usize;
-            if suffix_len as u64 > journal.line_bytes {
-                return Err(vec![format!(
-                    "journal has extra bytes beyond tx line for {}; fail-closed",
-                    journal.path
-                )]);
-            }
-            match expected {
-                Some(expected) => {
-                    if suffix != &expected[..suffix_len] {
-                        return Err(vec![format!(
-                            "journal partial line does not match tx temporary for {}; fail-closed",
-                            journal.path
-                        )]);
-                    }
-                    if suffix_len < expected.len() {
-                        memio::append_bytes(memory_root, &journal.path, &expected[suffix_len..])
-                            .map_err(|error| map_err(&journal.path, error))?;
-                    }
-                }
-                None => {
-                    if suffix_len as u64 != journal.line_bytes {
-                        return Err(vec![format!(
-                            "missing journal .new during partial recovery for {}; fail-closed",
-                            journal.path
-                        )]);
-                    }
-                    let text = std::str::from_utf8(suffix).map_err(|_| {
-                        vec![format!(
-                            "journal recovered line is not UTF-8 for {}; fail-closed",
-                            journal.path
-                        )]
-                    })?;
-                    if JournalLine::from_line_str(text).is_err() {
-                        return Err(vec![format!(
-                            "journal recovered line is malformed for {}; fail-closed",
-                            journal.path
-                        )]);
-                    }
-                }
-            }
-        }
-        let _ = memio::remove_file_if_exists(memory_root, &new_rel);
+        recover_tx_stream(memory_root, journal, "journal", |text| {
+            JournalLine::from_line_str(text).is_ok()
+        })?;
+    }
+    if let Some(changes) = &tx.changes {
+        recover_tx_stream(memory_root, changes, "changes", |text| {
+            ChangeRecord::from_line_str(text).is_ok()
+        })?;
     }
     memio::remove_file_if_exists(memory_root, TX_FILE).map_err(|error| map_err(TX_FILE, error))?;
     memio::fsync_dir(memory_root, TX_DIR).map_err(|error| map_err(TX_DIR, error))?;
+    Ok(())
+}
+
+fn recover_tx_stream(
+    memory_root: &Path,
+    stream: &TxStream,
+    label: &str,
+    validate_line: fn(&str) -> bool,
+) -> Result<(), Vec<String>> {
+    let map_err = |error: memio::FsError| vec![format!("{label}: {error}")];
+    let current = memio::read_bytes(memory_root, &stream.path)
+        .map_err(map_err)?
+        .unwrap_or_default();
+    let len = current.len() as u64;
+    if len < stream.base_len {
+        return Err(vec![format!(
+            "{label} shorter than tx base_len for {}; fail-closed",
+            stream.path
+        )]);
+    }
+    let prefix = &current[..stream.base_len as usize];
+    if memio::content_hash(prefix) != stream.base_hash {
+        return Err(vec![format!(
+            "{label} base hash mismatch for {}; fail-closed",
+            stream.path
+        )]);
+    }
+    let new_rel = format!("{}.new", stream.path);
+    let expected = match memio::read_bytes(memory_root, &new_rel) {
+        Ok(Some(bytes)) => {
+            if bytes.len() as u64 != stream.line_bytes {
+                return Err(vec![format!(
+                    "{label} temporary byte count mismatch for {}; fail-closed",
+                    stream.path
+                )]);
+            }
+            Some(bytes)
+        }
+        Ok(None) => None,
+        Err(error) => return Err(map_err(error)),
+    };
+    let suffix = &current[stream.base_len as usize..];
+    if len == stream.base_len {
+        let Some(expected) = expected else {
+            return Err(vec![format!(
+                "missing .new file during recovery for {}; fail-closed",
+                stream.path
+            )]);
+        };
+        if memio::file_len(memory_root, &stream.path)
+            .map_err(map_err)?
+            .is_none()
+        {
+            memio::write_new_file(memory_root, &stream.path, &expected).map_err(map_err)?;
+        } else {
+            memio::append_bytes(memory_root, &stream.path, &expected).map_err(map_err)?;
+        }
+    } else {
+        let suffix_len = (len - stream.base_len) as usize;
+        if suffix_len as u64 > stream.line_bytes {
+            return Err(vec![format!(
+                "{label} has extra bytes beyond tx line for {}; fail-closed",
+                stream.path
+            )]);
+        }
+        match expected {
+            Some(expected) => {
+                if suffix != &expected[..suffix_len] {
+                    return Err(vec![format!(
+                        "{label} partial line does not match tx temporary for {}; fail-closed",
+                        stream.path
+                    )]);
+                }
+                if suffix_len < expected.len() {
+                    memio::append_bytes(memory_root, &stream.path, &expected[suffix_len..])
+                        .map_err(map_err)?;
+                }
+            }
+            None => {
+                if suffix_len as u64 != stream.line_bytes {
+                    return Err(vec![format!(
+                        "missing .new file during partial recovery for {}; fail-closed",
+                        stream.path
+                    )]);
+                }
+                let text = std::str::from_utf8(suffix).map_err(|_| {
+                    vec![format!(
+                        "{label} recovered line is not UTF-8 for {}; fail-closed",
+                        stream.path
+                    )]
+                })?;
+                if !validate_line(text) {
+                    return Err(vec![format!(
+                        "{label} recovered line is malformed for {}; fail-closed",
+                        stream.path
+                    )]);
+                }
+            }
+        }
+    }
+    let _ = memio::remove_file_if_exists(memory_root, &new_rel).map_err(map_err)?;
+    Ok(())
+}
+
+fn record_date_for_root(memory_root: &Path, pages: &BTreeMap<PagePath, Arc<Page>>) -> String {
+    if let Ok(Some(latest)) = journal::latest_journal_date(memory_root) {
+        return latest;
+    }
+    let mut latest: Option<&str> = None;
+    for page in pages.values() {
+        for entry in &page.entries {
+            if crate::memory::model::is_valid_date(&entry.date)
+                && latest.is_none_or(|current| entry.date.as_str() > current)
+            {
+                latest = Some(entry.date.as_str());
+            }
+        }
+    }
+    latest.unwrap_or("1970-01-01").to_owned()
+}
+
+fn append_change_record_at_open(
+    memory_root: &Path,
+    record: &ChangeRecord,
+) -> Result<(), StoreError> {
+    let line = record.to_line_string().map_err(StoreError::CorruptStore)?;
+    if memio::file_len(memory_root, CHANGES_FILE)?.is_none() {
+        memio::write_new_file(memory_root, CHANGES_FILE, &[])?;
+    }
+    memio::append_bytes(memory_root, CHANGES_FILE, line.as_bytes())?;
     Ok(())
 }

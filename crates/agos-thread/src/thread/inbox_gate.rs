@@ -93,7 +93,149 @@ impl Thread {
         Ok(())
     }
 
+    /// Run the wake-sync special-block boundary before gates/forks.
+    ///
+    /// Hooks are called with a frozen read-only snapshot outside the state
+    /// lock; the lane validates proposals and appends at most one canonical
+    /// block together with any generic extension cursors updates in one durable
+    /// batch.
+    fn run_wake_sync(self: &Arc<Self>, root: &RootTurnKey) {
+        let snapshot = {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.lifecycle != LifecycleState::Active
+                || state.phase == ExecutionPhase::GatePending
+                || state.pending_gate.is_some()
+                || state.active.is_some()
+            {
+                return;
+            }
+            let pending = state.inbox.pending_items();
+            if pending.is_empty() || !pending.iter().any(|item| item.wake) {
+                return;
+            }
+            let selected = Self::select_root_batch(&pending);
+            if selected.first().map(|item| &item.id) != Some(&root.trigger_message_id) {
+                return;
+            }
+            (
+                state.task_context(),
+                state.task_tag.clone(),
+                state.chain.logical_history(),
+                state.cursors.clone(),
+                self.hooks.context_hooks.clone(),
+            )
+        };
+        let (task_context, task_tag, history, cursors, hooks) = snapshot;
+        let wake_ctx = WakeCtx {
+            bot_id: self.bot_id.clone(),
+            thread_id: self.id.clone(),
+            root: root.clone(),
+            trigger_message_id: root.trigger_message_id.clone(),
+            task_tag,
+            task_context,
+            history: history.clone(),
+            delivered_message_ids: Vec::new(),
+            cursors: cursors.clone(),
+        };
+        let mut proposals = Vec::new();
+        for hook in &hooks {
+            proposals.extend(hook.special_proposals(&wake_ctx, SpecialBoundary::WakeSync));
+        }
+        if proposals.is_empty() {
+            return;
+        }
+        let (mut accepted, cursor_updates) = special::filter_proposals(
+            proposals,
+            SpecialBoundary::WakeSync,
+            &history,
+            &root.trigger_message_id,
+        );
+        if accepted.len() > 1 {
+            accepted.truncate(1);
+        }
+        let now = self.host.now();
+        let mut messages = Vec::new();
+        for proposal in &accepted {
+            if let Ok(message) = special::proposal_message(
+                &self.id,
+                self.host.ids().next_message_id(),
+                proposal,
+                now,
+            ) {
+                messages.push(message);
+            }
+        }
+        if messages.is_empty() && cursor_updates.is_empty() {
+            return;
+        }
+        let batch = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.lifecycle != LifecycleState::Active
+                || state.pending_gate.is_some()
+                || state.active.is_some()
+            {
+                return;
+            }
+            let mut events: Vec<EventEnvelope> = messages
+                .iter()
+                .map(|message| self.event(now, EventPayload::MessageAppended(message.clone())))
+                .collect();
+            for (key, value) in &cursor_updates {
+                if state
+                    .cursors
+                    .get(key)
+                    .is_some_and(|current| *value <= *current)
+                {
+                    continue;
+                }
+                if let Ok(payload) = ThreadCursorUpdatedPayload::new(key.clone(), *value) {
+                    state.cursors.insert(key.clone(), *value);
+                    events.push(self.event(now, EventPayload::ThreadCursorUpdated(payload)));
+                }
+            }
+            if events.is_empty() {
+                return;
+            }
+            self.seal_durable(&mut state, events, messages)
+        };
+        self.publish(vec![batch]);
+    }
+
     pub(super) fn try_start_activation(self: &Arc<Self>, run_gate: bool) {
+        let wake_root = {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.lifecycle != LifecycleState::Active
+                || state.phase == ExecutionPhase::GatePending
+                || state.pending_gate.is_some()
+                || state.active.is_some()
+            {
+                return;
+            }
+            let pending = state.inbox.pending_items();
+            if pending.is_empty() || !pending.iter().any(|item| item.wake) {
+                return;
+            }
+            let selected = Self::select_root_batch(&pending);
+            let Some(first) = selected.first() else {
+                return;
+            };
+            Some(RootTurnKey {
+                thread_id: self.id.clone(),
+                trigger_message_id: first.id.clone(),
+            })
+        };
+        if let Some(root) = wake_root {
+            self.run_wake_sync(&root);
+        }
         let (ctx, gates, batch_ids) = {
             let state = self
                 .state

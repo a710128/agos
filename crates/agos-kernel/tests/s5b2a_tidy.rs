@@ -6,7 +6,7 @@ use agos_bot::memory::config::MemoryConfig;
 use agos_bot::memory::journal::{JournalLine, journal_rel_path};
 use agos_bot::memory::model::{EntryId, EntryOrigin, EntryStatus, PagePath};
 use agos_bot::memory::render::render_context;
-use agos_bot::memory::state::{MEMORY_SCHEMA_VERSION, TidyState};
+use agos_bot::memory::state::{JOURNAL_SCHEMA_VERSION, TidyState};
 use agos_bot::memory::store::BotStore;
 use agos_domain::*;
 use agos_runtime_host::ManualClock;
@@ -65,7 +65,7 @@ fn seed(
     for (index, date) in journal_dates.iter().enumerate() {
         let jids = DeterministicIdGenerator::new(1_710_000_000_000 + index as u64 * 10_000);
         let line = JournalLine {
-            schema_version: MEMORY_SCHEMA_VERSION,
+            schema_version: JOURNAL_SCHEMA_VERSION,
             date: (*date).to_owned(),
             ts_ms: 1_798_000_000_000,
             thread_id: jids.next_thread_id(),

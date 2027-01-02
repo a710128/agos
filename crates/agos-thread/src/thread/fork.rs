@@ -78,6 +78,16 @@ impl Thread {
                 referenced_active_jobs: point.active_jobs.clone(),
             }),
         ));
+        for (key, value) in &point.cursors {
+            if let Ok(payload) = ThreadCursorUpdatedPayload::new(key.clone(), *value) {
+                events.push(EventEnvelope::for_thread(
+                    point.bot.clone(),
+                    thread_id.clone(),
+                    created_at,
+                    EventPayload::ThreadCursorUpdated(payload),
+                ));
+            }
+        }
         for tool in &point.open_tools {
             let error = agos_domain::TerminalErrorRef::non_retryable(
                 Some("cancelled".to_owned()),
@@ -182,6 +192,7 @@ impl Thread {
             task_context: task_context.clone(),
             history: fork_history.clone(),
             delivered_message_ids: Vec::new(),
+            cursors: point.cursors.clone(),
         };
         let mut append_special = |payload: SpecialPayload,
                                   source: MessageSource,
@@ -324,12 +335,13 @@ impl Thread {
             for hook in &env.hooks.context_hooks {
                 proposals.extend(hook.special_proposals(&wake_ctx, SpecialBoundary::ForkInit));
             }
-            for proposal in special::filter_proposals(
+            let (accepted, _) = special::filter_proposals(
                 proposals,
                 SpecialBoundary::ForkInit,
                 &fork_history,
                 &placeholder_root.trigger_message_id,
-            ) {
+            );
+            for proposal in accepted {
                 append_special(
                     proposal.payload,
                     proposal.source,
@@ -397,6 +409,7 @@ impl Thread {
             closed_notified: false,
             stop_fenced: false,
             attempt_counter: 0,
+            cursors: point.cursors.clone(),
             recovery: None,
         };
         let hooks = env.hooks;
@@ -480,6 +493,7 @@ impl Thread {
             active_jobs: state.active_jobs.clone(),
             source_base_priority: state.base_priority,
             bot_base_priority: state.bot_base_priority,
+            cursors: state.cursors.clone(),
         }
     }
 

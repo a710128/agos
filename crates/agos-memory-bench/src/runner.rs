@@ -1139,7 +1139,7 @@ impl RunState {
             let memory_context_turns = Some(TurnMemoryContextStats::from_totals(
                 turns.turns,
                 turns.renders,
-                stats.calls,
+                turns.sent_calls,
                 turns.total_lines,
                 turns.max_lines,
                 turns.total_chars,
