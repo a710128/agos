@@ -266,7 +266,7 @@ impl ThreadHost for Core {
         let Some(thread) = self.registry_get(&thread_id) else {
             return Err(HistoryError::NotFound);
         };
-        let history = thread.logical_history();
+        let history = thread.logical_history_for_host();
         let mut page = filter_history(&history, &q);
         for message in &mut page.messages {
             if message.thread_id != thread_id {

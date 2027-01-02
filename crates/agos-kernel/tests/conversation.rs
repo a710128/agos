@@ -505,6 +505,12 @@ fn kernel_subscribe_thread_unsubscribe_controls_event_stream() {
     let item = make_user_item(&*ids, &clock, "sub", Delivery::Steer, true);
     kernel.send(&thread_id, item).unwrap();
     assert!(observer.wait_count(1, Duration::from_secs(5)));
+    assert!(wait_until(Duration::from_secs(5), || {
+        subscriber
+            .events()
+            .iter()
+            .any(|event| matches!(event.payload, EventPayload::ModelResponded(_)))
+    }));
     let events = subscriber.events();
     assert!(
         events

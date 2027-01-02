@@ -3,7 +3,7 @@
 use crate::manifest::{PluginError, PluginManifest};
 use crate::plugin::PluginFactory;
 use agos_domain::PluginId;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// Ordered set of compiled-in plugin factories. One factory id maps to exactly one
@@ -70,14 +70,6 @@ impl PluginRegistry {
             }
         }
         Ok(())
-    }
-
-    /// Manifest map by id (validation helper for diagnostics).
-    pub fn manifest_map(&self) -> BTreeMap<PluginId, PluginManifest> {
-        self.manifests()
-            .into_iter()
-            .map(|manifest| (manifest.id.clone(), manifest))
-            .collect()
     }
 }
 

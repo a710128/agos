@@ -20,7 +20,7 @@
 
 v0 包含：
 
-- 三层 crate（当前 15 crate；S9 新增 L1 `agos-plugin`/`agos-plugin-memory`）、纯策略调度、串行 lane 与轻量 fork，见 [`architecture/kernel.md`](architecture/kernel.md)、[`architecture/threads.md`](architecture/threads.md)、[`architecture/scheduler.md`](architecture/scheduler.md)、[`architecture/repository.md`](architecture/repository.md)。
+- 三层 crate（当前 16 crate；S9 新增 L1 `agos-plugin`/`agos-plugin-memory`）、纯策略调度、串行 lane 与轻量 fork，见 [`architecture/kernel.md`](architecture/kernel.md)、[`architecture/threads.md`](architecture/threads.md)、[`architecture/scheduler.md`](architecture/scheduler.md)、[`architecture/repository.md`](architecture/repository.md)。
 - L1 插件框架与核心执行账本：编译内置插件工厂、Bot 级插件注册/动态 generation、Thread 生命周期 hook 注册、核心账本/核心状态、插件目录与通用 `PluginBlock` 信封，见 [`architecture/plugins.md`](architecture/plugins.md)。
 - SQLite `event_log` 唯一真相、共享段存储、同步入队/有界 FIFO writer、fail-stop degraded、启动恢复与段图校验，见 [`architecture/persistence.md`](architecture/persistence.md)。
 - 文件式 Bot 记忆作为普通插件（P2 起 `agos-plugin-memory`；单写者、原子批、保护/版本、degraded 页、recall/collector/tidy、只读工具），见 [`architecture/memory-store.md`](architecture/memory-store.md)、[`architecture/memory-retrieval.md`](architecture/memory-retrieval.md)。
@@ -40,7 +40,7 @@ v0 包含：
 
 | 片 | 内容 | 验收 |
 |---|---|---|
-| **P0** | tag `m2-final`；删决策记录（26 个）与旧 crates/旧实现/旧测试、旧 xtask/Cargo.lock 并重建新 lock；按定稿重写全套 docs；15 crate 骨架 + xtask + `check_deps.py` v2 / `check_docs.py` / `check_docs_impact.py` + CI | `cargo xtask check` 全绿；门禁负例自测过；docs 地图/INV 唯一性过；协议面/依赖矩阵/段链 fork 语义在 docs 冻结；`bench/memory` 逐字节未改 |
+| **P0** | tag `m2-final`；删决策记录（26 个）与旧 crates/旧实现/旧测试、旧 xtask/Cargo.lock 并重建新 lock；按定稿重写全套 docs；16 crate 骨架 + xtask + `check_deps.py` v2 / `check_docs.py` / `check_docs_impact.py` + CI | `cargo xtask check` 全绿；门禁负例自测过；docs 地图/INV 唯一性过；协议面/依赖矩阵/段链 fork 语义在 docs 冻结；`bench/memory` 逐字节未改 |
 | **S1** | domain（含 history 模块：段链/事件/ID）+ model（Mock）+ scheduler + thread（状态机/lane/inbox/subscribe/hooks/HistoryChain/ForkPoint/init/gate/settled）+ runtime-host + protocol wire 冻结与 codec 单测 + tools 壳与最小 fake | **先普通线程（无 fork）mock 一轮对话全回归，再做 fork 垂直切片**：零复制断言（Arc 共享/零克隆计数）、前缀 fingerprint 逐字节一致、源追加隔离、fork-of-fork、O(active) 收尾；lane 串行/Thread 并行/step 工具并行；调度纯策略注入时钟单测；锁外 hook 回归 |
 | **S2** | storage schema/投影/rebuild/恢复快照/同步 publish 入队/parent 校验/图校验 fail-closed/有界 writer | **14 场景崩溃矩阵**（源前缀未落盘/fork init 先入队/存储故障/乱序落库/段损坏/fork-of-fork 依赖/tombstone 前后/ephemeral 崩溃等）；error-context 不依赖全局 seq 专项（构造反序库断言链序）；**运行中写失败 → degraded 后续批次全拒 + 重启丢未落盘批次** 用例；T=100/500/1000 行数成本；fork-of-fork 段链查询基准；旧目录拒绝 |
 | **S3** | kernel facade/注册表/两阶段构造/恢复装配/hook 注册序；bot 所有权/级联/无错终止/收敛（memory 占位） | 构造顺序回归；M2 生命周期场景底稿（tombstone 收敛/级联序/wait 拒绝跨线程/Job 通知矩阵）按新语义重写全过 |

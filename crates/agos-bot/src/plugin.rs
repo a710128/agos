@@ -12,14 +12,13 @@ use agos_plugin::{
     BotDeleteCtx, BotPlugin, BotStartupCtx, Capability, CoreBlockProposal, HookOutcome,
     PluginBlockDraft, PluginError, PluginErrorKind, PluginFactory, PluginHost, PluginManifest,
     PluginOpenCtx, PluginOpenError, ProposalSet, ShutdownCtx, ShutdownReason, ThreadHookCtx,
-    ThreadHookMask, ThreadHookRegistrar, ThreadHookStage, ThreadLifecycleCtx, ThreadLifecycleEvent,
+    ThreadHookMask, ThreadHookRegistrar, ThreadHookStage, ThreadLifecycleCtx,
 };
 use agos_thread::{
-    BusySnapshot, ContextHook, Durability, ExtError, ExtensionRuntime, ForkError, ForkOptions,
-    ForkPoint, GateDecision, HistoryError, HookHost, IdleStatus, LifecycleObserver, Ownership,
-    PreResponseCtx, PreResponseGate, SpecialBoundary, TaskBudgets, TaskContext, ThreadCommand,
-    ThreadHost, ThreadInfoView, TimerGuard, TimerKey, ToolPolicy, ToolSource, WaitOutcome, WakeCtx,
-    WorkCounts,
+    BusySnapshot, ContextHook, Durability, ExtensionRuntime, ForkError, ForkOptions, ForkPoint,
+    GateDecision, HistoryError, IdleStatus, LifecycleObserver, Ownership, PreResponseCtx,
+    PreResponseGate, SpecialBoundary, TaskBudgets, TaskContext, ThreadCommand, ThreadHost,
+    TimerGuard, TimerKey, ToolPolicy, ToolSource, WaitOutcome, WakeCtx, WorkCounts,
 };
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -116,7 +115,6 @@ impl PluginFactory for MemoryPluginFactory {
             lifecycle_hooks,
             gates,
             runtime,
-            degraded: false,
         }))
     }
 }
@@ -130,7 +128,6 @@ struct MemoryPlugin {
     lifecycle_hooks: Vec<Arc<dyn LifecycleObserver>>,
     gates: Vec<Arc<dyn PreResponseGate>>,
     runtime: Arc<dyn ExtensionRuntime>,
-    degraded: bool,
 }
 
 struct GateHost<'a> {
@@ -367,9 +364,6 @@ impl BotPlugin for MemoryPlugin {
     }
 
     fn startup(&self, _ctx: &BotStartupCtx) -> Result<(), PluginError> {
-        if self.degraded {
-            return Ok(());
-        }
         self.runtime
             .startup(std::slice::from_ref(&self.bot_id))
             .map_err(|error| PluginError::new(PluginErrorKind::LifecycleFailed, error.to_string()))
@@ -408,13 +402,4 @@ impl BotPlugin for MemoryPlugin {
             .converge_closed_threads(closed)
             .map_err(|error| PluginError::new(PluginErrorKind::LifecycleFailed, error.to_string()))
     }
-}
-
-#[allow(dead_code)]
-fn _unused(
-    _: Option<&dyn HookHost>,
-    _: Option<ExtError>,
-    _: Option<ThreadInfoView>,
-    _: Option<ThreadLifecycleEvent>,
-) {
 }

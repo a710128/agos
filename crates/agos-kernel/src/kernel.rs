@@ -11,7 +11,7 @@ use agos_domain::{
     PluginId, SubscriptionId, ThreadId, ThreadOrigin, ToolCallId,
 };
 use agos_scheduler::SchedulerMetrics;
-use agos_storage::{StorageCounts, StorageError};
+use agos_storage::StorageCounts;
 use agos_thread::{
     Durability, ForkOptions, HookHost, IdleStatus, InboxError, LifecycleState, Ownership, Thread,
     ThreadHost,
@@ -239,6 +239,11 @@ impl Kernel {
         self.core
             .plugin_registrar_for_thread(bot_id, thread_id, plugin_id)
             .bits()
+    }
+
+    /// Diagnostic count of live owned timer callbacks for one (Bot, plugin).
+    pub fn plugin_owned_timer_count(&self, bot_id: &BotId, plugin_id: &PluginId) -> usize {
+        self.core.plugin_owned_timer_count(bot_id, plugin_id)
     }
 
     /// Delete a Bot: gate rejects new work, publish `bot.deleted`, then cascade.
@@ -640,6 +645,3 @@ fn map_inbox_error(error: InboxError) -> KernelError {
         InboxError::NotFound => KernelError::NotFound,
     }
 }
-
-#[allow(dead_code)]
-fn _unused(_: StorageError) {}

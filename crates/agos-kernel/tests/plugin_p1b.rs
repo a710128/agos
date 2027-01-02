@@ -202,6 +202,19 @@ impl BotPlugin for P1bPlugin {
                 "host_spawn:{}",
                 if spawn.is_ok() { "ok" } else { "err" }
             ));
+            let schedule = ctx.host.schedule_callback(
+                Timestamp::from_unix_millis(ctx.now.as_unix_millis().saturating_add(1000)),
+                Box::new(|| {}),
+            );
+            self.state.log(format!(
+                "host_schedule:{}",
+                if schedule.is_ok() { "ok" } else { "err" }
+            ));
+            let blocking = ctx.host.spawn_blocking(Box::new(|| {}));
+            self.state.log(format!(
+                "host_blocking:{}",
+                if blocking.is_ok() { "ok" } else { "err" }
+            ));
         }
         match ctx.stage {
             ThreadHookStage::ThreadInit => {
@@ -1248,9 +1261,20 @@ fn followup_schedule_callback_after_reregister_drops_stale_instance() {
     kernel
         .register_bot_plugin(&bot_id, registration("probe"))
         .unwrap();
+    let new_host = state.host.lock().unwrap().clone().expect("new host");
+    let probe_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let probe_clone = Arc::clone(&probe_fired);
+    new_host
+        .schedule_callback(
+            Timestamp::from_unix_millis(START_MS + 1000),
+            Box::new(move || probe_clone.store(true, Ordering::SeqCst)),
+        )
+        .expect("probe callback");
     clock.set_ms(START_MS + 1000);
     kernel.notify_clock_changed();
-    std::thread::sleep(Duration::from_millis(50));
+    assert!(wait_until(Duration::from_secs(5), || {
+        probe_fired.load(Ordering::SeqCst)
+    }));
     assert!(!fired.load(Ordering::SeqCst));
     kernel.shutdown().unwrap();
 }
@@ -1383,6 +1407,14 @@ fn inv_plg_2_plg_5_delete_bot_closed_hook_host_actions_do_not_deadlock() {
         logs.iter().any(|entry| entry == "host_spawn:err"),
         "logs: {logs:?}"
     );
+    assert!(
+        logs.iter().any(|entry| entry == "host_schedule:err"),
+        "logs: {logs:?}"
+    );
+    assert!(
+        logs.iter().any(|entry| entry == "host_blocking:err"),
+        "logs: {logs:?}"
+    );
     kernel.shutdown().unwrap();
 }
 
@@ -1454,8 +1486,12 @@ fn inv_plg_2_inv_hist_4_fork_and_spawn_capture_do_not_deadlock_with_lane_hook_ac
             },
         }));
     });
-    assert!(fork_rx.recv_timeout(Duration::from_millis(120)).is_err());
-    assert!(spawn_rx.recv_timeout(Duration::from_millis(120)).is_err());
+    let source_handle = kernel.thread_handle(&thread).expect("source handle");
+    assert!(wait_until(Duration::from_secs(5), || {
+        source_handle.capture_fork_waiters() >= 2
+    }));
+    assert!(fork_rx.try_recv().is_err());
+    assert!(spawn_rx.try_recv().is_err());
     {
         let (lock, cv) = &*gate.1;
         let mut released = lock.lock().unwrap();

@@ -316,9 +316,7 @@ impl Thread {
             inherited_ledger: data
                 .core_ledger
                 .iter()
-                .filter(|record| {
-                    matches!(record.scope, CoreHookScope::Thread) && record.stage.inherits_on_fork()
-                })
+                .filter(|record| record.inherits_on_fork())
                 .cloned()
                 .collect(),
             core_ledger: data.core_ledger,
@@ -349,6 +347,9 @@ impl Thread {
             hook_host: config.env.hook_host,
             driver: config.env.driver,
             initial_batch: Mutex::new(None),
+            capture_waiters: std::sync::atomic::AtomicUsize::new(0),
+            pending_preview: Mutex::new(None),
+            pending_legacy_observers: Mutex::new(Vec::new()),
         });
         let info = thread.info_view();
         for hook in &thread.hooks.context_hooks {
@@ -696,9 +697,19 @@ impl Thread {
                 proposals
                     .extend(hook.special_proposals(&wake_ctx, SpecialBoundary::RestartRecovery));
             }
-            for proposal in
-                special::filter_proposals(proposals, &logical_history, effective_root.as_ref(), &[])
-            {
+            let (accepted, filter_diagnostics) = special::filter_proposals(
+                proposals,
+                &logical_history,
+                effective_root.as_ref(),
+                &[],
+            );
+            for diagnostic in filter_diagnostics {
+                self.host.record_diagnostic(format!(
+                    "plugin hook proposal rejected for thread {}: {diagnostic}",
+                    self.id
+                ));
+            }
+            for proposal in accepted {
                 let message = special::proposal_message(
                     &self.id,
                     self.host.ids().next_message_id(),
@@ -773,8 +784,9 @@ impl Thread {
             accepted_plugins = accepted;
         }
 
-        // Merge cleanup events into a single durable batch.
-        let mut cleanup_batch: Option<ThreadEventBatch> = None;
+        // Finalize recovery cleanup state (sealing/publishing is deferred so
+        // TurnSettled observation hooks run before terminal events are visible
+        // and share the same durable batch).
         {
             let mut state = self
                 .state
@@ -828,13 +840,6 @@ impl Thread {
             } else if core_state_dirty {
                 self.push_core_state_event(&mut state, &mut cleanup_events, now)?;
             }
-            if !cleanup_events.is_empty() {
-                cleanup_batch = Some(self.seal_durable(
-                    &mut state,
-                    cleanup_events.clone(),
-                    cleanup_messages.clone(),
-                ));
-            }
             if let Some(error) = cleanup_terminal_error {
                 state.terminal_error = Some(error.clone());
                 state.pending_error_for_user = Some(error);
@@ -842,104 +847,20 @@ impl Thread {
             state.active_tools.clear();
             state.active_jobs.clear();
         }
-        if let Some(batch) = cleanup_batch {
-            self.publish(vec![batch]);
-        }
 
         // Resume top-level root unfinished turns with bounded attempts.
         let should_resume = recovery.auto_resume
             && open_work
             && !recovery.interrupted_suspended
             && resume_trigger.is_some();
-        let mut resume_batch: Option<ThreadEventBatch> = None;
-        let mut exhausted_error: Option<TerminalErrorRef> = None;
-        if should_resume {
-            let trigger = resume_trigger.expect("resume trigger checked");
-            let base = base_trigger.unwrap_or_else(|| trigger.clone());
-            let attempt = resume_attempt.unwrap_or(1);
-            let mut events = Vec::new();
-            let mut inbox_item: Option<InboxItem> = None;
-            if attempt > MAX_TURN_RESUMES {
-                events.push(self.event(
-                    now,
-                    EventPayload::ExecutionInterrupted(ExecutionInterruptedPayload {
-                        reason: "resume_exhausted".to_owned(),
-                    }),
-                ));
-                exhausted_error = Some(TerminalErrorRef::non_retryable(
-                    Some("resume_exhausted".to_owned()),
-                    "turn resume attempts exhausted",
-                ));
-            } else {
-                events.push(self.event(
-                    now,
-                    EventPayload::ExecutionInterrupted(ExecutionInterruptedPayload {
-                        reason: "recovery".to_owned(),
-                    }),
-                ));
-                events.push(self.event(
-                    now,
-                    EventPayload::TurnResumed(TurnResumedPayload {
-                        trigger_message_id: base,
-                        attempt,
-                    }),
-                ));
-                let item_id = self.host.ids().next_message_id();
-                let metadata = JsonValue::Object(
-                    [("notice".to_owned(), JsonValue::String("restart".to_owned()))]
-                        .into_iter()
-                        .collect(),
-                );
-                let block = SpecialBlock::new(
-                    SpecialPayload::RestartNotice(RestartNoticePayload {
-                        attempt,
-                        message: RESTART_NOTICE_TEXT.to_owned(),
-                    })
-                    .sanitize_markers(),
-                    Provenance::System,
-                )
-                .map_err(|error| ThreadError::new(error.to_string()))?;
-                let item = InboxItem::from_parts(
-                    item_id,
-                    ItemType::Synthetic,
-                    Delivery::Steer,
-                    true,
-                    MessageSource::System,
-                    vec![ContentBlock::special(block)],
-                    "",
-                    Some(metadata),
-                    now,
-                );
-                agos_domain::validate_special_inbox_item(&item)
-                    .map_err(|error| ThreadError::new(error.to_string()))?;
-                events.push(self.event(
-                    now,
-                    EventPayload::InboxEnqueued(InboxEnqueuedPayload { item: item.clone() }),
-                ));
-                inbox_item = Some(item);
-            }
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(item) = inbox_item
-                && state.inbox.enqueue(item).is_ok()
-            {
-                // inserted; the batch below publishes it.
-            }
-            if let Some(error) = &exhausted_error {
-                state.terminal_error = Some(error.clone());
-                state.pending_error_for_user = Some(error.clone());
-            }
-            resume_batch = Some(self.seal_durable(&mut state, events, Vec::new()));
-        }
-        if let Some(batch) = resume_batch {
-            self.publish(vec![batch]);
-        }
+        let resume_attempt_value = resume_attempt.unwrap_or(1);
+        let will_resume = should_resume && resume_attempt_value <= MAX_TURN_RESUMES;
+        let resume_exhausted = should_resume && resume_attempt_value > MAX_TURN_RESUMES;
+
         // Recovery cancellation settles every affected root turn exactly once.
         // A successful auto-resume continuation keeps the root open; its terminal
         // settle is emitted when the resumed execution finishes.
-        let will_resume = should_resume && resume_attempt.unwrap_or(1) <= MAX_TURN_RESUMES;
+        let mut settled_observation: Option<ObservationEvent> = None;
         if open_work
             && !will_resume
             && let Some(last) = last_active_turn
@@ -1016,7 +937,7 @@ impl Thread {
                 final_reply_message_id,
                 message_ids,
                 tool_call_ids: call_ids.into_iter().collect(),
-                outcome: if exhausted_error.is_some() {
+                outcome: if resume_exhausted {
                     TurnOutcome::Failed
                 } else {
                     TurnOutcome::Cancelled
@@ -1024,7 +945,116 @@ impl Thread {
                 task_tag,
                 origin,
             };
-            self.notify_settled(settled);
+            settled_observation = Some(ObservationEvent::turn_settled(&settled));
+        }
+
+        if should_resume {
+            let cleanup_batch =
+                self.complete_with_observations(cleanup_events, cleanup_messages, Vec::new(), now);
+            if let Some(batch) = cleanup_batch {
+                self.publish(vec![batch]);
+            }
+            let trigger = resume_trigger.expect("resume trigger checked");
+            let base = base_trigger.unwrap_or_else(|| trigger.clone());
+            let attempt = resume_attempt_value;
+            let mut events = Vec::new();
+            let mut inbox_item: Option<InboxItem> = None;
+            let mut exhausted_error: Option<TerminalErrorRef> = None;
+            if resume_exhausted {
+                events.push(self.event(
+                    now,
+                    EventPayload::ExecutionInterrupted(ExecutionInterruptedPayload {
+                        reason: "resume_exhausted".to_owned(),
+                    }),
+                ));
+                exhausted_error = Some(TerminalErrorRef::non_retryable(
+                    Some("resume_exhausted".to_owned()),
+                    "turn resume attempts exhausted",
+                ));
+            } else {
+                events.push(self.event(
+                    now,
+                    EventPayload::ExecutionInterrupted(ExecutionInterruptedPayload {
+                        reason: "recovery".to_owned(),
+                    }),
+                ));
+                events.push(self.event(
+                    now,
+                    EventPayload::TurnResumed(TurnResumedPayload {
+                        trigger_message_id: base,
+                        attempt,
+                    }),
+                ));
+                let item_id = self.host.ids().next_message_id();
+                let metadata = JsonValue::Object(
+                    [("notice".to_owned(), JsonValue::String("restart".to_owned()))]
+                        .into_iter()
+                        .collect(),
+                );
+                let block = SpecialBlock::new(
+                    SpecialPayload::RestartNotice(RestartNoticePayload {
+                        attempt,
+                        message: RESTART_NOTICE_TEXT.to_owned(),
+                    })
+                    .sanitize_markers(),
+                    Provenance::System,
+                )
+                .map_err(|error| ThreadError::new(error.to_string()))?;
+                let item = InboxItem::from_parts(
+                    item_id,
+                    ItemType::Synthetic,
+                    Delivery::Steer,
+                    true,
+                    MessageSource::System,
+                    vec![ContentBlock::special(block)],
+                    "",
+                    Some(metadata),
+                    now,
+                );
+                agos_domain::validate_special_inbox_item(&item)
+                    .map_err(|error| ThreadError::new(error.to_string()))?;
+                events.push(self.event(
+                    now,
+                    EventPayload::InboxEnqueued(InboxEnqueuedPayload { item: item.clone() }),
+                ));
+                inbox_item = Some(item);
+            }
+            {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(item) = inbox_item
+                    && state.inbox.enqueue(item).is_ok()
+                {
+                    // inserted; the batch below publishes it.
+                }
+                if let Some(error) = &exhausted_error {
+                    state.terminal_error = Some(error.clone());
+                    state.pending_error_for_user = Some(error.clone());
+                }
+            }
+            let observations: Vec<ObservationEvent> = if resume_exhausted {
+                settled_observation.take().into_iter().collect()
+            } else {
+                Vec::new()
+            };
+            let resume_batch =
+                self.complete_with_observations(events, Vec::new(), observations, now);
+            if let Some(batch) = resume_batch {
+                self.publish(vec![batch]);
+            }
+        } else {
+            let observations: Vec<ObservationEvent> = settled_observation.into_iter().collect();
+            let batch = self.complete_with_observations(
+                cleanup_events,
+                cleanup_messages,
+                observations,
+                now,
+            );
+            if let Some(batch) = batch {
+                self.publish(vec![batch]);
+            }
         }
         let _ = recovery.steer_changed_inbox_ids;
         Ok(())

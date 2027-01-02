@@ -74,8 +74,9 @@ pub use special::{
     TOOL_PERMISSIONS_MARKER, TOOL_UNAVAILABLE_MARKER, TaskInstructionKind, TaskInstructionPayload,
     ToolPermissionsPayload, ToolUnavailablePayload, ToolUnavailableStatus,
     UNFINISHED_TOOL_CALLS_MARKER, UnfinishedToolCall, UnfinishedToolCallsPayload,
-    derive_plugin_marker, sanitize_special_text, validate_plugin_id, validate_plugin_kind,
-    validate_special_content, validate_special_inbox_item, validate_special_message,
+    build_plugin_block, derive_plugin_marker, sanitize_special_text, validate_plugin_id,
+    validate_plugin_kind, validate_special_content, validate_special_inbox_item,
+    validate_special_message,
 };
 pub use timestamp::Timestamp;
 pub use turn::{RootTurnKey, TaskTag, TurnOutcome, TurnSettled};

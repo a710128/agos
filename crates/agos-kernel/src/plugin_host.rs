@@ -18,8 +18,42 @@ use agos_thread::{
     ThreadInfoView, TimerKey, WakeInput,
 };
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+
+/// Explicit lifecycle phase of one plugin host instance.
+///
+/// Mutating host actions require [`PluginPhase::Committed`]; `Open`,
+/// `Lifecycle`, and `Closing` reject them with `Conflict` (data directory access
+/// remains available while the Bot is live and the instance is not closing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum PluginPhase {
+    Open = 0,
+    Lifecycle = 1,
+    Committed = 2,
+    Closing = 3,
+}
+
+impl PluginPhase {
+    fn from_u8(value: u8) -> Self {
+        match value {
+            0 => Self::Open,
+            1 => Self::Lifecycle,
+            2 => Self::Committed,
+            _ => Self::Closing,
+        }
+    }
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Lifecycle => "lifecycle",
+            Self::Committed => "committed",
+            Self::Closing => "closing",
+        }
+    }
+}
 
 /// Concrete controlled host handed to one `(Bot, plugin)` instance.
 pub(crate) struct PluginHostImpl {
@@ -29,7 +63,7 @@ pub(crate) struct PluginHostImpl {
     pub(crate) config: JsonValue,
     pub(crate) data_dir: PathBuf,
     pub(crate) ids: Arc<dyn IdGenerator>,
-    pub(crate) committed: Arc<AtomicBool>,
+    pub(crate) phase: AtomicU8,
     pub(crate) instance_id: u64,
 }
 fn plugin_instance_is_current(
@@ -46,16 +80,41 @@ fn plugin_instance_is_current(
 }
 
 impl PluginHostImpl {
+    pub(crate) fn phase(&self) -> PluginPhase {
+        PluginPhase::from_u8(self.phase.load(Ordering::SeqCst))
+    }
+
+    pub(crate) fn set_phase(&self, phase: PluginPhase) {
+        self.phase.store(phase as u8, Ordering::SeqCst);
+    }
+
+    /// Build a lifecycle-scoped host view sharing this instance identity but
+    /// rejecting mutating host actions while `on_thread_lifecycle` runs.
+    pub(crate) fn lifecycle_host(self: &Arc<Self>) -> Arc<Self> {
+        Arc::new(Self {
+            core: self.core.clone(),
+            bot_id: self.bot_id.clone(),
+            plugin_id: self.plugin_id.clone(),
+            config: self.config.clone(),
+            data_dir: self.data_dir.clone(),
+            ids: Arc::clone(&self.ids),
+            phase: AtomicU8::new(PluginPhase::Lifecycle as u8),
+            instance_id: self.instance_id,
+        })
+    }
+
     fn core(&self) -> Result<Arc<Core>, HostError> {
         self.core
             .upgrade()
             .ok_or_else(|| HostError::Internal("kernel core is shutting down".to_owned()))
     }
     fn ensure_committed(&self) -> Result<(), HostError> {
-        if !self.committed.load(Ordering::SeqCst) {
-            return Err(HostError::Conflict(
-                "plugin instance is not committed".to_owned(),
-            ));
+        let phase = self.phase();
+        if phase != PluginPhase::Committed {
+            return Err(HostError::Conflict(format!(
+                "plugin instance is not committed (phase {})",
+                phase.as_str()
+            )));
         }
         Ok(())
     }
@@ -117,6 +176,12 @@ impl PluginHost for PluginHostImpl {
             return Err(PluginError::new(
                 PluginErrorKind::Forbidden,
                 "deleted Bot refuses plugin data access",
+            ));
+        }
+        if self.phase() == PluginPhase::Closing {
+            return Err(PluginError::new(
+                PluginErrorKind::Forbidden,
+                "closing plugin instance refuses data access",
             ));
         }
         agos_plugin::ensure_data_dir(&self.data_dir)?;
@@ -277,19 +342,7 @@ impl PluginHost for PluginHostImpl {
         }
         self.ensure_committed()?;
         self.check_thread_owned(&core, thread)?;
-        let mut state = core
-            .plugin_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entry = state
-            .thread_masks
-            .entry((self.bot_id.clone(), thread.clone()))
-            .or_default();
-        let current = entry
-            .get(self.plugin_id.as_str())
-            .copied()
-            .unwrap_or_default();
-        entry.insert(self.plugin_id.as_str().to_owned(), current.union(mask));
+        core.merge_thread_mask(&self.bot_id, thread, &self.plugin_id, mask);
         Ok(())
     }
     fn unregister_thread_hooks(
@@ -305,28 +358,7 @@ impl PluginHost for PluginHostImpl {
         }
         self.ensure_committed()?;
         self.check_thread_owned(&core, thread)?;
-        let mut state = core
-            .plugin_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(entry) = state
-            .thread_masks
-            .get_mut(&(self.bot_id.clone(), thread.clone()))
-        {
-            if let Some(current) = entry.get_mut(self.plugin_id.as_str()) {
-                let updated = current.difference(mask);
-                if updated.is_empty() {
-                    entry.remove(self.plugin_id.as_str());
-                } else {
-                    *current = updated;
-                }
-            }
-            if entry.is_empty() {
-                state
-                    .thread_masks
-                    .remove(&(self.bot_id.clone(), thread.clone()));
-            }
-        }
+        core.subtract_thread_mask(&self.bot_id, thread, &self.plugin_id, mask);
         Ok(())
     }
     fn enqueue_plugin_block(
@@ -377,22 +409,10 @@ impl PluginHost for PluginHostImpl {
                 "enqueue_plugin_block requires an owned task thread or registered hooks".to_owned(),
             ));
         }
-        let body = agos_domain::sanitize_special_text(&draft.body);
-        let payload = agos_domain::PluginBlockPayload::new(
-            self.plugin_id.as_str().to_owned(),
-            draft.plugin_kind,
-            body,
-            draft.data,
-        )
-        .map_err(|error| HostError::Invalid(error.to_string()))?;
         let plugin_id = self.plugin_id.as_str().to_owned();
-        let block = agos_domain::SpecialBlock::new(
-            agos_domain::SpecialPayload::Plugin(payload),
-            agos_domain::Provenance::Plugin {
-                plugin_id: plugin_id.clone(),
-            },
-        )
-        .map_err(|error| HostError::Invalid(error.to_string()))?;
+        let block =
+            agos_domain::build_plugin_block(&plugin_id, draft.plugin_kind, &draft.body, draft.data)
+                .map_err(|error| HostError::Invalid(error.to_string()))?;
         let id = core.ids().next_message_id();
         let item = agos_domain::InboxItem::from_parts(
             id.clone(),
@@ -418,6 +438,7 @@ impl PluginHost for PluginHostImpl {
             ));
         }
         self.ensure_committed()?;
+        self.ensure_live_bot(&core)?;
         if spec.bot_id != self.bot_id {
             return Err(HostError::Conflict("cross-bot task spawn".to_owned()));
         }
@@ -433,6 +454,10 @@ impl PluginHost for PluginHostImpl {
                 "plugin lacks InternalTasks capability".to_owned(),
             ));
         }
+        // Task-control action: requires a committed instance even though the
+        // capture itself is read-only; lifecycle callbacks and closing
+        // instances cannot capture fork points.
+        self.ensure_committed()?;
         self.check_thread_owned(&core, thread)?;
         let live = core.registry_get(thread).ok_or(HostError::NotFound)?;
         Ok(live.capture_fork_point())
@@ -452,6 +477,7 @@ impl PluginHost for PluginHostImpl {
             ));
         }
         self.ensure_committed()?;
+        self.ensure_live_bot(&core)?;
         core.spawn_task_thread_at_owned(point, spec, Some(self.plugin_id.clone()))
             .map_err(map_kernel_to_host)
     }
@@ -506,14 +532,41 @@ impl PluginHost for PluginHostImpl {
             ));
         }
         self.ensure_committed()?;
+        self.ensure_live_bot(&core)?;
         let weak_core = Arc::downgrade(&core);
         let bot_id = self.bot_id.clone();
         let plugin_id = self.plugin_id.clone();
         let instance_id = self.instance_id;
+        let key_slot: Arc<Mutex<(Option<TimerKey>, bool)>> = Arc::new(Mutex::new((None, false)));
+        let slot_for_callback = Arc::clone(&key_slot);
         let guarded = Box::new(move || {
             let Some(core) = weak_core.upgrade() else {
                 return;
             };
+            let fired_key = {
+                let mut slot = slot_for_callback
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if slot.0.is_none() {
+                    slot.1 = true;
+                    None
+                } else {
+                    slot.0
+                }
+            };
+            if let Some(key) = fired_key {
+                let owner = (bot_id.clone(), plugin_id.as_str().to_owned());
+                let mut state = core
+                    .plugin_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(timers) = state.owned_timers.get_mut(&owner) {
+                    timers.remove(&key);
+                    if timers.is_empty() {
+                        state.owned_timers.remove(&owner);
+                    }
+                }
+            }
             let current = {
                 let state = core
                     .plugin_state
@@ -521,20 +574,23 @@ impl PluginHost for PluginHostImpl {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 plugin_instance_is_current(&state, &bot_id, &plugin_id, instance_id)
             };
-            if current {
+            if current && !core.bot_deleted(&bot_id) {
                 callback();
             }
         });
         let key = <Core as agos_thread::HookHost>::schedule_callback(&core, at, guarded)?;
-        let mut state = core
-            .plugin_state
+        let owner = (self.bot_id.clone(), self.plugin_id.as_str().to_owned());
+        let mut slot = key_slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state
-            .owned_timers
-            .entry((self.bot_id.clone(), self.plugin_id.as_str().to_owned()))
-            .or_default()
-            .insert(key);
+        slot.0 = Some(key);
+        if !slot.1 {
+            let mut state = core
+                .plugin_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.owned_timers.entry(owner).or_default().insert(key);
+        }
         Ok(key)
     }
     fn cancel_callback(&self, key: TimerKey) -> bool {
@@ -566,6 +622,9 @@ impl PluginHost for PluginHostImpl {
             return Err(SpawnError::Rejected(
                 "plugin instance is not committed".to_owned(),
             ));
+        }
+        if self.ensure_live_bot(&core).is_err() {
+            return Err(SpawnError::Rejected("bot is deleted".to_owned()));
         }
         if !core.plugin_has_capability(&self.plugin_id, agos_plugin::Capability::BackgroundWork) {
             return Err(SpawnError::Rejected(
@@ -655,7 +714,7 @@ mod tests {
             config: JsonValue::Null,
             data_dir: PathBuf::new(),
             ids: Arc::new(DeterministicIdGenerator::new(1_700_000_000_000)),
-            committed: Arc::new(AtomicBool::new(true)),
+            phase: AtomicU8::new(PluginPhase::Committed as u8),
             instance_id,
         });
         Arc::new(crate::plugins::BotPluginInstance {

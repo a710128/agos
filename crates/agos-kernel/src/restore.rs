@@ -14,9 +14,9 @@ use agos_domain::{BotId, ForkRestore, HistorySegment, SegmentId, ThreadId, Threa
 use agos_scheduler::SchedulerCommand;
 use agos_storage::{BotStatus as StoredBotStatus, HistoryGraph, NotificationState, ThreadStatus};
 use agos_thread::{
-    ContextHook, ExtError, ExtensionRuntime, LedgerSource, LifecycleObserver, OpaqueRow, Ownership,
-    PreResponseGate, RestoreCtx, RestoredCheckpoint, RestoredJob, RestoredToolCall, RestoredTurn,
-    Thread, ThreadConfig, ThreadError, ThreadRestoreData, ToolPolicy,
+    ExtError, ExtensionRuntime, LedgerSource, OpaqueRow, Ownership, RestoreCtx, RestoredCheckpoint,
+    RestoredJob, RestoredToolCall, RestoredTurn, Thread, ThreadConfig, ThreadRestoreData,
+    ToolPolicy,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -572,13 +572,4 @@ pub(crate) fn assemble_core(
             Err(error)
         }
     }
-}
-
-#[allow(dead_code)]
-fn _unused(
-    _: &dyn ContextHook,
-    _: &dyn LifecycleObserver,
-    _: &dyn PreResponseGate,
-    _: ThreadError,
-) {
 }

@@ -10,16 +10,18 @@ use agos_bot::memory::config::MemoryConfig;
 use agos_bot::memory::model::{EntryOrigin, PagePath};
 use agos_bot::memory::store::BotStore;
 use agos_domain::*;
-use agos_kernel::{Kernel, KernelHooks, KernelPorts, RuntimeHostConfig, ThreadVisibility};
+use agos_kernel::{Kernel, KernelPorts, RuntimeHostConfig, ThreadVisibility};
 use agos_model::*;
 use agos_model_rig::{CacheDiffLayer, RigProvider, match_cache_prefix, provider_cache_prefix};
+use agos_plugin::{
+    BotPlugin, Capability, PluginError, PluginFactory, PluginManifest, PluginOpenCtx,
+    PluginOpenError, PluginRegistry,
+};
 use agos_runtime_host::{HostClock, ManualClock};
 use agos_storage::{Storage, StorageOptions};
-use agos_thread::{
-    ContextHook, ForkOptions, HintSpec, HistorySource, IdleStatus, LifecycleObserver, TaskContext,
-    ToolCallRequest, ToolError, ToolExecution, ToolSource, ToolSpec, WakeCtx,
-};
-use std::collections::{BTreeMap, VecDeque};
+use agos_thread::{ForkOptions, HintSpec, HistorySource, IdleStatus, ToolExecution, ToolSpec};
+use agos_tools::{ToolRuntime, ToolsPluginFactory};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -81,6 +83,62 @@ fn seed_memory(home: &Path, bot_id: &BotId) {
             }]),
         )
         .expect("seed commit");
+}
+
+fn assemble_with_plugins(
+    ports: KernelPorts,
+    home: &TempHome,
+    factories: Vec<Arc<dyn PluginFactory>>,
+) -> Kernel {
+    let defaults: Vec<BotPluginRegistration> = factories
+        .iter()
+        .map(|factory| {
+            let manifest = factory.manifest();
+            BotPluginRegistration::new(
+                manifest.id.clone(),
+                manifest.version,
+                JsonValue::Object(Default::default()),
+            )
+        })
+        .collect();
+    let registry = PluginRegistry::try_from_factories(factories).expect("plugin registry");
+    let ports = ports
+        .with_plugin_data_root(home.dir.clone())
+        .with_default_plugins(defaults);
+    Kernel::assemble(ports, registry).expect("assemble")
+}
+
+fn generic_tools_runtime() -> Arc<ToolRuntime> {
+    let mut runtime = ToolRuntime::new();
+    assert!(
+        runtime.register(
+            ToolSpec::new(
+                "generic_alpha",
+                serde_json::from_value(serde_json::json!({
+                    "type": "object",
+                    "properties": {"q": {"type": "string"}}
+                }))
+                .expect("json"),
+            )
+            .with_description("Generic alpha tool"),
+            Arc::new(|_, _| Ok(ToolExecution::ok("generic tool result"))),
+        )
+    );
+    assert!(
+        runtime.register(
+            ToolSpec::new(
+                "generic_beta",
+                serde_json::from_value(serde_json::json!({
+                    "type": "object",
+                    "properties": {}
+                }))
+                .expect("json"),
+            )
+            .with_description("Generic beta tool"),
+            Arc::new(|_, _| Ok(ToolExecution::ok("generic tool result"))),
+        )
+    );
+    Arc::new(runtime)
 }
 
 #[derive(Clone)]
@@ -410,50 +468,66 @@ fn assert_full_shared_prefix_invariant(
     fork_shared
 }
 
-struct GenericStaticHook;
+struct GenericStaticPlugin {
+    manifest: PluginManifest,
+}
 
-impl ContextHook for GenericStaticHook {
-    fn system_sections(&self, _ctx: &WakeCtx) -> Vec<SystemSection> {
+struct GenericStaticFactory;
+
+impl PluginFactory for GenericStaticFactory {
+    fn manifest(&self) -> PluginManifest {
+        PluginManifest::new(
+            PluginId::new("generic-static").expect("id"),
+            PluginVersion::new(1, 0, 0),
+            BTreeSet::from([Capability::SystemPrompt]),
+            BTreeSet::new(),
+        )
+    }
+
+    fn validate_config(&self, config: &JsonValue) -> Result<(), PluginError> {
+        agos_domain::validate_plugin_config(config).map_err(PluginError::invalid_config)
+    }
+
+    fn open(&self, _ctx: PluginOpenCtx) -> Result<Arc<dyn BotPlugin>, PluginOpenError> {
+        Ok(Arc::new(GenericStaticPlugin {
+            manifest: self.manifest(),
+        }))
+    }
+}
+
+impl BotPlugin for GenericStaticPlugin {
+    fn manifest(&self) -> &PluginManifest {
+        &self.manifest
+    }
+
+    fn system_sections(&self) -> Vec<SystemSection> {
         vec![SystemSection::new(
             Provenance::System,
             "<generic_static>",
             "generic static rules",
         )]
     }
-}
 
-struct GenericTools;
-
-impl ToolSource for GenericTools {
-    fn specs(&self, _ctx: &TaskContext) -> Vec<ToolSpec> {
-        vec![
-            ToolSpec::new(
-                "generic_alpha",
-                serde_json::from_value(serde_json::json!({
-                    "type": "object",
-                    "properties": {"q": {"type": "string"}}
-                }))
-                .expect("json"),
-            )
-            .with_description("Generic alpha tool"),
-            ToolSpec::new(
-                "generic_beta",
-                serde_json::from_value(serde_json::json!({
-                    "type": "object",
-                    "properties": {}
-                }))
-                .expect("json"),
-            )
-            .with_description("Generic beta tool"),
-        ]
+    fn on_thread_lifecycle(
+        &self,
+        _ctx: &agos_plugin::ThreadLifecycleCtx,
+        _reg: &mut dyn agos_plugin::ThreadHookRegistrar,
+    ) -> Result<(), PluginError> {
+        Ok(())
     }
 
-    fn start(
-        &self,
-        _call: ToolCallRequest,
-        _ctx: &TaskContext,
-    ) -> Result<ToolExecution, ToolError> {
-        Ok(ToolExecution::ok("generic tool result"))
+    fn on_thread_hook(&self, _ctx: &agos_plugin::ThreadHookCtx<'_>) -> agos_plugin::HookOutcome {
+        agos_plugin::HookOutcome::Empty
+    }
+
+    fn startup(&self, _ctx: &agos_plugin::BotStartupCtx) -> Result<(), PluginError> {
+        Ok(())
+    }
+
+    fn on_bot_deleted(&self, _ctx: &agos_plugin::BotDeleteCtx) {}
+
+    fn shutdown(&self, _ctx: &agos_plugin::ShutdownCtx) -> Result<(), PluginError> {
+        Ok(())
     }
 }
 
@@ -487,12 +561,11 @@ fn generic_user_fork_inherits_static_system_tools_and_history_prefix_inv_mod_5()
     )
     .with_background_driver(Some(Arc::clone(&driver) as Arc<dyn ModelDriver>))
     .expect("background driver");
-    let hooks = KernelHooks {
-        context_hooks: vec![Arc::new(GenericStaticHook) as Arc<dyn ContextHook>],
-        tool_hooks: vec![Arc::new(GenericTools) as Arc<dyn ToolSource>],
-        ..KernelHooks::default()
-    };
-    let kernel = Kernel::assemble(ports, hooks).expect("assemble");
+    let factories: Vec<Arc<dyn PluginFactory>> = vec![
+        ToolsPluginFactory::shared(generic_tools_runtime()),
+        Arc::new(GenericStaticFactory),
+    ];
+    let kernel = assemble_with_plugins(ports, &home, factories);
     let bot_id = kernel.create_bot(None, None).expect("bot");
 
     let source_one = make_item(&ids, &clock, "generic source one");
@@ -705,12 +778,11 @@ fn default_user_fork_inherits_restricted_source_tool_policy_with_full_prefix_hit
     )
     .with_background_driver(Some(Arc::clone(&driver) as Arc<dyn ModelDriver>))
     .expect("background driver");
-    let hooks = KernelHooks {
-        context_hooks: vec![Arc::new(GenericStaticHook) as Arc<dyn ContextHook>],
-        tool_hooks: vec![Arc::new(GenericTools) as Arc<dyn ToolSource>],
-        ..KernelHooks::default()
-    };
-    let kernel = Kernel::assemble(ports, hooks).expect("assemble");
+    let factories: Vec<Arc<dyn PluginFactory>> = vec![
+        ToolsPluginFactory::shared(generic_tools_runtime()),
+        Arc::new(GenericStaticFactory),
+    ];
+    let kernel = assemble_with_plugins(ports, &home, factories);
     let bot_id = kernel.create_bot(None, None).expect("bot");
     driver.push("main", Reply::Text("policy source answer".to_owned()));
     driver.push("main", Reply::Text("restricted follow answer".to_owned()));
@@ -849,14 +921,9 @@ fn recall_and_collector_forks_share_source_prefix_with_canonical_permission_inv_
         history,
     )
     .expect("memory");
-    let hooks = KernelHooks {
-        context_hooks: memory.context_hooks(),
-        tool_hooks: memory.tool_hooks(),
-        lifecycle_hooks: memory.lifecycle_hooks(),
-        pre_response_gates: memory.pre_response_gate(),
-        extension_runtimes: vec![memory.runtime()],
-    };
-    let kernel = Kernel::assemble(ports, hooks).expect("assemble");
+    let factories: Vec<Arc<dyn PluginFactory>> =
+        vec![agos_bot::MemoryPluginFactory::shared(Arc::new(memory))];
+    let kernel = assemble_with_plugins(ports, &home, factories);
     assert_eq!(kernel.create_bot(None, None).expect("bot"), bot_id);
 
     driver.push("main", Reply::Text("turn one answer".to_owned()));
@@ -992,17 +1059,9 @@ fn user_fork_cache_prefix_system_tools_shared_history_invariant_inv_mod_5() {
         history,
     )
     .expect("memory");
-    let context_hooks: Vec<Arc<dyn ContextHook>> = memory.context_hooks();
-    let tool_hooks: Vec<Arc<dyn ToolSource>> = memory.tool_hooks();
-    let lifecycle_hooks: Vec<Arc<dyn LifecycleObserver>> = memory.lifecycle_hooks();
-    let hooks = KernelHooks {
-        context_hooks,
-        tool_hooks,
-        lifecycle_hooks,
-        pre_response_gates: memory.pre_response_gate(),
-        extension_runtimes: vec![memory.runtime()],
-    };
-    let kernel = Kernel::assemble(ports, hooks).expect("assemble");
+    let factories: Vec<Arc<dyn PluginFactory>> =
+        vec![agos_bot::MemoryPluginFactory::shared(Arc::new(memory))];
+    let kernel = assemble_with_plugins(ports, &home, factories);
     assert_eq!(kernel.create_bot(None, None).expect("bot"), bot_id);
 
     let source_one = make_item(&ids, &clock, "source question one");

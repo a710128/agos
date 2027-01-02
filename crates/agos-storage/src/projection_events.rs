@@ -277,47 +277,12 @@ pub(crate) fn apply_thread_event(
                 )));
             }
             payload.validate().map_err(StorageError::InvalidEvent)?;
-            let target = match &payload.scope {
-                agos_domain::CoreHookScope::Thread => None,
-                agos_domain::CoreHookScope::RootTurn { trigger_message_id } => {
-                    Some(trigger_message_id)
-                }
-                agos_domain::CoreHookScope::Message { message_id } => Some(message_id),
-            };
-            if let Some(target) = target
-                && !logical_message_exists(conn, thread_id, target)?
-            {
-                return Err(StorageError::InvalidEvent(format!(
-                    "thread.hook_executed scope target {target} is not in thread {thread_id} logical history"
-                )));
+            if let Some(problem) = crate::ledger::ledger_target_problem(conn, thread_id, payload)? {
+                return Err(StorageError::InvalidEvent(problem));
             }
-            for block_id in &payload.block_ids {
-                if !logical_message_exists(conn, thread_id, block_id)? {
-                    return Err(StorageError::InvalidEvent(format!(
-                        "thread.hook_executed block reference {block_id} is not in thread {thread_id} logical history"
-                    )));
-                }
-            }
-            let (scope_kind, scope_id) = match &payload.scope {
-                agos_domain::CoreHookScope::Thread => ("thread", ""),
-                agos_domain::CoreHookScope::RootTurn { trigger_message_id } => {
-                    ("root_turn", trigger_message_id.as_str())
-                }
-                agos_domain::CoreHookScope::Message { message_id } => {
-                    ("message", message_id.as_str())
-                }
-            };
-            let (owner_kind, owner_id) = match &payload.owner {
-                agos_domain::CoreHookOwner::Core { stage } => ("core", stage.as_str()),
-                agos_domain::CoreHookOwner::Plugin { plugin_id } => ("plugin", plugin_id.as_str()),
-            };
-            let block_ids_json = json::to_string(&JsonValue::Array(
-                payload
-                    .block_ids
-                    .iter()
-                    .map(|id| JsonValue::String(id.as_str().to_owned()))
-                    .collect(),
-            ))?;
+            let (scope_kind, scope_id) = payload.scope.columns();
+            let (owner_kind, owner_id) = payload.owner.columns();
+            let block_ids_json = crate::ledger::encode_ledger_block_ids(&payload.block_ids)?;
             conn.execute(
                 "INSERT INTO thread_hook_ledger
                  (thread_id, scope_kind, scope_id, owner_kind, owner_id, stage, occurrence, outcome, block_ids_json)
@@ -341,21 +306,10 @@ pub(crate) fn apply_thread_event(
                 .state
                 .validate()
                 .map_err(StorageError::InvalidEvent)?;
-            for (user_message, context_message) in &payload.state.error_context_attached {
-                for target in [user_message, context_message] {
-                    if !logical_message_exists(conn, thread_id, target)? {
-                        return Err(StorageError::InvalidEvent(format!(
-                            "thread.core_state_updated target {target} is not in thread {thread_id} logical history"
-                        )));
-                    }
-                }
-            }
-            for trigger in payload.state.restart_recovery.keys() {
-                if !logical_message_exists(conn, thread_id, trigger)? {
-                    return Err(StorageError::InvalidEvent(format!(
-                        "thread.core_state_updated recovery trigger {trigger} is not in thread {thread_id} logical history"
-                    )));
-                }
+            if let Some(problem) =
+                crate::ledger::core_state_target_problem(conn, thread_id, &payload.state)?
+            {
+                return Err(StorageError::InvalidEvent(problem));
             }
             let state_json =
                 json::to_string(&codec::encode_core_thread_state_value(&payload.state))?;

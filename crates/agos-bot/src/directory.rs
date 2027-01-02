@@ -398,6 +398,36 @@ impl BotDirectory {
         true
     }
 
+    /// Roll back a newly registered leaf thread node after a failed creation.
+    ///
+    /// Unlike [`Self::remove_thread`] this accepts durable nodes too, but only
+    /// leaves (never a node with children); unknown/non-leaf nodes are
+    /// idempotent no-ops returning `false`. The Bot itself must already exist.
+    pub fn rollback_new_thread(&mut self, thread_id: &ThreadId) -> bool {
+        let has_children = self
+            .children
+            .get(thread_id)
+            .is_some_and(|children| !children.is_empty());
+        if has_children {
+            return false;
+        }
+        let Some(meta) = self.threads.remove(thread_id) else {
+            return false;
+        };
+        self.children.remove(thread_id);
+        if let Some(parent_id) = meta.parent.as_ref() {
+            if let Some(siblings) = self.children.get_mut(parent_id) {
+                siblings.remove(thread_id);
+            }
+        } else if let Some(roots) = self.roots.get_mut(&meta.bot_id) {
+            roots.remove(thread_id);
+        }
+        if let Some(bot_threads) = self.by_bot.get_mut(&meta.bot_id) {
+            bot_threads.remove(thread_id);
+        }
+        true
+    }
+
     /// Look up one thread node.
     pub fn thread(&self, thread_id: &ThreadId) -> Option<&ThreadMeta> {
         self.threads.get(thread_id)

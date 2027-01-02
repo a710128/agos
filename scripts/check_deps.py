@@ -52,6 +52,7 @@ ALLOWED_DEV["agos-domain"].add("serde_json")  # wire-shape tests in crates/agos-
 ALLOWED_DEV["agos-kernel"].add("agos-tools")  # kernel integration tests inject L2 test-support tools via ports
 ALLOWED_DEV["agos-server"].add("agos-tools")  # server e2e tests enable test-support fakes
 ALLOWED_DEV["agos-server"].add("agos-cli")  # server e2e tests use the client library
+ALLOWED_DEV["agos-memory-bench"].add("agos-tools")  # cache_prefix tests use ToolsPluginFactory via PluginRegistry
 ALLOWED_BUILD = {name: set() for name in NORMAL_ALLOWED}
 
 # Allowlist entries: path glob -> (terms, reason). "*" matches any term.

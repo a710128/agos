@@ -81,7 +81,7 @@ pub(crate) fn full_history(
                 "history access denied for caller bot identity".to_owned(),
             ));
         }
-        return Ok(thread.logical_history());
+        return Ok(thread.logical_history_for_host());
     }
     let record = core
         .with_storage(|storage| storage.get_thread(id))

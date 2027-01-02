@@ -29,6 +29,6 @@ pub use registry::PluginRegistry;
 // Re-export thread-facing hook contract types so plugins can implement one contract.
 pub use agos_thread::plugin_hooks::{
     CoreBlockProposal, ForkInitResult, ForkPointView, HookOutcome, PluginBlockDraft,
-    PluginErrorKind as HookPluginErrorKind, PluginGateDecision, PluginHookResult, ProposalSet,
-    ThreadHookMask, ThreadHookStage, ThreadInfoView, ThreadLifecycleEvent, ThreadVisibility,
+    PluginGateDecision, PluginHookResult, ProposalSet, ThreadHookMask, ThreadHookStage,
+    ThreadInfoView, ThreadLifecycleEvent, ThreadVisibility,
 };

@@ -62,6 +62,7 @@ dependencies = [
  "agos-runtime-host",
  "agos-storage",
  "agos-thread",
+ "agos-tools",
  "serde",
  "serde_json",
 ]

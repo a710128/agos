@@ -331,3 +331,106 @@ fn inv_plg_6_inv_pers_1_inv_pers_11_plugin_block_ledger_state_atomic_fault_rollb
             .any(|m| m.id == next.id)
     );
 }
+
+#[test]
+fn inv_plg_6_inv_pers_1_inv_pers_12_merged_terminal_close_observation_batch_atomic() {
+    // INV-PLG-6 / INV-PERS-1 / INV-PERS-12: terminal event + TurnSettled and
+    // ThreadClosed observation ledger in one durable batch are atomic; a write
+    // failure rolls back the whole batch, and a successful retry persists all.
+    let dir = TempDir::new();
+    let path = dir.db_path();
+    let mut storage = open_manual(&path, 16);
+    let ids = DeterministicIdGenerator::new(1_700_000_000_000);
+    let mut clock = Clock::new();
+    let bot_id = setup_bot(&storage, &ids, &mut clock);
+    let thread_id = ids.next_thread_id();
+    let mut head = create_thread(&storage, &ids, &mut clock, &bot_id, &thread_id, vec![]);
+    let (trigger, payloads) = user_message_payloads(&ids, &mut clock, &thread_id, "root", true);
+    append_thread_payloads(
+        &storage, &ids, &mut clock, &bot_id, &thread_id, &mut head, payloads,
+    );
+    let settled = CoreHookExecution::new(
+        CoreHookScope::RootTurn {
+            trigger_message_id: trigger,
+        },
+        CoreHookOwner::Plugin {
+            plugin_id: "probe".to_owned(),
+        },
+        CoreHookStage::TurnSettled,
+        0,
+        CoreHookOutcome::Observed,
+        vec![],
+    )
+    .unwrap();
+    let closed = CoreHookExecution::new(
+        CoreHookScope::Thread,
+        CoreHookOwner::Plugin {
+            plugin_id: "probe".to_owned(),
+        },
+        CoreHookStage::ThreadClosed,
+        0,
+        CoreHookOutcome::Observed,
+        vec![],
+    )
+    .unwrap();
+    let make_batch = |clock: &mut Clock, head: &SegmentId| {
+        thread_batch(
+            &bot_id,
+            &thread_id,
+            ids.next_segment_id(),
+            Some(head.clone()),
+            vec![
+                EventPayload::ThreadTerminated(ThreadTerminatedPayload {
+                    reason: Some("bye".to_owned()),
+                    cancelled_open_turns: vec![],
+                }),
+                EventPayload::ThreadHookExecuted(settled.clone()),
+                EventPayload::ThreadHookExecuted(closed.clone()),
+            ],
+            clock,
+        )
+    };
+    let before = storage.counts().unwrap();
+    let failed_batch = make_batch(&mut clock, &head);
+    storage.inject_write_failure();
+    assert_eq!(
+        storage.enqueue_thread(failed_batch).unwrap(),
+        EnqueueOutcome::Accepted
+    );
+    let step = storage.writer_step().unwrap();
+    assert!(matches!(step.outcome, WriteOutcome::Failed(_)));
+    assert_eq!(storage.counts().unwrap(), before);
+    let record = storage.get_thread(&thread_id).unwrap().unwrap();
+    assert_eq!(record.status, ThreadStatus::Active);
+    assert!(record.core_ledger.is_empty());
+    storage.shutdown().unwrap();
+    let reopened = open_manual(&path, 16);
+    reopened.load_history_graph().unwrap();
+    let record = reopened.get_thread(&thread_id).unwrap().unwrap();
+    assert_eq!(record.status, ThreadStatus::Active);
+    assert!(record.core_ledger.is_empty());
+
+    // Retry the same merged batch without the fault: terminal + both ledger
+    // records persist together and graph validation still accepts them.
+    let retry_batch = make_batch(&mut clock, &head);
+    assert_eq!(
+        reopened.enqueue_thread(retry_batch).unwrap(),
+        EnqueueOutcome::Accepted
+    );
+    let step = reopened.writer_step().unwrap();
+    assert!(
+        matches!(step.outcome, WriteOutcome::Persisted),
+        "unexpected: {:?}",
+        step.outcome
+    );
+    let record = reopened.get_thread(&thread_id).unwrap().unwrap();
+    assert_eq!(record.status, ThreadStatus::Terminated);
+    assert!(record.core_ledger.contains(&settled));
+    assert!(record.core_ledger.contains(&closed));
+    reopened.load_history_graph().unwrap();
+    reopened.rebuild_projections().unwrap();
+    let record = reopened.get_thread(&thread_id).unwrap().unwrap();
+    assert!(record.core_ledger.contains(&settled));
+    assert!(record.core_ledger.contains(&closed));
+    let _ = &mut head;
+}

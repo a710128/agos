@@ -6,7 +6,7 @@ use crate::error::driver_error;
 use agos_model::{
     ContentBlock, FinishReason, Message, MessageSource, ModelError, ModelInput, ModelOptions,
     ProjectedRole, Provenance, SystemSection, ToolDefinition, projected_role, render_marked_block,
-    render_plugin_block, render_special_block, validate_special_message,
+    render_special, validate_special_message,
 };
 use rig_core::completion::{
     CachePoint, CompletionRequest, FinishReason as RigFinishReason, Message as RigMessage,
@@ -175,11 +175,8 @@ fn user_message_to_rig(message: &Message) -> Result<RigMessage, ModelError> {
                 )));
             }
             ContentBlock::Special(block) => {
-                let rendered = match &block.payload {
-                    agos_model::SpecialPayload::Plugin(payload) => render_plugin_block(payload),
-                    _ => render_special_block(block.kind, &block.payload),
-                }
-                .map_err(|error| driver_error(format!("invalid special block: {error}")))?;
+                let rendered = render_special(block)
+                    .map_err(|error| driver_error(format!("invalid special block: {error}")))?;
                 content.push(UserContent::text(rendered));
             }
         }

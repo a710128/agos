@@ -127,25 +127,25 @@ fn decode_plugin_registration(value: &JsonValue) -> Result<BotPluginRegistration
 }
 
 fn encode_core_hook_scope(scope: &CoreHookScope) -> JsonValue {
+    let (kind, id) = scope.columns();
     match scope {
-        CoreHookScope::Thread => object(vec![("kind", s("thread"))]),
-        CoreHookScope::RootTurn { trigger_message_id } => object(vec![
-            ("kind", s("root_turn")),
-            ("trigger_message_id", id_value(trigger_message_id.as_str())),
+        CoreHookScope::Thread => object(vec![("kind", s(kind))]),
+        CoreHookScope::RootTurn { .. } => object(vec![
+            ("kind", s(kind)),
+            ("trigger_message_id", id_value(id)),
         ]),
-        CoreHookScope::Message { message_id } => object(vec![
-            ("kind", s("message")),
-            ("message_id", id_value(message_id.as_str())),
-        ]),
+        CoreHookScope::Message { .. } => {
+            object(vec![("kind", s(kind)), ("message_id", id_value(id))])
+        }
     }
 }
 
 fn decode_core_hook_scope(value: &JsonValue) -> Result<CoreHookScope, StorageError> {
     let kind = str_field(value, "kind")?;
-    match kind.as_str() {
+    let (id, fields): (String, &[&str]) = match kind.as_str() {
         "thread" => {
             ensure_object_fields(value, &["kind"], "thread core hook scope")?;
-            Ok(CoreHookScope::Thread)
+            (String::new(), &["kind"])
         }
         "root_turn" => {
             ensure_object_fields(
@@ -153,85 +153,60 @@ fn decode_core_hook_scope(value: &JsonValue) -> Result<CoreHookScope, StorageErr
                 &["kind", "trigger_message_id"],
                 "root_turn core hook scope",
             )?;
-            Ok(CoreHookScope::RootTurn {
-                trigger_message_id: parse_message_id(
-                    field(value, "trigger_message_id")?,
-                    "trigger_message_id",
-                )?,
-            })
+            let id = parse_message_id(field(value, "trigger_message_id")?, "trigger_message_id")?;
+            (id.as_str().to_owned(), &["kind", "trigger_message_id"])
         }
         "message" => {
             ensure_object_fields(value, &["kind", "message_id"], "message core hook scope")?;
-            Ok(CoreHookScope::Message {
-                message_id: parse_message_id(field(value, "message_id")?, "message_id")?,
-            })
+            let id = parse_message_id(field(value, "message_id")?, "message_id")?;
+            (id.as_str().to_owned(), &["kind", "message_id"])
         }
-        other => Err(StorageError::InvalidEvent(format!(
-            "unknown core hook scope kind {other:?}"
-        ))),
-    }
+        other => {
+            return Err(StorageError::InvalidEvent(format!(
+                "unknown core hook scope kind {other:?}"
+            )));
+        }
+    };
+    let _ = fields;
+    CoreHookScope::from_columns(&kind, &id).map_err(StorageError::InvalidEvent)
 }
 
 fn decode_core_hook_stage(value: &str) -> Result<CoreHookStage, StorageError> {
-    match value {
-        "thread_init" => Ok(CoreHookStage::ThreadInit),
-        "fork_init" => Ok(CoreHookStage::ForkInit),
-        "first_model_request" => Ok(CoreHookStage::FirstModelRequest),
-        "restart_recovery" => Ok(CoreHookStage::RestartRecovery),
-        "turn_settled" => Ok(CoreHookStage::TurnSettled),
-        "thread_closed" => Ok(CoreHookStage::ThreadClosed),
-        "inbox_delivered" => Ok(CoreHookStage::InboxDelivered),
-        other => Err(StorageError::InvalidEvent(format!(
-            "unknown core hook stage {other:?}"
-        ))),
-    }
+    CoreHookStage::parse(value)
+        .ok_or_else(|| StorageError::InvalidEvent(format!("unknown core hook stage {value:?}")))
 }
 
 fn decode_core_hook_outcome(value: &str) -> Result<CoreHookOutcome, StorageError> {
-    match value {
-        "empty" => Ok(CoreHookOutcome::Empty),
-        "appended" => Ok(CoreHookOutcome::Appended),
-        "gate_proceed" => Ok(CoreHookOutcome::GateProceed),
-        "gate_pending" => Ok(CoreHookOutcome::GatePending),
-        "observed" => Ok(CoreHookOutcome::Observed),
-        "failed" => Ok(CoreHookOutcome::Failed),
-        other => Err(StorageError::InvalidEvent(format!(
-            "unknown core hook outcome {other:?}"
-        ))),
-    }
+    CoreHookOutcome::parse(value)
+        .ok_or_else(|| StorageError::InvalidEvent(format!("unknown core hook outcome {value:?}")))
 }
 
 fn encode_core_hook_owner(owner: &CoreHookOwner) -> JsonValue {
+    let (kind, id) = owner.columns();
     match owner {
-        CoreHookOwner::Core { stage } => {
-            object(vec![("kind", s("core")), ("stage", s(stage.as_str()))])
-        }
-        CoreHookOwner::Plugin { plugin_id } => {
-            object(vec![("kind", s("plugin")), ("plugin_id", s(plugin_id))])
-        }
+        CoreHookOwner::Core { .. } => object(vec![("kind", s(kind)), ("stage", s(id))]),
+        CoreHookOwner::Plugin { .. } => object(vec![("kind", s(kind)), ("plugin_id", s(id))]),
     }
 }
 
 fn decode_core_hook_owner(value: &JsonValue) -> Result<CoreHookOwner, StorageError> {
     let kind = str_field(value, "kind")?;
-    match kind.as_str() {
+    let id = match kind.as_str() {
         "core" => {
             ensure_object_fields(value, &["kind", "stage"], "core hook owner")?;
-            Ok(CoreHookOwner::Core {
-                stage: decode_core_hook_stage(&str_field(value, "stage")?)?,
-            })
+            str_field(value, "stage")?
         }
         "plugin" => {
             ensure_object_fields(value, &["kind", "plugin_id"], "plugin hook owner")?;
-            let plugin_id = str_field(value, "plugin_id")?;
-            PluginId::new(plugin_id.clone())
-                .map_err(|error| StorageError::InvalidEvent(error.to_string()))?;
-            Ok(CoreHookOwner::Plugin { plugin_id })
+            str_field(value, "plugin_id")?
         }
-        other => Err(StorageError::InvalidEvent(format!(
-            "unknown core hook owner kind {other:?}"
-        ))),
-    }
+        other => {
+            return Err(StorageError::InvalidEvent(format!(
+                "unknown core hook owner kind {other:?}"
+            )));
+        }
+    };
+    CoreHookOwner::from_columns(&kind, &id).map_err(StorageError::InvalidEvent)
 }
 
 fn encode_core_hook_execution(execution: &CoreHookExecution) -> JsonValue {

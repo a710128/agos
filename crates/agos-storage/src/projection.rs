@@ -608,21 +608,10 @@ fn validate_fork_init_batch(
     // ThreadInit plus this fork's ForkInit records; RootTurn/Message and other
     // fork-local stages are never inherited.
     for event in durable {
-        if let EventPayload::ThreadHookExecuted(record) = &event.payload {
-            if !matches!(record.scope, agos_domain::CoreHookScope::Thread) {
-                return Err(StorageError::ForkValidation(
-                    "fork init ledger records must use Thread scope".to_owned(),
-                ));
-            }
-            if !matches!(
-                record.stage,
-                agos_domain::CoreHookStage::ThreadInit | agos_domain::CoreHookStage::ForkInit
-            ) {
-                return Err(StorageError::ForkValidation(format!(
-                    "fork init cannot carry ledger stage {}",
-                    record.stage.as_str()
-                )));
-            }
+        if let EventPayload::ThreadHookExecuted(record) = &event.payload
+            && let Some(problem) = crate::ledger::fork_init_ledger_error(record)
+        {
+            return Err(StorageError::ForkValidation(problem));
         }
     }
     // `thread.forked` must appear exactly once; inner events after it are

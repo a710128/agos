@@ -9,6 +9,7 @@ mod codec;
 mod error;
 mod graph;
 mod json;
+mod ledger;
 mod projection;
 mod projection_events;
 mod query;

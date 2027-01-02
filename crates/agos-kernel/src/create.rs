@@ -62,11 +62,7 @@ impl Core {
         .with_plugins(registrations);
         if let Err(error) = self.stage_bot(record.clone()) {
             for instance in set.plugins.iter().rev() {
-                self.cleanup_plugin_resources(
-                    &bot_id,
-                    &instance.registration.plugin_id,
-                    "bot creation rollback",
-                );
+                self.deactivate_instance(&bot_id, instance, "bot creation rollback");
                 self.abort_opened_instance(
                     &bot_id,
                     instance,
@@ -92,11 +88,7 @@ impl Core {
     fn rollback_created_bot(&self, bot_id: &BotId) {
         let set = self.plugin_set_for_bot(bot_id);
         for instance in set.plugins.iter().rev() {
-            self.cleanup_plugin_resources(
-                bot_id,
-                &instance.registration.plugin_id,
-                "bot creation rollback",
-            );
+            self.deactivate_instance(bot_id, instance, "bot creation rollback");
         }
         let _ =
             self.shutdown_bot_plugins_reverse(bot_id, crate::plugins::ShutdownReason::BotDeleted);
@@ -211,14 +203,26 @@ impl Core {
             bot_priority,
             Arc::clone(&self.main_driver) as Arc<dyn ModelDriver>,
         );
-        let thread = Thread::try_new_root(config)?;
+        let thread = match Thread::try_new_root(config) {
+            Ok(thread) => thread,
+            Err(error) => {
+                self.cleanup_failed_thread_creation(bot_id, &thread_id, None);
+                return Err(error.into());
+            }
+        };
         let meta = ThreadMeta::root(bot_id.clone(), thread_id.clone(), base_priority);
-        let lock = self.bot_lifecycle_lock(bot_id);
-        let _guard = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.ensure_bot_admission(bot_id, generation)?;
-        self.register_new_thread(thread, meta, None, false, false)?;
+        let registration = {
+            let lock = self.bot_lifecycle_lock(bot_id);
+            let _guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.ensure_bot_admission(bot_id, generation)
+                .and_then(|()| self.register_new_thread(thread.clone(), meta, None, false, false))
+        };
+        if let Err(error) = registration {
+            self.cleanup_failed_thread_creation(bot_id, &thread_id, Some(&thread));
+            return Err(error);
+        }
         Ok(thread_id)
     }
 
@@ -348,9 +352,21 @@ impl Core {
         // Construction invokes Forking/ForkInit lifecycle hooks; keep the Bot
         // gate free so hooks can safely call host actions.
         let env = self.thread_env(env_driver);
-        let thread = Thread::from_fork_titled_owned(point, options, env, title, created_by_plugin)
-            .map_err(KernelError::Fork)?;
-        let thread_id = thread.id().clone();
+        let thread_id = self.ids.next_thread_id();
+        let thread = match Thread::from_fork_titled_owned_with_id(
+            thread_id.clone(),
+            point,
+            options,
+            env,
+            title,
+            created_by_plugin,
+        ) {
+            Ok(thread) => thread,
+            Err(error) => {
+                self.cleanup_failed_thread_creation(&bot_id, &thread_id, None);
+                return Err(KernelError::Fork(error));
+            }
+        };
         let parent = match ownership {
             Ownership::SourceSubthread => Some(source_meta.thread_id.clone()),
             Ownership::BotRootDetached => None,
@@ -378,19 +394,27 @@ impl Core {
             kind,
             status: agos_thread::LifecycleState::Active,
         };
-        let lock = self.bot_lifecycle_lock(&bot_id);
-        let _guard = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _ = self.validate_fork_target(&bot_id, &source_id, durability, ownership)?;
-        self.ensure_bot_admission(&bot_id, generation)?;
-        self.register_new_thread(
-            thread,
-            meta,
-            parent,
-            internal || has_tag || force_task,
-            durability == Durability::Ephemeral,
-        )?;
+        let registration = {
+            let lock = self.bot_lifecycle_lock(&bot_id);
+            let _guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (|| {
+                self.validate_fork_target(&bot_id, &source_id, durability, ownership)?;
+                self.ensure_bot_admission(&bot_id, generation)?;
+                self.register_new_thread(
+                    Arc::clone(&thread),
+                    meta,
+                    parent,
+                    internal || has_tag || force_task,
+                    durability == Durability::Ephemeral,
+                )
+            })()
+        };
+        if let Err(error) = registration {
+            self.cleanup_failed_thread_creation(&bot_id, &thread_id, Some(&thread));
+            return Err(error);
+        }
         Ok(thread_id)
     }
 
@@ -588,7 +612,13 @@ impl Core {
         config.task_tag = options.task_tag.clone();
         config.budgets = options.budgets.clone();
         config.created_by_plugin = created_by_plugin;
-        let thread = Thread::try_new_root(config)?;
+        let thread = match Thread::try_new_root(config) {
+            Ok(thread) => thread,
+            Err(error) => {
+                self.cleanup_failed_thread_creation(&spec.bot_id, &thread_id, None);
+                return Err(error.into());
+            }
+        };
         let meta = ThreadMeta::task(
             spec.bot_id.clone(),
             thread_id.clone(),
@@ -597,18 +627,26 @@ impl Core {
             options.task_tag.clone(),
             options.durability,
         );
-        let lock = self.bot_lifecycle_lock(&spec.bot_id);
-        let _guard = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.ensure_bot_admission(&spec.bot_id, generation)?;
-        self.register_new_thread(
-            thread,
-            meta,
-            None,
-            true,
-            options.durability == Durability::Ephemeral,
-        )?;
+        let registration = {
+            let lock = self.bot_lifecycle_lock(&spec.bot_id);
+            let _guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.ensure_bot_admission(&spec.bot_id, generation)
+                .and_then(|()| {
+                    self.register_new_thread(
+                        Arc::clone(&thread),
+                        meta,
+                        None,
+                        true,
+                        options.durability == Durability::Ephemeral,
+                    )
+                })
+        };
+        if let Err(error) = registration {
+            self.cleanup_failed_thread_creation(&spec.bot_id, &thread_id, Some(&thread));
+            return Err(error);
+        }
         Ok(thread_id)
     }
 
@@ -675,9 +713,6 @@ impl Core {
             directory.register_thread(meta)?;
         }
         self.registry_insert(Arc::clone(&thread));
-        if !ephemeral {
-            let _ = self.attach_storage_subscriber(&thread);
-        }
         if let Err(error) = self.scheduler_submit(SchedulerCommand::RegisterThread {
             thread_id: thread_id.clone(),
             parent,
@@ -686,10 +721,39 @@ impl Core {
             ephemeral,
         }) {
             self.registry_remove(&thread_id);
+            let mut directory = self
+                .directory
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            directory.rollback_new_thread(&thread_id);
             return Err(error);
+        }
+        if !ephemeral {
+            let _ = self.attach_storage_subscriber(&thread);
         }
         let _ = thread.publish_initial_batch();
         Ok(())
+    }
+
+    /// Clean up a thread that was constructed (and therefore ran plugin
+    /// lifecycle hooks) but never admitted or registered. Removes masks,
+    /// registry/subscription entries, and asks plugins to converge the failed
+    /// thread id; plugin `Creating`/`Forking` side effects must be idempotent
+    /// and cleanable via the data directory.
+    fn cleanup_failed_thread_creation(
+        &self,
+        bot_id: &BotId,
+        thread_id: &ThreadId,
+        thread: Option<&Arc<Thread>>,
+    ) {
+        if let Some(thread) = thread {
+            for subscription in self.take_subscriptions(thread_id) {
+                thread.unsubscribe(&subscription);
+            }
+        }
+        self.registry_remove(thread_id);
+        self.plugin_thread_closed(bot_id, thread_id);
+        self.plugin_converge_closed_threads_for_bot(bot_id, std::slice::from_ref(thread_id));
     }
 
     pub(crate) fn delete_bot_internal(
@@ -699,10 +763,12 @@ impl Core {
     ) -> Result<(), KernelError> {
         self.ensure_accepting()?;
         let lock = self.bot_admin_lock(bot_id);
+        // Admin lock is held through cascade and plugin shutdown so a
+        // concurrent second delete waits and returns only after convergence.
+        let _admin_guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let plan = {
-            let _guard = lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let Some(record) = self.bot_record(bot_id) else {
                 return Ok(());
             };
@@ -710,8 +776,9 @@ impl Core {
                 return Ok(());
             }
             // Gate: reject new threads, forks, sends, spawns and host actions
-            // for this bot immediately. Release both locks before waiting on
-            // any lane so ThreadClosed/TurnSettled hooks can call host actions.
+            // for this bot immediately. Release the short gate before waiting
+            // on any lane so ThreadClosed/TurnSettled hooks can call host
+            // actions (admin lock is never acquired by lane hooks).
             let gate = self.bot_lifecycle_lock(bot_id);
             let _gate_guard = gate
                 .lock()
@@ -748,8 +815,10 @@ impl Core {
             }
             plan
         };
-        // Both admin and admission locks are released before lane waits and
-        // plugin lifecycle callbacks.
+        // Short gate is released before waiting on lanes and plugin lifecycle
+        // callbacks. Deactivate every instance phase before cancelling owned
+        // resources so lane hooks cannot create new side effects.
+        self.mark_bot_instances_closing(bot_id);
         self.cancel_bot_plugin_work(bot_id);
         let _ = self.flush_storage();
         let mut first_error: Option<KernelError> = None;

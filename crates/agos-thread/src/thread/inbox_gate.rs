@@ -190,7 +190,15 @@ impl Thread {
         for hook in &hooks {
             proposals.extend(hook.special_proposals(&wake_ctx, SpecialBoundary::WakeSync));
         }
-        for proposal in special::filter_proposals(proposals, &history, Some(&effective_root), &[]) {
+        let (accepted, filter_diagnostics) =
+            special::filter_proposals(proposals, &history, Some(&effective_root), &[]);
+        for diagnostic in filter_diagnostics {
+            self.host.record_diagnostic(format!(
+                "plugin hook proposal rejected for thread {}: {diagnostic}",
+                self.id
+            ));
+        }
+        for proposal in accepted {
             if let Ok(message) = special::proposal_message(
                 &self.id,
                 self.host.ids().next_message_id(),
@@ -453,7 +461,7 @@ impl Thread {
     }
 
     fn activate_root_after_gate(self: &Arc<Self>, predicted_root: &RootTurnKey) {
-        let (batches, deadline, delivered_ids) = {
+        let (events, messages, deadline, delivered_ids, now) = {
             let mut state = self
                 .state
                 .lock()
@@ -562,7 +570,6 @@ impl Thread {
             if let Some(payload) = state_payload {
                 events.push(self.event(now, EventPayload::ThreadCoreStateUpdated(payload)));
             }
-            let batch = self.seal_durable(&mut state, events, messages);
             let active = ActiveRoot {
                 root: root.clone(),
                 turn_ids: Vec::new(),
@@ -579,14 +586,20 @@ impl Thread {
             state.active = Some(active);
             state.phase = ExecutionPhase::Working;
             let deadline = state.budgets.deadline_ms.map(|ms| (now, ms));
-            (vec![batch], deadline, delivered_ids)
+            (events, messages, deadline, delivered_ids, now)
         };
-        let (batches, deadline, delivered_ids) = (batches, deadline, delivered_ids);
+        let (events, messages, deadline, delivered_ids, now) =
+            (events, messages, deadline, delivered_ids, now);
         if let Some((now, ms)) = deadline {
             self.schedule_root_deadline(now, ms);
         }
-        self.publish(batches);
-        self.notify_inbox_delivered(&delivered_ids);
+        let observations: Vec<ObservationEvent> = delivered_ids
+            .iter()
+            .map(ObservationEvent::inbox_delivered)
+            .collect();
+        if let Some(batch) = self.complete_with_observations(events, messages, observations, now) {
+            self.publish(vec![batch]);
+        }
         self.begin_model_turn();
     }
 

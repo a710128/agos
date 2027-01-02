@@ -5,7 +5,7 @@
 
 use crate::core::Core;
 use crate::error::KernelError;
-use crate::plugin_host::PluginHostImpl;
+use crate::plugin_host::{PluginHostImpl, PluginPhase};
 use agos_bot::{CloseOp, CloseRequest};
 use agos_domain::{
     BotEventBatch, BotId, BotPluginRegisteredPayload, BotPluginRegistration,
@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 type PluginOpenValidation = (Vec<SystemSection>, Option<Arc<dyn ToolSource>>);
 
@@ -72,19 +72,13 @@ pub(crate) struct PluginGeneration {
     pub(crate) tool_sources: Vec<Arc<dyn ToolSource>>,
     pub(crate) plugins: Vec<Arc<BotPluginInstance>>,
 }
-impl PluginGeneration {
-    fn empty(generation: u64) -> Self {
-        let _ = generation;
+impl Default for PluginGeneration {
+    fn default() -> Self {
         Self {
             system_sections: Arc::from(Vec::new()),
             tool_sources: Vec::new(),
             plugins: Vec::new(),
         }
-    }
-}
-impl Default for PluginGeneration {
-    fn default() -> Self {
-        Self::empty(0)
     }
 }
 /// Current ordered plugin set + generation for one Bot.
@@ -119,12 +113,9 @@ impl BotPluginSet {
             plugins: self.plugins.clone(),
         });
     }
-    pub(crate) fn set_committed(&self, committed: bool) {
+    pub(crate) fn set_phase(&self, phase: PluginPhase) {
         for instance in &self.plugins {
-            instance
-                .host
-                .committed
-                .store(committed, std::sync::atomic::Ordering::SeqCst);
+            instance.host.set_phase(phase);
         }
     }
 }
@@ -137,7 +128,6 @@ pub(crate) struct PluginState {
     pub(crate) ever_registered: BTreeSet<(BotId, String)>,
     pub(crate) diagnostics: Vec<PluginDiagnostic>,
     pub(crate) next_generation: u64,
-    pub(crate) installed: bool,
 }
 impl Default for PluginState {
     fn default() -> Self {
@@ -149,7 +139,6 @@ impl Default for PluginState {
             ever_registered: BTreeSet::new(),
             diagnostics: Vec::new(),
             next_generation: 1,
-            installed: false,
         }
     }
 }
@@ -187,7 +176,6 @@ impl Core {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.registry = registry;
-        state.installed = true;
         Ok(())
     }
     pub(crate) fn set_default_plugins(&self, plugins: Vec<BotPluginRegistration>) {
@@ -281,7 +269,7 @@ impl Core {
             config: registration.config.clone(),
             data_dir: self.plugin_data_dir(bot_id, &registration.plugin_id),
             ids: Arc::clone(&self.ids),
-            committed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            phase: AtomicU8::new(PluginPhase::Open as u8),
             instance_id: NEXT_PLUGIN_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
         })
     }
@@ -426,8 +414,7 @@ impl Core {
         plugin: &Arc<dyn BotPlugin>,
         host: &Arc<PluginHostImpl>,
     ) {
-        host.committed
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        host.set_phase(PluginPhase::Closing);
         let ctx = ShutdownCtx {
             bot_id: bot_id.clone(),
             host: Arc::clone(host) as Arc<dyn PluginHost>,
@@ -474,12 +461,7 @@ impl Core {
         }
         if let Some(error) = first_error {
             for instance in set.plugins.iter().rev() {
-                let ctx = ShutdownCtx {
-                    bot_id: bot_id.clone(),
-                    host: Arc::clone(&instance.host) as Arc<dyn PluginHost>,
-                    reason: ShutdownReason::BotDeleted,
-                };
-                let _ = catch_unwind(AssertUnwindSafe(|| instance.plugin.shutdown(&ctx)));
+                self.abort_opened_instance(bot_id, instance, ShutdownReason::BotDeleted);
             }
             return Err(error);
         }
@@ -519,7 +501,7 @@ impl Core {
         set: &BotPluginSet,
         now: Timestamp,
     ) -> Result<(), KernelError> {
-        set.set_committed(true);
+        set.set_phase(PluginPhase::Committed);
         for instance in &set.plugins {
             let ctx = BotStartupCtx {
                 bot_id: bot_id.clone(),
@@ -576,12 +558,7 @@ impl Core {
             }
             if let Some(error) = first_error {
                 for instance in set.plugins.iter().rev() {
-                    let ctx = ShutdownCtx {
-                        bot_id: bot_id.clone(),
-                        host: Arc::clone(&instance.host) as Arc<dyn PluginHost>,
-                        reason: ShutdownReason::ServiceShutdown,
-                    };
-                    let _ = catch_unwind(AssertUnwindSafe(|| instance.plugin.shutdown(&ctx)));
+                    self.abort_opened_instance(bot_id, instance, ShutdownReason::ServiceShutdown);
                 }
                 return Err(error);
             }
@@ -692,6 +669,15 @@ impl Core {
             .diagnostics
             .clone()
     }
+    pub(crate) fn plugin_owned_timer_count(&self, bot_id: &BotId, plugin_id: &PluginId) -> usize {
+        self.plugin_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .owned_timers
+            .get(&(bot_id.clone(), plugin_id.as_str().to_owned()))
+            .map_or(0, BTreeSet::len)
+    }
+
     pub(crate) fn plugin_registrar_for_thread(
         &self,
         bot_id: &BotId,
@@ -720,25 +706,59 @@ impl Core {
             .plugin_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if mask.is_empty() {
-            if let Some(entry) = state
-                .thread_masks
-                .get_mut(&(bot_id.clone(), thread_id.clone()))
-            {
-                entry.remove(plugin_id.as_str());
-                if entry.is_empty() {
-                    state
-                        .thread_masks
-                        .remove(&(bot_id.clone(), thread_id.clone()));
-                }
-            }
-        } else {
-            state
-                .thread_masks
-                .entry((bot_id.clone(), thread_id.clone()))
-                .or_default()
-                .insert(plugin_id.as_str().to_owned(), mask);
-        }
+        set_thread_mask_in_state(&mut state, bot_id, thread_id, plugin_id, mask);
+    }
+
+    pub(crate) fn merge_thread_mask(
+        &self,
+        bot_id: &BotId,
+        thread_id: &ThreadId,
+        plugin_id: &PluginId,
+        mask: ThreadHookMask,
+    ) {
+        let mut state = self
+            .plugin_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = state
+            .thread_masks
+            .get(&(bot_id.clone(), thread_id.clone()))
+            .and_then(|masks| masks.get(plugin_id.as_str()))
+            .copied()
+            .unwrap_or_default();
+        set_thread_mask_in_state(
+            &mut state,
+            bot_id,
+            thread_id,
+            plugin_id,
+            current.union(mask),
+        );
+    }
+
+    pub(crate) fn subtract_thread_mask(
+        &self,
+        bot_id: &BotId,
+        thread_id: &ThreadId,
+        plugin_id: &PluginId,
+        mask: ThreadHookMask,
+    ) {
+        let mut state = self
+            .plugin_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = state
+            .thread_masks
+            .get(&(bot_id.clone(), thread_id.clone()))
+            .and_then(|masks| masks.get(plugin_id.as_str()))
+            .copied()
+            .unwrap_or_default();
+        set_thread_mask_in_state(
+            &mut state,
+            bot_id,
+            thread_id,
+            plugin_id,
+            current.difference(mask),
+        );
     }
 
     pub(crate) fn remove_thread_masks(&self, bot_id: &BotId, thread_id: &ThreadId) {
@@ -746,9 +766,7 @@ impl Core {
             .plugin_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state
-            .thread_masks
-            .remove(&(bot_id.clone(), thread_id.clone()));
+        remove_thread_masks_in_state(&mut state, bot_id, thread_id);
     }
 
     pub(crate) fn plugin_thread_closed(&self, bot_id: &BotId, thread_id: &ThreadId) {
@@ -786,7 +804,7 @@ impl Core {
             source,
             fork_point,
             fork_restore,
-            host: Arc::clone(&instance.host) as Arc<dyn PluginHost>,
+            host: instance.host.lifecycle_host() as Arc<dyn PluginHost>,
             now,
         };
         let result = catch_unwind(AssertUnwindSafe(|| {
@@ -826,10 +844,7 @@ impl Core {
         instance: &Arc<BotPluginInstance>,
         reason: ShutdownReason,
     ) {
-        instance
-            .host
-            .committed
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        instance.host.set_phase(PluginPhase::Closing);
         let ctx = ShutdownCtx {
             bot_id: bot_id.clone(),
             host: Arc::clone(&instance.host) as Arc<dyn PluginHost>,
@@ -843,19 +858,42 @@ impl Core {
             .plugin_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let keys: Vec<(BotId, ThreadId)> = state
+        let keys: Vec<ThreadId> = state
             .thread_masks
             .keys()
             .filter(|(mask_bot, _)| mask_bot == bot_id)
-            .cloned()
+            .map(|(_, thread_id)| thread_id.clone())
             .collect();
-        for key in keys {
-            if let Some(entry) = state.thread_masks.get_mut(&key) {
-                entry.remove(plugin_id.as_str());
-                if entry.is_empty() {
-                    state.thread_masks.remove(&key);
-                }
-            }
+        for thread_id in keys {
+            set_thread_mask_in_state(
+                &mut state,
+                bot_id,
+                &thread_id,
+                plugin_id,
+                ThreadHookMask::empty(),
+            );
+        }
+    }
+
+    /// Mark one plugin instance closing and cancel its resources. All
+    /// rollback/cleanup/shutdown paths must invalidate the host phase before
+    /// cancelling owned work so lane hooks cannot create new side effects.
+    pub(crate) fn deactivate_instance(
+        &self,
+        bot_id: &BotId,
+        instance: &Arc<BotPluginInstance>,
+        reason: &str,
+    ) {
+        instance.host.set_phase(PluginPhase::Closing);
+        self.cleanup_plugin_resources(bot_id, &instance.registration.plugin_id, reason);
+    }
+
+    /// Mark all current plugin instances of a Bot closing without cancelling
+    /// resources yet (used before Bot delete cancellation cascades).
+    pub(crate) fn mark_bot_instances_closing(&self, bot_id: &BotId) {
+        let set = self.plugin_set_for_bot(bot_id);
+        for instance in set.plugins {
+            instance.host.set_phase(PluginPhase::Closing);
         }
     }
 
@@ -894,6 +932,9 @@ impl Core {
                 .collect()
         };
         let instance = self.plugin_set_for_bot(bot_id).find(plugin_id);
+        if let Some(instance) = &instance {
+            instance.host.set_phase(PluginPhase::Closing);
+        }
         for thread_id in &owned {
             if let Some(instance) = &instance {
                 let _ = instance.plugin.cancel_thread_work(thread_id, reason, false);
@@ -1025,10 +1066,7 @@ impl Core {
                 &attached_masks,
                 new_set,
             );
-            instance
-                .host
-                .committed
-                .store(true, std::sync::atomic::Ordering::SeqCst);
+            instance.host.set_phase(PluginPhase::Committed);
         }
         // Post-swap startup so owned tasks see the new generation; the gate is
         // released while startup runs (host actions need the short gate).
@@ -1048,11 +1086,7 @@ impl Core {
                 })
                 .and_then(|result| result.map_err(KernelError::Plugin));
         if let Err(error) = startup_result {
-            self.cleanup_plugin_resources(
-                bot_id,
-                &registration.plugin_id,
-                "plugin registration rollback",
-            );
+            self.deactivate_instance(bot_id, &instance, "plugin registration rollback");
             self.rollback_registration_commit(
                 bot_id,
                 &instance.registration,
@@ -1077,11 +1111,7 @@ impl Core {
             .map_err(|error| KernelError::Batch(error.to_string()))
             .and_then(|batch| self.enqueue_bot_event_checked(batch));
         if let Err(error) = enqueue_result {
-            self.cleanup_plugin_resources(
-                bot_id,
-                &registration.plugin_id,
-                "plugin registration rollback",
-            );
+            self.deactivate_instance(bot_id, &instance, "plugin registration rollback");
             self.rollback_registration_commit(
                 bot_id,
                 &instance.registration,
@@ -1113,20 +1143,13 @@ impl Core {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for (thread_id, mask) in attached_masks {
-                if mask.is_empty() {
-                    if let Some(entry) = state
-                        .thread_masks
-                        .get_mut(&(bot_id.clone(), thread_id.clone()))
-                    {
-                        entry.remove(registration.plugin_id.as_str());
-                    }
-                } else {
-                    state
-                        .thread_masks
-                        .entry((bot_id.clone(), thread_id.clone()))
-                        .or_default()
-                        .insert(registration.plugin_id.as_str().to_owned(), *mask);
-                }
+                set_thread_mask_in_state(
+                    &mut state,
+                    bot_id,
+                    thread_id,
+                    &registration.plugin_id,
+                    *mask,
+                );
             }
             state
                 .ever_registered
@@ -1166,13 +1189,13 @@ impl Core {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for (thread_id, _mask) in attached_masks {
-                let key = (bot_id.clone(), thread_id.clone());
-                if let Some(entry) = state.thread_masks.get_mut(&key) {
-                    entry.remove(registration.plugin_id.as_str());
-                    if entry.is_empty() {
-                        state.thread_masks.remove(&key);
-                    }
-                }
+                set_thread_mask_in_state(
+                    &mut state,
+                    bot_id,
+                    thread_id,
+                    &registration.plugin_id,
+                    ThreadHookMask::empty(),
+                );
             }
             if !had_prior {
                 state
@@ -1228,14 +1251,10 @@ impl Core {
             .map_err(|error| KernelError::Batch(error.to_string()))?;
         self.enqueue_bot_event_checked(batch)?;
         // Stop this plugin's host mutations before cleanup cancels owned work.
-        instance
-            .host
-            .committed
-            .store(false, std::sync::atomic::Ordering::SeqCst);
         // Cleanup before state removal so the plugin set is still discoverable.
         // Admin lock is held, but the admission gate is free so lane hooks
         // can still call controlled host actions without ABBA deadlock.
-        self.cleanup_plugin_resources(bot_id, plugin_id, "plugin unregistered");
+        self.deactivate_instance(bot_id, &instance, "plugin unregistered");
         {
             let gate = self.bot_lifecycle_lock(bot_id);
             let _gate_guard = gate
@@ -1310,9 +1329,7 @@ impl Core {
                 .plugin_state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state
-                .thread_masks
-                .retain(|(mask_bot, _), _| mask_bot != bot_id);
+            clear_bot_thread_masks_in_state(&mut state, bot_id);
             let timer_keys: Vec<(BotId, String)> = state
                 .owned_timers
                 .keys()
@@ -1337,10 +1354,7 @@ impl Core {
             set.plugins.clone()
         };
         for instance in instances {
-            instance
-                .host
-                .committed
-                .store(false, std::sync::atomic::Ordering::SeqCst);
+            instance.host.set_phase(PluginPhase::Closing);
             if matches!(reason, ShutdownReason::BotDeleted) {
                 let ctx = BotDeleteCtx {
                     bot_id: bot_id.clone(),
@@ -1440,4 +1454,40 @@ impl Core {
             let _ = instance.plugin.converge_closed_threads(closed);
         }
     }
+}
+
+fn set_thread_mask_in_state(
+    state: &mut PluginState,
+    bot_id: &BotId,
+    thread_id: &ThreadId,
+    plugin_id: &PluginId,
+    mask: ThreadHookMask,
+) {
+    if mask.is_empty() {
+        let key = (bot_id.clone(), thread_id.clone());
+        if let Some(entry) = state.thread_masks.get_mut(&key) {
+            entry.remove(plugin_id.as_str());
+            if entry.is_empty() {
+                state.thread_masks.remove(&key);
+            }
+        }
+    } else {
+        state
+            .thread_masks
+            .entry((bot_id.clone(), thread_id.clone()))
+            .or_default()
+            .insert(plugin_id.as_str().to_owned(), mask);
+    }
+}
+
+fn remove_thread_masks_in_state(state: &mut PluginState, bot_id: &BotId, thread_id: &ThreadId) {
+    state
+        .thread_masks
+        .remove(&(bot_id.clone(), thread_id.clone()));
+}
+
+fn clear_bot_thread_masks_in_state(state: &mut PluginState, bot_id: &BotId) {
+    state
+        .thread_masks
+        .retain(|(mask_bot, _), _| mask_bot != bot_id);
 }

@@ -6,19 +6,17 @@ use crate::runtime::ToolRuntime;
 use crate::unavailable::core_state_for_unavailable_block;
 use agos_domain::{
     BotId, CoreThreadState, JsonValue, LogicalHistory, Message, PluginId, PluginVersion,
-    RootTurnKey, SpecialKind, SpecialPayload, ThreadId, Timestamp, ToolCallId,
+    RootTurnKey, SpecialKind, SpecialPayload, ThreadId, ToolCallId,
 };
-use agos_model::SystemSection;
 use agos_plugin::{
     BotDeleteCtx, BotPlugin, BotStartupCtx, Capability, CoreBlockProposal, HookOutcome,
     PluginBlockDraft, PluginError, PluginFactory, PluginHost, PluginManifest, PluginOpenCtx,
     PluginOpenError, ProposalSet, ShutdownCtx, ShutdownReason, ThreadHookCtx, ThreadHookMask,
-    ThreadHookRegistrar, ThreadHookStage, ThreadLifecycleCtx, ThreadLifecycleEvent,
+    ThreadHookRegistrar, ThreadHookStage, ThreadLifecycleCtx,
 };
 use agos_thread::{
     BusySnapshot, ContextHook, ExtError, ExtensionRuntime, IdleStatus, LedgerSource,
-    LifecycleObserver, OpaqueRow, RestoreCtx, SpecialBoundary, TaskContext, ThreadInfoView,
-    ToolSource, WakeCtx, WorkCounts,
+    LifecycleObserver, OpaqueRow, RestoreCtx, SpecialBoundary, ToolSource, WakeCtx, WorkCounts,
 };
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -75,11 +73,10 @@ impl PluginFactory for ToolsPluginFactory {
         agos_domain::validate_plugin_config(config).map_err(PluginError::invalid_config)
     }
 
-    fn open(&self, ctx: PluginOpenCtx) -> Result<Arc<dyn BotPlugin>, PluginOpenError> {
+    fn open(&self, _ctx: PluginOpenCtx) -> Result<Arc<dyn BotPlugin>, PluginOpenError> {
         Ok(Arc::new(ToolsPlugin {
             manifest: manifest(),
             runtime: Arc::clone(&self.runtime),
-            host: ctx.host,
         }))
     }
 }
@@ -104,7 +101,6 @@ impl LedgerSource for HostLedger {
 struct ToolsPlugin {
     manifest: PluginManifest,
     runtime: Arc<ToolRuntime>,
-    host: Arc<dyn PluginHost>,
 }
 
 fn previous_tool_unavailable(
@@ -318,23 +314,4 @@ impl BotPlugin for ToolsPlugin {
             )
         })
     }
-}
-
-// Keep the host field used for diagnostics/debug without exposing it.
-impl ToolsPlugin {
-    #[allow(dead_code)]
-    fn host_bot(&self) -> &BotId {
-        self.host.bot_id()
-    }
-}
-
-#[allow(dead_code)]
-fn _unused(
-    _: Option<SystemSection>,
-    _: Option<ThreadInfoView>,
-    _: Option<ThreadLifecycleEvent>,
-    _: Option<TaskContext>,
-    _: Option<Message>,
-    _: Option<Timestamp>,
-) {
 }

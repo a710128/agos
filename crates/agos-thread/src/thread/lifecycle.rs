@@ -43,16 +43,19 @@ impl Thread {
                 now,
                 EventPayload::ExecutionInterrupted(ExecutionInterruptedPayload { reason }),
             );
-            let batch = self.seal_durable(&mut state, vec![event], Vec::new());
-            Some((vec![batch], settled, cancel))
+            Some((vec![event], settled, cancel))
         };
-        if let Some((batches, settled, cancel)) = action {
+        if let Some((events, settled, cancel)) = action {
             self.cancel_root_deadline();
             if let Some(cancel) = cancel {
                 cancel.cancel();
             }
-            self.publish(batches);
-            self.notify_settled(settled);
+            let observations = vec![ObservationEvent::turn_settled(&settled)];
+            if let Some(batch) =
+                self.complete_with_observations(events, Vec::new(), observations, self.host.now())
+            {
+                self.publish(vec![batch]);
+            }
         }
     }
 
@@ -107,22 +110,20 @@ impl Thread {
         if let Some(cancel) = cancel {
             cancel.cancel();
         }
-        // Observation hooks and their ledger batches are published before the
-        // terminal event batch so storage validates them on the still-open thread.
-        if let Some(settled) = settled {
-            self.notify_settled(settled);
+        let mut observations = Vec::new();
+        if let Some(settled) = &settled {
+            observations.push(ObservationEvent::turn_settled(settled));
         }
         if notify_closed {
-            self.notify_closed();
+            observations.push(ObservationEvent::thread_closed());
         }
-        let batch = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.seal_durable(&mut state, events, Vec::new())
-        };
-        self.publish(vec![batch]);
+        // Observation hooks run before the terminal events become visible and
+        // their ledger events share the same durable batch.
+        if let Some(batch) =
+            self.complete_with_observations(events, Vec::new(), observations, self.host.now())
+        {
+            self.publish(vec![batch]);
+        }
     }
 
     /// Delete a thread after its Bot was already deleted by emitting only the
@@ -163,20 +164,18 @@ impl Thread {
         if let Some(cancel) = cancel {
             cancel.cancel();
         }
-        if let Some(settled) = settled {
-            self.notify_settled(settled);
+        let mut observations = Vec::new();
+        if let Some(settled) = &settled {
+            observations.push(ObservationEvent::turn_settled(settled));
         }
         if notify_closed {
-            self.notify_closed();
+            observations.push(ObservationEvent::thread_closed());
         }
-        let batch = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.seal_durable(&mut state, events, Vec::new())
-        };
-        self.publish(vec![batch]);
+        if let Some(batch) =
+            self.complete_with_observations(events, Vec::new(), observations, self.host.now())
+        {
+            self.publish(vec![batch]);
+        }
     }
 
     pub(super) fn handle_delete(self: &Arc<Self>, reason: Option<String>) {
@@ -236,20 +235,18 @@ impl Thread {
         if let Some(cancel) = cancel {
             cancel.cancel();
         }
-        if let Some(settled) = settled {
-            self.notify_settled(settled);
+        let mut observations = Vec::new();
+        if let Some(settled) = &settled {
+            observations.push(ObservationEvent::turn_settled(settled));
         }
         if notify_closed {
-            self.notify_closed();
+            observations.push(ObservationEvent::thread_closed());
         }
-        let batch = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.seal_durable(&mut state, events, Vec::new())
-        };
-        self.publish(vec![batch]);
+        if let Some(batch) =
+            self.complete_with_observations(events, Vec::new(), observations, self.host.now())
+        {
+            self.publish(vec![batch]);
+        }
     }
 
     /// Ephemeral retirement: run observation hooks in-process without storage
@@ -285,29 +282,17 @@ impl Thread {
         if let Some(cancel) = cancel {
             cancel.cancel();
         }
-        if let Some(settled) = settled {
-            self.notify_observation_hook(
-                ThreadHookStage::TurnSettled,
-                CoreHookScope::RootTurn {
-                    trigger_message_id: settled.root.trigger_message_id.clone(),
-                },
-                Some(&settled.root),
-                Some(&settled.root.trigger_message_id),
-                &[],
-                Some(&settled),
-                &[],
-            );
+        let mut observations = Vec::new();
+        if let Some(settled) = &settled {
+            observations.push(ObservationEvent::turn_settled(settled).ephemeral_plugin_only());
         }
         if notify_closed {
-            self.notify_observation_hook(
-                ThreadHookStage::ThreadClosed,
-                CoreHookScope::Thread,
-                None,
-                None,
-                &[],
-                None,
-                &[],
-            );
+            observations.push(ObservationEvent::thread_closed().ephemeral_plugin_only());
+        }
+        if let Some(batch) =
+            self.complete_with_observations(Vec::new(), Vec::new(), observations, self.host.now())
+        {
+            self.publish(vec![batch]);
         }
     }
 }

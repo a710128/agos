@@ -157,12 +157,19 @@ impl Thread {
                 proposals
                     .extend(hook.special_proposals(&wake_ctx, SpecialBoundary::FirstModelRequest));
             }
-            for proposal in special::filter_proposals(
+            let (accepted, filter_diagnostics) = special::filter_proposals(
                 proposals,
                 &history,
                 Some(&effective_root),
                 &delivered_ids,
-            ) {
+            );
+            for diagnostic in filter_diagnostics {
+                self.host.record_diagnostic(format!(
+                    "plugin hook proposal rejected for thread {}: {diagnostic}",
+                    self.id
+                ));
+            }
+            for proposal in accepted {
                 if let Ok(message) = special::proposal_message(
                     &self.id,
                     self.host.ids().next_message_id(),
@@ -346,13 +353,17 @@ impl Thread {
                     reason: "core_ledger_invalid".to_owned(),
                 }),
             );
-            let batch = self.seal_durable(&mut state, vec![event], Vec::new());
             let settled = Self::settled_from_active(&state, active, TurnOutcome::Failed);
-            (batch, settled)
+            (vec![event], settled)
         };
+        let (events, settled) = prepared;
         self.cancel_root_deadline();
-        self.publish(vec![prepared.0]);
-        self.notify_settled(prepared.1);
+        let observations = vec![ObservationEvent::turn_settled(&settled)];
+        if let Some(batch) =
+            self.complete_with_observations(events, Vec::new(), observations, self.host.now())
+        {
+            self.publish(vec![batch]);
+        }
         self.try_start_activation(true);
     }
 
@@ -366,7 +377,8 @@ impl Thread {
         };
         enum BeginOutcome {
             Settled {
-                batches: Vec<ThreadEventBatch>,
+                events: Vec<EventEnvelope>,
+                volatile: Option<ThreadEventBatch>,
                 settled: Box<TurnSettled>,
             },
             RequestSlot,
@@ -444,16 +456,13 @@ impl Thread {
                         }),
                     ),
                 ];
-                let durable = self.seal_durable(&mut state, events, Vec::new());
-                let volatile = self
-                    .seal_volatile(vec![self.event(
-                        now,
-                        EventPayload::TurnFailed(TurnFailedPayload {
-                            turn_id,
-                            error: error.clone(),
-                        }),
-                    )])
-                    .expect("turn failed event exists");
+                let volatile = self.seal_volatile(vec![self.event(
+                    now,
+                    EventPayload::TurnFailed(TurnFailedPayload {
+                        turn_id,
+                        error: error.clone(),
+                    }),
+                )]);
                 let settled = Self::settled_from_active(&state, active, TurnOutcome::Failed);
                 state.phase = ExecutionPhase::Idle;
                 state.active_tools.clear();
@@ -461,7 +470,8 @@ impl Thread {
                 state.terminal_error = Some(error.clone());
                 state.pending_error_for_user = Some(error);
                 BeginOutcome::Settled {
-                    batches: vec![durable, volatile],
+                    events,
+                    volatile,
                     settled: Box::new(settled),
                 }
             } else {
@@ -519,10 +529,27 @@ impl Thread {
             }
         };
         match outcome {
-            BeginOutcome::Settled { batches, settled } => {
+            BeginOutcome::Settled {
+                events,
+                volatile,
+                settled,
+            } => {
                 self.cancel_root_deadline();
+                let observations = vec![ObservationEvent::turn_settled(&settled)];
+                let durable = self.complete_with_observations(
+                    events,
+                    Vec::new(),
+                    observations,
+                    self.host.now(),
+                );
+                let mut batches = Vec::new();
+                if let Some(durable) = durable {
+                    batches.push(durable);
+                }
+                if let Some(volatile) = volatile {
+                    batches.push(volatile);
+                }
                 self.publish(batches);
-                self.notify_settled(*settled);
                 self.try_start_activation(true);
             }
             BeginOutcome::RequestSlot => {
@@ -850,7 +877,9 @@ impl Thread {
     ) {
         enum CompletedOutcome {
             Settled {
-                batches: Vec<ThreadEventBatch>,
+                events: Vec<EventEnvelope>,
+                messages: Vec<Message>,
+                volatile: Option<ThreadEventBatch>,
                 settled: Box<TurnSettled>,
             },
             StartTools {
@@ -1037,26 +1066,41 @@ impl Thread {
                         usage: None,
                     }),
                 )]);
-                let durable = self.seal_durable(&mut state, events, vec![reply]);
                 let settled = Self::settled_from_active(&state, active, TurnOutcome::Completed);
                 state.phase = ExecutionPhase::Idle;
                 state.active_tools.clear();
                 state.active_jobs.clear();
-                let mut batches = vec![durable];
-                if let Some(volatile) = volatile {
-                    batches.push(volatile);
-                }
                 CompletedOutcome::Settled {
-                    batches,
+                    events,
+                    messages: vec![reply],
+                    volatile,
                     settled: Box::new(settled),
                 }
             }
         };
         match outcome {
-            CompletedOutcome::Settled { batches, settled } => {
+            CompletedOutcome::Settled {
+                events,
+                messages,
+                volatile,
+                settled,
+            } => {
                 self.cancel_root_deadline();
+                let observations = vec![ObservationEvent::turn_settled(&settled)];
+                let durable = self.complete_with_observations(
+                    events,
+                    messages,
+                    observations,
+                    self.host.now(),
+                );
+                let mut batches = Vec::new();
+                if let Some(durable) = durable {
+                    batches.push(durable);
+                }
+                if let Some(volatile) = volatile {
+                    batches.push(volatile);
+                }
                 self.publish(batches);
-                self.notify_settled(*settled);
                 self.try_start_activation(true);
             }
             CompletedOutcome::StartTools { batches } => {
@@ -1077,7 +1121,8 @@ impl Thread {
                 delay_ms: u64,
             },
             Settled {
-                batches: Vec<ThreadEventBatch>,
+                events: Vec<EventEnvelope>,
+                volatile: ThreadEventBatch,
                 settled: Box<TurnSettled>,
             },
         }
@@ -1171,7 +1216,6 @@ impl Thread {
                     _ => unreachable!("validated model-in-flight phase"),
                 };
                 turn.requested_committed = true;
-                let durable = self.seal_durable(&mut state, durable_events, Vec::new());
                 let volatile = self
                     .seal_volatile(volatile_events)
                     .expect("turn failed event exists");
@@ -1186,7 +1230,8 @@ impl Thread {
                 state.terminal_error = Some(error_ref.clone());
                 state.pending_error_for_user = Some(error_ref);
                 Action::Settled {
-                    batches: vec![durable, volatile],
+                    events: durable_events,
+                    volatile,
                     settled: Box::new(settled),
                 }
             }
@@ -1197,10 +1242,25 @@ impl Thread {
                     + std::time::Duration::from_millis(delay_ms.min(60_000));
                 self.host.schedule_retry(self.id.clone(), at);
             }
-            Action::Settled { batches, settled } => {
+            Action::Settled {
+                events,
+                volatile,
+                settled,
+            } => {
                 self.cancel_root_deadline();
+                let observations = vec![ObservationEvent::turn_settled(&settled)];
+                let durable = self.complete_with_observations(
+                    events,
+                    Vec::new(),
+                    observations,
+                    self.host.now(),
+                );
+                let mut batches = Vec::new();
+                if let Some(durable) = durable {
+                    batches.push(durable);
+                }
+                batches.push(volatile);
                 self.publish(batches);
-                self.notify_settled(*settled);
                 self.try_start_activation(true);
             }
         }
@@ -1570,7 +1630,7 @@ impl Thread {
     }
 
     pub(super) fn deliver_steers_at_boundary(self: &Arc<Self>) {
-        let delivered = {
+        let prepared = {
             let mut state = self
                 .state
                 .lock()
@@ -1670,17 +1730,21 @@ impl Thread {
             if let Some(payload) = state_payload {
                 events.push(self.event(now, EventPayload::ThreadCoreStateUpdated(payload)));
             }
-            let batch = self.seal_durable(&mut state, events, messages);
             if let Some(active) = state.active.as_mut() {
                 active.message_ids.extend(delivered_ids.clone());
                 active.message_ids.extend(extra_ids);
                 active.consumed_for_new_turn.extend(delivered_ids.clone());
             }
-            (batch, delivered_ids)
+            (events, messages, delivered_ids, now)
         };
-        let (batch, delivered_ids) = delivered;
-        self.publish(vec![batch]);
-        self.notify_inbox_delivered(&delivered_ids);
+        let (events, messages, delivered_ids, now) = prepared;
+        let observations: Vec<ObservationEvent> = delivered_ids
+            .iter()
+            .map(ObservationEvent::inbox_delivered)
+            .collect();
+        if let Some(batch) = self.complete_with_observations(events, messages, observations, now) {
+            self.publish(vec![batch]);
+        }
     }
 }
 

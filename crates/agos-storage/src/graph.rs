@@ -417,185 +417,20 @@ pub(crate) fn validate_history_graph_conn(conn: &Connection) -> Result<(), Stora
                     "thread_hook_ledger row belongs to a missing thread",
                 ));
             }
-            let scope = match scope_kind.as_str() {
-                "thread" if scope_id.is_empty() => agos_domain::CoreHookScope::Thread,
-                "root_turn" => agos_domain::CoreHookScope::RootTurn {
-                    trigger_message_id: agos_domain::MessageId::parse(&scope_id).map_err(
-                        |error| {
-                            StorageError::corrupt(
-                                Some(&parsed),
-                                None,
-                                format!("invalid ledger root_turn trigger id: {error}"),
-                            )
-                        },
-                    )?,
-                },
-                "message" => agos_domain::CoreHookScope::Message {
-                    message_id: agos_domain::MessageId::parse(&scope_id).map_err(|error| {
-                        StorageError::corrupt(
-                            Some(&parsed),
-                            None,
-                            format!("invalid ledger message id: {error}"),
-                        )
-                    })?,
-                },
-                other => {
-                    return Err(StorageError::corrupt(
-                        Some(&parsed),
-                        None,
-                        format!("invalid thread_hook_ledger scope kind {other:?}"),
-                    ));
-                }
-            };
-            let decode_stage = |raw: &str| match raw {
-                "thread_init" => Ok(agos_domain::CoreHookStage::ThreadInit),
-                "fork_init" => Ok(agos_domain::CoreHookStage::ForkInit),
-                "first_model_request" => Ok(agos_domain::CoreHookStage::FirstModelRequest),
-                "restart_recovery" => Ok(agos_domain::CoreHookStage::RestartRecovery),
-                "turn_settled" => Ok(agos_domain::CoreHookStage::TurnSettled),
-                "thread_closed" => Ok(agos_domain::CoreHookStage::ThreadClosed),
-                "inbox_delivered" => Ok(agos_domain::CoreHookStage::InboxDelivered),
-                other => Err(StorageError::corrupt(
-                    Some(&parsed),
-                    None,
-                    format!("invalid thread_hook_ledger stage {other:?}"),
-                )),
-            };
-            let stage_parsed = decode_stage(&stage)?;
-            let owner = match owner_kind.as_str() {
-                "core" => agos_domain::CoreHookOwner::Core {
-                    stage: decode_stage(&owner_id)?,
-                },
-                "plugin" => {
-                    agos_domain::PluginId::new(owner_id.clone()).map_err(|error| {
-                        StorageError::corrupt(
-                            Some(&parsed),
-                            None,
-                            format!("invalid thread_hook_ledger plugin id: {error}"),
-                        )
-                    })?;
-                    agos_domain::CoreHookOwner::Plugin {
-                        plugin_id: owner_id.clone(),
-                    }
-                }
-                other => {
-                    return Err(StorageError::corrupt(
-                        Some(&parsed),
-                        None,
-                        format!("invalid thread_hook_ledger owner kind {other:?}"),
-                    ));
-                }
-            };
-            let occurrence = u32::try_from(occurrence).map_err(|_| {
-                StorageError::corrupt(
-                    Some(&parsed),
-                    None,
-                    "invalid thread_hook_ledger occurrence".to_owned(),
-                )
-            })?;
-            let outcome = match outcome.as_str() {
-                "empty" => agos_domain::CoreHookOutcome::Empty,
-                "appended" => agos_domain::CoreHookOutcome::Appended,
-                "gate_proceed" => agos_domain::CoreHookOutcome::GateProceed,
-                "gate_pending" => agos_domain::CoreHookOutcome::GatePending,
-                "observed" => agos_domain::CoreHookOutcome::Observed,
-                "failed" => agos_domain::CoreHookOutcome::Failed,
-                other => {
-                    return Err(StorageError::corrupt(
-                        Some(&parsed),
-                        None,
-                        format!("invalid thread_hook_ledger outcome {other:?}"),
-                    ));
-                }
-            };
-            let block_value = json::parse(&block_ids_json).map_err(|error| {
-                StorageError::corrupt(
-                    Some(&parsed),
-                    None,
-                    format!("invalid thread_hook_ledger block_ids json: {error}"),
-                )
-            })?;
-            let agos_domain::JsonValue::Array(items) = block_value else {
-                return Err(StorageError::corrupt(
-                    Some(&parsed),
-                    None,
-                    "thread_hook_ledger block_ids must be an array".to_owned(),
-                ));
-            };
-            let mut block_ids = Vec::new();
-            for item in items {
-                let agos_domain::JsonValue::String(id) = item else {
-                    return Err(StorageError::corrupt(
-                        Some(&parsed),
-                        None,
-                        "thread_hook_ledger block_ids items must be strings".to_owned(),
-                    ));
-                };
-                let block_id = agos_domain::MessageId::parse(&id).map_err(|error| {
-                    StorageError::corrupt(
-                        Some(&parsed),
-                        None,
-                        format!("invalid thread_hook_ledger block id: {error}"),
-                    )
-                })?;
-                if !crate::projection::logical_message_exists(conn, &parsed, &block_id).map_err(
-                    |error| {
-                        StorageError::corrupt(
-                            Some(&parsed),
-                            None,
-                            format!("failed to resolve ledger block reference: {error}"),
-                        )
-                    },
-                )? {
-                    return Err(StorageError::corrupt(
-                        Some(&parsed),
-                        None,
-                        format!("thread_hook_ledger block reference {block_id} is missing"),
-                    ));
-                }
-                block_ids.push(block_id);
-            }
-            let target = match &scope {
-                agos_domain::CoreHookScope::Thread => None,
-                agos_domain::CoreHookScope::RootTurn { trigger_message_id } => {
-                    Some(trigger_message_id)
-                }
-                agos_domain::CoreHookScope::Message { message_id } => Some(message_id),
-            };
-            if let Some(target) = target
-                && !crate::projection::logical_message_exists(conn, &parsed, target).map_err(
-                    |error| {
-                        StorageError::corrupt(
-                            Some(&parsed),
-                            None,
-                            format!("failed to resolve ledger scope target: {error}"),
-                        )
-                    },
-                )?
-            {
-                return Err(StorageError::corrupt(
-                    Some(&parsed),
-                    None,
-                    format!(
-                        "thread_hook_ledger scope target {target} is not in thread logical history"
-                    ),
-                ));
-            }
-            agos_domain::CoreHookExecution::new(
-                scope,
-                owner,
-                stage_parsed,
+            let record = crate::ledger::decode_ledger_row(
+                &parsed,
+                &scope_kind,
+                &scope_id,
+                &owner_kind,
+                &owner_id,
+                &stage,
                 occurrence,
-                outcome,
-                block_ids,
-            )
-            .map_err(|error| {
-                StorageError::corrupt(
-                    Some(&parsed),
-                    None,
-                    format!("invalid thread_hook_ledger record: {error}"),
-                )
-            })?;
+                &outcome,
+                &block_ids_json,
+            )?;
+            if let Some(problem) = crate::ledger::ledger_target_problem(conn, &parsed, &record)? {
+                return Err(StorageError::corrupt(Some(&parsed), None, problem));
+            }
         }
     }
     // Core-owned structured state validation.
@@ -634,45 +469,9 @@ pub(crate) fn validate_history_graph_conn(conn: &Connection) -> Result<(), Stora
                     format!("invalid thread_core_state record: {error}"),
                 )
             })?;
-            for (user_message, context_message) in &state.error_context_attached {
-                for target in [user_message, context_message] {
-                    if !crate::projection::logical_message_exists(conn, &parsed, target).map_err(
-                        |error| {
-                            StorageError::corrupt(
-                                Some(&parsed),
-                                None,
-                                format!("failed to resolve core state target: {error}"),
-                            )
-                        },
-                    )? {
-                        return Err(StorageError::corrupt(
-                            Some(&parsed),
-                            None,
-                            format!(
-                                "thread_core_state target {target} is not in thread logical history"
-                            ),
-                        ));
-                    }
-                }
-            }
-            for trigger in state.restart_recovery.keys() {
-                if !crate::projection::logical_message_exists(conn, &parsed, trigger).map_err(
-                    |error| {
-                        StorageError::corrupt(
-                            Some(&parsed),
-                            None,
-                            format!("failed to resolve core recovery trigger: {error}"),
-                        )
-                    },
-                )? {
-                    return Err(StorageError::corrupt(
-                        Some(&parsed),
-                        None,
-                        format!(
-                            "thread_core_state recovery trigger {trigger} is not in thread logical history"
-                        ),
-                    ));
-                }
+            if let Some(problem) = crate::ledger::core_state_target_problem(conn, &parsed, &state)?
+            {
+                return Err(StorageError::corrupt(Some(&parsed), None, problem));
             }
         }
     }

@@ -27,6 +27,46 @@ pub enum CoreHookScope {
     },
 }
 
+impl CoreHookScope {
+    /// Stable scope kind token.
+    pub const fn kind_str(&self) -> &'static str {
+        match self {
+            Self::Thread => "thread",
+            Self::RootTurn { .. } => "root_turn",
+            Self::Message { .. } => "message",
+        }
+    }
+
+    /// Scope target identifier (`trigger_message_id` or `message_id`), if any.
+    pub fn target_id(&self) -> Option<&str> {
+        match self {
+            Self::Thread => None,
+            Self::RootTurn { trigger_message_id } => Some(trigger_message_id.as_str()),
+            Self::Message { message_id } => Some(message_id.as_str()),
+        }
+    }
+
+    /// Row columns `(scope_kind, scope_id)` used by storage projections.
+    pub fn columns(&self) -> (&'static str, &str) {
+        (self.kind_str(), self.target_id().unwrap_or(""))
+    }
+
+    /// Parse row columns into a validated scope.
+    pub fn from_columns(kind: &str, id: &str) -> Result<Self, String> {
+        match kind {
+            "thread" if id.is_empty() => Ok(Self::Thread),
+            "thread" => Err("thread scope must have an empty scope id".to_owned()),
+            "root_turn" => MessageId::parse(id)
+                .map(|trigger_message_id| Self::RootTurn { trigger_message_id })
+                .map_err(|error| format!("invalid ledger root_turn trigger id: {error}")),
+            "message" => MessageId::parse(id)
+                .map(|message_id| Self::Message { message_id })
+                .map_err(|error| format!("invalid ledger message id: {error}")),
+            other => Err(format!("invalid ledger scope kind {other:?}")),
+        }
+    }
+}
+
 /// Core-defined stage recorded in the execution ledger (once/auto-skip stages only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -70,6 +110,25 @@ impl CoreHookStage {
     pub const fn inherits_on_fork(self) -> bool {
         matches!(self, Self::ThreadInit)
     }
+
+    /// Whether this stage may appear in a fork init batch.
+    pub const fn allowed_in_fork_init(self) -> bool {
+        matches!(self, Self::ThreadInit | Self::ForkInit)
+    }
+
+    /// Parse a stable snake_case stage token.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "thread_init" => Some(Self::ThreadInit),
+            "fork_init" => Some(Self::ForkInit),
+            "first_model_request" => Some(Self::FirstModelRequest),
+            "restart_recovery" => Some(Self::RestartRecovery),
+            "turn_settled" => Some(Self::TurnSettled),
+            "thread_closed" => Some(Self::ThreadClosed),
+            "inbox_delivered" => Some(Self::InboxDelivered),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for CoreHookStage {
@@ -108,6 +167,27 @@ impl CoreHookOwner {
         match self {
             Self::Core { stage } => stage.as_str(),
             Self::Plugin { plugin_id } => plugin_id.as_str(),
+        }
+    }
+
+    /// Row columns `(owner_kind, owner_id)` used by storage projections.
+    pub fn columns(&self) -> (&'static str, &str) {
+        (self.kind(), self.id())
+    }
+
+    /// Parse row columns into a validated owner.
+    pub fn from_columns(kind: &str, id: &str) -> Result<Self, String> {
+        match kind {
+            "core" => CoreHookStage::parse(id)
+                .map(|stage| Self::Core { stage })
+                .ok_or_else(|| format!("invalid core owner stage {id:?}")),
+            "plugin" => {
+                PluginId::new(id.to_owned()).map_err(|error| error.to_string())?;
+                Ok(Self::Plugin {
+                    plugin_id: id.to_owned(),
+                })
+            }
+            other => Err(format!("invalid ledger owner kind {other:?}")),
         }
     }
 
@@ -153,6 +233,21 @@ impl CoreHookOutcome {
             Self::GatePending => "gate_pending",
             Self::Observed => "observed",
             Self::Failed => "failed",
+        }
+    }
+}
+
+impl CoreHookOutcome {
+    /// Parse a stable snake_case outcome token.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "empty" => Some(Self::Empty),
+            "appended" => Some(Self::Appended),
+            "gate_proceed" => Some(Self::GateProceed),
+            "gate_pending" => Some(Self::GatePending),
+            "observed" => Some(Self::Observed),
+            "failed" => Some(Self::Failed),
+            _ => None,
         }
     }
 }
@@ -206,6 +301,11 @@ impl CoreHookExecution {
         };
         record.validate()?;
         Ok(record)
+    }
+
+    /// Whether this record is inherited by forks (Thread scope core stages).
+    pub fn inherits_on_fork(&self) -> bool {
+        matches!(self.scope, CoreHookScope::Thread) && self.stage.inherits_on_fork()
     }
 
     /// Validate stage/owner/scope/block reference rules.

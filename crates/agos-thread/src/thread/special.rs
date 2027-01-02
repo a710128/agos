@@ -6,8 +6,8 @@ use crate::plugin_hooks::{
     ThreadHookStage,
 };
 use agos_domain::{
-    CoreHookOutcome, EventPayload, ItemType, PluginBlockPayload, SpecialBlock, SpecialBlockError,
-    SpecialKind, SpecialPayload, validate_special_message,
+    CoreHookOutcome, EventPayload, ItemType, SpecialBlock, SpecialBlockError, SpecialKind,
+    SpecialPayload, validate_special_message,
 };
 use std::collections::BTreeSet;
 
@@ -47,6 +47,11 @@ pub(crate) fn proposal_message(
     proposal: &SpecialBlockProposal,
     created_at: Timestamp,
 ) -> Result<Message, SpecialBlockError> {
+    if matches!(proposal.payload, SpecialPayload::Plugin(_)) {
+        return Err(SpecialBlockError::new(
+            "legacy hook proposals cannot carry Plugin payloads; use PluginBlockDraft",
+        ));
+    }
     build_special_message(
         thread_id,
         id,
@@ -106,12 +111,23 @@ pub(crate) fn filter_proposals(
     _history: &LogicalHistory,
     _root_trigger: Option<&MessageId>,
     _delivered_message_ids: &[MessageId],
-) -> Vec<SpecialBlockProposal> {
+) -> (Vec<SpecialBlockProposal>, Vec<String>) {
     let mut accepted: Vec<SpecialBlockProposal> = Vec::new();
+    let mut diagnostics: Vec<String> = Vec::new();
     for proposal in proposals {
+        if matches!(proposal.payload, SpecialPayload::Plugin(_)) {
+            diagnostics.push(
+                "legacy hook proposal rejected: Plugin payload requires PluginBlockDraft and SpecialBlocks capability"
+                    .to_owned(),
+            );
+            continue;
+        }
         let block = match SpecialBlock::new(proposal.payload.clone(), proposal.provenance.clone()) {
             Ok(block) => block,
-            Err(_) => continue,
+            Err(error) => {
+                diagnostics.push(format!("legacy hook proposal rejected: {error}"));
+                continue;
+            }
         };
         let message = Message::from_parts(
             placeholder_id(),
@@ -124,7 +140,8 @@ pub(crate) fn filter_proposals(
             None,
             Timestamp::from_unix_millis(0),
         );
-        if validate_special_message(&message).is_err() {
+        if let Err(error) = validate_special_message(&message) {
+            diagnostics.push(format!("legacy hook proposal rejected: {error}"));
             continue;
         }
         if accepted.iter().any(|existing| {
@@ -136,7 +153,7 @@ pub(crate) fn filter_proposals(
         }
         accepted.push(proposal);
     }
-    accepted
+    (accepted, diagnostics)
 }
 
 /// Accepted plugin hook result ready for lane batch insertion.
@@ -227,20 +244,19 @@ fn collect_plugin_blocks(
         plugin_id: plugin_id.to_owned(),
     };
     for draft in drafts {
-        let body = agos_domain::sanitize_special_text(&draft.body);
-        let payload = match PluginBlockPayload::new(
-            plugin_id.to_owned(),
+        let block = match agos_domain::build_plugin_block(
+            plugin_id,
             draft.plugin_kind,
-            body,
+            &draft.body,
             draft.data,
         ) {
-            Ok(payload) => payload,
+            Ok(block) => block,
             Err(error) => {
                 diagnostics.push(format!("invalid plugin block draft: {error}"));
                 continue;
             }
         };
-        let special = SpecialPayload::Plugin(payload.clone());
+        let special = block.payload.clone();
         if seen
             .iter()
             .any(|(existing_source, existing_provenance, existing_payload)| {
@@ -284,10 +300,10 @@ fn accept_proposal_set(
     seen: &mut Vec<(MessageSource, Provenance, SpecialPayload)>,
     messages: &mut Vec<Message>,
     diagnostics: &mut Vec<String>,
-) -> bool {
+) {
     if let Err(error) = agos_domain::validate_plugin_id(plugin_id) {
         diagnostics.push(format!("invalid plugin block owner: {error}"));
-        return false;
+        return;
     }
     if special_blocks {
         collect_plugin_blocks(
@@ -318,7 +334,6 @@ fn accept_proposal_set(
         messages,
         diagnostics,
     );
-    !messages.is_empty()
 }
 
 /// Validate plugin hook results for one boundary, build canonical core block
@@ -358,7 +373,6 @@ pub(crate) fn accept_plugin_results(
         let special_blocks = result.special_blocks;
         let mut messages = Vec::new();
         let mut diagnostics = Vec::new();
-        let mut produced = false;
         if result.failed {
             diagnostics.push(
                 result
@@ -382,7 +396,7 @@ pub(crate) fn accept_plugin_results(
                     | ThreadHookStage::FirstModelRequest,
                     HookOutcome::Propose(set),
                 ) => {
-                    produced = accept_proposal_set(
+                    accept_proposal_set(
                         set,
                         &owner_plugin_id,
                         special_blocks,
@@ -401,7 +415,7 @@ pub(crate) fn accept_plugin_results(
                         blocks: fork.blocks,
                         core_blocks: fork.core_blocks,
                     };
-                    produced = accept_proposal_set(
+                    accept_proposal_set(
                         set,
                         &owner_plugin_id,
                         special_blocks,
@@ -442,7 +456,7 @@ pub(crate) fn accept_plugin_results(
                 | ThreadHookStage::InboxDelivered
         ) {
             CoreHookOutcome::Observed
-        } else if produced || !messages.is_empty() {
+        } else if !messages.is_empty() {
             CoreHookOutcome::Appended
         } else {
             CoreHookOutcome::Empty
@@ -584,6 +598,38 @@ mod plugin_proposal_tests {
                 .any(|diagnostic| diagnostic.contains("PluginBlockDraft")),
             "diagnostics: {diagnostics:?}"
         );
+    }
+
+    #[test]
+    fn inv_plg_5_plg_8_legacy_hook_proposal_cannot_carry_plugin_payload() {
+        let payload =
+            PluginBlockPayload::new("other", "other.notice", "forged legacy", None).unwrap();
+        let proposal = SpecialBlockProposal::new(
+            MessageSource::Plugin {
+                plugin_id: "other".to_owned(),
+            },
+            Provenance::Plugin {
+                plugin_id: "other".to_owned(),
+            },
+            SpecialPayload::Plugin(payload),
+        );
+        let history = LogicalHistory::from_head(None);
+        let (accepted, diagnostics) = filter_proposals(vec![proposal.clone()], &history, None, &[]);
+        assert!(accepted.is_empty());
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.contains("PluginBlockDraft")),
+            "diagnostics: {diagnostics:?}"
+        );
+        let error = proposal_message(
+            &thread_id(),
+            placeholder_id(),
+            &proposal,
+            Timestamp::from_unix_millis(1),
+        )
+        .expect_err("proposal_message must reject Plugin payload");
+        assert!(error.as_str().contains("Plugin"), "error: {error}");
     }
 
     #[test]

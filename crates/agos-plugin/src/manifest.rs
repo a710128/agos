@@ -108,20 +108,6 @@ pub enum PluginOpenError {
     Degraded(PluginError),
 }
 
-impl PluginOpenError {
-    /// Whether this open error is fatal.
-    pub fn is_fatal(&self) -> bool {
-        matches!(self, Self::Fatal(_))
-    }
-
-    /// Borrow the underlying plugin error.
-    pub fn error(&self) -> &PluginError {
-        match self {
-            Self::Fatal(error) | Self::Degraded(error) => error,
-        }
-    }
-}
-
 impl std::fmt::Display for PluginOpenError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

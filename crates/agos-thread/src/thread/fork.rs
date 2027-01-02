@@ -55,6 +55,21 @@ impl Thread {
         created_by_plugin: Option<PluginId>,
     ) -> Result<Arc<Thread>, ForkError> {
         let thread_id = env.host.ids().next_thread_id();
+        Self::from_fork_titled_owned_with_id(thread_id, point, opts, env, title, created_by_plugin)
+    }
+
+    /// Construct a fork thread using a caller-preallocated thread id.
+    ///
+    /// Used by the kernel so failed lifecycle/admission paths can clean up the
+    /// known thread id (masks, subscriptions, plugin convergence).
+    pub fn from_fork_titled_owned_with_id(
+        thread_id: ThreadId,
+        point: ForkPoint,
+        opts: ForkOptions,
+        env: ThreadEnv,
+        title: Option<String>,
+        created_by_plugin: Option<PluginId>,
+    ) -> Result<Arc<Thread>, ForkError> {
         let created_at = env.host.now();
         let max_model_retries = env.max_model_retries;
         let priority = resolve_priority(&point, &opts);
@@ -72,9 +87,7 @@ impl Thread {
         let inherited_ledger: Vec<CoreHookExecution> = point
             .core_ledger
             .iter()
-            .filter(|record| {
-                matches!(record.scope, CoreHookScope::Thread) && record.stage.inherits_on_fork()
-            })
+            .filter(|record| record.inherits_on_fork())
             .cloned()
             .collect();
         let mut core_state: CoreThreadState = point.core_state.for_fork();
@@ -427,7 +440,14 @@ impl Thread {
             for hook in &env.hooks.context_hooks {
                 proposals.extend(hook.special_proposals(&wake_ctx, SpecialBoundary::ForkInit));
             }
-            for proposal in special::filter_proposals(proposals, &fork_history, None, &[]) {
+            let (accepted, filter_diagnostics) =
+                special::filter_proposals(proposals, &fork_history, None, &[]);
+            for diagnostic in filter_diagnostics {
+                env.host.record_diagnostic(format!(
+                    "plugin hook proposal rejected for thread {thread_id}: {diagnostic}"
+                ));
+            }
+            for proposal in accepted {
                 append_special(
                     proposal.payload.clone(),
                     proposal.source,
@@ -617,6 +637,9 @@ impl Thread {
             hook_host: env.hook_host,
             driver,
             initial_batch: Mutex::new(Some(initial_batch)),
+            capture_waiters: std::sync::atomic::AtomicUsize::new(0),
+            pending_preview: Mutex::new(None),
+            pending_legacy_observers: Mutex::new(Vec::new()),
         }))
     }
 
@@ -631,6 +654,11 @@ impl Thread {
 
     /// Capture an immutable fork point from the current state.
     pub fn capture_fork_point(&self) -> ForkPoint {
+        let preview = self
+            .pending_preview
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let state = self
             .state
             .lock()
@@ -677,7 +705,7 @@ impl Thread {
         ForkPoint {
             source: state.id.clone(),
             bot: state.bot_id.clone(),
-            head: state.chain.head.clone(),
+            head: preview.or_else(|| state.chain.head.clone()),
             open_tools,
             open_turns,
             active_jobs: state.active_jobs.clone(),
@@ -691,7 +719,23 @@ impl Thread {
     /// Capture a fork point through the source lane.
     pub fn capture_fork_point_via_lane(self: &Arc<Self>) -> ForkPoint {
         let (tx, rx) = sync_channel(1);
+        self.capture_waiters.fetch_add(1, Ordering::SeqCst);
+        struct WaiterGuard<'a>(&'a AtomicUsize);
+        impl Drop for WaiterGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let _guard = WaiterGuard(&self.capture_waiters);
         self.push_lane(LaneMessage::CaptureReply { reply: tx });
         rx.recv().expect("lane dropped capture reply")
+    }
+
+    /// Number of callers currently waiting for a lane fork-point capture.
+    ///
+    /// Deterministic synchronization hook for tests and diagnostics.
+    #[doc(hidden)]
+    pub fn capture_fork_waiters(&self) -> usize {
+        self.capture_waiters.load(Ordering::SeqCst)
     }
 }

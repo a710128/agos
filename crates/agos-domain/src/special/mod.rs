@@ -901,6 +901,26 @@ impl PluginBlockPayload {
     }
 }
 
+/// Build one validated canonical Plugin special block with sanitized body.
+///
+/// Shared by kernel `enqueue_plugin_block` and thread hook draft collection so
+/// both paths apply identical sanitize -> payload -> provenance ordering.
+pub fn build_plugin_block(
+    plugin_id: &str,
+    plugin_kind: impl Into<String>,
+    body: &str,
+    data: Option<JsonValue>,
+) -> Result<SpecialBlock, SpecialBlockError> {
+    let body = sanitize_special_text(body);
+    let payload = PluginBlockPayload::new(plugin_id.to_owned(), plugin_kind, body, data)?;
+    SpecialBlock::new(
+        SpecialPayload::Plugin(payload),
+        Provenance::Plugin {
+            plugin_id: plugin_id.to_owned(),
+        },
+    )
+}
+
 fn validate_plugin_data(value: &JsonValue) -> Result<(), SpecialBlockError> {
     fn walk(value: &JsonValue, depth: usize) -> Result<(), SpecialBlockError> {
         if depth > PLUGIN_DATA_MAX_DEPTH {
