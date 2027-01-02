@@ -39,7 +39,7 @@ pub struct HookLedgerQuery {
     pub stage: Option<CoreHookStage>,
 }
 
-/// Query filter for `PluginHost::own_blocks` (P1b block projection; P1a returns empty).
+/// Query filter for `PluginHost::own_blocks` (read-only Plugin block projection).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OwnBlockQuery {
     /// Optional plugin kind filter.
@@ -48,7 +48,7 @@ pub struct OwnBlockQuery {
     pub limit: Option<usize>,
 }
 
-/// Read-only view of one canonical Plugin block (P1b envelope; defined for stable host API).
+/// Read-only view of one canonical Plugin block envelope.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PluginBlockView {
     /// Canonical message identifier.
@@ -111,7 +111,7 @@ pub trait PluginHost: Send + Sync {
     -> Result<HistorySnapshot, HostError>;
     /// Full logical history.
     fn full_history(&self, thread: &ThreadId) -> Result<LogicalHistory, HostError>;
-    /// Own Plugin block views (generic envelope; P1a returns empty safely).
+    /// Own Plugin block views from canonical history (generic envelope).
     fn own_blocks(
         &self,
         thread: &ThreadId,
@@ -142,7 +142,8 @@ pub trait PluginHost: Send + Sync {
     ) -> Result<(), HostError>;
 
     /// Deliver one plugin block draft to a thread owned by this plugin or one with
-    /// this plugin's registered hooks (validated by core; P1b block envelope pending).
+    /// this plugin's registered hooks; core validates capability/owner/body/data
+    /// and wraps it as a canonical Plugin block synthetic inbox item.
     fn enqueue_plugin_block(
         &self,
         thread: &ThreadId,

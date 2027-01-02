@@ -41,6 +41,17 @@ fn inv_plg_8_inv_mod_6_plugin_marker_derivation_is_deterministic_readable_and_co
         derive_plugin_marker("probe", "probe.notice", 1).unwrap(),
         derive_plugin_marker("probe", "probe.notice", 1).unwrap()
     );
+    let payload_for_marker = SpecialPayload::Plugin(
+        PluginBlockPayload::new("probe", "probe.notice", "b", None).unwrap(),
+    );
+    assert_eq!(
+        payload_for_marker.marker(),
+        "<agos_plugin_probe.probe.notice.v1>"
+    );
+    assert_eq!(
+        payload_for_marker.marker_for_version(2),
+        "<agos_plugin_probe.probe.notice.v2>"
+    );
     let tuples = [
         ("a_b", "c", 1),
         ("a", "b_c", 1),
@@ -377,6 +388,18 @@ fn inv_plg_8_inv_mod_6_sanitize_covers_plugin_markers_and_rejects_outer_injectio
     assert!(sanitized.contains("&lt;agos_plugin_probe.x.v1&gt;"));
     assert!(sanitized.contains("&lt;/agos_plugin_probe.x.v1&gt;"));
     assert_eq!(sanitize_special_text(&sanitized), sanitized);
+
+    // Nested/malformed plugin tag spans are fully escaped, never partially
+    // neutralized into a residual inner marker.
+    let nested = sanitize_special_text("pre <agos_plugin_a <agos_plugin_b> post");
+    assert!(!nested.contains("<agos_plugin_"), "nested leak: {nested}");
+    assert!(!nested.contains('<'), "nested angle leak: {nested}");
+    assert!(nested.contains("&lt;agos_plugin_a &lt;agos_plugin_b&gt;"));
+    let unclosed = sanitize_special_text("pre <agos_plugin_a <agos_plugin_b");
+    assert!(
+        !unclosed.contains("<agos_plugin_"),
+        "unclosed leak: {unclosed}"
+    );
 
     let raw = PluginBlockPayload {
         plugin_id: "probe".to_owned(),

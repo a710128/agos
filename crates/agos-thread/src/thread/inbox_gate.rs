@@ -222,7 +222,10 @@ impl Thread {
             &previous_batch,
         );
         for diagnostic in diagnostics {
-            let _ = diagnostic;
+            self.host.record_diagnostic(format!(
+                "plugin hook proposal rejected for thread {}: {diagnostic}",
+                self.id
+            ));
         }
         for hook in accepted {
             messages.extend(hook.messages);

@@ -31,6 +31,9 @@ struct BotLifecycleState {
     depth: usize,
 }
 
+/// Short-lived per-Bot admission/gate lock. Reentrancy only supports nested
+/// same-thread commit helpers; callers must never hold it while waiting on a
+/// lane or invoking plugin hooks that may call controlled host actions.
 pub(crate) struct BotLifecycleLock {
     state: Mutex<BotLifecycleState>,
     cv: Condvar,
@@ -116,6 +119,11 @@ pub(crate) struct Core {
     pub(crate) bots: Mutex<BTreeMap<BotId, BotRecord>>,
     pub(crate) thread_hooks: Mutex<Option<ThreadHooks>>,
     pub(crate) plugin_state: Mutex<PluginState>,
+    /// Per-Bot admin serialization lock: create/register/unregister/delete.
+    /// Hot-path admission uses `bot_locks`; admin ops never hold `bot_locks`
+    /// while waiting for a lane or invoking plugin lifecycle callbacks.
+    pub(crate) bot_admin_locks: Mutex<BTreeMap<BotId, Arc<Mutex<()>>>>,
+    /// Per-Bot short-lived admission/gate lock (never held across lane waits).
     pub(crate) bot_locks: Mutex<BTreeMap<BotId, Arc<BotLifecycleLock>>>,
     pub(crate) plugin_data_root: OnceLock<std::path::PathBuf>,
     pub(crate) default_plugins: Mutex<Vec<BotPluginRegistration>>,
@@ -234,6 +242,7 @@ impl Core {
             bots: Mutex::new(BTreeMap::new()),
             thread_hooks: Mutex::new(None),
             plugin_state: Mutex::new(PluginState::default()),
+            bot_admin_locks: Mutex::new(BTreeMap::new()),
             bot_locks: Mutex::new(BTreeMap::new()),
             plugin_data_root: OnceLock::new(),
             default_plugins: Mutex::new(Vec::new()),
@@ -305,6 +314,25 @@ impl Core {
             .entry(bot_id.clone())
             .or_insert_with(|| Arc::new(BotLifecycleLock::new()))
             .clone()
+    }
+
+    pub(crate) fn bot_admin_lock(&self, bot_id: &BotId) -> Arc<Mutex<()>> {
+        self.bot_admin_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(bot_id.clone())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    pub(crate) fn bot_generation(&self, bot_id: &BotId) -> u64 {
+        self.plugin_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .bots
+            .get(bot_id)
+            .map(|set| set.generation)
+            .unwrap_or(0)
     }
 
     pub(crate) fn ensure_accepting(&self) -> Result<(), KernelError> {

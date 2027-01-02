@@ -329,7 +329,7 @@ impl fmt::Display for PluginError {
 
 impl std::error::Error for PluginError {}
 
-/// Plugin-authored canonical plugin block draft (P1a placeholder until P1b envelope lands).
+/// Plugin-authored generic Plugin block draft; validated by the lane into a canonical envelope.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PluginBlockDraft {
     /// Documented plugin kind token (for example `example.context`).
@@ -386,7 +386,7 @@ impl CoreBlockProposal {
 /// Blocks proposed by one plugin hook invocation.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ProposalSet {
-    /// Generic plugin block proposals (P1b envelope; P1a rejects with diagnostics).
+    /// Generic plugin block proposals validated by the lane envelope rules.
     pub blocks: Vec<PluginBlockDraft>,
     /// Core special block proposals limited by manifest `allowed_core_blocks`.
     pub core_blocks: Vec<CoreBlockProposal>,
@@ -404,7 +404,7 @@ pub enum PluginGateDecision {
 /// Result of a plugin `ForkInit` hook.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ForkInitResult {
-    /// Generic plugin block proposals (P1b).
+    /// Generic plugin block proposals validated by the lane envelope rules.
     pub blocks: Vec<PluginBlockDraft>,
     /// Allowed core block proposals.
     pub core_blocks: Vec<CoreBlockProposal>,
@@ -435,6 +435,9 @@ pub struct PluginHookResult {
     pub outcome: HookOutcome,
     /// Core block kinds the plugin manifest allows this plugin to propose.
     pub allowed_core_blocks: std::collections::BTreeSet<agos_domain::SpecialKind>,
+    /// Whether the plugin manifest declares the `SpecialBlocks` capability
+    /// required for `PluginBlockDraft` proposals.
+    pub special_blocks: bool,
     /// Whether the hook failed or panicked and was isolated.
     pub failed: bool,
     /// Optional diagnostic message for failures or rejected proposals.

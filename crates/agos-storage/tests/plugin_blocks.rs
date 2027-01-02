@@ -241,3 +241,93 @@ fn inv_pers_11_inv_plg_8_invalid_plugin_block_append_rolls_back_and_corrupt_fail
         StorageError::CorruptHistory { .. } | StorageError::InvalidEvent(_)
     ));
 }
+
+#[test]
+fn inv_plg_6_inv_pers_1_inv_pers_11_plugin_block_ledger_state_atomic_fault_rollback() {
+    // INV-PLG-6 / INV-PERS-1 / INV-PERS-11: Plugin block message + hook ledger
+    // + core state in one durable batch roll back atomically on write failure;
+    // rebuild after reopen sees none of the partial batch.
+    let dir = TempDir::new();
+    let path = dir.db_path();
+    let mut storage = open_manual(&path, 16);
+    let ids = DeterministicIdGenerator::new(1_700_000_000_000);
+    let mut clock = Clock::new();
+    let bot_id = setup_bot(&storage, &ids, &mut clock);
+    let thread_id = ids.next_thread_id();
+    let head = create_thread(&storage, &ids, &mut clock, &bot_id, &thread_id, vec![]);
+    let message = plugin_message(&ids, &mut clock, &thread_id, "atomic body", "atomic-1");
+    let message_id = message.id.clone();
+    let record = CoreHookExecution::new(
+        CoreHookScope::Thread,
+        CoreHookOwner::Plugin {
+            plugin_id: "ghost".to_owned(),
+        },
+        CoreHookStage::ThreadInit,
+        0,
+        CoreHookOutcome::Appended,
+        vec![message_id.clone()],
+    )
+    .unwrap();
+    let state = ThreadCoreStateUpdatedPayload::new(CoreThreadState {
+        permissions: Some(CorePermissionsState {
+            allowed: vec!["read".to_owned()],
+            forbidden: vec![],
+            applied: true,
+        }),
+        ..CoreThreadState::default()
+    })
+    .unwrap();
+    let batch = thread_batch(
+        &bot_id,
+        &thread_id,
+        ids.next_segment_id(),
+        Some(head),
+        vec![
+            EventPayload::MessageAppended(message),
+            EventPayload::ThreadHookExecuted(record),
+            EventPayload::ThreadCoreStateUpdated(state),
+        ],
+        &mut clock,
+    );
+    let before = storage.counts().unwrap();
+    storage.inject_write_failure();
+    assert_eq!(
+        storage.enqueue_thread(batch).unwrap(),
+        EnqueueOutcome::Accepted
+    );
+    let step = storage.writer_step().unwrap();
+    assert!(matches!(step.outcome, WriteOutcome::Failed(_)));
+    assert_eq!(storage.counts().unwrap(), before);
+    let thread = storage.get_thread(&thread_id).unwrap().unwrap();
+    assert!(thread.core_ledger.is_empty());
+    assert!(thread.core_state.permissions.is_none());
+    storage.shutdown().unwrap();
+    let reopened = open_manual(&path, 16);
+    reopened.load_history_graph().unwrap();
+    reopened.rebuild_projections().unwrap();
+    let history = reopened.thread_history(&thread_id).unwrap();
+    assert!(!history.iter().any(|m| m.id == message_id));
+    let record = reopened.get_thread(&thread_id).unwrap().unwrap();
+    assert!(record.core_ledger.is_empty());
+    assert!(record.core_state.permissions.is_none());
+    // No partial block/ledger/state writes and thread remains usable.
+    let mut head = record.head_segment_id.unwrap();
+    let mut clock2 = clock;
+    let next = plugin_message(&ids, &mut clock2, &thread_id, "ok body", "atomic-2");
+    append_thread_payloads(
+        &reopened,
+        &ids,
+        &mut clock2,
+        &bot_id,
+        &thread_id,
+        &mut head,
+        vec![EventPayload::MessageAppended(next.clone())],
+    );
+    assert!(
+        reopened
+            .thread_history(&thread_id)
+            .unwrap()
+            .iter()
+            .any(|m| m.id == next.id)
+    );
+}

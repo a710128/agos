@@ -497,6 +497,10 @@ impl Core {
         generation
     }
     pub(crate) fn install_bot_plugin_set(&self, bot_id: BotId, set: BotPluginSet) {
+        let gate = self.bot_lifecycle_lock(&bot_id);
+        let _gate_guard = gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut state = self
             .plugin_state
             .lock()
@@ -918,7 +922,7 @@ impl Core {
         registration: BotPluginRegistration,
     ) -> Result<(), KernelError> {
         self.ensure_accepting()?;
-        let lock = self.bot_lifecycle_lock(bot_id);
+        let lock = self.bot_admin_lock(bot_id);
         let _guard = lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -955,62 +959,80 @@ impl Core {
             &existing,
             now,
         )?;
-        // Pre-commit Attached lifecycle for every existing thread of this Bot.
-        let threads: Vec<ThreadInfoView> = {
-            let registry = self
-                .threads
+        // Pre-commit Attached lifecycle and commit are serialized with thread
+        // creation through the short admission gate. Lifecycle callbacks here
+        // run with committed=false, so host mutations fail without lane waits.
+        let attached_masks: Vec<(ThreadId, ThreadHookMask)>;
+        let previous_record_plugins: Vec<BotPluginRegistration>;
+        {
+            let gate = self.bot_lifecycle_lock(bot_id);
+            let _gate_guard = gate
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut views: Vec<ThreadInfoView> = registry
-                .values()
-                .filter(|thread| thread.bot_id() == bot_id)
-                .map(|thread| thread.info_view())
-                .collect();
-            views.sort_by(|left, right| left.thread_id.as_str().cmp(right.thread_id.as_str()));
-            views
-        };
-        let mut attached_masks: Vec<(ThreadId, ThreadHookMask)> = Vec::new();
-        for info in threads {
-            let source = info
-                .fork_source
-                .as_ref()
-                .and_then(|source| self.registry_get(source).map(|thread| thread.info_view()));
-            match self.invoke_instance_lifecycle(
-                bot_id,
-                &instance,
-                ThreadLifecycleEvent::Attached,
-                info.clone(),
-                source,
-                None,
-                info.fork_restore.clone(),
-                now,
-            ) {
-                Ok(mask) => attached_masks.push((info.thread_id, mask)),
-                Err(error) => {
-                    self.abort_opened_instance(
-                        bot_id,
-                        &instance,
-                        ShutdownReason::PluginUnregistered,
-                    );
-                    return Err(KernelError::Plugin(error));
+            let threads: Vec<ThreadInfoView> = {
+                let registry = self
+                    .threads
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut views: Vec<ThreadInfoView> = registry
+                    .values()
+                    .filter(|thread| thread.bot_id() == bot_id)
+                    .map(|thread| thread.info_view())
+                    .collect();
+                views.sort_by(|left, right| left.thread_id.as_str().cmp(right.thread_id.as_str()));
+                views
+            };
+            let mut masks: Vec<(ThreadId, ThreadHookMask)> = Vec::new();
+            for info in threads {
+                let source = info
+                    .fork_source
+                    .as_ref()
+                    .and_then(|source| self.registry_get(source).map(|thread| thread.info_view()));
+                match self.invoke_instance_lifecycle(
+                    bot_id,
+                    &instance,
+                    ThreadLifecycleEvent::Attached,
+                    info.clone(),
+                    source,
+                    None,
+                    info.fork_restore.clone(),
+                    now,
+                ) {
+                    Ok(mask) => masks.push((info.thread_id, mask)),
+                    Err(error) => {
+                        self.abort_opened_instance(
+                            bot_id,
+                            &instance,
+                            ShutdownReason::PluginUnregistered,
+                        );
+                        return Err(KernelError::Plugin(error));
+                    }
                 }
             }
+            attached_masks = masks;
+            let mut new_set = existing.clone();
+            new_set.plugins.push(Arc::clone(&instance));
+            let generation = self.alloc_generation();
+            new_set.materialize(generation);
+            let plugins = self
+                .bot_record(bot_id)
+                .map(|record| record.plugins)
+                .unwrap_or_default();
+            previous_record_plugins = plugins;
+            self.apply_registration_commit(
+                bot_id,
+                &instance.registration,
+                &attached_masks,
+                new_set,
+            );
+            instance
+                .host
+                .committed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
         }
-        let mut new_set = existing.clone();
-        new_set.plugins.push(Arc::clone(&instance));
-        let generation = self.alloc_generation();
-        new_set.materialize(generation);
-        let previous_record_plugins = self
-            .bot_record(bot_id)
-            .map(|record| record.plugins)
-            .unwrap_or_default();
-        self.apply_registration_commit(bot_id, &instance.registration, &attached_masks, new_set);
-        instance
-            .host
-            .committed
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        // Post-swap startup so owned tasks see the new generation; rollback
-        // state (without emitting an event) if startup fails.
+        // Post-swap startup so owned tasks see the new generation; the gate is
+        // released while startup runs (host actions need the short gate).
+        // Roll back state (without emitting an event) if startup fails.
         let startup_ctx = BotStartupCtx {
             bot_id: bot_id.clone(),
             host: Arc::clone(&instance.host) as Arc<dyn PluginHost>,
@@ -1081,6 +1103,10 @@ impl Core {
         attached_masks: &[(ThreadId, ThreadHookMask)],
         new_set: BotPluginSet,
     ) {
+        let gate = self.bot_lifecycle_lock(bot_id);
+        let _gate_guard = gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         {
             let mut state = self
                 .plugin_state
@@ -1130,6 +1156,10 @@ impl Core {
         previous_record_plugins: Vec<BotPluginRegistration>,
         had_prior: bool,
     ) {
+        let gate = self.bot_lifecycle_lock(bot_id);
+        let _gate_guard = gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         {
             let mut state = self
                 .plugin_state
@@ -1168,7 +1198,7 @@ impl Core {
         plugin_id: &PluginId,
     ) -> Result<(), KernelError> {
         self.ensure_accepting()?;
-        let lock = self.bot_lifecycle_lock(bot_id);
+        let lock = self.bot_admin_lock(bot_id);
         let _guard = lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1197,31 +1227,40 @@ impl Core {
         let batch = BotEventBatch::new(bot_id.clone(), vec![event])
             .map_err(|error| KernelError::Batch(error.to_string()))?;
         self.enqueue_bot_event_checked(batch)?;
-        // Cleanup before state removal so the plugin set is still discoverable.
-        self.cleanup_plugin_resources(bot_id, plugin_id, "plugin unregistered");
-        {
-            let mut state = self
-                .plugin_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.bots.insert(bot_id.clone(), new_set);
-        }
-        self.remove_plugin_masks(bot_id, plugin_id);
-        {
-            let mut bots = self
-                .bots
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(record) = bots.get_mut(bot_id) {
-                record
-                    .plugins
-                    .retain(|plugin| &plugin.plugin_id != plugin_id);
-            }
-        }
+        // Stop this plugin's host mutations before cleanup cancels owned work.
         instance
             .host
             .committed
             .store(false, std::sync::atomic::Ordering::SeqCst);
+        // Cleanup before state removal so the plugin set is still discoverable.
+        // Admin lock is held, but the admission gate is free so lane hooks
+        // can still call controlled host actions without ABBA deadlock.
+        self.cleanup_plugin_resources(bot_id, plugin_id, "plugin unregistered");
+        {
+            let gate = self.bot_lifecycle_lock(bot_id);
+            let _gate_guard = gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            {
+                let mut state = self
+                    .plugin_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.bots.insert(bot_id.clone(), new_set);
+            }
+            self.remove_plugin_masks(bot_id, plugin_id);
+            {
+                let mut bots = self
+                    .bots
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(record) = bots.get_mut(bot_id) {
+                    record
+                        .plugins
+                        .retain(|plugin| &plugin.plugin_id != plugin_id);
+                }
+            }
+        }
         let shutdown_ctx = ShutdownCtx {
             bot_id: bot_id.clone(),
             host: Arc::clone(&instance.host) as Arc<dyn PluginHost>,
@@ -1263,6 +1302,10 @@ impl Core {
         reverse: bool,
     ) -> Result<(), KernelError> {
         let (set, timers) = {
+            let gate = self.bot_lifecycle_lock(bot_id);
+            let _gate_guard = gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut state = self
                 .plugin_state
                 .lock()

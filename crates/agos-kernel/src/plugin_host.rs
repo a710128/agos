@@ -32,6 +32,19 @@ pub(crate) struct PluginHostImpl {
     pub(crate) committed: Arc<AtomicBool>,
     pub(crate) instance_id: u64,
 }
+fn plugin_instance_is_current(
+    state: &crate::plugins::PluginState,
+    bot_id: &BotId,
+    plugin_id: &PluginId,
+    instance_id: u64,
+) -> bool {
+    state
+        .bots
+        .get(bot_id)
+        .and_then(|set| set.find(plugin_id))
+        .is_some_and(|instance| instance.host.instance_id == instance_id)
+}
+
 impl PluginHostImpl {
     fn core(&self) -> Result<Arc<Core>, HostError> {
         self.core
@@ -506,11 +519,7 @@ impl PluginHost for PluginHostImpl {
                     .plugin_state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                state
-                    .bots
-                    .get(&bot_id)
-                    .and_then(|set| set.find(&plugin_id))
-                    .is_some_and(|instance| instance.host.instance_id == instance_id)
+                plugin_instance_is_current(&state, &bot_id, &plugin_id, instance_id)
             };
             if current {
                 callback();
@@ -591,5 +600,97 @@ fn map_kernel_to_host(error: KernelError) -> HostError {
         }
         KernelError::Reentrant => HostError::Reentrant,
         other => HostError::Internal(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agos_domain::{DeterministicIdGenerator, PluginVersion};
+    use agos_plugin::{BotPlugin, PluginManifest};
+    use std::collections::BTreeSet;
+
+    struct DummyPlugin {
+        manifest: PluginManifest,
+    }
+
+    impl BotPlugin for DummyPlugin {
+        fn manifest(&self) -> &PluginManifest {
+            &self.manifest
+        }
+        fn on_thread_lifecycle(
+            &self,
+            _ctx: &agos_plugin::ThreadLifecycleCtx,
+            _reg: &mut dyn agos_plugin::ThreadHookRegistrar,
+        ) -> Result<(), PluginError> {
+            Ok(())
+        }
+        fn on_thread_hook(
+            &self,
+            _ctx: &agos_plugin::ThreadHookCtx<'_>,
+        ) -> agos_plugin::HookOutcome {
+            agos_plugin::HookOutcome::Empty
+        }
+        fn startup(&self, _ctx: &agos_plugin::BotStartupCtx) -> Result<(), PluginError> {
+            Ok(())
+        }
+        fn on_bot_deleted(&self, _ctx: &agos_plugin::BotDeleteCtx) {}
+        fn shutdown(&self, _ctx: &agos_plugin::ShutdownCtx) -> Result<(), PluginError> {
+            Ok(())
+        }
+    }
+
+    fn instance(id: &str, instance_id: u64) -> Arc<crate::plugins::BotPluginInstance> {
+        let plugin_id = PluginId::new(id).unwrap();
+        let manifest = PluginManifest::new(
+            plugin_id.clone(),
+            PluginVersion::new(1, 0, 0),
+            BTreeSet::new(),
+            BTreeSet::new(),
+        );
+        let host = Arc::new(PluginHostImpl {
+            core: Weak::new(),
+            bot_id: BotId::parse("bot_018f0000-0000-7000-8000-000000000001").unwrap(),
+            plugin_id: plugin_id.clone(),
+            config: JsonValue::Null,
+            data_dir: PathBuf::new(),
+            ids: Arc::new(DeterministicIdGenerator::new(1_700_000_000_000)),
+            committed: Arc::new(AtomicBool::new(true)),
+            instance_id,
+        });
+        Arc::new(crate::plugins::BotPluginInstance {
+            registration: agos_domain::BotPluginRegistration::new(
+                plugin_id,
+                PluginVersion::new(1, 0, 0),
+                JsonValue::Null,
+            ),
+            plugin: Arc::new(DummyPlugin { manifest }),
+            host,
+            sections: Vec::new(),
+            tool_source: None,
+        })
+    }
+
+    #[test]
+    fn inv_plg_2_stale_callback_instance_guard_rejects_old_instance_after_reregister() {
+        let bot_id = BotId::parse("bot_018f0000-0000-7000-8000-000000000001").unwrap();
+        let plugin_id = PluginId::new("probe").unwrap();
+        let mut state = crate::plugins::PluginState::default();
+        let mut set = crate::plugins::BotPluginSet::default();
+        set.plugins.push(instance("probe", 7));
+        set.materialize(1);
+        state.bots.insert(bot_id.clone(), set);
+        assert!(plugin_instance_is_current(&state, &bot_id, &plugin_id, 7));
+        assert!(!plugin_instance_is_current(&state, &bot_id, &plugin_id, 8));
+        // Re-register same id with a new instance id: old callback guard is stale.
+        let mut set = crate::plugins::BotPluginSet::default();
+        set.plugins.push(instance("probe", 9));
+        set.materialize(2);
+        state.bots.insert(bot_id.clone(), set);
+        assert!(!plugin_instance_is_current(&state, &bot_id, &plugin_id, 7));
+        assert!(plugin_instance_is_current(&state, &bot_id, &plugin_id, 9));
+        // Unregister removes the instance entirely.
+        state.bots.remove(&bot_id);
+        assert!(!plugin_instance_is_current(&state, &bot_id, &plugin_id, 9));
     }
 }

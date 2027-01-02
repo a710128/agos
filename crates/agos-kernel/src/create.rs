@@ -38,7 +38,7 @@ impl Core {
     ) -> Result<BotId, KernelError> {
         self.ensure_recovering_or_running()?;
         let bot_id = self.ids.next_bot_id();
-        let lock = self.bot_lifecycle_lock(&bot_id);
+        let lock = self.bot_admin_lock(&bot_id);
         let _guard = lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -190,28 +190,91 @@ impl Core {
         priority: Option<u8>,
     ) -> Result<ThreadId, KernelError> {
         self.ensure_recovering_or_running()?;
-        let lock = self.bot_lifecycle_lock(bot_id);
-        let _guard = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let bot = self.bot_record(bot_id).ok_or(KernelError::NotFound)?;
-        if bot.is_deleted() {
-            return Err(KernelError::Conflict(format!("bot {bot_id} is deleted")));
-        }
+        let (bot_priority, generation) = {
+            let lock = self.bot_lifecycle_lock(bot_id);
+            let _guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let bot = self.bot_record(bot_id).ok_or(KernelError::NotFound)?;
+            if bot.is_deleted() {
+                return Err(KernelError::Conflict(format!("bot {bot_id} is deleted")));
+            }
+            (bot.priority, self.bot_generation(bot_id))
+        };
         let thread_id = self.ids.next_thread_id();
-        let base_priority = priority.unwrap_or(bot.priority);
+        let base_priority = priority.unwrap_or(bot_priority);
         let config = self.root_config(
             bot_id.clone(),
             thread_id.clone(),
             title,
             base_priority,
-            bot.priority,
+            bot_priority,
             Arc::clone(&self.main_driver) as Arc<dyn ModelDriver>,
         );
         let thread = Thread::try_new_root(config)?;
         let meta = ThreadMeta::root(bot_id.clone(), thread_id.clone(), base_priority);
+        let lock = self.bot_lifecycle_lock(bot_id);
+        let _guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.ensure_bot_admission(bot_id, generation)?;
         self.register_new_thread(thread, meta, None, false, false)?;
         Ok(thread_id)
+    }
+
+    fn ensure_bot_admission(
+        &self,
+        bot_id: &BotId,
+        expected_generation: u64,
+    ) -> Result<(), KernelError> {
+        let bot = self.bot_record(bot_id).ok_or(KernelError::NotFound)?;
+        if bot.is_deleted() {
+            return Err(KernelError::Conflict(format!("bot {bot_id} is deleted")));
+        }
+        if self.bot_generation(bot_id) != expected_generation {
+            return Err(KernelError::Conflict(
+                "plugin generation changed during thread creation".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_fork_target(
+        &self,
+        bot_id: &BotId,
+        source_id: &ThreadId,
+        durability: Durability,
+        ownership: Ownership,
+    ) -> Result<ThreadMeta, KernelError> {
+        let bot = self.bot_record(bot_id).ok_or(KernelError::NotFound)?;
+        if bot.is_deleted() {
+            return Err(KernelError::Conflict(format!("bot {bot_id} is deleted")));
+        }
+        let source_meta = self
+            .thread_meta(source_id)
+            .ok_or(KernelError::Fork(ForkError::SourceUnavailable))?;
+        if source_meta.bot_id != *bot_id {
+            return Err(KernelError::Fork(ForkError::InvalidOptions(
+                "cross-bot fork".to_owned(),
+            )));
+        }
+        let detached_ephemeral =
+            durability == Durability::Ephemeral && ownership == Ownership::BotRootDetached;
+        if source_meta.status != agos_thread::LifecycleState::Active && !detached_ephemeral {
+            return Err(KernelError::Fork(ForkError::SourceUnavailable));
+        }
+        if durability == Durability::Durable && source_meta.kind.is_ephemeral() {
+            return Err(KernelError::Fork(ForkError::InvalidOptions(
+                "durable fork requires a persisted source thread".to_owned(),
+            )));
+        }
+        if durability == Durability::Durable && ownership == Ownership::BotRootDetached {
+            return Err(KernelError::Fork(ForkError::InvalidOptions(
+                "durable detached tasks are unsupported: task metadata is not persisted; use Ephemeral"
+                    .to_owned(),
+            )));
+        }
+        Ok(source_meta)
     }
 
     pub(crate) fn fork_thread_from_lane(
@@ -238,27 +301,21 @@ impl Core {
         let meta = self
             .thread_meta(&source)
             .ok_or(KernelError::Fork(ForkError::SourceUnavailable))?;
-        let lock = self.bot_lifecycle_lock(&meta.bot_id);
-        let _guard = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let meta = self
-            .thread_meta(&source)
-            .ok_or(KernelError::Fork(ForkError::SourceUnavailable))?;
-        if self.bot_deleted(&meta.bot_id) {
-            return Err(KernelError::Conflict(format!(
-                "bot {} is deleted",
-                meta.bot_id
-            )));
-        }
-        let detached_ephemeral = options.durability == Durability::Ephemeral
-            && options.ownership == Ownership::BotRootDetached;
-        if source_thread.lifecycle_state() != agos_thread::LifecycleState::Active
-            && !detached_ephemeral
         {
-            return Err(KernelError::Fork(ForkError::SourceUnavailable));
+            let lock = self.bot_lifecycle_lock(&meta.bot_id);
+            let _guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.validate_fork_target(
+                &meta.bot_id,
+                &source,
+                options.durability,
+                options.ownership,
+            )?;
         }
         let source_driver = source_thread.driver();
+        // Capture waits on the source lane; never hold the Bot gate while
+        // waiting for a lane (lane hooks may call controlled host actions).
         let point = source_thread.capture_fork_point_via_lane();
         self.create_fork_from_point(point, options, None, source_driver, false, false, None)
     }
@@ -275,37 +332,21 @@ impl Core {
         created_by_plugin: Option<PluginId>,
     ) -> Result<ThreadId, KernelError> {
         let bot_id = point.bot.clone();
-        let bot = self.bot_record(&bot_id).ok_or(KernelError::NotFound)?;
-        if bot.is_deleted() {
-            return Err(KernelError::Conflict(format!("bot {bot_id} is deleted")));
-        }
-        let source_meta = self
-            .thread_meta(&point.source)
-            .ok_or(KernelError::Fork(ForkError::SourceUnavailable))?;
-        if source_meta.bot_id != bot_id {
-            return Err(KernelError::Fork(ForkError::InvalidOptions(
-                "cross-bot fork".to_owned(),
-            )));
-        }
+        let source_id = point.source.clone();
         let durability = options.durability;
         let ownership = options.ownership;
-        let detached_ephemeral =
-            durability == Durability::Ephemeral && ownership == Ownership::BotRootDetached;
-        if source_meta.status != agos_thread::LifecycleState::Active && !detached_ephemeral {
-            return Err(KernelError::Fork(ForkError::SourceUnavailable));
-        }
         let task_tag = options.task_tag.clone();
-        if durability == Durability::Durable && source_meta.kind.is_ephemeral() {
-            return Err(KernelError::Fork(ForkError::InvalidOptions(
-                "durable fork requires a persisted source thread".to_owned(),
-            )));
-        }
-        if durability == Durability::Durable && ownership == Ownership::BotRootDetached {
-            return Err(KernelError::Fork(ForkError::InvalidOptions(
-                "durable detached tasks are unsupported: task metadata is not persisted; use Ephemeral"
-                    .to_owned(),
-            )));
-        }
+        let (source_meta, generation) = {
+            let lock = self.bot_lifecycle_lock(&bot_id);
+            let _guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let source_meta =
+                self.validate_fork_target(&bot_id, &source_id, durability, ownership)?;
+            (source_meta, self.bot_generation(&bot_id))
+        };
+        // Construction invokes Forking/ForkInit lifecycle hooks; keep the Bot
+        // gate free so hooks can safely call host actions.
         let env = self.thread_env(env_driver);
         let thread = Thread::from_fork_titled_owned(point, options, env, title, created_by_plugin)
             .map_err(KernelError::Fork)?;
@@ -330,13 +371,19 @@ impl Core {
         let priority = thread.base_priority();
         let parent_for_meta = parent.clone();
         let meta = ThreadMeta {
-            bot_id,
+            bot_id: bot_id.clone(),
             thread_id: thread_id.clone(),
             parent: parent_for_meta,
             priority,
             kind,
             status: agos_thread::LifecycleState::Active,
         };
+        let lock = self.bot_lifecycle_lock(&bot_id);
+        let _guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = self.validate_fork_target(&bot_id, &source_id, durability, ownership)?;
+        self.ensure_bot_admission(&bot_id, generation)?;
         self.register_new_thread(
             thread,
             meta,
@@ -360,10 +407,6 @@ impl Core {
         created_by_plugin: Option<PluginId>,
     ) -> Result<ThreadId, KernelError> {
         self.ensure_recovering_or_running()?;
-        let lock = self.bot_lifecycle_lock(&spec.bot_id);
-        let _guard = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let bot = self.bot_record(&spec.bot_id).ok_or(KernelError::NotFound)?;
         if bot.is_deleted() {
             return Err(KernelError::Conflict(format!(
@@ -394,6 +437,19 @@ impl Core {
                 {
                     return Err(KernelError::Fork(ForkError::SourceUnavailable));
                 }
+                {
+                    let lock = self.bot_lifecycle_lock(&spec.bot_id);
+                    let _guard = lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    self.validate_fork_target(
+                        &spec.bot_id,
+                        &source,
+                        spec.options.durability,
+                        spec.options.ownership,
+                    )?;
+                }
+                // Lane capture waits on the source lane outside the Bot gate.
                 let point = source_thread.capture_fork_point_via_lane();
                 let mut options = spec.options;
                 options.origin = ThreadOrigin::Automated;
@@ -419,7 +475,23 @@ impl Core {
                     created_by_plugin,
                 )
             }
-            TaskOrigin::Fresh => self.create_fresh_task(&spec, bot.priority, created_by_plugin),
+            TaskOrigin::Fresh => {
+                let (bot_priority, generation) = {
+                    let lock = self.bot_lifecycle_lock(&spec.bot_id);
+                    let _guard = lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let bot = self.bot_record(&spec.bot_id).ok_or(KernelError::NotFound)?;
+                    if bot.is_deleted() {
+                        return Err(KernelError::Conflict(format!(
+                            "bot {} is deleted",
+                            spec.bot_id
+                        )));
+                    }
+                    (bot.priority, self.bot_generation(&spec.bot_id))
+                };
+                self.create_fresh_task(&spec, bot_priority, generation, created_by_plugin)
+            }
         }
     }
 
@@ -438,10 +510,11 @@ impl Core {
         created_by_plugin: Option<PluginId>,
     ) -> Result<ThreadId, KernelError> {
         self.ensure_recovering_or_running()?;
-        let lock = self.bot_lifecycle_lock(&spec.bot_id);
-        let _guard = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if point.bot != spec.bot_id {
+            return Err(KernelError::Conflict(
+                "task bot does not own the fork source".to_owned(),
+            ));
+        }
         let bot = self.bot_record(&spec.bot_id).ok_or(KernelError::NotFound)?;
         if bot.is_deleted() {
             return Err(KernelError::Conflict(format!(
@@ -479,6 +552,7 @@ impl Core {
         self: &Arc<Self>,
         spec: &TaskSpec,
         bot_priority: u8,
+        generation: u64,
         created_by_plugin: Option<PluginId>,
     ) -> Result<ThreadId, KernelError> {
         let options = &spec.options;
@@ -523,6 +597,11 @@ impl Core {
             options.task_tag.clone(),
             options.durability,
         );
+        let lock = self.bot_lifecycle_lock(&spec.bot_id);
+        let _guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.ensure_bot_admission(&spec.bot_id, generation)?;
         self.register_new_thread(
             thread,
             meta,
@@ -619,48 +698,58 @@ impl Core {
         reason: Option<String>,
     ) -> Result<(), KernelError> {
         self.ensure_accepting()?;
-        let lock = self.bot_lifecycle_lock(bot_id);
-        let _guard = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(record) = self.bot_record(bot_id) else {
-            return Ok(());
-        };
-        if record.status == BotStatus::Deleted {
-            return Ok(());
-        }
+        let lock = self.bot_admin_lock(bot_id);
         let plan = {
-            let directory = self
-                .directory
+            let _guard = lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            directory.plan_delete_bot(bot_id)
-        };
-        if plan.is_empty() {
-            return Ok(());
-        }
-        let now = self.now();
-        let batch = bot_deleted_batch(bot_id.clone(), reason.clone(), now)
-            .map_err(|error| KernelError::Batch(error.to_string()))?;
-        self.enqueue_bot_event_checked(batch)?;
-        // Gate: reject new threads, forks, and sends for this bot immediately.
-        {
-            let mut directory = self
-                .directory
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            directory.mark_bot_deleted(bot_id);
-        }
-        {
-            let mut bots = self
-                .bots
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(record) = bots.get_mut(bot_id) {
-                record.delete();
+            let Some(record) = self.bot_record(bot_id) else {
+                return Ok(());
+            };
+            if record.status == BotStatus::Deleted {
+                return Ok(());
             }
-        }
-        // Cancel plugin-owned tasks/background/timers and flush before cascade.
+            // Gate: reject new threads, forks, sends, spawns and host actions
+            // for this bot immediately. Release both locks before waiting on
+            // any lane so ThreadClosed/TurnSettled hooks can call host actions.
+            let gate = self.bot_lifecycle_lock(bot_id);
+            let _gate_guard = gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let plan = {
+                let directory = self
+                    .directory
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                directory.plan_delete_bot(bot_id)
+            };
+            if plan.is_empty() {
+                return Ok(());
+            }
+            let now = self.now();
+            let batch = bot_deleted_batch(bot_id.clone(), reason.clone(), now)
+                .map_err(|error| KernelError::Batch(error.to_string()))?;
+            self.enqueue_bot_event_checked(batch)?;
+            {
+                let mut directory = self
+                    .directory
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                directory.mark_bot_deleted(bot_id);
+            }
+            {
+                let mut bots = self
+                    .bots
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(record) = bots.get_mut(bot_id) {
+                    record.delete();
+                }
+            }
+            plan
+        };
+        // Both admin and admission locks are released before lane waits and
+        // plugin lifecycle callbacks.
         self.cancel_bot_plugin_work(bot_id);
         let _ = self.flush_storage();
         let mut first_error: Option<KernelError> = None;

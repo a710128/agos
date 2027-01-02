@@ -749,9 +749,12 @@ fn decode_message_source(value: &JsonValue) -> Result<MessageSource, StorageErro
             thread_id: parse_thread_field(value, "thread_id")?,
         }),
         "system" => Ok(MessageSource::System),
-        "plugin" => Ok(MessageSource::Plugin {
-            plugin_id: str_field(value, "plugin_id")?,
-        }),
+        "plugin" => {
+            let plugin_id = str_field(value, "plugin_id")?.to_owned();
+            PluginId::new(plugin_id.clone())
+                .map_err(|error| StorageError::InvalidEvent(error.to_string()))?;
+            Ok(MessageSource::Plugin { plugin_id })
+        }
         other => Err(StorageError::InvalidEvent(format!(
             "invalid message source kind {other:?}"
         ))),
@@ -812,9 +815,12 @@ fn decode_provenance(value: &JsonValue) -> Result<Provenance, StorageError> {
             thread_id: parse_thread_field(value, "thread_id")?,
         }),
         "system" => Ok(Provenance::System),
-        "plugin" => Ok(Provenance::Plugin {
-            plugin_id: str_field(value, "plugin_id")?,
-        }),
+        "plugin" => {
+            let plugin_id = str_field(value, "plugin_id")?.to_owned();
+            PluginId::new(plugin_id.clone())
+                .map_err(|error| StorageError::InvalidEvent(error.to_string()))?;
+            Ok(Provenance::Plugin { plugin_id })
+        }
         other => Err(StorageError::InvalidEvent(format!(
             "invalid provenance kind {other:?}"
         ))),

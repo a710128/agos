@@ -736,7 +736,10 @@ impl Thread {
             &previous_batch,
         );
         for diagnostic in diagnostics {
-            let _ = diagnostic;
+            thread.host.record_diagnostic(format!(
+                "plugin hook proposal rejected for thread {}: {diagnostic}",
+                thread.id
+            ));
         }
         let core_block_ids: Vec<MessageId> = messages.iter().map(|m| m.id.clone()).collect();
         let fixed_record = if core_block_ids.is_empty() {
@@ -1636,7 +1639,10 @@ impl Thread {
             &previous_batch,
         );
         for diagnostic in diagnostics {
-            let _ = diagnostic;
+            self.host.record_diagnostic(format!(
+                "plugin hook proposal rejected for thread {}: {diagnostic}",
+                self.id
+            ));
         }
         if accepted.is_empty() {
             return;

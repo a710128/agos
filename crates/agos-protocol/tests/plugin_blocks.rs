@@ -2,8 +2,8 @@
 
 use agos_domain::{
     ContentBlock, Delivery, DeterministicIdGenerator, IdGenerator, InboxItem, ItemType, JsonValue,
-    Message, MessageSource, PluginBlockPayload, Provenance, SpecialBlock, SpecialPayload, ThreadId,
-    Timestamp,
+    Message, MessageSource, PLUGIN_BLOCK_MAX_BODY_BYTES, PLUGIN_BLOCK_MAX_DATA_BYTES,
+    PluginBlockPayload, Provenance, SpecialBlock, SpecialPayload, ThreadId, Timestamp,
 };
 use agos_protocol::*;
 use serde_json::json;
@@ -257,4 +257,106 @@ fn inv_proto_5_inv_plg_8_inbox_and_event_plugin_passthrough() {
         }
         other => panic!("expected notification, got {other:?}"),
     }
+}
+
+#[test]
+fn inv_proto_5_inv_plg_8_max_legal_plugin_blocks_fit_protocol_line_limit_with_worst_escaping() {
+    // INV-PROTO-5 / INV-PLG-8: maximum legal Plugin body with worst-case JSON
+    // escaping plus maximum canonical data still fits thread.get, inbox, and
+    // event notification frames under the 1 MiB NDJSON line limit.
+    let g = ids();
+    let body = "\u{0}".repeat(PLUGIN_BLOCK_MAX_BODY_BYTES);
+    assert_eq!(body.len(), PLUGIN_BLOCK_MAX_BODY_BYTES);
+    let data = JsonValue::Object(
+        [(
+            "p".to_owned(),
+            JsonValue::String("z".repeat(PLUGIN_BLOCK_MAX_DATA_BYTES - 8)),
+        )]
+        .into_iter()
+        .collect(),
+    );
+    let payload = PluginBlockPayload::new("probe", "probe.notice", body, Some(data)).unwrap();
+    let block = SpecialBlock::new(
+        SpecialPayload::Plugin(payload.clone()),
+        Provenance::Plugin {
+            plugin_id: "probe".to_owned(),
+        },
+    )
+    .unwrap();
+    let message = Message::from_parts(
+        g.next_message_id(),
+        thread_id(),
+        MessageSource::Plugin {
+            plugin_id: "probe".to_owned(),
+        },
+        Some(ItemType::Synthetic),
+        vec![ContentBlock::Special(block)],
+        false,
+        "max-plugin",
+        None,
+        Timestamp::from_unix_millis(3),
+    );
+    let get_line = RpcMessage::Response(
+        RpcResponse::ok(RequestId::from(1), &thread_result(&g, message.clone())).unwrap(),
+    )
+    .to_json()
+    .expect("thread.get max plugin response fits");
+    assert!(
+        get_line.len() <= MAX_LINE_BYTES,
+        "get line {} > {}",
+        get_line.len(),
+        MAX_LINE_BYTES
+    );
+    let line_value: serde_json::Value = serde_json::from_str(&get_line).unwrap();
+    let decoded: ThreadGetResult = serde_json::from_value(line_value["result"].clone()).unwrap();
+    match &decoded.messages[0].content[0] {
+        ContentBlock::Special(special) => match &special.payload {
+            SpecialPayload::Plugin(decoded_payload) => {
+                assert_eq!(decoded_payload.body.len(), PLUGIN_BLOCK_MAX_BODY_BYTES);
+                assert_eq!(decoded_payload.data, payload.data);
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        },
+        other => panic!("unexpected content: {other:?}"),
+    }
+
+    let item = InboxItem::from_parts(
+        message.id.clone(),
+        ItemType::Synthetic,
+        Delivery::Steer,
+        false,
+        message.source.clone(),
+        message.content.clone(),
+        "max-plugin-inbox",
+        None,
+        message.created_at,
+    );
+    let inbox_line = RpcMessage::Response(
+        RpcResponse::ok(RequestId::from(2), &ThreadInboxResult { items: vec![item] }).unwrap(),
+    )
+    .to_json()
+    .expect("thread.inbox max plugin response fits");
+    assert!(inbox_line.len() <= MAX_LINE_BYTES);
+
+    let envelope = agos_domain::EventEnvelope::for_thread(
+        g.next_bot_id(),
+        thread_id(),
+        Timestamp::from_unix_millis(5),
+        agos_domain::EventPayload::MessageAppended(message),
+    );
+    let wrapper = ThreadEventNotification::from_domain_event(
+        g.next_subscription_id(),
+        thread_id(),
+        &envelope,
+    )
+    .unwrap();
+    let event_line = RpcMessage::Notification(wrapper.to_notification().unwrap())
+        .to_json()
+        .expect("event max plugin notification fits");
+    assert!(
+        event_line.len() <= MAX_LINE_BYTES,
+        "event line {} > {}",
+        event_line.len(),
+        MAX_LINE_BYTES
+    );
 }

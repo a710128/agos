@@ -74,9 +74,10 @@ pub const ALL_SPECIAL_MARKERS: [&str; 16] = [
 
 /// Prefix shared by every deterministic Plugin block marker.
 pub const PLUGIN_MARKER_PREFIX: &str = "<agos_plugin_";
-/// Maximum UTF-8 byte length of a Plugin block body (no hard truncation; memory
-/// full context fits comfortably).
-pub const PLUGIN_BLOCK_MAX_BODY_BYTES: usize = 1024 * 1024;
+/// Maximum UTF-8 byte length of a Plugin block body. Chosen so the worst-case
+/// JSON-escaped body plus maximum data and protocol wrappers stays below the
+/// 1 MiB NDJSON frame limit. Oversized bodies are rejected, never truncated.
+pub const PLUGIN_BLOCK_MAX_BODY_BYTES: usize = 128 * 1024;
 /// Maximum canonical JSON byte length of optional Plugin block data.
 pub const PLUGIN_BLOCK_MAX_DATA_BYTES: usize = 64 * 1024;
 /// Maximum UTF-8 byte length of a `plugin_kind` token.
@@ -148,9 +149,15 @@ fn sanitize_plugin_marker_tags(text: &str) -> String {
         out.push_str(&rest[..pos]);
         match tail.find('>') {
             Some(end) => {
-                out.push_str("&lt;");
-                out.push_str(&tail[1..end]);
-                out.push_str("&gt;");
+                // Escape every angle bracket inside the malformed/nested span,
+                // including nested `<agos_plugin_` openings.
+                for ch in tail[..=end].chars() {
+                    match ch {
+                        '<' => out.push_str("&lt;"),
+                        '>' => out.push_str("&gt;"),
+                        other => out.push(other),
+                    }
+                }
                 rest = &tail[end + 1..];
             }
             None => {
@@ -993,8 +1000,13 @@ impl SpecialPayload {
         }
     }
 
-    /// Stable marker for this payload.
+    /// Stable marker for this payload at the current envelope format version.
     pub fn marker(&self) -> String {
+        self.marker_for_version(SPECIAL_FORMAT_VERSION)
+    }
+
+    /// Stable marker derived for the given envelope format version.
+    pub fn marker_for_version(&self, format_version: u16) -> String {
         match self {
             Self::MemoryContext(_) => MEMORY_CONTEXT_MARKER.to_owned(),
             Self::MemoryChange(_) => MEMORY_CHANGE_MARKER.to_owned(),
@@ -1010,11 +1022,9 @@ impl SpecialPayload {
             Self::SubagentPrompt(_) => SUBAGENT_PROMPT_MARKER.to_owned(),
             Self::JobNotification(_) => JOB_NOTIFICATION_MARKER.to_owned(),
             Self::SubagentNotification(_) => SUBAGENT_NOTIFICATION_MARKER.to_owned(),
-            Self::Plugin(payload) => raw_plugin_marker(
-                &payload.plugin_id,
-                &payload.plugin_kind,
-                SPECIAL_FORMAT_VERSION,
-            ),
+            Self::Plugin(payload) => {
+                raw_plugin_marker(&payload.plugin_id, &payload.plugin_kind, format_version)
+            }
         }
     }
 
@@ -1485,7 +1495,7 @@ impl SpecialBlock {
                 "special block kind does not match payload variant",
             ));
         }
-        if self.marker != self.payload.marker() {
+        if self.marker != self.payload.marker_for_version(self.format_version) {
             return Err(SpecialBlockError::new(
                 "special block marker does not match kind",
             ));

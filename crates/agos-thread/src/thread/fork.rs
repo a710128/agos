@@ -471,7 +471,9 @@ impl Thread {
                 &previous_batch,
             );
             for diagnostic in diagnostics {
-                let _ = diagnostic;
+                env.host.record_diagnostic(format!(
+                    "plugin hook proposal rejected for thread {thread_id}: {diagnostic}"
+                ));
             }
             for hook in accepted {
                 for message in hook.messages {

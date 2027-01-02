@@ -8,7 +8,7 @@ use crate::ports::{ForkFactory, HistoryPort, KernelAssemblyInput, KernelPorts};
 use agos_bot::BotRecord;
 use agos_domain::{
     BotId, Delivery, HistoryPage, HistoryQuery, HistorySnapshot, IdGenerator, InboxItem, MessageId,
-    SubscriptionId, ThreadId, ThreadOrigin, ToolCallId,
+    PluginId, SubscriptionId, ThreadId, ThreadOrigin, ToolCallId,
 };
 use agos_scheduler::SchedulerMetrics;
 use agos_storage::{StorageCounts, StorageError};
@@ -227,6 +227,18 @@ impl Kernel {
     /// Plugin diagnostics collected by the kernel (open degraded, hook isolation, ...).
     pub fn plugin_diagnostics(&self) -> Vec<agos_plugin::PluginDiagnostic> {
         self.core.plugin_diagnostics()
+    }
+
+    /// Diagnostic thread hook mask bits for one (Bot, thread, plugin).
+    pub fn plugin_thread_hook_mask_bits(
+        &self,
+        bot_id: &BotId,
+        thread_id: &ThreadId,
+        plugin_id: &PluginId,
+    ) -> u32 {
+        self.core
+            .plugin_registrar_for_thread(bot_id, thread_id, plugin_id)
+            .bits()
     }
 
     /// Delete a Bot: gate rejects new work, publish `bot.deleted`, then cascade.

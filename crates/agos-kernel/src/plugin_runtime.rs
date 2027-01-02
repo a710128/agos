@@ -6,7 +6,9 @@ use crate::core::Core;
 use crate::plugins::PluginGeneration;
 use agos_domain::{BotId, ForkRestore, LogicalHistory, PluginId};
 use agos_model::SystemSection;
-use agos_plugin::{PluginDiagnostic, PluginError, PluginHost, ThreadHookCtx, ThreadHookStage};
+use agos_plugin::{
+    Capability, PluginDiagnostic, PluginError, PluginHost, ThreadHookCtx, ThreadHookStage,
+};
 use agos_thread::plugin_hooks::{ForkPointView, HookOutcome, PluginHookResult, PluginRequestView};
 use agos_thread::{
     ThreadHookCall, ThreadHookMask, ThreadInfoView, ThreadLifecycleEvent, ThreadPluginRuntime,
@@ -199,6 +201,7 @@ impl ThreadPluginRuntime for Core {
                 plugin_id: plugin_id.as_str().to_owned(),
                 outcome,
                 allowed_core_blocks: manifest.allowed_core_blocks.clone(),
+                special_blocks: manifest.capabilities.contains(&Capability::SpecialBlocks),
                 failed,
                 diagnostic,
             });

@@ -36,6 +36,8 @@ struct P1bState {
     fork_blocks: Arc<Mutex<Vec<PluginBlockDraft>>>,
     first_blocks: Arc<Mutex<Vec<PluginBlockDraft>>>,
     delete_gate: Option<GatePair>,
+    hook_gate: Option<(ThreadHookStage, GatePair)>,
+    host_actions_stage: Option<ThreadHookStage>,
 }
 
 impl P1bState {
@@ -61,6 +63,8 @@ impl P1bState {
             fork_blocks: Arc::new(Mutex::new(Vec::new())),
             first_blocks: Arc::new(Mutex::new(Vec::new())),
             delete_gate: None,
+            hook_gate: None,
+            host_actions_stage: None,
         }
     }
     fn log(&self, entry: impl Into<String>) {
@@ -132,6 +136,73 @@ impl BotPlugin for P1bPlugin {
             ctx.stage.as_str(),
             ctx.thread.thread_id
         ));
+        if let Some((stage, gate)) = &self.state.hook_gate
+            && *stage == ctx.stage
+        {
+            self.state.log(format!(
+                "hook_entered:{}:{}",
+                ctx.stage.as_str(),
+                ctx.thread.thread_id
+            ));
+            {
+                let (lock, cv) = &*gate.0;
+                let mut entered = lock.lock().unwrap();
+                *entered = true;
+                cv.notify_all();
+            }
+            {
+                let (lock, cv) = &*gate.1;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = cv.wait(released).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
+        if self.state.host_actions_stage == Some(ctx.stage) {
+            let bot_id = ctx.thread.bot_id.clone();
+            let thread_id = ctx.thread.thread_id.clone();
+            let enqueue = ctx.host.enqueue_plugin_block(
+                &thread_id,
+                PluginBlockDraft::new("probe.after", "after hook body"),
+                EnqueueOptions {
+                    wake: false,
+                    delivery: Delivery::Steer,
+                },
+            );
+            self.state.log(format!(
+                "host_enqueue:{}",
+                if enqueue.is_ok() { "ok" } else { "err" }
+            ));
+            let wake_item = InboxItem::new(
+                ctx.host.ids().next_message_id(),
+                ItemType::User,
+                Delivery::Queue,
+                false,
+                MessageSource::User,
+                vec![ContentBlock::text("hook wake", Provenance::User)],
+                "hook-wake",
+                ctx.host.now(),
+            );
+            let wake = ctx.host.wake_thread(&thread_id, WakeInput::new(wake_item));
+            self.state.log(format!(
+                "host_wake:{}",
+                if wake.is_ok() { "ok" } else { "err" }
+            ));
+            let spawn = ctx.host.spawn_task_thread(TaskSpec {
+                bot_id,
+                title: "hook-spawn".to_owned(),
+                origin: TaskOrigin::Fresh,
+                options: ForkOptions {
+                    durability: agos_thread::Durability::Ephemeral,
+                    ownership: Ownership::BotRootDetached,
+                    ..ForkOptions::default()
+                },
+            });
+            self.state.log(format!(
+                "host_spawn:{}",
+                if spawn.is_ok() { "ok" } else { "err" }
+            ));
+        }
         match ctx.stage {
             ThreadHookStage::ThreadInit => {
                 let blocks = self.state.init_blocks.lock().unwrap().clone();
@@ -241,6 +312,34 @@ impl PluginFactory for BlockingOpenFactory {
                 flag = cv.wait(flag).unwrap_or_else(|e| e.into_inner());
             }
         }
+        Ok(Arc::new(P1bPlugin {
+            state: self.state.clone(),
+        }))
+    }
+}
+
+struct ManifestSwitchFactory {
+    state: P1bState,
+    invalid_allowed_core: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl PluginFactory for ManifestSwitchFactory {
+    fn manifest(&self) -> PluginManifest {
+        let mut manifest = self.state.manifest.clone();
+        if self
+            .invalid_allowed_core
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            manifest.allowed_core_blocks.insert(SpecialKind::Plugin);
+        }
+        manifest
+    }
+    fn validate_config(&self, config: &JsonValue) -> Result<(), PluginError> {
+        agos_domain::validate_plugin_config(config).map_err(PluginError::invalid_config)
+    }
+    fn open(&self, ctx: PluginOpenCtx) -> Result<Arc<dyn BotPlugin>, PluginOpenError> {
+        self.state.log(format!("open:{}", ctx.mode.as_str()));
+        *self.state.host.lock().unwrap() = Some(Arc::clone(&ctx.host));
         Ok(Arc::new(P1bPlugin {
             state: self.state.clone(),
         }))
@@ -920,12 +1019,42 @@ fn inv_plg_8_unknown_plugin_history_restores_and_renders_generically() {
         .expect("fork shared plugin block");
     assert_eq!(plugin_payload(&fork_message), &original);
     reopened.shutdown().unwrap();
+
+    // Reopen with the ghost factory present in the registry but no Bot
+    // registration for it: the old block must not initialize the plugin.
+    let unregistered_state = P1bState::new("ghost");
+    // Reuse the same persisted database path by creating ports from db.path.
+    let driver = mock_driver(vec![script_response(&["reply-3"])]);
+    let ports = new_ports(&db.path, driver, &clock, &ids, RuntimeHostConfig::default())
+        .with_plugin_data_root(db.dir.clone());
+    let reopened2 = Kernel::assemble(
+        ports,
+        PluginRegistry::try_from_factories(vec![Arc::new(P1bFactory {
+            state: unregistered_state.clone(),
+        }) as Arc<dyn PluginFactory>])
+        .expect("registry"),
+    )
+    .expect("reopen with unregistered factory");
+    assert!(
+        unregistered_state.logs.lock().unwrap().is_empty(),
+        "unregistered factory must not be initialized: {:?}",
+        unregistered_state.logs.lock().unwrap()
+    );
+    let restored2 = reopened2.thread_handle(&thread).expect("restored thread");
+    assert!(restored2.logical_history().iter_messages().any(|message| {
+        message
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::Special(s) if s.kind == SpecialKind::Plugin))
+    }));
+    reopened2.shutdown().unwrap();
 }
 
 #[test]
-fn followup_spawn_and_wake_acquire_bot_lifecycle_lock() {
-    // INV-PLG-2 / INV-KER-2: spawn_task_thread and wake_thread serialize with
-    // Bot lifecycle operations under the per-Bot lifecycle lock.
+fn followup_spawn_and_wake_serialize_with_registration_commit_without_deadlock() {
+    // INV-PLG-2 / INV-KER-2: admin registration open does not hold the
+    // admission gate; spawn/wake proceed, and Attached covers the new thread
+    // when registration commits.
     let db = TempDb::new();
     let clock = manual_clock();
     let ids = deterministic_ids();
@@ -987,8 +1116,14 @@ fn followup_spawn_and_wake_acquire_bot_lifecycle_lock() {
             .wake_thread(&thread_wake, WakeInput::new(wake_item));
         let _ = wake_tx.send(result);
     });
-    assert!(spawn_rx.recv_timeout(Duration::from_millis(120)).is_err());
-    assert!(wake_rx.recv_timeout(Duration::from_millis(120)).is_err());
+    let spawned = spawn_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("spawn must not block on admin open")
+        .expect("spawn ok");
+    wake_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("wake must not block on admin open")
+        .expect("wake ok");
     {
         let (lock, cv) = &*release;
         let mut flag = lock.lock().unwrap();
@@ -996,17 +1131,13 @@ fn followup_spawn_and_wake_acquire_bot_lifecycle_lock() {
         cv.notify_all();
     }
     register.join().unwrap().unwrap();
-    let spawned = spawn_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("spawn resumed")
-        .expect("spawn ok");
-    wake_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("wake resumed")
-        .expect("wake ok");
     spawn.join().unwrap();
     wake.join().unwrap();
     assert!(kernel.thread_handle(&spawned).is_some());
+    assert!(
+        kernel.plugin_thread_hook_mask_bits(&bot_id, &spawned, &PluginId::new("blocker").unwrap())
+            != 0
+    );
     assert!(wait_until(Duration::from_secs(5), || {
         kernel
             .inbox(&thread)
@@ -1015,11 +1146,11 @@ fn followup_spawn_and_wake_acquire_bot_lifecycle_lock() {
     }));
     kernel.shutdown().unwrap();
 }
-
 #[test]
-fn followup_spawn_and_wake_wait_for_bot_delete_and_reject_after() {
-    // INV-PLG-2 / INV-KER-2: delete_bot holds the Bot lifecycle lock across
-    // plugin deletion; concurrent spawn/wake wait and then observe deleted Bot.
+fn followup_spawn_and_wake_reject_after_delete_gate_without_deadlock() {
+    // INV-PLG-2 / INV-KER-2: delete marks the Bot deleted under the short gate
+    // then releases locks; concurrent spawn/wake fail fast even while plugin
+    // on_bot_deleted cleanup is still blocked.
     let db = TempDb::new();
     let clock = manual_clock();
     let ids = deterministic_ids();
@@ -1050,34 +1181,28 @@ fn followup_spawn_and_wake_wait_for_bot_delete_and_reject_after() {
             flag = cv.wait(flag).unwrap_or_else(|e| e.into_inner());
         }
     }
-    let (spawn_tx, spawn_rx) = mpsc::channel();
-    let k_spawn = Arc::clone(&kernel);
-    let bot_spawn = bot_id.clone();
-    let spawn = std::thread::spawn(move || {
-        let result = k_spawn.hook_host().spawn_task_thread(TaskSpec {
-            bot_id: bot_spawn,
-            title: "race".to_owned(),
-            origin: TaskOrigin::Fresh,
-            options: ForkOptions {
-                durability: agos_thread::Durability::Ephemeral,
-                ownership: Ownership::BotRootDetached,
-                ..ForkOptions::default()
-            },
-        });
-        let _ = spawn_tx.send(result);
+    let spawn_result = kernel.hook_host().spawn_task_thread(TaskSpec {
+        bot_id: bot_id.clone(),
+        title: "race".to_owned(),
+        origin: TaskOrigin::Fresh,
+        options: ForkOptions {
+            durability: agos_thread::Durability::Ephemeral,
+            ownership: Ownership::BotRootDetached,
+            ..ForkOptions::default()
+        },
     });
-    let (wake_tx, wake_rx) = mpsc::channel();
-    let k_wake = Arc::clone(&kernel);
-    let thread_wake = thread.clone();
-    let wake = std::thread::spawn(move || {
-        let item = make_user_item(&*ids, &clock, "race-wake", Delivery::Steer, false);
-        let result = k_wake
-            .hook_host()
-            .wake_thread(&thread_wake, WakeInput::new(item));
-        let _ = wake_tx.send(result);
-    });
-    assert!(spawn_rx.recv_timeout(Duration::from_millis(120)).is_err());
-    assert!(wake_rx.recv_timeout(Duration::from_millis(120)).is_err());
+    assert!(matches!(
+        spawn_result,
+        Err(HostError::Conflict(_)) | Err(HostError::NotFound)
+    ));
+    let item = make_user_item(&*ids, &clock, "race-wake", Delivery::Steer, false);
+    let wake_result = kernel
+        .hook_host()
+        .wake_thread(&thread, WakeInput::new(item));
+    assert!(matches!(
+        wake_result,
+        Err(HostError::Conflict(_)) | Err(HostError::NotFound)
+    ));
     {
         let (lock, cv) = &*release;
         let mut flag = lock.lock().unwrap();
@@ -1085,24 +1210,9 @@ fn followup_spawn_and_wake_wait_for_bot_delete_and_reject_after() {
         cv.notify_all();
     }
     delete.join().unwrap().unwrap();
-    assert!(matches!(
-        spawn_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("spawn returned"),
-        Err(HostError::Conflict(_)) | Err(HostError::NotFound)
-    ));
-    assert!(matches!(
-        wake_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("wake returned"),
-        Err(HostError::Conflict(_)) | Err(HostError::NotFound)
-    ));
-    spawn.join().unwrap();
-    wake.join().unwrap();
     assert!(kernel.get_bot(&bot_id).unwrap().is_deleted());
     kernel.shutdown().unwrap();
 }
-
 #[test]
 fn followup_schedule_callback_after_reregister_drops_stale_instance() {
     // INV-PLG-2: delayed plugin callback bound to an old instance does not fire
@@ -1168,7 +1278,7 @@ fn inv_plg_8_ephemeral_registered_hooks_retire_runs_converge_and_mask_cleanup() 
     let host = state.host.lock().unwrap().clone().expect("host");
     let ephemeral = host
         .spawn_task_thread(TaskSpec {
-            bot_id,
+            bot_id: bot_id.clone(),
             title: "ephemeral".to_owned(),
             origin: TaskOrigin::Fresh,
             options: ForkOptions {
@@ -1183,7 +1293,16 @@ fn inv_plg_8_ephemeral_registered_hooks_retire_runs_converge_and_mask_cleanup() 
         &format!("lifecycle:creating:{ephemeral}"),
         1
     ));
+    let probe_id = PluginId::new("probe").unwrap();
+    assert_ne!(
+        kernel.plugin_thread_hook_mask_bits(&bot_id, &ephemeral, &probe_id),
+        0
+    );
     host.retire_thread(&ephemeral).unwrap();
+    assert_eq!(
+        kernel.plugin_thread_hook_mask_bits(&bot_id, &ephemeral, &probe_id),
+        0
+    );
     assert!(wait_log(
         &state,
         &format!("hook:thread_closed:{ephemeral}"),
@@ -1212,5 +1331,396 @@ fn inv_plg_8_ephemeral_registered_hooks_retire_runs_converge_and_mask_cleanup() 
         .position(|entry| entry == &format!("converge:{ephemeral}"))
         .unwrap();
     assert!(cancel < closed && closed < converge, "logs: {logs:?}");
+    kernel.shutdown().unwrap();
+}
+
+#[test]
+fn inv_plg_2_plg_5_delete_bot_closed_hook_host_actions_do_not_deadlock() {
+    // INV-PLG-2 / INV-KER-2: delete_bot must not hold the Bot gate while waiting
+    // on a lane; ThreadClosed hook host actions reject deleted-bot work quickly.
+    let db = TempDb::new();
+    let clock = manual_clock();
+    let ids = deterministic_ids();
+    let mut state = P1bState::new("probe");
+    state.host_actions_stage = Some(ThreadHookStage::ThreadClosed);
+    let kernel = Arc::new(assemble(
+        &db,
+        mock_driver(vec![]),
+        &clock,
+        &ids,
+        vec![Arc::new(P1bFactory {
+            state: state.clone(),
+        })],
+        vec![registration("probe")],
+    ));
+    let bot_id = kernel.create_bot(None, None).unwrap();
+    let thread = kernel
+        .create_thread(&bot_id, Some("t".to_owned()), None)
+        .unwrap();
+    let (tx, rx) = mpsc::channel();
+    let k_delete = Arc::clone(&kernel);
+    let bot_delete = bot_id.clone();
+    let delete = std::thread::spawn(move || {
+        let result = k_delete.delete_bot(&bot_delete, Some("bye".to_owned()));
+        let _ = tx.send(result);
+    });
+    let result = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("delete_bot deadlocked in ThreadClosed hook");
+    assert!(result.is_ok());
+    delete.join().unwrap();
+    assert!(wait_log(&state, &format!("hook:thread_closed:{thread}"), 1));
+    let logs = state.logs.lock().unwrap().clone();
+    assert!(
+        logs.iter().any(|entry| entry == "host_enqueue:err"),
+        "logs: {logs:?}"
+    );
+    assert!(
+        logs.iter().any(|entry| entry == "host_wake:err"),
+        "logs: {logs:?}"
+    );
+    assert!(
+        logs.iter().any(|entry| entry == "host_spawn:err"),
+        "logs: {logs:?}"
+    );
+    kernel.shutdown().unwrap();
+}
+
+#[test]
+fn inv_plg_2_inv_hist_4_fork_and_spawn_capture_do_not_deadlock_with_lane_hook_actions() {
+    // INV-PLG-2 / INV-KER-2: fork/spawn ForkFrom wait for source lane capture
+    // without holding the Bot gate while the source lane hook calls host actions.
+    let db = TempDb::new();
+    let clock = manual_clock();
+    let ids = deterministic_ids();
+    let gate: GatePair = (
+        Arc::new((Mutex::new(false), Condvar::new())),
+        Arc::new((Mutex::new(false), Condvar::new())),
+    );
+    let mut state = P1bState::new("probe");
+    state.hook_gate = Some((ThreadHookStage::FirstModelRequest, gate.clone()));
+    state.host_actions_stage = Some(ThreadHookStage::FirstModelRequest);
+    let kernel = Arc::new(assemble(
+        &db,
+        mock_driver(vec![
+            script_response(&["source-reply"]),
+            script_response(&["fork-reply"]),
+        ]),
+        &clock,
+        &ids,
+        vec![Arc::new(P1bFactory {
+            state: state.clone(),
+        })],
+        vec![registration("probe")],
+    ));
+    let bot_id = kernel.create_bot(None, None).unwrap();
+    let thread = kernel
+        .create_thread(&bot_id, Some("source".to_owned()), None)
+        .unwrap();
+    let (send_tx, send_rx) = mpsc::channel();
+    let k_send = Arc::clone(&kernel);
+    let thread_send = thread.clone();
+    let send_item = make_user_item(&*ids, &clock, "hello", Delivery::Steer, true);
+    let send_thread = std::thread::spawn(move || {
+        let _ = send_tx.send(k_send.send(&thread_send, send_item));
+    });
+    assert!(wait_log(
+        &state,
+        &format!("hook_entered:first_model_request:{thread}"),
+        1
+    ));
+    let (fork_tx, fork_rx) = mpsc::channel();
+    let k_fork = Arc::clone(&kernel);
+    let source_fork = thread.clone();
+    let fork = std::thread::spawn(move || {
+        let _ = fork_tx.send(k_fork.fork_thread(source_fork, ForkOptions::default()));
+    });
+    let (spawn_tx, spawn_rx) = mpsc::channel();
+    let k_spawn = Arc::clone(&kernel);
+    let bot_spawn = bot_id.clone();
+    let source_spawn = thread.clone();
+    let spawn = std::thread::spawn(move || {
+        let _ = spawn_tx.send(k_spawn.hook_host().spawn_task_thread(TaskSpec {
+            bot_id: bot_spawn,
+            title: "fork-from-source".to_owned(),
+            origin: TaskOrigin::ForkFrom {
+                source: source_spawn,
+            },
+            options: ForkOptions {
+                origin: ThreadOrigin::Automated,
+                durability: agos_thread::Durability::Ephemeral,
+                ownership: Ownership::BotRootDetached,
+                ..ForkOptions::default()
+            },
+        }));
+    });
+    assert!(fork_rx.recv_timeout(Duration::from_millis(120)).is_err());
+    assert!(spawn_rx.recv_timeout(Duration::from_millis(120)).is_err());
+    {
+        let (lock, cv) = &*gate.1;
+        let mut released = lock.lock().unwrap();
+        *released = true;
+        cv.notify_all();
+    }
+    let fork_result = fork_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("fork deadlocked waiting source lane");
+    let spawn_result = spawn_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("ForkFrom spawn deadlocked waiting source lane");
+    assert!(fork_result.is_ok(), "fork failed: {fork_result:?}");
+    assert!(spawn_result.is_ok(), "spawn failed: {spawn_result:?}");
+    fork.join().unwrap();
+    spawn.join().unwrap();
+    let logs = state.logs.lock().unwrap().clone();
+    assert!(
+        logs.iter().any(|entry| entry == "host_enqueue:ok"),
+        "logs: {logs:?}"
+    );
+    assert!(
+        logs.iter().any(|entry| entry == "host_wake:ok"),
+        "logs: {logs:?}"
+    );
+    assert!(
+        logs.iter().any(|entry| entry == "host_spawn:ok"),
+        "logs: {logs:?}"
+    );
+    assert!(
+        send_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("source send returned")
+            .is_ok()
+    );
+    send_thread.join().unwrap();
+    kernel.shutdown().unwrap();
+}
+
+#[test]
+fn inv_plg_5_plg_8_hook_plugin_drafts_require_special_blocks_capability() {
+    // INV-PLG-5 / INV-PLG-8: hook PluginBlockDraft proposals from a plugin
+    // without SpecialBlocks are dropped with diagnostics; no block/ledger append.
+    let db = TempDb::new();
+    let clock = manual_clock();
+    let ids = deterministic_ids();
+    let mut state = P1bState::new("limited");
+    state.set_manifest(BTreeSet::from([
+        Capability::ThreadHooks,
+        Capability::PreResponseGate,
+    ]));
+    *state.init_blocks.lock().unwrap() = vec![PluginBlockDraft::new("limited.init", "init body")];
+    *state.first_blocks.lock().unwrap() =
+        vec![PluginBlockDraft::new("limited.first", "first body")];
+    let kernel = assemble(
+        &db,
+        mock_driver(vec![script_response(&["reply"])]),
+        &clock,
+        &ids,
+        vec![Arc::new(P1bFactory {
+            state: state.clone(),
+        })],
+        vec![registration("limited")],
+    );
+    let bot_id = kernel.create_bot(None, None).unwrap();
+    let thread = kernel
+        .create_thread(&bot_id, Some("t".to_owned()), None)
+        .unwrap();
+    let handle = kernel.thread_handle(&thread).unwrap();
+    assert!(!handle.logical_history().iter_messages().any(|message| {
+        message
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::Special(s) if s.kind == SpecialKind::Plugin))
+    }));
+    let init_record = handle
+        .core_ledger()
+        .into_iter()
+        .find(|record| record.stage == CoreHookStage::ThreadInit)
+        .expect("ThreadInit ledger record");
+    assert_eq!(init_record.outcome, CoreHookOutcome::Empty);
+    assert!(init_record.block_ids.is_empty());
+    assert!(
+        kernel
+            .tool_diagnostics()
+            .iter()
+            .any(|diagnostic| diagnostic.contains("lacks SpecialBlocks capability"))
+    );
+    kernel
+        .send(
+            &thread,
+            make_user_item(&*ids, &clock, "hello", Delivery::Steer, true),
+        )
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(5), || {
+        kernel
+            .thread_history(&bot_id, &thread, HistoryQuery::default())
+            .map(|snapshot| {
+                snapshot.page.messages.iter().any(|message| {
+                    message
+                        .content
+                        .iter()
+                        .any(|block| block.text_content() == Some("reply"))
+                })
+            })
+            .unwrap_or(false)
+    }));
+    assert!(
+        !kernel
+            .thread_history(&bot_id, &thread, HistoryQuery::default())
+            .unwrap()
+            .page
+            .messages
+            .iter()
+            .any(|message| {
+                message.content.iter().any(|block| {
+                matches!(block, ContentBlock::Special(s) if s.kind == SpecialKind::Plugin)
+            })
+            })
+    );
+    assert!(
+        kernel
+            .tool_diagnostics()
+            .iter()
+            .filter(|diagnostic| diagnostic.contains("lacks SpecialBlocks capability"))
+            .count()
+            >= 2
+    );
+    kernel.shutdown().unwrap();
+}
+
+#[test]
+fn inv_plg_5_plg_8_allowed_core_blocks_plugin_rejected_at_manifest_registry_and_open() {
+    // INV-PLG-5 / INV-PLG-8: SpecialKind::Plugin is forbidden in
+    // allowed_core_blocks and must use PluginBlockDraft with owner=caller.
+    let bad_manifest = PluginManifest::new(
+        PluginId::new("bad").unwrap(),
+        PluginVersion::new(1, 0, 0),
+        BTreeSet::from([Capability::SpecialBlocks]),
+        BTreeSet::from([SpecialKind::Plugin]),
+    );
+    assert!(bad_manifest.validate().is_err());
+    let mut bad_state = P1bState::new("bad");
+    bad_state.manifest = bad_manifest;
+    assert!(
+        PluginRegistry::try_from_factories(vec![
+            Arc::new(P1bFactory { state: bad_state }) as Arc<dyn PluginFactory>
+        ])
+        .is_err()
+    );
+
+    let db = TempDb::new();
+    let clock = manual_clock();
+    let ids = deterministic_ids();
+    let switching = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let switch_state = P1bState::new("switch");
+    let kernel = assemble(
+        &db,
+        mock_driver(vec![]),
+        &clock,
+        &ids,
+        vec![Arc::new(ManifestSwitchFactory {
+            state: switch_state.clone(),
+            invalid_allowed_core: Arc::clone(&switching),
+        })],
+        vec![registration("switch")],
+    );
+    switching.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(kernel.create_bot(None, None).is_err());
+    assert!(kernel.list_bots().unwrap().is_empty());
+    assert!(switch_state.logs.lock().unwrap().is_empty());
+    kernel.shutdown().unwrap();
+}
+
+#[test]
+fn inv_plg_8_hook_plugin_block_owner_is_caller_plugin_id() {
+    // INV-PLG-8 / INV-PLG-5: every accepted Plugin block is owned by the
+    // calling plugin id, with matching source/provenance/marker and ledger owner.
+    let db = TempDb::new();
+    let clock = manual_clock();
+    let ids = deterministic_ids();
+    let alpha = P1bState::new("alpha");
+    *alpha.init_blocks.lock().unwrap() = vec![PluginBlockDraft::new("alpha.notice", "alpha body")];
+    let beta = P1bState::new("beta");
+    *beta.init_blocks.lock().unwrap() = vec![PluginBlockDraft::new("beta.notice", "beta body")];
+    let kernel = assemble(
+        &db,
+        mock_driver(vec![]),
+        &clock,
+        &ids,
+        vec![
+            Arc::new(P1bFactory { state: alpha }),
+            Arc::new(P1bFactory { state: beta }),
+        ],
+        vec![registration("alpha"), registration("beta")],
+    );
+    let bot_id = kernel.create_bot(None, None).unwrap();
+    let thread = kernel
+        .create_thread(&bot_id, Some("t".to_owned()), None)
+        .unwrap();
+    let handle = kernel.thread_handle(&thread).unwrap();
+    let history = handle.logical_history();
+    let blocks: Vec<_> = history
+        .iter_messages()
+        .filter_map(|message| {
+            let [ContentBlock::Special(special)] = message.content.as_slice() else {
+                return None;
+            };
+            let SpecialPayload::Plugin(payload) = &special.payload else {
+                return None;
+            };
+            Some((
+                message.source.clone(),
+                special.provenance.clone(),
+                special.marker.clone(),
+                payload.clone(),
+            ))
+        })
+        .collect();
+    assert_eq!(blocks.len(), 2);
+    for (source, provenance, marker, payload) in blocks {
+        assert_eq!(
+            source,
+            MessageSource::Plugin {
+                plugin_id: payload.plugin_id.clone()
+            }
+        );
+        assert_eq!(
+            provenance,
+            Provenance::Plugin {
+                plugin_id: payload.plugin_id.clone()
+            }
+        );
+        assert_eq!(
+            marker,
+            format!(
+                "<agos_plugin_{}.{}.v1>",
+                payload.plugin_id, payload.plugin_kind
+            )
+        );
+    }
+    let ledger = handle.core_ledger();
+    for plugin in ["alpha", "beta"] {
+        let record = ledger
+            .iter()
+            .find(|record| {
+                record.stage == CoreHookStage::ThreadInit
+                    && record.owner
+                        == CoreHookOwner::Plugin {
+                            plugin_id: plugin.to_owned(),
+                        }
+            })
+            .expect("per-plugin ThreadInit ledger");
+        assert_eq!(record.block_ids.len(), 1);
+        let message = history
+            .iter_messages()
+            .find(|message| message.id == record.block_ids[0])
+            .expect("ledger block id in history");
+        let [ContentBlock::Special(special)] = message.content.as_slice() else {
+            panic!("single special");
+        };
+        let SpecialPayload::Plugin(payload) = &special.payload else {
+            panic!("plugin payload");
+        };
+        assert_eq!(payload.plugin_id, plugin);
+    }
     kernel.shutdown().unwrap();
 }

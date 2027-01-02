@@ -83,6 +83,11 @@ impl PluginManifest {
                 "Capability::Compaction is reserved and unsupported in v0",
             ));
         }
+        if self.allowed_core_blocks.contains(&SpecialKind::Plugin) {
+            return Err(PluginError::invalid_config(
+                "SpecialKind::Plugin is not allowed in allowed_core_blocks; use PluginBlockDraft",
+            ));
+        }
         if !self.capabilities.contains(&Capability::SpecialBlocks)
             && !self.allowed_core_blocks.is_empty()
         {

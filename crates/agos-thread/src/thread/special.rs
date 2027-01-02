@@ -156,6 +156,9 @@ fn validate_core_block(
     created_at: Timestamp,
 ) -> Result<Message, String> {
     let kind = proposal.payload.kind();
+    if kind == SpecialKind::Plugin || matches!(proposal.payload, SpecialPayload::Plugin(_)) {
+        return Err("Plugin blocks must use PluginBlockDraft proposals".to_owned());
+    }
     if !allowed.contains(&kind) {
         return Err(format!(
             "plugin proposed disallowed core block kind {}",
@@ -273,6 +276,7 @@ fn collect_plugin_blocks(
 fn accept_proposal_set(
     set: ProposalSet,
     plugin_id: &str,
+    special_blocks: bool,
     allowed: &BTreeSet<SpecialKind>,
     thread_id: &ThreadId,
     created_at: Timestamp,
@@ -285,16 +289,25 @@ fn accept_proposal_set(
         diagnostics.push(format!("invalid plugin block owner: {error}"));
         return false;
     }
-    collect_plugin_blocks(
-        set.blocks,
-        plugin_id,
-        thread_id,
-        created_at,
-        ids,
-        seen,
-        messages,
-        diagnostics,
-    );
+    if special_blocks {
+        collect_plugin_blocks(
+            set.blocks,
+            plugin_id,
+            thread_id,
+            created_at,
+            ids,
+            seen,
+            messages,
+            diagnostics,
+        );
+    } else {
+        for draft in &set.blocks {
+            diagnostics.push(format!(
+                "plugin {} lacks SpecialBlocks capability; rejected PluginBlockDraft {}",
+                plugin_id, draft.plugin_kind
+            ));
+        }
+    }
     collect_core_blocks(
         set.core_blocks,
         allowed,
@@ -342,6 +355,7 @@ pub(crate) fn accept_plugin_results(
         .collect();
     for result in results {
         let owner_plugin_id = result.plugin_id.clone();
+        let special_blocks = result.special_blocks;
         let mut messages = Vec::new();
         let mut diagnostics = Vec::new();
         let mut produced = false;
@@ -371,6 +385,7 @@ pub(crate) fn accept_plugin_results(
                     produced = accept_proposal_set(
                         set,
                         &owner_plugin_id,
+                        special_blocks,
                         &result.allowed_core_blocks,
                         thread_id,
                         created_at,
@@ -389,6 +404,7 @@ pub(crate) fn accept_plugin_results(
                     produced = accept_proposal_set(
                         set,
                         &owner_plugin_id,
+                        special_blocks,
                         &result.allowed_core_blocks,
                         thread_id,
                         created_at,
@@ -513,4 +529,139 @@ pub(crate) fn core_tool_unavailable_patch(
         tools: payload.tools.clone(),
         digest: tool_unavailable_digest(&signature),
     })
+}
+
+#[cfg(test)]
+mod plugin_proposal_tests {
+    use super::*;
+    use agos_domain::{
+        DeterministicIdGenerator, MessageSource, PluginBlockPayload, PluginId, Provenance,
+        SpecialPayload, ThreadId, Timestamp,
+    };
+
+    fn thread_id() -> ThreadId {
+        ThreadId::parse("thr_018f0000-0000-7000-8000-000000000001").unwrap()
+    }
+
+    #[test]
+    fn inv_plg_5_inv_plg_8_core_block_proposal_cannot_carry_plugin_payload() {
+        let ids = DeterministicIdGenerator::new(1_700_000_000_000);
+        let payload =
+            PluginBlockPayload::new("other", "other.notice", "forged body", None).unwrap();
+        let result = PluginHookResult {
+            plugin_id: "probe".to_owned(),
+            outcome: HookOutcome::Propose(ProposalSet {
+                blocks: Vec::new(),
+                core_blocks: vec![CoreBlockProposal::new(
+                    MessageSource::Plugin {
+                        plugin_id: "other".to_owned(),
+                    },
+                    Provenance::Plugin {
+                        plugin_id: "other".to_owned(),
+                    },
+                    SpecialPayload::Plugin(payload),
+                )],
+            }),
+            allowed_core_blocks: BTreeSet::from([SpecialKind::Plugin]),
+            special_blocks: true,
+            failed: false,
+            diagnostic: None,
+        };
+        let (accepted, diagnostics) = accept_plugin_results(
+            vec![result],
+            ThreadHookStage::ThreadInit,
+            &thread_id(),
+            Timestamp::from_unix_millis(1),
+            &ids,
+            &[],
+        );
+        assert_eq!(accepted.len(), 1);
+        assert!(accepted[0].messages.is_empty());
+        assert_eq!(accepted[0].outcome, CoreHookOutcome::Empty);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.contains("PluginBlockDraft")),
+            "diagnostics: {diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn inv_plg_5_inv_plg_8_plugin_draft_requires_special_blocks_and_caller_owner() {
+        let ids = DeterministicIdGenerator::new(1_700_000_000_000);
+        let draft = PluginBlockDraft::new("probe.notice", "body");
+        let denied = PluginHookResult {
+            plugin_id: "probe".to_owned(),
+            outcome: HookOutcome::Propose(ProposalSet {
+                blocks: vec![draft.clone()],
+                core_blocks: Vec::new(),
+            }),
+            allowed_core_blocks: BTreeSet::new(),
+            special_blocks: false,
+            failed: false,
+            diagnostic: None,
+        };
+        let (accepted, diagnostics) = accept_plugin_results(
+            vec![denied],
+            ThreadHookStage::ThreadInit,
+            &thread_id(),
+            Timestamp::from_unix_millis(1),
+            &ids,
+            &[],
+        );
+        assert!(accepted[0].messages.is_empty());
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.contains("lacks SpecialBlocks capability")),
+            "diagnostics: {diagnostics:?}"
+        );
+
+        let allowed = PluginHookResult {
+            plugin_id: "probe".to_owned(),
+            outcome: HookOutcome::Propose(ProposalSet {
+                blocks: vec![draft],
+                core_blocks: Vec::new(),
+            }),
+            allowed_core_blocks: BTreeSet::new(),
+            special_blocks: true,
+            failed: false,
+            diagnostic: None,
+        };
+        let (accepted, diagnostics) = accept_plugin_results(
+            vec![allowed],
+            ThreadHookStage::ThreadInit,
+            &thread_id(),
+            Timestamp::from_unix_millis(1),
+            &ids,
+            &[],
+        );
+        assert!(diagnostics.is_empty(), "diagnostics: {diagnostics:?}");
+        assert_eq!(accepted[0].messages.len(), 1);
+        let message = &accepted[0].messages[0];
+        assert_eq!(
+            message.source,
+            MessageSource::Plugin {
+                plugin_id: "probe".to_owned()
+            }
+        );
+        let [ContentBlock::Special(block)] = message.content.as_slice() else {
+            panic!("single special");
+        };
+        let SpecialPayload::Plugin(payload) = &block.payload else {
+            panic!("plugin payload");
+        };
+        assert_eq!(payload.plugin_id, "probe");
+        assert_eq!(
+            block.provenance,
+            Provenance::Plugin {
+                plugin_id: "probe".to_owned()
+            }
+        );
+        assert_eq!(
+            PluginId::new(payload.plugin_id.as_str()).unwrap(),
+            PluginId::new("probe").unwrap()
+        );
+        assert_eq!(accepted[0].block_ids, vec![message.id.clone()]);
+    }
 }
