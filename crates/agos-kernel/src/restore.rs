@@ -179,7 +179,7 @@ fn convert_snapshot(
         thread_id: snapshot.thread_id.clone(),
         head_segment_id: snapshot.head_segment_id.clone(),
         fork: snapshot.fork.clone(),
-        cursors: snapshot.cursors.clone(),
+        hook_state: snapshot.hook_state.clone(),
     };
     let mut tool_calls = Vec::new();
     for tool in &snapshot.tool_calls {
@@ -278,7 +278,7 @@ fn convert_snapshot(
         interrupted_suspended: snapshot.interrupted_suspended,
         steer_changed_inbox_ids: snapshot.steer_changed_inbox_ids,
         auto_resume,
-        cursors: snapshot.cursors.clone(),
+        hook_state: snapshot.hook_state.clone(),
     };
     Ok((data, snapshot.fork, restore_input))
 }

@@ -524,35 +524,74 @@ fn load_thread_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadRecord>
         created_at,
         created_seq,
         tombstone_reason,
-        cursors: BTreeMap::new(),
+        hook_state: agos_domain::HookStateSnapshot::new(),
     })
 }
 
-fn load_thread_cursors(
+fn load_thread_hook_state(
     conn: &Connection,
     thread_id: &ThreadId,
-) -> Result<BTreeMap<String, u64>, StorageError> {
-    let mut stmt = conn
-        .prepare("SELECT key, value FROM thread_cursors WHERE thread_id = ?1 ORDER BY key ASC")?;
+) -> Result<agos_domain::HookStateSnapshot, StorageError> {
+    let mut stmt = conn.prepare(
+        "SELECT scope_kind, scope_id, key, value_json FROM thread_hook_state
+         WHERE thread_id = ?1 ORDER BY scope_kind ASC, scope_id ASC, key ASC",
+    )?;
     let rows = stmt.query_map(params![thread_id.as_str()], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+        ))
     })?;
-    let mut cursors = BTreeMap::new();
+    let mut state = agos_domain::HookStateSnapshot::new();
     for row in rows {
-        let (key, value) = row?;
-        if key.is_empty() {
-            return Err(StorageError::InvalidEvent(
-                "stored thread_cursors key must not be empty".to_owned(),
-            ));
-        }
-        let value = u64::try_from(value).map_err(|_| {
-            StorageError::InvalidEvent(format!(
-                "stored thread_cursors key {key:?} has negative value {value}"
-            ))
+        let (scope_kind, scope_id, key, value_json) = row?;
+        let scope = match scope_kind.as_str() {
+            "thread" if scope_id.is_empty() => agos_domain::HookStateScope::Thread,
+            "root_turn" => agos_domain::HookStateScope::RootTurn {
+                trigger_message_id: MessageId::parse(&scope_id).map_err(|error| {
+                    StorageError::corrupt(
+                        Some(thread_id),
+                        None,
+                        format!("invalid thread_hook_state root trigger id: {error}"),
+                    )
+                })?,
+            },
+            "message" => agos_domain::HookStateScope::Message {
+                message_id: MessageId::parse(&scope_id).map_err(|error| {
+                    StorageError::corrupt(
+                        Some(thread_id),
+                        None,
+                        format!("invalid thread_hook_state message id: {error}"),
+                    )
+                })?,
+            },
+            other => {
+                return Err(StorageError::corrupt(
+                    Some(thread_id),
+                    None,
+                    format!("invalid thread_hook_state scope kind {other:?}"),
+                ));
+            }
+        };
+        let value = crate::json::parse(&value_json).map_err(|error| {
+            StorageError::corrupt(
+                Some(thread_id),
+                None,
+                format!("invalid thread_hook_state value json: {error}"),
+            )
         })?;
-        cursors.insert(key, value);
+        let entry = agos_domain::HookStateEntry::new(scope, key, value).map_err(|error| {
+            StorageError::corrupt(
+                Some(thread_id),
+                None,
+                format!("invalid thread_hook_state record: {error}"),
+            )
+        })?;
+        state.insert_entry(entry);
     }
-    Ok(cursors)
+    Ok(state)
 }
 
 fn load_fork_record(
@@ -1015,7 +1054,7 @@ impl Storage {
         let mut threads = Vec::new();
         for row in rows {
             let mut thread = row?;
-            thread.cursors = load_thread_cursors(&conn, &thread.thread_id)?;
+            thread.hook_state = load_thread_hook_state(&conn, &thread.thread_id)?;
             threads.push(thread);
         }
         Ok(threads)
@@ -1034,7 +1073,7 @@ impl Storage {
             )
             .optional()?;
         if let Some(thread) = &mut thread {
-            thread.cursors = load_thread_cursors(&conn, &thread.thread_id)?;
+            thread.hook_state = load_thread_hook_state(&conn, &thread.thread_id)?;
         }
         Ok(thread)
     }
@@ -1266,7 +1305,7 @@ impl Storage {
             logical_terminal_error,
             interrupted_suspended,
             steer_changed_inbox_ids,
-            cursors: load_thread_cursors(&conn, thread_id)?,
+            hook_state: load_thread_hook_state(&conn, thread_id)?,
         })
     }
 
@@ -1290,13 +1329,13 @@ impl Storage {
                 id: thread_id.to_string(),
             })?;
         let fork = load_fork_record(&conn, thread_id)?.map(|record| record.to_restore());
-        let cursors = load_thread_cursors(&conn, thread_id)?;
+        let hook_state = load_thread_hook_state(&conn, thread_id)?;
         Ok(ThreadRestoreInput {
             bot_id: thread.bot_id,
             thread_id: thread.thread_id,
             head_segment_id: thread.head_segment_id,
             fork,
-            cursors,
+            hook_state,
         })
     }
 

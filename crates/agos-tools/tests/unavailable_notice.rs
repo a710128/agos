@@ -1,18 +1,18 @@
 #![allow(missing_docs)]
 
 use agos_domain::{
-    BotId, ContentBlock, EventEnvelope, EventPayload, HistorySegment, ItemType, JobStartedPayload,
-    JobType, JsonValue, LogicalHistory, Message, MessageId, MessageSource, Provenance, SegmentId,
-    SpecialBlock, SpecialKind, SpecialPayload, TaskTag, ThreadId, Timestamp, ToolCallId,
-    ToolCallStartedPayload, ToolUnavailableStatus, TurnId,
+    BotId, ContentBlock, EventEnvelope, EventPayload, HistorySegment, JobStartedPayload, JobType,
+    JsonValue, LogicalHistory, Message, MessageId, MessageSource, Provenance, SegmentId,
+    SpecialKind, SpecialPayload, TaskTag, ThreadId, Timestamp, ToolCallId, ToolCallStartedPayload,
+    ToolUnavailableStatus, TurnId,
 };
 use agos_thread::{
     ContextHook, Durability, Ownership, SpecialBoundary, TaskBudgets, TaskContext, ToolError,
     ToolExecution, ToolName, ToolPolicy, ToolSpec, WakeCtx,
 };
 use agos_tools::{
-    ToolCallContext, ToolInvoker, ToolReference, ToolRuntime, collect_tool_references,
-    missing_tool_names, tool_unavailable_payload_for_history,
+    TOOL_UNAVAILABLE_STATE_KEY, ToolCallContext, ToolInvoker, ToolReference, ToolRuntime,
+    collect_tool_references, missing_tool_names, tool_unavailable_proposal_for_history,
 };
 use std::sync::Arc;
 
@@ -157,35 +157,6 @@ fn history() -> LogicalHistory {
     LogicalHistory::from_segment(child)
 }
 
-fn append_tool_unavailable(
-    history: &LogicalHistory,
-    n: u128,
-    payload: agos_domain::ToolUnavailablePayload,
-) -> LogicalHistory {
-    let block = SpecialBlock::new(SpecialPayload::ToolUnavailable(payload), Provenance::System)
-        .expect("valid tool unavailable block");
-    let message = Message::from_parts(
-        message_id(n),
-        thread(),
-        MessageSource::System,
-        Some(ItemType::Synthetic),
-        vec![ContentBlock::special(block)],
-        false,
-        "",
-        None,
-        Timestamp::from_unix_millis(10),
-    );
-    let head = history.segments().last().cloned().expect("head");
-    let seg = HistorySegment::append_child(
-        &head,
-        segment_id(n),
-        thread(),
-        vec![Envelope_for_message(message.clone())],
-        vec![message],
-    );
-    LogicalHistory::from_segment(seg)
-}
-
 #[allow(non_snake_case)]
 fn Envelope_for_message(message: Message) -> EventEnvelope {
     EventEnvelope::for_thread(
@@ -233,7 +204,8 @@ fn unavailable_payload_sorts_dedups_and_is_idempotent_until_signature_changes() 
     assert!(references.iter().any(|r| r.tool_name == "old_tool"));
     assert!(references.iter().any(|r| r.tool_name == "gone_shell"));
     let available = |name: &str| name == "present_tool";
-    let first = tool_unavailable_payload_for_history(&history, available).expect("payload");
+    let (first, first_entry) =
+        tool_unavailable_proposal_for_history(&history, available, None).expect("proposal");
     assert_eq!(first.status, ToolUnavailableStatus::Unavailable);
     assert_eq!(
         first.tools,
@@ -243,31 +215,42 @@ fn unavailable_payload_sorts_dedups_and_is_idempotent_until_signature_changes() 
         first.message,
         agos_domain::special::TOOL_UNAVAILABLE_MESSAGE
     );
+    assert_eq!(first_entry.key, TOOL_UNAVAILABLE_STATE_KEY);
 
-    // Persisting the block makes the same signature a no-op.
-    let with_block = append_tool_unavailable(&history, 100, first.clone());
-    assert!(tool_unavailable_payload_for_history(&with_block, available).is_none());
+    // Persisted hook state with the same signature is a no-op.
+    assert!(
+        tool_unavailable_proposal_for_history(&history, available, Some(&first_entry.value))
+            .is_none()
+    );
 
-    // A new reference to a missing tool after the block changes the signature.
-    let with_new_ref = append_tool_call(&with_block, 101);
-    let repeated = tool_unavailable_payload_for_history(&with_new_ref, available).unwrap();
+    // A new reference changes the stored reference digest -> one new block/state.
+    let with_new_ref = append_tool_call(&history, 101);
+    let (repeated, repeated_entry) =
+        tool_unavailable_proposal_for_history(&with_new_ref, available, Some(&first_entry.value))
+            .expect("new reference signature");
     assert_eq!(repeated, first);
+    assert_ne!(repeated_entry.value, first_entry.value);
 
     // When all previously unavailable tools recover, one available block is emitted.
-    let recovered = tool_unavailable_payload_for_history(&with_block, |_| true)
-        .expect("recovery available payload");
+    let (recovered, recovered_entry) =
+        tool_unavailable_proposal_for_history(&history, |_| true, Some(&repeated_entry.value))
+            .expect("recovery available payload");
     assert_eq!(recovered.status, ToolUnavailableStatus::Available);
     assert_eq!(recovered.tools, first.tools);
     assert_eq!(
         recovered.message,
         agos_domain::special::TOOL_AVAILABLE_MESSAGE
     );
+    assert!(
+        tool_unavailable_proposal_for_history(&history, |_| true, Some(&recovered_entry.value))
+            .is_none()
+    );
 }
 
 #[test]
 fn unavailable_notice_is_absent_when_nothing_missing() {
     let history = history();
-    assert!(tool_unavailable_payload_for_history(&history, |_| true).is_none());
+    assert!(tool_unavailable_proposal_for_history(&history, |_| true, None).is_none());
     let references = collect_tool_references(&history);
     assert!(
         !missing_tool_names(&references, |name| name == "old_tool"
@@ -276,7 +259,7 @@ fn unavailable_notice_is_absent_when_nothing_missing() {
         .any(|name| name == "old_tool" || name == "gone_shell")
     );
     let empty = LogicalHistory::default();
-    assert!(tool_unavailable_payload_for_history(&empty, |_| false).is_none());
+    assert!(tool_unavailable_proposal_for_history(&empty, |_| false, None).is_none());
 }
 
 #[test]
@@ -331,7 +314,7 @@ fn inv_dom_4_context_hook_proposes_special_block_from_current_registry_only() {
         },
         history: history.clone(),
         delivered_message_ids: Vec::new(),
-        cursors: std::collections::BTreeMap::new(),
+        hook_state: Default::default(),
     };
     assert!(
         runtime
@@ -376,4 +359,9 @@ fn inv_dom_4_context_hook_proposes_special_block_from_current_registry_only() {
         }
         other => panic!("unexpected payload {other:?}"),
     }
+    assert_eq!(proposals[0].state_updates.len(), 1);
+    assert_eq!(
+        proposals[0].state_updates[0].key,
+        TOOL_UNAVAILABLE_STATE_KEY
+    );
 }

@@ -217,11 +217,14 @@ impl ContextHook for ToolRuntime {
             return Vec::new();
         }
         let available = self.available_tool_names();
-        let Some(payload) =
-            unavailable::tool_unavailable_payload_for_history(&ctx.history, |name| {
-                available.contains(name)
-            })
-        else {
+        let previous = ctx
+            .hook_state
+            .thread_value(unavailable::TOOL_UNAVAILABLE_STATE_KEY);
+        let Some((payload, state_entry)) = unavailable::tool_unavailable_proposal_for_history(
+            &ctx.history,
+            |name| available.contains(name),
+            previous,
+        ) else {
             return Vec::new();
         };
         let block =
@@ -229,11 +232,10 @@ impl ContextHook for ToolRuntime {
                 Ok(block) => block,
                 Err(_) => return Vec::new(),
             };
-        vec![SpecialBlockProposal::new(
-            MessageSource::System,
-            Provenance::System,
-            block.payload,
-        )]
+        vec![
+            SpecialBlockProposal::new(MessageSource::System, Provenance::System, block.payload)
+                .with_state_update(state_entry),
+        ]
     }
 }
 

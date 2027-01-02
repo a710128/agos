@@ -104,7 +104,7 @@ fn inv_pers_8_inv_hist_3_restore_shares_prefix_arc_and_recover_cancels_open_tool
         interrupted_suspended: false,
         steer_changed_inbox_ids: vec![],
         auto_resume: false,
-        cursors: BTreeMap::new(),
+        hook_state: Default::default(),
     };
     let config = root_config(&host, Arc::clone(&driver), thread_id.clone());
     let thread = Thread::restore(config, data).expect("restore");
@@ -202,7 +202,7 @@ fn inv_pers_8_thread_recover_resume_exhausted_stops_without_restart_input() {
         interrupted_suspended: false,
         steer_changed_inbox_ids: vec![],
         auto_resume: true,
-        cursors: BTreeMap::new(),
+        hook_state: Default::default(),
     };
     let config = root_config(&host, Arc::clone(&driver), thread_id.clone());
     let thread = Thread::restore(config, data).expect("restore");
@@ -299,7 +299,7 @@ fn inv_thr_10_inv_pers_8_restored_error_context_is_not_duplicated() {
             interrupted_suspended: false,
             steer_changed_inbox_ids: vec![],
             auto_resume: false,
-            cursors: BTreeMap::new(),
+            hook_state: Default::default(),
         };
         let config = root_config(&host, Arc::clone(&driver), thread_id.clone());
         let thread = Thread::restore(config, data).expect("restore");
@@ -434,7 +434,7 @@ fn inv_thr_10_restart_notice_single_fixed_block_at_limit_without_snapshot() {
         interrupted_suspended: false,
         steer_changed_inbox_ids: vec![],
         auto_resume: true,
-        cursors: BTreeMap::new(),
+        hook_state: Default::default(),
     };
     let config = root_config(
         &host,

@@ -4,12 +4,13 @@
 
 use agos_domain::{
     BotId, ContentBlock, Delivery, EventEnvelope, EventPayload, ForkRestore, HistoryPage,
-    HistoryQuery, HistorySnapshot, InboxItem, JobSnapshot, JsonValue, LogicalHistory, Message,
-    MessageId, MessageSource, Provenance, RootTurnKey, SegmentId, SpecialBlockError,
-    SpecialPayload, TaskTag, ThreadId, ThreadOrigin, Timestamp, ToolCallId, TurnId, TurnSettled,
+    HistoryQuery, HistorySnapshot, HookStateEntry, HookStateSnapshot, InboxItem, JobSnapshot,
+    JsonValue, LogicalHistory, Message, MessageId, MessageSource, Provenance, RootTurnKey,
+    SegmentId, SpecialBlockError, SpecialPayload, TaskTag, ThreadId, ThreadOrigin, Timestamp,
+    ToolCallId, TurnId, TurnSettled,
 };
 use agos_model::{ModelDriver, SystemSection};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -432,8 +433,8 @@ pub struct ForkPoint {
     pub source_base_priority: u8,
     /// Bot base priority used for detached priority resolution.
     pub bot_base_priority: u8,
-    /// Generic extension cursors inherited from the source thread.
-    pub cursors: BTreeMap<String, u64>,
+    /// Thread-scope hook state inherited from the source thread.
+    pub hook_state: HookStateSnapshot,
 }
 
 impl fmt::Debug for ForkPoint {
@@ -447,7 +448,7 @@ impl fmt::Debug for ForkPoint {
             .field("active_jobs", &self.active_jobs.len())
             .field("source_base_priority", &self.source_base_priority)
             .field("bot_base_priority", &self.bot_base_priority)
-            .field("cursors", &self.cursors)
+            .field("hook_state", &self.hook_state)
             .finish()
     }
 }
@@ -1103,8 +1104,8 @@ pub struct WakeCtx {
     pub history: LogicalHistory,
     /// Inbox message identifiers delivered for this projection step.
     pub delivered_message_ids: Vec<MessageId>,
-    /// Read-only snapshot of generic extension cursors owned by the thread.
-    pub cursors: BTreeMap<String, u64>,
+    /// Read-only snapshot of server-owned hook execution state for this thread.
+    pub hook_state: HookStateSnapshot,
 }
 
 impl fmt::Debug for WakeCtx {
@@ -1117,7 +1118,7 @@ impl fmt::Debug for WakeCtx {
             .field("task_tag", &self.task_tag)
             .field("segments", &self.history.segments().len())
             .field("delivered_message_ids", &self.delivered_message_ids)
-            .field("cursors", &self.cursors)
+            .field("hook_state", &self.hook_state)
             .finish()
     }
 }
@@ -1136,26 +1137,26 @@ pub enum SpecialBoundary {
     FirstModelRequest,
 }
 
-/// Semantic special-block or extension-state proposal produced by a read-only hook.
+/// Semantic special-block or hook-state proposal produced by a read-only hook.
 ///
-/// The proposal carries only canonical block semantics (source, provenance,
-/// validated payload) and/or generic extension-state updates. Semantic duplicate
-/// suppression belongs to the extension hook, which inspects the frozen
-/// read-only history; the Thread lane validates structure and extension-state
-/// updates, then appends any accepted canonical block and applies updates in one
-/// durable batch. Hooks own kind/boundary eligibility and never write Thread
-/// state, history, messages, or events.
+/// The proposal carries canonical block semantics (source, provenance, payload)
+/// and/or server-owned hook-state updates (Thread/RootTurn/Message scope).
+/// Semantic duplicate suppression belongs to the extension hook, which reads
+/// its existing hook state and frozen read-only history; the Thread lane
+/// validates structure and state entries, then appends any accepted canonical
+/// block and writes state updates in one durable batch. Hooks own kind/boundary
+/// eligibility and never write Thread state, history, messages, or events.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpecialBlockProposal {
     /// Canonical message source matching the special kind.
     pub source: MessageSource,
     /// Canonical block provenance matching the special kind.
     pub provenance: Provenance,
-    /// Strongly typed special payload; `None` is a pure extension-state update
+    /// Strongly typed special payload; `None` is a pure hook-state update
     /// proposal that appends no block.
     pub payload: Option<SpecialPayload>,
-    /// Generic extension cursors updates committed atomically with the proposal.
-    pub cursor_updates: BTreeMap<String, u64>,
+    /// Server-owned hook-state updates committed atomically with the proposal.
+    pub state_updates: Vec<HookStateEntry>,
 }
 
 impl SpecialBlockProposal {
@@ -1165,36 +1166,39 @@ impl SpecialBlockProposal {
             source,
             provenance,
             payload: Some(payload),
-            cursor_updates: BTreeMap::new(),
+            state_updates: Vec::new(),
         }
     }
 
-    /// Construct a pure extension-state update proposal (no special block).
+    /// Construct a pure hook-state update proposal (no special block).
     pub fn state_update() -> Self {
         Self {
             source: MessageSource::System,
             provenance: Provenance::System,
             payload: None,
-            cursor_updates: BTreeMap::new(),
+            state_updates: Vec::new(),
         }
     }
 
-    /// Attach one generic extension cursors update committed with the proposal.
-    pub fn with_cursor_update(mut self, key: impl Into<String>, value: u64) -> Self {
-        self.cursor_updates.insert(key.into(), value);
+    /// Attach one validated hook-state update committed with the proposal.
+    pub fn with_state_update(mut self, entry: HookStateEntry) -> Self {
+        self.state_updates.push(entry);
         self
     }
 
-    /// Validate the proposal as one canonical special block message or a
-    /// non-empty generic extension-state update.
+    /// Validate the proposal as one canonical special block message and/or a
+    /// non-empty hook-state update set.
     pub fn validate(
         &self,
         item_type: Option<agos_domain::ItemType>,
     ) -> Result<(), SpecialBlockError> {
+        for entry in &self.state_updates {
+            entry.validate().map_err(SpecialBlockError::new)?;
+        }
         let Some(payload) = &self.payload else {
-            if self.cursor_updates.is_empty() {
+            if self.state_updates.is_empty() {
                 return Err(SpecialBlockError::new(
-                    "state-only proposal must carry at least one generic extension-state update",
+                    "state-only proposal must carry at least one hook-state update",
                 ));
             }
             return Ok(());
@@ -1232,10 +1236,10 @@ pub trait ContextHook: Send + Sync {
         Vec::new()
     }
 
-    /// Optionally contribute initial generic extension cursors for a new root thread.
-    fn initial_cursors(&self, ctx: &TaskContext) -> BTreeMap<String, u64> {
+    /// Optionally contribute initial Thread-scope hook state for a new root thread.
+    fn initial_hook_state(&self, ctx: &TaskContext) -> Vec<HookStateEntry> {
         let _ = ctx;
-        BTreeMap::new()
+        Vec::new()
     }
 }
 

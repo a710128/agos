@@ -18,22 +18,22 @@ pub(crate) use restore::RecoveryInput;
 use crate::history::{HistoryChain, SubscriptionRegistry};
 use crate::json_parse::parse_tool_input;
 use crate::projection::{
-    ProjectionSnapshot, build_projection_input, permission_denied_message, tool_definitions,
-    tool_permissions_payload,
+    ProjectionSnapshot, build_projection_input, permission_denied_message, permission_state_entry,
+    tool_definitions, tool_permissions_payload,
 };
 use crate::types::*;
 use agos_domain::{
     BotId, ContentBlock, Delivery, EventEnvelope, EventPayload, ExecutionInterruptedPayload,
-    FinishReason, GateId, HistorySegment, InboxDeliveredPayload, InboxDeliveryChangedPayload,
-    InboxEnqueuedPayload, InboxItem, ItemType, JobSnapshot, JsonValue, LogicalHistory, Message,
-    MessageId, MessageSource, ModelFailedPayload, ModelRequestedPayload, ModelRespondedPayload,
-    Provenance, RootTurnKey, SegmentMeta, SpecialKind, SpecialPayload, StepCheckpointedPayload,
-    TaskTag, ThreadCreatedPayload, ThreadCursorUpdatedPayload, ThreadDeletedPayload,
-    ThreadEventBatch, ThreadForkedPayload, ThreadId, ThreadOrigin, ThreadSubscriber,
-    ThreadTerminatedPayload, Timestamp, ToolCallCompletedPayload, ToolCallFailedPayload,
-    ToolCallId, ToolCallStartedPayload, ToolCompletedStatus, TurnBlockStartedPayload,
-    TurnCompletedPayload, TurnFailedPayload, TurnId, TurnOutcome, TurnSettled, TurnStartedPayload,
-    TurnTextDeltaPayload,
+    FinishReason, GateId, HistorySegment, HookStateEntry, HookStateScope, HookStateSnapshot,
+    InboxDeliveredPayload, InboxDeliveryChangedPayload, InboxEnqueuedPayload, InboxItem, ItemType,
+    JobSnapshot, JsonValue, LogicalHistory, Message, MessageId, MessageSource, ModelFailedPayload,
+    ModelRequestedPayload, ModelRespondedPayload, Provenance, RootTurnKey, SegmentMeta,
+    SpecialKind, SpecialPayload, StepCheckpointedPayload, TaskTag, ThreadCreatedPayload,
+    ThreadDeletedPayload, ThreadEventBatch, ThreadForkedPayload, ThreadHookStateUpdatedPayload,
+    ThreadId, ThreadOrigin, ThreadSubscriber, ThreadTerminatedPayload, Timestamp,
+    ToolCallCompletedPayload, ToolCallFailedPayload, ToolCallId, ToolCallStartedPayload,
+    ToolCompletedStatus, TurnBlockStartedPayload, TurnCompletedPayload, TurnFailedPayload, TurnId,
+    TurnOutcome, TurnSettled, TurnStartedPayload, TurnTextDeltaPayload,
 };
 use agos_model::{
     CancellationToken, FinishReason as ModelFinishReason, ModelDriver, ModelError, ModelEvent,
@@ -396,7 +396,7 @@ struct ThreadState {
     closed_notified: bool,
     stop_fenced: bool,
     attempt_counter: u64,
-    cursors: BTreeMap<String, u64>,
+    hook_state: HookStateSnapshot,
     recovery: Option<RecoveryInput>,
 }
 
@@ -541,7 +541,7 @@ impl Thread {
             closed_notified: false,
             stop_fenced: false,
             attempt_counter: 0,
-            cursors: BTreeMap::new(),
+            hook_state: HookStateSnapshot::new(),
             recovery: None,
         };
         let hooks = config.env.hooks;
@@ -584,11 +584,11 @@ impl Thread {
                 thread.hooks.context_hooks.clone(),
             )
         };
-        let mut initial_cursors = BTreeMap::new();
+        let mut initial_state: BTreeMap<(HookStateScope, String), HookStateEntry> = BTreeMap::new();
         for hook in &context_hooks {
-            for (key, value) in hook.initial_cursors(&task_context) {
-                if ThreadCursorUpdatedPayload::new(key.clone(), value).is_ok() {
-                    initial_cursors.insert(key, value);
+            for entry in hook.initial_hook_state(&task_context) {
+                if entry.scope == HookStateScope::Thread && entry.validate().is_ok() {
+                    initial_state.insert((entry.scope.clone(), entry.key.clone()), entry);
                 }
             }
         }
@@ -601,16 +601,21 @@ impl Thread {
                 origin,
             }),
         )];
-        for (key, value) in &initial_cursors {
-            if let Ok(payload) = ThreadCursorUpdatedPayload::new(key.clone(), *value) {
-                events.push(thread.event(now, EventPayload::ThreadCursorUpdated(payload)));
+        for entry in initial_state.values() {
+            if let Ok(payload) = ThreadHookStateUpdatedPayload::new(
+                entry.scope.clone(),
+                entry.key.clone(),
+                entry.value.clone(),
+            ) {
+                events.push(thread.event(now, EventPayload::ThreadHookStateUpdated(payload)));
             }
         }
         let mut messages = Vec::new();
         if !matches!(tool_policy, ToolPolicy::All) {
             let owners = resolve_tool_sources(&thread.hooks.tool_sources, &task_context);
             let names: Vec<&str> = owners.keys().map(|name| name.as_str()).collect();
-            if let Some(payload) = tool_permissions_payload(&tool_policy, &names)
+            if let Some(entry) = permission_state_entry(&tool_policy, &names)
+                && let Some(payload) = tool_permissions_payload(&tool_policy, &names)
                 && let Ok(message) = special::build_special_message(
                     &thread.id,
                     thread.host.ids().next_message_id(),
@@ -622,8 +627,15 @@ impl Thread {
                     None,
                     now,
                 )
+                && let Ok(state_payload) = ThreadHookStateUpdatedPayload::new(
+                    entry.scope.clone(),
+                    entry.key.clone(),
+                    entry.value.clone(),
+                )
             {
+                initial_state.insert((entry.scope.clone(), entry.key.clone()), entry);
                 events.push(thread.event(now, EventPayload::MessageAppended(message.clone())));
+                events.push(thread.event(now, EventPayload::ThreadHookStateUpdated(state_payload)));
                 messages.push(message);
             }
         }
@@ -632,7 +644,9 @@ impl Thread {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.cursors = initial_cursors;
+            for entry in initial_state.into_values() {
+                state.hook_state.insert_entry(entry);
+            }
             let batch = thread.seal_durable(&mut state, events, messages);
             *thread
                 .initial_batch
@@ -711,23 +725,33 @@ impl Thread {
             .base_priority
     }
 
-    /// Snapshot of generic extension cursors owned by this thread.
-    pub fn cursors(&self) -> BTreeMap<String, u64> {
+    /// Snapshot of server-owned hook execution state for this thread.
+    pub fn hook_state(&self) -> HookStateSnapshot {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .cursors
+            .hook_state
             .clone()
     }
 
-    /// Read one generic extension cursors value.
-    pub fn cursor_value(&self, key: &str) -> Option<u64> {
+    /// Read one scoped hook-state value.
+    pub fn hook_state_value(&self, scope: &HookStateScope, key: &str) -> Option<JsonValue> {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .cursors
-            .get(key)
-            .copied()
+            .hook_state
+            .get(scope, key)
+            .cloned()
+    }
+
+    /// Read one Thread-scope hook-state value.
+    pub fn thread_hook_state_value(&self, key: &str) -> Option<JsonValue> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .hook_state
+            .thread_value(key)
+            .cloned()
     }
 
     /// Snapshot of the task context.
@@ -1162,6 +1186,26 @@ impl Thread {
 
     fn event(&self, now: Timestamp, payload: EventPayload) -> EventEnvelope {
         EventEnvelope::for_thread(self.bot_id.clone(), self.id.clone(), now, payload)
+    }
+
+    fn apply_hook_state_updates(
+        &self,
+        state: &mut ThreadState,
+        events: &mut Vec<EventEnvelope>,
+        updates: Vec<HookStateEntry>,
+        now: Timestamp,
+    ) -> Result<(), ThreadError> {
+        for entry in updates {
+            let payload = ThreadHookStateUpdatedPayload::new(
+                entry.scope.clone(),
+                entry.key.clone(),
+                entry.value.clone(),
+            )
+            .map_err(ThreadError::new)?;
+            state.hook_state.insert_entry(entry);
+            events.push(self.event(now, EventPayload::ThreadHookStateUpdated(payload)));
+        }
+        Ok(())
     }
 
     fn seal_durable(

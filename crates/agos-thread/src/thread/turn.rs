@@ -3,6 +3,7 @@
 //! Spec: docs/architecture/threads.md
 
 use super::*;
+use crate::projection::permission_state_matches;
 
 impl Thread {
     fn build_snapshot(
@@ -20,7 +21,7 @@ impl Thread {
             task_context: state.task_context(),
             history: state.chain.logical_history(),
             delivered_message_ids: delivered_ids,
-            cursors: state.cursors.clone(),
+            hook_state: state.hook_state.clone(),
             context_hooks: hooks.context_hooks.clone(),
         }
     }
@@ -66,19 +67,21 @@ impl Thread {
                 state.chain.logical_history(),
                 state.task_context(),
                 state.tool_policy.clone(),
-                state.cursors.clone(),
+                state.hook_state.clone(),
                 self.hooks.context_hooks.clone(),
                 self.hooks.tool_sources.clone(),
             )
         };
-        let (root, delivered_ids, history, task_context, tool_policy, cursors, hooks, sources) =
+        let (root, delivered_ids, history, task_context, tool_policy, hook_state, hooks, sources) =
             preparation;
         let mut messages = Vec::new();
-        let mut boundary_cursor_updates = BTreeMap::new();
-        if !matches!(tool_policy, ToolPolicy::All) && !special::has_tool_permissions(&history) {
+        let mut state_updates: BTreeMap<(HookStateScope, String), HookStateEntry> = BTreeMap::new();
+        if !matches!(tool_policy, ToolPolicy::All) {
             let owners = resolve_tool_sources(&sources, &task_context);
             let names: Vec<&str> = owners.keys().map(|name| name.as_str()).collect();
-            if let Some(payload) = tool_permissions_payload(&tool_policy, &names)
+            if !permission_state_matches(&hook_state, &tool_policy, &names)
+                && let Some(entry) = permission_state_entry(&tool_policy, &names)
+                && let Some(payload) = tool_permissions_payload(&tool_policy, &names)
                 && let Ok(message) = special::build_special_message(
                     &self.id,
                     self.host.ids().next_message_id(),
@@ -91,6 +94,7 @@ impl Thread {
                     now,
                 )
             {
+                state_updates.insert((entry.scope.clone(), entry.key.clone()), entry);
                 messages.push(message);
             }
         }
@@ -104,14 +108,15 @@ impl Thread {
                 task_context,
                 history: history.clone(),
                 delivered_message_ids: delivered_ids,
-                cursors,
+                hook_state,
             };
             let mut proposals = Vec::new();
             for hook in &hooks {
                 proposals
                     .extend(hook.special_proposals(&wake_ctx, SpecialBoundary::FirstModelRequest));
             }
-            let (accepted, cursor_updates) = special::filter_proposals(proposals, &history);
+            let (accepted, hook_updates) =
+                special::filter_proposals(proposals, &history, Some(&root.trigger_message_id));
             for proposal in accepted {
                 if let Ok(message) = special::proposal_message(
                     &self.id,
@@ -122,11 +127,14 @@ impl Thread {
                     messages.push(message);
                 }
             }
-            boundary_cursor_updates = cursor_updates;
+            for entry in hook_updates {
+                state_updates.insert((entry.scope.clone(), entry.key.clone()), entry);
+            }
         }
-        if messages.is_empty() && boundary_cursor_updates.is_empty() {
+        if messages.is_empty() && state_updates.is_empty() {
             return;
         }
+        let state_updates: Vec<HookStateEntry> = state_updates.into_values().collect();
         let batch = {
             let mut state = self
                 .state
@@ -147,18 +155,11 @@ impl Thread {
                 .iter()
                 .map(|message| self.event(now, EventPayload::MessageAppended(message.clone())))
                 .collect();
-            for (key, value) in &boundary_cursor_updates {
-                if state
-                    .cursors
-                    .get(key)
-                    .is_some_and(|current| *value <= *current)
-                {
-                    continue;
-                }
-                if let Ok(payload) = ThreadCursorUpdatedPayload::new(key.clone(), *value) {
-                    state.cursors.insert(key.clone(), *value);
-                    events.push(self.event(now, EventPayload::ThreadCursorUpdated(payload)));
-                }
+            if self
+                .apply_hook_state_updates(&mut state, &mut events, state_updates, now)
+                .is_err()
+            {
+                return;
             }
             let batch = self.seal_durable(&mut state, events, messages.clone());
             if let Some(active) = state.active.as_mut() {
@@ -1412,34 +1413,58 @@ impl Thread {
                     continue;
                 }
                 let is_user = item.item_type == ItemType::User;
+                let delivered_message_id = message.id.clone();
                 messages.push(message.clone());
-                delivered_ids.push(message.id.clone());
+                delivered_ids.push(delivered_message_id.clone());
                 events.push(self.event(
                     now,
                     EventPayload::InboxDelivered(InboxDeliveredPayload {
                         inbox_id: item.id.clone(),
                         item_type: item.item_type,
-                        message,
+                        message: message.clone(),
                     }),
                 ));
                 if is_user && let Some(error) = state.pending_error_for_user.clone() {
-                    match special::build_error_context_message(
-                        &self.id,
-                        self.host.ids().next_message_id(),
-                        &error,
-                        now,
-                    ) {
-                        Ok(context_message) => {
-                            state.pending_error_for_user = None;
-                            extra_ids.push(context_message.id.clone());
-                            messages.push(context_message.clone());
-                            events.push(
-                                self.event(now, EventPayload::MessageAppended(context_message)),
-                            );
-                        }
-                        Err(_) => {
-                            // Explicit degrade: retain the pending error for the
-                            // next user delivery rather than consuming it.
+                    if state
+                        .hook_state
+                        .message_value(&delivered_message_id, special::ERROR_CONTEXT_STATE_KEY)
+                        .is_some()
+                    {
+                        state.pending_error_for_user = None;
+                    } else {
+                        match special::build_error_context_message(
+                            &self.id,
+                            self.host.ids().next_message_id(),
+                            &error,
+                            now,
+                        ) {
+                            Ok(context_message) => {
+                                state.pending_error_for_user = None;
+                                extra_ids.push(context_message.id.clone());
+                                messages.push(context_message.clone());
+                                events.push(self.event(
+                                    now,
+                                    EventPayload::MessageAppended(context_message.clone()),
+                                ));
+                                if let Ok(entry) = special::error_context_state_entry(
+                                    &delivered_message_id,
+                                    &context_message.id,
+                                ) && self
+                                    .apply_hook_state_updates(
+                                        &mut state,
+                                        &mut events,
+                                        vec![entry],
+                                        now,
+                                    )
+                                    .is_err()
+                                {
+                                    continue;
+                                }
+                            }
+                            Err(_) => {
+                                // Explicit degrade: retain the pending error for the
+                                // next user delivery rather than consuming it.
+                            }
                         }
                     }
                 }

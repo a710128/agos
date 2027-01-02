@@ -372,40 +372,78 @@ pub(crate) fn validate_history_graph_conn(conn: &Connection) -> Result<(), Stora
             }
         }
     }
-    // thread_cursors validation (schema + generic record payload rules).
+    // thread_hook_state validation (schema + HookState entry rules).
     {
-        let mut stmt = conn.prepare("SELECT thread_id, key, value FROM thread_cursors")?;
+        let mut stmt = conn.prepare(
+            "SELECT thread_id, scope_kind, scope_id, key, value_json FROM thread_hook_state",
+        )?;
         let rows = stmt.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
             ))
         })?;
         for row in rows {
-            let (thread_id, key, value) = row?;
+            let (thread_id, scope_kind, scope_id, key, value_json) = row?;
             let parsed = ThreadId::parse(&thread_id).map_err(|error| {
                 StorageError::corrupt(
                     None,
                     None,
-                    format!("invalid thread_cursors thread id: {error}"),
+                    format!("invalid thread_hook_state thread id: {error}"),
                 )
             })?;
             if !threads.contains_key(&thread_id) {
                 return Err(StorageError::corrupt(
                     Some(&parsed),
                     None,
-                    "thread_cursors row belongs to a missing thread",
+                    "thread_hook_state row belongs to a missing thread",
                 ));
             }
-            let value = u64::try_from(value).map_err(|_| {
-                StorageError::corrupt(Some(&parsed), None, "thread_cursors row has negative value")
-            })?;
-            agos_domain::ThreadCursorUpdatedPayload::new(key, value).map_err(|error| {
+            let scope = match scope_kind.as_str() {
+                "thread" if scope_id.is_empty() => agos_domain::HookStateScope::Thread,
+                "root_turn" => agos_domain::HookStateScope::RootTurn {
+                    trigger_message_id: agos_domain::MessageId::parse(&scope_id).map_err(
+                        |error| {
+                            StorageError::corrupt(
+                                Some(&parsed),
+                                None,
+                                format!("invalid thread_hook_state root trigger id: {error}"),
+                            )
+                        },
+                    )?,
+                },
+                "message" => agos_domain::HookStateScope::Message {
+                    message_id: agos_domain::MessageId::parse(&scope_id).map_err(|error| {
+                        StorageError::corrupt(
+                            Some(&parsed),
+                            None,
+                            format!("invalid thread_hook_state message id: {error}"),
+                        )
+                    })?,
+                },
+                other => {
+                    return Err(StorageError::corrupt(
+                        Some(&parsed),
+                        None,
+                        format!("invalid thread_hook_state scope kind {other:?}"),
+                    ));
+                }
+            };
+            let value = json::parse(&value_json).map_err(|error| {
                 StorageError::corrupt(
                     Some(&parsed),
                     None,
-                    format!("invalid thread_cursors record: {error}"),
+                    format!("invalid thread_hook_state value json: {error}"),
+                )
+            })?;
+            agos_domain::HookStateEntry::new(scope, key, value).map_err(|error| {
+                StorageError::corrupt(
+                    Some(&parsed),
+                    None,
+                    format!("invalid thread_hook_state record: {error}"),
                 )
             })?;
         }
@@ -757,7 +795,7 @@ pub(crate) fn rebuild_in_conn(conn: &Connection) -> Result<RebuildReport, Storag
         "DELETE FROM history_segments;
          DELETE FROM forks;
          DELETE FROM threads;
-         DELETE FROM thread_cursors;
+         DELETE FROM thread_hook_state;
          DELETE FROM bots;
          DELETE FROM messages;
          DELETE FROM thread_history;

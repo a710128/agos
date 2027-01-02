@@ -1,4 +1,4 @@
-//! Wake-sync hook tests for `MemoryChangeBlock` tiers, skip paths, and cursor updates.
+//! Wake-sync hook tests for `MemoryChangeBlock` tiers, skip paths, and hook-state updates.
 //!
 //! Spec: docs/architecture/memory-store.md, docs/architecture/memory-retrieval.md
 //! Invariants: INV-MEM-22, INV-MEM-23, INV-MEM-24.
@@ -10,16 +10,17 @@ use crate::memory::model::{EntryOrigin, PagePath};
 use crate::memory::store::{BotStore, memory_root_for};
 use crate::memory::subsystem::MemorySubsystem;
 use agos_domain::{
-    BotId, Delivery, DeterministicIdGenerator, HistoryQuery, HistorySnapshot, IdGenerator,
-    ItemType, LogicalHistory, MessageId, MessageSource, Provenance, RootTurnKey, SpecialPayload,
-    ThreadId, ThreadOrigin, Timestamp, TurnSettled,
+    BotId, Delivery, DeterministicIdGenerator, EventEnvelope, EventPayload, HistoryQuery,
+    HistorySegment, HistorySnapshot, HookStateEntry, HookStateScope, HookStateSnapshot,
+    IdGenerator, ItemType, JsonValue, LogicalHistory, MessageId, MessageSource, Provenance,
+    RestartNoticePayload, RootTurnKey, SpecialPayload, ThreadId, ThreadOrigin, Timestamp,
+    TurnResumedPayload, TurnSettled,
 };
-use agos_model::{MockDriver, MockScript, ModelDriver};
+use agos_model::{MockDriver, MockScript, ModelDriver, RESTART_NOTICE_MESSAGE};
 use agos_thread::{
     BoxedTask, DeadlineToken, ExtError, ForkPoint, GateOutcome, HistorySource, HistorySourceError,
     HookHost, HostError, SpawnError, SpecialBlockProposal, SpecialBoundary, TaskSpec, TimerKey,
 };
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 struct StubHost {
@@ -168,9 +169,13 @@ impl Setup {
         let ids = DeterministicIdGenerator::new(1_700_000_000_000);
         let thread_id = ids.next_thread_id();
         let trigger = ids.next_message_id();
-        let mut cursors = BTreeMap::new();
+        let mut hook_state = HookStateSnapshot::new();
         if let Some(value) = last_revision {
-            cursors.insert("last_memory_revision".to_owned(), value);
+            hook_state.insert(
+                HookStateScope::Thread,
+                "memory.last_memory_revision".to_owned(),
+                JsonValue::Integer(value as i64),
+            );
         }
         agos_thread::WakeCtx {
             bot_id: self.bot_id.clone(),
@@ -194,7 +199,7 @@ impl Setup {
             },
             history: LogicalHistory::from_head(None),
             delivered_message_ids: Vec::new(),
-            cursors,
+            hook_state,
         }
     }
 }
@@ -216,16 +221,47 @@ fn wake_proposals(
     hook.special_proposals(&ctx, SpecialBoundary::WakeSync)
 }
 
+fn state_value_u64(entry: &HookStateEntry) -> Option<u64> {
+    match &entry.value {
+        JsonValue::Integer(value) if *value >= 0 => Some(*value as u64),
+        JsonValue::Unsigned(value) => Some(*value),
+        _ => None,
+    }
+}
+
+fn proposal_state_u64(proposal: &SpecialBlockProposal, key: &str) -> Option<u64> {
+    proposal
+        .state_updates
+        .iter()
+        .find(|entry| entry.key == key)
+        .and_then(state_value_u64)
+}
+
+fn entries_state_u64(entries: &[HookStateEntry], key: &str) -> Option<u64> {
+    entries
+        .iter()
+        .find(|entry| entry.key == key)
+        .and_then(state_value_u64)
+}
+
+fn apply_state_entries(state: &HookStateSnapshot, entries: &[HookStateEntry]) -> HookStateSnapshot {
+    let mut next = state.clone();
+    for entry in entries {
+        next.insert_entry(entry.clone());
+    }
+    next
+}
+
 #[test]
-fn wake_sync_selects_details_files_invalidated_and_advances_cursor_inv_mem_22() {
+fn wake_sync_selects_details_files_invalidated_and_advances_hook_state_inv_mem_22() {
     // INV-MEM-22: three tiers are selected deterministically from config
-    // thresholds; every tier still carries the generic cursor advance.
+    // thresholds; every tier still advances HookState.
     let details = Setup::new("wake-details", MemoryConfig::default(), 2, true);
     let proposals = wake_proposals(&details, ThreadOrigin::User, Some(0));
     assert_eq!(proposals.len(), 1);
     assert_eq!(
-        proposals[0].cursor_updates.get("last_memory_revision"),
-        Some(&1)
+        proposal_state_u64(&proposals[0], "memory.last_memory_revision"),
+        Some(1)
     );
     let SpecialPayload::MemoryChange(block) =
         proposals[0].payload.as_ref().expect("MemoryChange payload")
@@ -248,8 +284,8 @@ fn wake_sync_selects_details_files_invalidated_and_advances_cursor_inv_mem_22() 
     let proposals = wake_proposals(&files, ThreadOrigin::User, Some(0));
     assert_eq!(proposals.len(), 1);
     assert_eq!(
-        proposals[0].cursor_updates.get("last_memory_revision"),
-        Some(&1)
+        proposal_state_u64(&proposals[0], "memory.last_memory_revision"),
+        Some(1)
     );
     let SpecialPayload::MemoryChange(block) =
         proposals[0].payload.as_ref().expect("MemoryChange payload")
@@ -270,8 +306,8 @@ fn wake_sync_selects_details_files_invalidated_and_advances_cursor_inv_mem_22() 
     let proposals = wake_proposals(&invalid, ThreadOrigin::User, Some(0));
     assert_eq!(proposals.len(), 1);
     assert_eq!(
-        proposals[0].cursor_updates.get("last_memory_revision"),
-        Some(&1)
+        proposal_state_u64(&proposals[0], "memory.last_memory_revision"),
+        Some(1)
     );
     let SpecialPayload::MemoryChange(block) =
         proposals[0].payload.as_ref().expect("MemoryChange payload")
@@ -283,7 +319,7 @@ fn wake_sync_selects_details_files_invalidated_and_advances_cursor_inv_mem_22() 
     assert!(block.pages.is_empty());
     assert!(block.summary.is_some());
 
-    // No lag and empty store produce no block and no cursor update.
+    // No lag and empty store produce no block and no HookState update.
     assert!(wake_proposals(&details, ThreadOrigin::User, Some(1)).is_empty());
     let empty = Setup::new("wake-empty", MemoryConfig::default(), 0, true);
     assert!(wake_proposals(&empty, ThreadOrigin::User, Some(0)).is_empty());
@@ -292,12 +328,12 @@ fn wake_sync_selects_details_files_invalidated_and_advances_cursor_inv_mem_22() 
 #[test]
 fn wake_sync_skips_automated_unavailable_and_read_only_inv_mem_22_23() {
     // INV-MEM-22 / INV-MEM-23: Automated threads never sync; unavailable and
-    // read-only stores skip without advancing cursors and retry next wake.
+    // read-only stores skip without advancing HookState and retry next wake.
     let setup = Setup::new("wake-skip", MemoryConfig::default(), 2, false);
     let hook = setup.memory.context_hooks().remove(0);
     let task_ctx = setup.wake_ctx(ThreadOrigin::User, Some(0)).task_context;
-    // Store slot unavailable: no initial cursors and no wake-sync proposal.
-    assert!(hook.initial_cursors(&task_ctx).is_empty());
+    // Store slot unavailable: no initial HookState and no wake-sync proposal.
+    assert!(hook.initial_hook_state(&task_ctx).is_empty());
     let user_ctx = setup.wake_ctx(ThreadOrigin::User, Some(0));
     assert!(
         hook.special_proposals(&user_ctx, SpecialBoundary::WakeSync)
@@ -312,14 +348,17 @@ fn wake_sync_skips_automated_unavailable_and_read_only_inv_mem_22_23() {
     let proposals = hook.special_proposals(&user_ctx, SpecialBoundary::WakeSync);
     assert_eq!(proposals.len(), 1);
     assert_eq!(
-        proposals[0].cursor_updates.get("last_memory_revision"),
-        Some(&1)
+        proposal_state_u64(&proposals[0], "memory.last_memory_revision"),
+        Some(1)
     );
     assert_eq!(
-        hook.initial_cursors(&task_ctx).get("last_memory_revision"),
-        Some(&1)
+        entries_state_u64(
+            &hook.initial_hook_state(&task_ctx),
+            "memory.last_memory_revision"
+        ),
+        Some(1)
     );
-    // Automated thread still gets initial cursor value but never wake sync.
+    // Automated thread still gets initial HookState value but never wake sync.
     let automated_ctx = setup.wake_ctx(ThreadOrigin::Automated, Some(0));
     assert!(
         hook.special_proposals(&automated_ctx, SpecialBoundary::WakeSync)
@@ -338,10 +377,12 @@ fn wake_sync_skips_automated_unavailable_and_read_only_inv_mem_22_23() {
     let hook = read_only.memory.context_hooks().remove(0);
     let ctx = read_only.wake_ctx(ThreadOrigin::User, Some(0));
     assert_eq!(
-        hook.initial_cursors(&ctx.task_context)
-            .get("last_memory_revision"),
-        Some(&1),
-        "read-only store still exposes its persisted revision for initial cursors"
+        entries_state_u64(
+            &hook.initial_hook_state(&ctx.task_context),
+            "memory.last_memory_revision"
+        ),
+        Some(1),
+        "read-only store still exposes its persisted revision for initial hook state"
     );
     assert!(
         hook.special_proposals(&ctx, SpecialBoundary::WakeSync)
@@ -366,7 +407,7 @@ fn wake_sync_skips_automated_unavailable_and_read_only_inv_mem_22_23() {
             active_jobs: Vec::new(),
             source_base_priority: 128,
             bot_base_priority: 128,
-            cursors: BTreeMap::new(),
+            hook_state: Default::default(),
         },
         TimerKey::new(1),
     );
@@ -376,7 +417,7 @@ fn wake_sync_skips_automated_unavailable_and_read_only_inv_mem_22_23() {
 fn inv_thr_10_inv_mem_22_memory_change_summary_with_marker_does_not_stall_wake_sync() {
     // INV-THR-10 / INV-MEM-22 / INV-MOD-6: a memory entry whose summary
     // contains the outer MemoryChange marker is sanitized, so wake sync emits
-    // one valid MemoryChange block plus cursor update and never stalls.
+    // one valid MemoryChange block plus HookState update and never stalls.
     let home = memio::TempHome::new("wake-marker-summary");
     let ids = DeterministicIdGenerator::new(1_700_000_000_000);
     let bot_id = ids.next_bot_id();
@@ -420,8 +461,8 @@ fn inv_thr_10_inv_mem_22_memory_change_summary_with_marker_does_not_stall_wake_s
     let proposals = wake_proposals(&setup, ThreadOrigin::User, Some(0));
     assert_eq!(proposals.len(), 1);
     assert_eq!(
-        proposals[0].cursor_updates.get("last_memory_revision"),
-        Some(&1)
+        proposal_state_u64(&proposals[0], "memory.last_memory_revision"),
+        Some(1)
     );
     let SpecialPayload::MemoryChange(block) =
         proposals[0].payload.as_ref().expect("MemoryChange payload")
@@ -450,8 +491,9 @@ fn inv_thr_10_inv_mem_22_memory_change_summary_with_marker_does_not_stall_wake_s
 #[test]
 fn inv_mem_18_inv_mem_20_inv_thr_10_memory_context_marker_body_reused_across_roots_and_restart() {
     // INV-MEM-18 / INV-MEM-20 / INV-THR-10: memory content containing canonical
-    // special markers is cleaned once before snapshot/compare/render; the
-    // cleaned body is reused across root turns and across same-root restart.
+    // special markers is cleaned before snapshot/compare/render and stored in
+    // hook state; the cleaned body/hash is reused across root turns and a
+    // same-root restart (effective original trigger) appends no duplicate.
     let home = memio::TempHome::new("wake-context-marker-reuse");
     let ids = DeterministicIdGenerator::new(1_700_000_000_000);
     let bot_id = ids.next_bot_id();
@@ -500,9 +542,13 @@ fn inv_mem_18_inv_mem_20_inv_thr_10_memory_context_marker_body_reused_across_roo
     let thread_id = ctx_ids.next_thread_id();
     let trigger1 = ctx_ids.next_message_id();
     let trigger2 = ctx_ids.next_message_id();
-    let task_context = base.task_context;
-    let make_ctx = |trigger: MessageId, history: LogicalHistory| agos_thread::WakeCtx {
-        bot_id: setup.bot_id.clone(),
+    let restart_trigger = ctx_ids.next_message_id();
+    let task_context = base.task_context.clone();
+    let make_ctx = |bot_id: &BotId,
+                    trigger: MessageId,
+                    history: LogicalHistory,
+                    hook_state: HookStateSnapshot| agos_thread::WakeCtx {
+        bot_id: bot_id.clone(),
         thread_id: thread_id.clone(),
         root: RootTurnKey {
             thread_id: thread_id.clone(),
@@ -513,11 +559,16 @@ fn inv_mem_18_inv_mem_20_inv_thr_10_memory_context_marker_body_reused_across_roo
         task_context: task_context.clone(),
         history,
         delivered_message_ids: Vec::new(),
-        cursors: BTreeMap::from([("last_memory_revision".to_owned(), 1)]),
+        hook_state,
     };
     let empty_history = LogicalHistory::from_head(None);
     let proposals1 = hook.special_proposals(
-        &make_ctx(trigger1.clone(), empty_history),
+        &make_ctx(
+            &setup.bot_id,
+            trigger1.clone(),
+            empty_history.clone(),
+            base.hook_state.clone(),
+        ),
         SpecialBoundary::FirstModelRequest,
     );
     assert_eq!(proposals1.len(), 1);
@@ -536,69 +587,58 @@ fn inv_mem_18_inv_mem_20_inv_thr_10_memory_context_marker_body_reused_across_roo
         assert!(!payload.body.contains(&format!("</{inner}>")));
     }
     assert!(payload.body.contains("&lt;agos_memory_recall&gt;"));
-    let block = agos_domain::SpecialBlock::new(
-        proposal.payload.clone().expect("MemoryContext payload"),
-        proposal.provenance.clone(),
-    )
-    .expect("cleaned payload validates");
-    let trigger_message = agos_domain::Message::from_parts(
-        trigger1.clone(),
-        thread_id.clone(),
-        agos_domain::MessageSource::Client {
-            client_id: "test".to_owned(),
-        },
-        Some(ItemType::User),
-        vec![agos_domain::ContentBlock::text(
-            "trigger",
-            agos_domain::Provenance::Client {
-                client_id: "test".to_owned(),
-            },
-        )],
-        true,
-        "",
-        None,
-        Timestamp::from_unix_millis(1_700_000_000_150),
+    let state_after_append = apply_state_entries(&base.hook_state, &proposal.state_updates);
+    assert_eq!(
+        state_after_append
+            .root_value(&trigger1, "memory.context")
+            .and_then(|value| match value {
+                JsonValue::Object(map) => map.get("status"),
+                _ => None,
+            })
+            .cloned(),
+        Some(JsonValue::String("appended".to_owned()))
     );
-    let message = agos_domain::Message::from_parts(
-        ctx_ids.next_message_id(),
-        thread_id.clone(),
-        proposal.source.clone(),
-        Some(ItemType::Synthetic),
-        vec![agos_domain::ContentBlock::special(block)],
-        false,
-        "",
-        None,
-        Timestamp::from_unix_millis(1_700_000_000_200),
-    );
-    assert!(
-        message.metadata.is_none(),
-        "MemoryContext must not write internal metadata keys"
-    );
-    let head = Arc::new(agos_domain::HistorySegment::new(
-        ctx_ids.next_segment_id(),
-        thread_id.clone(),
-        None,
-        Arc::<[agos_domain::EventEnvelope]>::from([]),
-        Arc::from([trigger_message, message]),
-    ));
-    let history_with_context = LogicalHistory::from_head(Some(head));
+    let thread_hash = state_after_append
+        .thread_value("memory.last_context")
+        .and_then(|value| match value {
+            JsonValue::Object(map) => map.get("hash").cloned(),
+            _ => None,
+        });
+    assert!(thread_hash.is_some());
 
-    // Second root turn with unchanged memory reuses the cleaned body: no append.
+    // Second root turn with unchanged memory reuses the cleaned hash state:
+    // no MemoryContext block, only RootTurn reused state.
     let proposals2 = hook.special_proposals(
-        &make_ctx(trigger2, history_with_context.clone()),
+        &make_ctx(
+            &setup.bot_id,
+            trigger2,
+            empty_history,
+            state_after_append.clone(),
+        ),
         SpecialBoundary::FirstModelRequest,
     );
+    assert_eq!(proposals2.len(), 1);
     assert!(
-        proposals2.is_empty(),
-        "same cleaned MemoryContext body must be reused on the next root turn"
+        proposals2[0].payload.is_none(),
+        "unchanged cleaned MemoryContext body must not append another block"
     );
+    let reused_state = proposals2[0]
+        .state_updates
+        .iter()
+        .find(|entry| entry.key == "memory.context")
+        .expect("reused state entry");
+    assert!(matches!(
+        &reused_state.value,
+        JsonValue::Object(map)
+            if map.get("status") == Some(&JsonValue::String("reused".to_owned()))
+    ));
     drop(hook);
     drop(setup.memory);
 
     // Mutate memory after the first root appended its block, then simulate a
-    // same-root restart with a fresh extension instance: the existing
-    // MemoryContext block after the root trigger suppresses a duplicate block
-    // from read-only history order alone (no metadata key).
+    // same-root restart whose trigger is RestartNotice while TurnResumed points
+    // at the original trigger: persisted RootTurn state on the effective
+    // original trigger suppresses a duplicate block.
     let mut store2 = BotStore::open_with_config(
         setup.home.path(),
         &setup.bot_id,
@@ -632,19 +672,55 @@ fn inv_mem_18_inv_mem_20_inv_thr_10_memory_context_marker_body_reused_across_roo
         .bot_created(&setup.bot_id)
         .expect("open bot2");
     let hook2 = memory2.context_hooks().remove(0);
+    let restart_message = agos_domain::Message::from_parts(
+        restart_trigger.clone(),
+        thread_id.clone(),
+        agos_domain::MessageSource::System,
+        Some(ItemType::Synthetic),
+        vec![agos_domain::ContentBlock::special(
+            agos_domain::SpecialBlock::new(
+                SpecialPayload::RestartNotice(RestartNoticePayload {
+                    attempt: 1,
+                    message: RESTART_NOTICE_MESSAGE.to_owned(),
+                }),
+                agos_domain::Provenance::System,
+            )
+            .expect("restart block"),
+        )],
+        true,
+        "",
+        None,
+        Timestamp::from_unix_millis(1_700_000_000_300),
+    );
+    let restart_event = EventEnvelope::for_thread(
+        setup.bot_id.clone(),
+        thread_id.clone(),
+        Timestamp::from_unix_millis(1_700_000_000_300),
+        EventPayload::TurnResumed(TurnResumedPayload {
+            trigger_message_id: trigger1.clone(),
+            attempt: 1,
+        }),
+    );
+    let restart_segment = HistorySegment::new(
+        ctx_ids.next_segment_id(),
+        thread_id.clone(),
+        None,
+        Arc::from([restart_event]),
+        Arc::from([restart_message]),
+    );
+    let restart_history = LogicalHistory::from_head(Some(Arc::new(restart_segment)));
     let proposals_restart = hook2.special_proposals(
-        &make_ctx_with_bot(
+        &make_ctx(
             &setup.bot_id,
-            &thread_id,
-            trigger1.clone(),
-            history_with_context,
-            task_context,
+            restart_trigger,
+            restart_history,
+            state_after_append,
         ),
         SpecialBoundary::FirstModelRequest,
     );
     assert!(
         proposals_restart.is_empty(),
-        "same root restart must not append a duplicate MemoryContext block"
+        "same root restart on effective original trigger must not append a duplicate MemoryContext block"
     );
 }
 
@@ -699,35 +775,12 @@ fn inv_mem_22_inv_thr_10_memory_change_existing_interval_skips_block_and_advance
         "existing MemoryChange interval must not append another block"
     );
     assert_eq!(
-        proposals[0].cursor_updates.get("last_memory_revision"),
-        Some(&1)
+        proposal_state_u64(&proposals[0], "memory.last_memory_revision"),
+        Some(1)
     );
     let caught_up = setup.wake_ctx(ThreadOrigin::User, Some(1));
     assert!(
         hook.special_proposals(&caught_up, SpecialBoundary::WakeSync)
             .is_empty()
     );
-}
-
-fn make_ctx_with_bot(
-    bot_id: &BotId,
-    thread_id: &ThreadId,
-    trigger: MessageId,
-    history: LogicalHistory,
-    task_context: agos_thread::TaskContext,
-) -> agos_thread::WakeCtx {
-    agos_thread::WakeCtx {
-        bot_id: bot_id.clone(),
-        thread_id: thread_id.clone(),
-        root: RootTurnKey {
-            thread_id: thread_id.clone(),
-            trigger_message_id: trigger.clone(),
-        },
-        trigger_message_id: trigger,
-        task_tag: None,
-        task_context,
-        history,
-        delivered_message_ids: Vec::new(),
-        cursors: BTreeMap::from([("last_memory_revision".to_owned(), 1)]),
-    }
 }

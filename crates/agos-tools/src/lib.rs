@@ -43,8 +43,8 @@ pub use subagent::{
     subagent_tool_parameters, subagent_tool_spec,
 };
 pub use unavailable::{
-    ToolReference, ToolReferenceKind, collect_tool_references, missing_tool_names,
-    restored_tool_references, tool_unavailable_content, tool_unavailable_payload,
-    tool_unavailable_payload_for_history,
+    TOOL_UNAVAILABLE_STATE_KEY, ToolReference, ToolReferenceKind, collect_tool_references,
+    missing_tool_names, restored_tool_references, tool_unavailable_content,
+    tool_unavailable_proposal_for_history,
 };
 pub use wait::{register_wait_tool, wait_tool_invoker, wait_tool_parameters, wait_tool_spec};

@@ -14,7 +14,7 @@ const REQUIRED_TABLES: [&str; 21] = [
     "history_segments",
     "forks",
     "threads",
-    "thread_cursors",
+    "thread_hook_state",
     "bots",
     "messages",
     "thread_history",
@@ -106,11 +106,14 @@ CREATE TABLE threads (
 CREATE INDEX idx_threads_bot ON threads (bot_id);
 CREATE INDEX idx_threads_parent ON threads (parent_thread_id);
 
-CREATE TABLE thread_cursors (
+CREATE TABLE thread_hook_state (
     thread_id TEXT NOT NULL,
+    scope_kind TEXT NOT NULL CHECK (scope_kind IN ('thread', 'root_turn', 'message')),
+    scope_id TEXT NOT NULL,
     key TEXT NOT NULL,
-    value INTEGER NOT NULL CHECK (value >= 0),
-    PRIMARY KEY (thread_id, key)
+    value_json TEXT NOT NULL,
+    PRIMARY KEY (thread_id, scope_kind, scope_id, key),
+    CHECK ((scope_kind = 'thread' AND scope_id = '') OR (scope_kind IN ('root_turn', 'message') AND scope_id <> ''))
 );
 
 CREATE TABLE bots (

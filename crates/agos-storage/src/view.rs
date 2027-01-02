@@ -69,7 +69,7 @@ pub struct BotRecord {
 }
 
 /// Persisted Thread projection row.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ThreadRecord {
     /// Thread identifier.
     pub thread_id: ThreadId,
@@ -93,8 +93,8 @@ pub struct ThreadRecord {
     pub created_seq: u64,
     /// Optional tombstone reason.
     pub tombstone_reason: Option<String>,
-    /// Generic extension state values keyed by opaque key.
-    pub cursors: BTreeMap<String, u64>,
+    /// Server-owned hook execution state keyed by scope/key.
+    pub hook_state: agos_domain::HookStateSnapshot,
 }
 
 /// Stored fork record.
@@ -470,8 +470,8 @@ pub struct ThreadRecoverySnapshot {
     pub interrupted_suspended: bool,
     /// Pending own inbox identifiers force-steered by `inbox.delivery.changed`.
     pub steer_changed_inbox_ids: Vec<MessageId>,
-    /// Generic own extension state values keyed by opaque key.
-    pub cursors: BTreeMap<String, u64>,
+    /// Server-owned hook execution state keyed by scope/key.
+    pub hook_state: agos_domain::HookStateSnapshot,
 }
 
 /// Result of a projection rebuild.

@@ -12,17 +12,17 @@ use agos_domain::events::{
     InboxCancelledPayload, InboxDeliveredPayload, InboxDeliveryChangedPayload,
     InboxEnqueuedPayload, JobBackgroundedPayload, JobCompletedPayload, JobStartedPayload,
     JobWaitConsumedPayload, ModelFailedPayload, ModelRequestedPayload, ModelRespondedPayload,
-    StepCheckpointedPayload, ThreadCreatedPayload, ThreadCursorUpdatedPayload,
-    ThreadDeletedPayload, ThreadForkedPayload, ThreadTerminatedPayload, ToolCallCompletedPayload,
+    StepCheckpointedPayload, ThreadCreatedPayload, ThreadDeletedPayload, ThreadForkedPayload,
+    ThreadHookStateUpdatedPayload, ThreadTerminatedPayload, ToolCallCompletedPayload,
     ToolCallFailedPayload, ToolCallStartedPayload, ToolCompletedStatus, ToolProgressPayload,
     TurnBlockStartedPayload, TurnCompletedPayload, TurnFailedPayload, TurnResumedPayload,
     TurnStartedPayload, TurnTextDeltaPayload,
 };
 use agos_domain::{
-    ContentBlock, Delivery, EventKind, EventPayload, FinishReason, InboxItem, ItemType,
-    JobSnapshot, JobStatus, JobType, JsonValue, Message, MessageId, MessageSource, Provenance,
-    SegmentId, SpecialBlock, TerminalErrorRef, ThreadId, ThreadOrigin, Timestamp, ToolCallId,
-    TurnId, validate_special_inbox_item, validate_special_message,
+    ContentBlock, Delivery, EventKind, EventPayload, FinishReason, HookStateScope, InboxItem,
+    ItemType, JobSnapshot, JobStatus, JobType, JsonValue, Message, MessageId, MessageSource,
+    Provenance, SegmentId, SpecialBlock, TerminalErrorRef, ThreadId, ThreadOrigin, Timestamp,
+    ToolCallId, TurnId, validate_special_inbox_item, validate_special_message,
 };
 use std::collections::BTreeMap;
 
@@ -53,6 +53,77 @@ fn opt_id<T: ToString>(value: &Option<T>) -> JsonValue {
     match value {
         Some(value) => s(&value.to_string()),
         None => JsonValue::Null,
+    }
+}
+
+fn ensure_object_fields(
+    value: &JsonValue,
+    allowed: &[&str],
+    label: &str,
+) -> Result<(), StorageError> {
+    let JsonValue::Object(map) = value else {
+        return Err(StorageError::InvalidEvent(format!(
+            "{label} must be a JSON object"
+        )));
+    };
+    for key in map.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(StorageError::InvalidEvent(format!(
+                "unknown {label} field {key:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn encode_hook_state_scope(scope: &HookStateScope) -> JsonValue {
+    match scope {
+        HookStateScope::Thread => object(vec![("kind", s("thread"))]),
+        HookStateScope::RootTurn { trigger_message_id } => object(vec![
+            ("kind", s("root_turn")),
+            ("trigger_message_id", id_value(trigger_message_id.as_str())),
+        ]),
+        HookStateScope::Message { message_id } => object(vec![
+            ("kind", s("message")),
+            ("message_id", id_value(message_id.as_str())),
+        ]),
+    }
+}
+
+fn decode_hook_state_scope(value: &JsonValue) -> Result<HookStateScope, StorageError> {
+    ensure_object_fields(
+        value,
+        &["kind", "trigger_message_id", "message_id"],
+        "hook state scope",
+    )?;
+    let kind = str_field(value, "kind")?;
+    match kind.as_str() {
+        "thread" => {
+            ensure_object_fields(value, &["kind"], "thread hook state scope")?;
+            Ok(HookStateScope::Thread)
+        }
+        "root_turn" => {
+            ensure_object_fields(
+                value,
+                &["kind", "trigger_message_id"],
+                "root_turn hook state scope",
+            )?;
+            Ok(HookStateScope::RootTurn {
+                trigger_message_id: parse_message_id(
+                    field(value, "trigger_message_id")?,
+                    "trigger_message_id",
+                )?,
+            })
+        }
+        "message" => {
+            ensure_object_fields(value, &["kind", "message_id"], "message hook state scope")?;
+            Ok(HookStateScope::Message {
+                message_id: parse_message_id(field(value, "message_id")?, "message_id")?,
+            })
+        }
+        other => Err(StorageError::InvalidEvent(format!(
+            "unknown hook state scope kind {other:?}"
+        ))),
     }
 }
 
@@ -713,9 +784,10 @@ pub(crate) fn encode_payload(payload: &EventPayload) -> JsonValue {
                 ),
             ),
         ]),
-        EventPayload::ThreadCursorUpdated(payload) => object(vec![
+        EventPayload::ThreadHookStateUpdated(payload) => object(vec![
+            ("scope", encode_hook_state_scope(&payload.scope)),
             ("key", s(&payload.key)),
-            ("value", JsonValue::Unsigned(payload.value)),
+            ("value", payload.value.clone()),
         ]),
         EventPayload::ThreadTerminated(payload) => object(vec![
             ("reason", opt_s(&payload.reason)),
@@ -977,11 +1049,18 @@ pub(crate) fn decode_payload(
                 .map(decode_job_snapshot)
                 .collect::<Result<Vec<_>, _>>()?,
         }),
-        EventKind::ThreadCursorUpdated => {
-            EventPayload::ThreadCursorUpdated(ThreadCursorUpdatedPayload {
-                key: str_field(value, "key")?,
-                value: u64_field(value, "value")?,
-            })
+        EventKind::ThreadHookStateUpdated => {
+            ensure_object_fields(
+                value,
+                &["scope", "key", "value"],
+                "thread.hook_state_updated",
+            )?;
+            let scope = decode_hook_state_scope(field(value, "scope")?)?;
+            let key = str_field(value, "key")?;
+            let hook_value = field(value, "value")?.clone();
+            let payload = ThreadHookStateUpdatedPayload::new(scope, key, hook_value)
+                .map_err(StorageError::InvalidEvent)?;
+            EventPayload::ThreadHookStateUpdated(payload)
         }
         EventKind::ThreadTerminated => EventPayload::ThreadTerminated(ThreadTerminatedPayload {
             reason: opt_str_field(value, "reason")?,

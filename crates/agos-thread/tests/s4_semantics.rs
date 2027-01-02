@@ -277,7 +277,7 @@ fn inv_thr_6_recovery_cancellation_settles_root_turn_once() {
         interrupted_suspended: false,
         steer_changed_inbox_ids: vec![],
         auto_resume: false,
-        cursors: BTreeMap::new(),
+        hook_state: Default::default(),
     };
     let (observer, settled_rx) = settled_observer();
     let mut config =

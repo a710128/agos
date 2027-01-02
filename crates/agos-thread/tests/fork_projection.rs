@@ -78,7 +78,7 @@ fn synth_point(source: ThreadId, bot: BotId, head: Option<Arc<HistorySegment>>) 
         active_jobs: Vec::new(),
         source_base_priority: 128,
         bot_base_priority: 128,
-        cursors: std::collections::BTreeMap::new(),
+        hook_state: Default::default(),
     }
 }
 
@@ -295,7 +295,7 @@ fn inv_hist_5_inv_hist_6_fork_cleanup_hint_and_active_ledger() {
         active_jobs: vec![job.clone()],
         source_base_priority: 20,
         bot_base_priority: 128,
-        cursors: std::collections::BTreeMap::new(),
+        hook_state: Default::default(),
     };
     let opts = ForkOptions {
         ownership: Ownership::SourceSubthread,
@@ -479,7 +479,7 @@ fn inv_hist_5_inv_hist_6_fork_cleanup_hint_and_active_ledger() {
         active_jobs: vec![job.clone()],
         source_base_priority: 20,
         bot_base_priority: 128,
-        cursors: std::collections::BTreeMap::new(),
+        hook_state: Default::default(),
     };
     let detached_opts = ForkOptions {
         ownership: Ownership::BotRootDetached,
@@ -632,7 +632,7 @@ fn inv_hist_6_hint_and_job_snapshot_do_not_leak_into_active_state() {
         active_jobs: vec![job.clone()],
         source_base_priority: 128,
         bot_base_priority: 128,
-        cursors: std::collections::BTreeMap::new(),
+        hook_state: Default::default(),
     };
     let opts = ForkOptions {
         hint: Some(HintSpec::new("instruction")),
@@ -802,7 +802,7 @@ fn inv_hist_4_fork_prefix_fingerprint_with_cleanup_appends_only_tail() {
         active_jobs: Vec::new(),
         source_base_priority: 128,
         bot_base_priority: 128,
-        cursors: std::collections::BTreeMap::new(),
+        hook_state: Default::default(),
     };
     let opts = ForkOptions {
         hint: Some(HintSpec::new("tail-hint")),
@@ -1056,7 +1056,7 @@ fn inv_thr_10_fork_init_fixed_order_filters_background_snapshot_and_permissions(
         ],
         source_base_priority: 128,
         bot_base_priority: 128,
-        cursors: std::collections::BTreeMap::new(),
+        hook_state: Default::default(),
     };
     let hooks = ThreadHooks {
         context_hooks: vec![Arc::new(UnavailableProposal) as Arc<dyn ContextHook>],
@@ -1084,7 +1084,18 @@ fn inv_thr_10_fork_init_fixed_order_filters_background_snapshot_and_permissions(
     let fork = Thread::from_fork(point, opts, env).expect("fork");
     let head = fork.chain_head().unwrap();
     assert_eq!(head.messages.len(), 6);
-    assert_eq!(head.events.len(), 10);
+    assert_eq!(head.events.len(), 11);
+    assert!(matches!(
+        &head.events[10].payload,
+        EventPayload::ThreadHookStateUpdated(payload)
+            if payload.scope == HookStateScope::Thread
+                && payload.key == "thread.permissions"
+    ));
+    assert!(
+        fork.hook_state()
+            .thread_value("thread.permissions")
+            .is_some()
+    );
     // Cleanup cancellation result remains a normal canonical message.
     assert!(matches!(
         head.messages[0].content.as_slice(),

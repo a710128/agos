@@ -151,29 +151,31 @@ pub(crate) fn apply_thread_event(
             ensure_thread_writable(conn, thread_id, bot_id, kind)?;
             validate_and_insert_fork(conn, seq_i64, thread_id, bot_id, payload, segment_id)?;
         }
-        EventPayload::ThreadCursorUpdated(payload) => {
+        EventPayload::ThreadHookStateUpdated(payload) => {
             let _ = ensure_thread_writable(conn, thread_id, bot_id, kind)?;
             payload.validate().map_err(StorageError::InvalidEvent)?;
-            let key = payload.key.as_str();
-            let value_i64 = u64_to_i64(payload.value)?;
-            let existing: Option<i64> = conn
-                .query_row(
-                    "SELECT value FROM thread_cursors WHERE thread_id = ?1 AND key = ?2",
-                    params![thread_id.as_str(), key],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if let Some(existing) = existing
-                && value_i64 < existing
-            {
-                return Err(StorageError::Conflict(format!(
-                    "thread {thread_id} value for key {key} cannot decrease from {existing} to {value_i64}"
-                )));
-            }
+            let (scope_kind, scope_id) = match &payload.scope {
+                agos_domain::HookStateScope::Thread => ("thread", ""),
+                agos_domain::HookStateScope::RootTurn { trigger_message_id } => {
+                    ("root_turn", trigger_message_id.as_str())
+                }
+                agos_domain::HookStateScope::Message { message_id } => {
+                    ("message", message_id.as_str())
+                }
+            };
+            let value_json = json::to_string(&payload.value)?;
             conn.execute(
-                "INSERT INTO thread_cursors (thread_id, key, value) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(thread_id, key) DO UPDATE SET value = excluded.value",
-                params![thread_id.as_str(), key, value_i64],
+                "INSERT INTO thread_hook_state (thread_id, scope_kind, scope_id, key, value_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(thread_id, scope_kind, scope_id, key)
+                 DO UPDATE SET value_json = excluded.value_json",
+                params![
+                    thread_id.as_str(),
+                    scope_kind,
+                    scope_id,
+                    payload.key.as_str(),
+                    value_json
+                ],
             )?;
         }
         EventPayload::ThreadTerminated(payload) => {

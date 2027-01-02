@@ -4,14 +4,17 @@
 
 use agos_domain::special::{TOOL_AVAILABLE_MESSAGE, TOOL_UNAVAILABLE_MESSAGE};
 use agos_domain::{
-    ContentBlock, EventPayload, LogicalHistory, Message, MessageId, MessageSource, Provenance,
-    SpecialKind, SpecialPayload, ToolCallId, ToolUnavailablePayload, ToolUnavailableStatus,
+    ContentBlock, EventPayload, HookStateEntry, HookStateScope, JsonValue, LogicalHistory, Message,
+    MessageId, MessageSource, Provenance, ToolCallId, ToolUnavailablePayload,
+    ToolUnavailableStatus,
 };
 use agos_model::TOOL_UNAVAILABLE_MARKER;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Marker constant re-exported for callers building notices.
 pub const TOOL_UNAVAILABLE_MARKER_TEXT: &str = TOOL_UNAVAILABLE_MARKER;
+/// Thread-scope hook-state key recording the latest unavailable-tool signature.
+pub const TOOL_UNAVAILABLE_STATE_KEY: &str = "tools.unavailable";
 
 /// Reference provenance kind for one referenced tool name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -138,11 +141,10 @@ fn is_cancel_closure_message(message: &Message) -> bool {
 /// ordering follows segment-chain order. Cancellation-closure ToolResults and
 /// special blocks are excluded to avoid self-triggering detection.
 type ReferencePosition = (usize, usize);
-type LastToolUnavailable = Option<(ReferencePosition, ToolUnavailablePayload)>;
 
 fn collect_positioned_references(
     history: &LogicalHistory,
-) -> (Vec<(ToolReference, ReferencePosition)>, LastToolUnavailable) {
+) -> Vec<(ToolReference, ReferencePosition)> {
     let mut message_positions: BTreeMap<MessageId, (usize, usize)> = BTreeMap::new();
     for (seg_idx, segment) in history.segments().iter().enumerate() {
         for (msg_idx, message) in segment.messages.iter().enumerate() {
@@ -150,18 +152,9 @@ fn collect_positioned_references(
         }
     }
     let mut refs = Vec::new();
-    let mut last_unavailable: Option<((usize, usize), ToolUnavailablePayload)> = None;
     for (seg_idx, segment) in history.segments().iter().enumerate() {
         for (msg_idx, message) in segment.messages.iter().enumerate() {
             let position = (seg_idx, msg_idx);
-            for block in &message.content {
-                if let ContentBlock::Special(special) = block
-                    && special.kind == SpecialKind::ToolUnavailable
-                    && let SpecialPayload::ToolUnavailable(payload) = &special.payload
-                {
-                    last_unavailable = Some((position, payload.clone()));
-                }
-            }
             if is_cancel_closure_message(message) {
                 continue;
             }
@@ -206,12 +199,12 @@ fn collect_positioned_references(
         }
     }
     let _ = message_positions;
-    (refs, last_unavailable)
+    refs
 }
 
 /// Collect tool-name references from messages/events in a logical history.
 pub fn collect_tool_references(history: &LogicalHistory) -> Vec<ToolReference> {
-    let (positioned, _) = collect_positioned_references(history);
+    let positioned = collect_positioned_references(history);
     let mut refs: Vec<ToolReference> = positioned.into_iter().map(|(r, _)| r).collect();
     refs.sort_by_key(ToolReference::sort_key);
     refs.dedup();
@@ -367,52 +360,140 @@ fn available_payload(tools: Vec<String>) -> ToolUnavailablePayload {
     }
 }
 
-/// Compute the canonical `ToolUnavailable` payload if the missing-tool
-/// signature changed. The same missing set with no new references to those
-/// tools does not repeat a block; recovery to available appends one available
-/// block naming the previously unavailable tools. Waitability changes do not
-/// trigger detection (only registry membership).
-pub fn tool_unavailable_payload(
-    history: &LogicalHistory,
-    is_available: impl Fn(&str) -> bool,
-) -> Option<ToolUnavailablePayload> {
-    let (positioned, last_unavailable) = collect_positioned_references(history);
-    let refs: Vec<ToolReference> = positioned
-        .iter()
-        .map(|(reference, _)| reference.clone())
-        .collect();
-    let missing = missing_tool_names(&refs, &is_available);
-    match (missing.is_empty(), last_unavailable) {
-        (true, Some((_, last))) if last.status == ToolUnavailableStatus::Unavailable => {
-            if !last.tools.is_empty() {
-                Some(available_payload(last.tools))
-            } else {
-                None
+/// Parsed Thread-scope `tools.unavailable` state value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ToolUnavailableState {
+    status: ToolUnavailableStatus,
+    tools: Vec<String>,
+    digest: String,
+}
+
+impl ToolUnavailableState {
+    fn from_json(value: &JsonValue) -> Option<Self> {
+        let JsonValue::Object(map) = value else {
+            return None;
+        };
+        let status = match map.get("status") {
+            Some(JsonValue::String(status)) if status == "unavailable" => {
+                ToolUnavailableStatus::Unavailable
+            }
+            Some(JsonValue::String(status)) if status == "available" => {
+                ToolUnavailableStatus::Available
+            }
+            _ => return None,
+        };
+        let JsonValue::Array(items) = map.get("tools")? else {
+            return None;
+        };
+        let mut tools = Vec::with_capacity(items.len());
+        for item in items {
+            match item {
+                JsonValue::String(tool) if !tool.is_empty() => tools.push(tool.clone()),
+                _ => return None,
             }
         }
-        (true, _) => None,
-        (false, Some((position, last)))
-            if last.status == ToolUnavailableStatus::Unavailable && last.tools == missing =>
-        {
-            let missing_set: BTreeSet<&str> = missing.iter().map(String::as_str).collect();
-            let new_reference_after_block = positioned.iter().any(|(reference, pos)| {
-                *pos > position && missing_set.contains(reference.tool_name.as_str())
-            });
-            if new_reference_after_block {
-                Some(unavailable_payload(missing))
-            } else {
-                None
-            }
-        }
-        (false, _) => Some(unavailable_payload(missing)),
+        let JsonValue::String(digest) = map.get("digest")? else {
+            return None;
+        };
+        Some(Self {
+            status,
+            tools,
+            digest: digest.clone(),
+        })
+    }
+
+    fn to_json(&self) -> JsonValue {
+        JsonValue::Object(BTreeMap::from([
+            ("digest".to_owned(), JsonValue::String(self.digest.clone())),
+            (
+                "status".to_owned(),
+                JsonValue::String(
+                    match self.status {
+                        ToolUnavailableStatus::Unavailable => "unavailable",
+                        ToolUnavailableStatus::Available => "available",
+                    }
+                    .to_owned(),
+                ),
+            ),
+            (
+                "tools".to_owned(),
+                JsonValue::Array(
+                    self.tools
+                        .iter()
+                        .map(|tool| JsonValue::String(tool.clone()))
+                        .collect(),
+                ),
+            ),
+        ]))
+    }
+
+    fn to_entry(&self) -> Option<HookStateEntry> {
+        HookStateEntry::new(
+            HookStateScope::Thread,
+            TOOL_UNAVAILABLE_STATE_KEY,
+            self.to_json(),
+        )
+        .ok()
     }
 }
 
-/// Compute the canonical `ToolUnavailable` payload from a logical history and
-/// availability predicate.
-pub fn tool_unavailable_payload_for_history(
+fn content_digest(content: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in content.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// Compute the canonical `ToolUnavailable` payload and next Thread-scope
+/// `tools.unavailable` state value from current history references, registry
+/// membership, and the previously persisted hook state. History is scanned
+/// only for referenced tool names/signature; duplicate suppression relies on
+/// hook state, not last-block lookup.
+pub fn tool_unavailable_proposal_for_history(
     history: &LogicalHistory,
     is_available: impl Fn(&str) -> bool,
-) -> Option<ToolUnavailablePayload> {
-    tool_unavailable_payload(history, is_available)
+    previous_state: Option<&JsonValue>,
+) -> Option<(ToolUnavailablePayload, HookStateEntry)> {
+    let references = collect_tool_references(history);
+    let missing = missing_tool_names(&references, is_available);
+    let previous = previous_state.and_then(ToolUnavailableState::from_json);
+    let digest = if missing.is_empty() {
+        String::new()
+    } else {
+        let content = tool_unavailable_content(&references, &missing);
+        content_digest(&content)
+    };
+    match (missing.is_empty(), previous) {
+        (true, Some(prev)) if prev.status == ToolUnavailableStatus::Unavailable => {
+            if prev.tools.is_empty() {
+                return None;
+            }
+            let payload = available_payload(prev.tools.clone());
+            let state = ToolUnavailableState {
+                status: ToolUnavailableStatus::Available,
+                tools: prev.tools,
+                digest,
+            };
+            Some((payload, state.to_entry()?))
+        }
+        (true, _) => None,
+        (false, Some(prev))
+            if prev.status == ToolUnavailableStatus::Unavailable
+                && prev.tools == missing
+                && prev.digest == digest =>
+        {
+            None
+        }
+        (false, _) => {
+            let payload = unavailable_payload(missing.clone());
+            let state = ToolUnavailableState {
+                status: ToolUnavailableStatus::Unavailable,
+                tools: missing,
+                digest,
+            };
+            Some((payload, state.to_entry()?))
+        }
+    }
 }

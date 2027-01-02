@@ -18,8 +18,9 @@ use crate::memory::render::{
 use crate::memory::store::{BotStore, MemoryViewHandle};
 use crate::memory::tools::{HistoryPort, MemoryTools};
 use agos_domain::{
-    BotId, ContentBlock, ItemType, MemoryContextPayload, MessageSource, Provenance, RootTurnKey,
-    SpecialKind, SpecialPayload, ThreadId, ThreadOrigin, TurnSettled,
+    BotId, ContentBlock, HookStateEntry, HookStateScope, ItemType, JsonValue, MemoryContextPayload,
+    MessageSource, Provenance, RootTurnKey, SpecialKind, SpecialPayload, ThreadId, ThreadOrigin,
+    TurnSettled,
 };
 use agos_model::{SystemSection, render_marked_block, render_special, render_special_block};
 use agos_thread::{
@@ -319,6 +320,64 @@ impl MemorySubsystem {
     }
 }
 
+const MEMORY_REVISION_STATE_KEY: &str = "memory.last_memory_revision";
+const MEMORY_CONTEXT_THREAD_STATE_KEY: &str = "memory.last_context";
+const MEMORY_CONTEXT_ROOT_STATE_KEY: &str = "memory.context";
+
+fn state_u64(value: Option<&JsonValue>) -> Option<u64> {
+    match value {
+        Some(JsonValue::Unsigned(value)) => Some(*value),
+        Some(JsonValue::Integer(value)) if *value >= 0 => u64::try_from(*value).ok(),
+        _ => None,
+    }
+}
+
+fn body_hash(body: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in body.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn context_thread_state_value(hash: &str, body: &str) -> JsonValue {
+    JsonValue::Object(BTreeMap::from([
+        (
+            "chars".to_owned(),
+            JsonValue::Integer(body.chars().count() as i64),
+        ),
+        ("hash".to_owned(), JsonValue::String(hash.to_owned())),
+    ]))
+}
+
+fn context_turn_state_value(status: &str, hash: Option<&str>) -> JsonValue {
+    let mut map = BTreeMap::from([("status".to_owned(), JsonValue::String(status.to_owned()))]);
+    if let Some(hash) = hash {
+        map.insert("hash".to_owned(), JsonValue::String(hash.to_owned()));
+    }
+    JsonValue::Object(map)
+}
+
+fn state_hash(value: Option<&JsonValue>) -> Option<String> {
+    match value {
+        Some(JsonValue::Object(map)) => match map.get("hash") {
+            Some(JsonValue::String(hash)) => Some(hash.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn revision_state_entry(value: u64) -> Option<HookStateEntry> {
+    HookStateEntry::new(
+        HookStateScope::Thread,
+        MEMORY_REVISION_STATE_KEY,
+        JsonValue::Integer(value as i64),
+    )
+    .ok()
+}
+
 struct MemoryContextHook {
     inner: Arc<Inner>,
 }
@@ -328,25 +387,6 @@ impl MemoryContextHook {
         ctx.task_context.origin == ThreadOrigin::User
             && !ctx.task_context.is_internal()
             && ctx.task_tag.is_none()
-    }
-
-    fn latest_context_body(history: &agos_domain::LogicalHistory) -> Option<&str> {
-        history
-            .iter_messages()
-            .filter_map(|message| {
-                message.content.iter().rev().find_map(|block| match block {
-                    ContentBlock::Special(special)
-                        if special.kind == SpecialKind::MemoryContext =>
-                    {
-                        match &special.payload {
-                            SpecialPayload::MemoryContext(payload) => Some(payload.body.as_str()),
-                            _ => None,
-                        }
-                    }
-                    _ => None,
-                })
-            })
-            .last()
     }
 
     fn effective_root_trigger(ctx: &agos_thread::WakeCtx) -> agos_domain::MessageId {
@@ -371,27 +411,6 @@ impl MemoryContextHook {
         } else {
             ctx.root.trigger_message_id.clone()
         }
-    }
-
-    fn root_turn_has_context(ctx: &agos_thread::WakeCtx) -> bool {
-        let trigger = Self::effective_root_trigger(ctx);
-        let mut after_trigger = false;
-        for message in ctx.history.iter_messages() {
-            if message.id == trigger {
-                after_trigger = true;
-            }
-            if after_trigger
-                && message.item_type == Some(ItemType::Synthetic)
-                && message.content.len() == 1
-                && matches!(
-                    &message.content[0],
-                    ContentBlock::Special(special) if special.kind == SpecialKind::MemoryContext
-                )
-            {
-                return true;
-            }
-        }
-        false
     }
 
     fn existing_change_to_revision(
@@ -445,22 +464,17 @@ impl MemoryContextHook {
             return Vec::new();
         }
         let current = view.revision();
-        let from = ctx
-            .cursors
-            .get("last_memory_revision")
-            .copied()
-            .unwrap_or(0);
+        let from = state_u64(ctx.hook_state.thread_value(MEMORY_REVISION_STATE_KEY)).unwrap_or(0);
         if current <= from {
             return Vec::new();
         }
-        // Extension owns semantic dedupe: if the exact canonical MemoryChange
-        // interval already exists in readonly history, only advance the
-        // extension state to that block's to_revision without appending.
-        if let Some(to_revision) = Self::existing_change_to_revision(&ctx.history, from, current) {
-            return vec![
-                SpecialBlockProposal::state_update()
-                    .with_cursor_update("last_memory_revision", to_revision),
-            ];
+        // Conservative recovery guard: if readonly history already contains the
+        // exact canonical MemoryChange interval while hook state lags, only
+        // advance hook state to that block's to_revision without appending.
+        if let Some(to_revision) = Self::existing_change_to_revision(&ctx.history, from, current)
+            && let Some(entry) = revision_state_entry(to_revision)
+        {
+            return vec![SpecialBlockProposal::state_update().with_state_update(entry)];
         }
         let Some(block) = view.memory_change_block(&self.inner.config, from, current) else {
             return Vec::new();
@@ -473,9 +487,12 @@ impl MemoryContextHook {
                 rendered.len() as u64,
             );
         }
+        let Some(entry) = revision_state_entry(current) else {
+            return Vec::new();
+        };
         vec![
             SpecialBlockProposal::new(MessageSource::Memory, Provenance::Memory, payload)
-                .with_cursor_update("last_memory_revision", current),
+                .with_state_update(entry),
         ]
     }
 }
@@ -492,23 +509,46 @@ impl ContextHook for MemoryContextHook {
         if boundary != SpecialBoundary::FirstModelRequest || !Self::is_user_chat(ctx) {
             return Vec::new();
         }
-        let Some(snapshot) = self.inner.ensure_turn_snapshot(&ctx.bot_id, &ctx.root) else {
-            return Vec::new();
-        };
-        let Some(body) = snapshot.content else {
-            if Self::latest_context_body(&ctx.history).is_some() {
-                self.inner.context_metrics.record_turn_reuse(&ctx.bot_id);
-            }
-            return Vec::new();
-        };
-        let latest = Self::latest_context_body(&ctx.history);
-        if latest.is_some_and(|previous| previous == body) || Self::root_turn_has_context(ctx) {
-            self.inner.context_metrics.record_turn_reuse(&ctx.bot_id);
+        let root_trigger = Self::effective_root_trigger(ctx);
+        if ctx
+            .hook_state
+            .root_value(&root_trigger, MEMORY_CONTEXT_ROOT_STATE_KEY)
+            .is_some()
+        {
             return Vec::new();
         }
+        let root_entry = |status: &str, hash: Option<&str>| {
+            HookStateEntry::new(
+                HookStateScope::RootTurn {
+                    trigger_message_id: root_trigger.clone(),
+                },
+                MEMORY_CONTEXT_ROOT_STATE_KEY,
+                context_turn_state_value(status, hash),
+            )
+            .ok()
+        };
+        let Some(snapshot) = self.inner.ensure_turn_snapshot(&ctx.bot_id, &ctx.root) else {
+            return root_entry("skipped", None)
+                .map(|entry| vec![SpecialBlockProposal::state_update().with_state_update(entry)])
+                .unwrap_or_default();
+        };
+        let Some(body) = snapshot.content else {
+            return root_entry("skipped", None)
+                .map(|entry| vec![SpecialBlockProposal::state_update().with_state_update(entry)])
+                .unwrap_or_default();
+        };
+        let hash = body_hash(&body);
+        if state_hash(ctx.hook_state.thread_value(MEMORY_CONTEXT_THREAD_STATE_KEY)).as_deref()
+            == Some(hash.as_str())
+        {
+            self.inner.context_metrics.record_turn_reuse(&ctx.bot_id);
+            return root_entry("reused", Some(&hash))
+                .map(|entry| vec![SpecialBlockProposal::state_update().with_state_update(entry)])
+                .unwrap_or_default();
+        }
         self.inner.context_metrics.record_turn_append(&ctx.bot_id);
-        let payload =
-            SpecialPayload::MemoryContext(MemoryContextPayload { body }).sanitize_markers();
+        let payload = SpecialPayload::MemoryContext(MemoryContextPayload { body: body.clone() })
+            .sanitize_markers();
         if let Ok(rendered) = render_special_block(SpecialKind::MemoryContext, &payload) {
             self.inner.context_metrics.record_special_appended(
                 &ctx.bot_id,
@@ -516,11 +556,46 @@ impl ContextHook for MemoryContextHook {
                 rendered.len() as u64,
             );
         }
-        vec![SpecialBlockProposal::new(
-            MessageSource::Memory,
-            Provenance::Memory,
-            payload,
-        )]
+        let Some(thread_entry) = HookStateEntry::new(
+            HookStateScope::Thread,
+            MEMORY_CONTEXT_THREAD_STATE_KEY,
+            context_thread_state_value(&hash, &body),
+        )
+        .ok() else {
+            return Vec::new();
+        };
+        let Some(root_entry) = root_entry("appended", Some(&hash)) else {
+            return Vec::new();
+        };
+        vec![
+            SpecialBlockProposal::new(MessageSource::Memory, Provenance::Memory, payload)
+                .with_state_update(thread_entry)
+                .with_state_update(root_entry),
+        ]
+    }
+
+    fn initial_hook_state(&self, ctx: &TaskContext) -> Vec<HookStateEntry> {
+        let view_handle = {
+            let state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.shutting_down {
+                return Vec::new();
+            }
+            match state.bots.get(&ctx.bot_id) {
+                Some(slot) if !slot.deleted => slot.view.clone(),
+                _ => return Vec::new(),
+            }
+        };
+        let view = view_handle.snapshot();
+        if !view.is_available() {
+            return Vec::new();
+        }
+        revision_state_entry(view.revision())
+            .map(|entry| vec![entry])
+            .unwrap_or_default()
     }
 
     fn system_sections(&self, ctx: &agos_thread::WakeCtx) -> Vec<SystemSection> {
@@ -588,25 +663,6 @@ impl ContextHook for MemoryContextHook {
             USAGE_SYSTEM_MARKER,
             content,
         )]
-    }
-
-    fn initial_cursors(&self, ctx: &TaskContext) -> BTreeMap<String, u64> {
-        let state = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.shutting_down {
-            return BTreeMap::new();
-        }
-        let Some(slot) = state.bots.get(&ctx.bot_id) else {
-            return BTreeMap::new();
-        };
-        if slot.deleted {
-            return BTreeMap::new();
-        }
-        let view = slot.view.snapshot();
-        BTreeMap::from([("last_memory_revision".to_owned(), view.revision())])
     }
 }
 

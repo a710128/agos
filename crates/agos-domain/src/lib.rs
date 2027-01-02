@@ -8,6 +8,7 @@ pub mod error;
 pub mod events;
 pub mod finish;
 pub mod history;
+pub mod hook_state;
 pub mod id;
 pub mod inbox;
 pub mod job;
@@ -26,16 +27,20 @@ pub use events::{
     InboxDeliveryChangedPayload, InboxEnqueuedPayload, JobBackgroundedPayload, JobCompletedPayload,
     JobStartedPayload, JobWaitConsumedPayload, ModelFailedPayload, ModelRequestedPayload,
     ModelRespondedPayload, SegmentMeta, StepCheckpointedPayload, ThreadCreatedPayload,
-    ThreadCursorUpdatedPayload, ThreadDeletedPayload, ThreadEventBatch, ThreadEventDelivery,
-    ThreadForkedPayload, ThreadSubscriber, ThreadTerminatedPayload, ToolCallCompletedPayload,
-    ToolCallFailedPayload, ToolCallStartedPayload, ToolCompletedStatus, ToolProgressPayload,
-    TurnBlockStartedPayload, TurnCompletedPayload, TurnFailedPayload, TurnResumedPayload,
-    TurnStartedPayload, TurnTextDeltaPayload, VOLATILE_EVENT_KINDS,
+    ThreadDeletedPayload, ThreadEventBatch, ThreadEventDelivery, ThreadForkedPayload,
+    ThreadHookStateUpdatedPayload, ThreadSubscriber, ThreadTerminatedPayload,
+    ToolCallCompletedPayload, ToolCallFailedPayload, ToolCallStartedPayload, ToolCompletedStatus,
+    ToolProgressPayload, TurnBlockStartedPayload, TurnCompletedPayload, TurnFailedPayload,
+    TurnResumedPayload, TurnStartedPayload, TurnTextDeltaPayload, VOLATILE_EVENT_KINDS,
 };
 pub use finish::{FinishReason, FinishReasonParseError};
 pub use history::{
     ForkRestore, HistoryPage, HistoryQuery, HistorySegment, HistorySegmentDto, HistorySnapshot,
     LogicalHistory, ThreadRestoreInput, filter_history,
+};
+pub use hook_state::{
+    HOOK_STATE_KEY_MAX_BYTES, HOOK_STATE_VALUE_MAX_BYTES, HookStateEntry, HookStateScope,
+    HookStateSnapshot, validate_hook_state_key, validate_hook_state_value,
 };
 pub use id::{
     BOT_ID_PREFIX, BotId, DeterministicIdGenerator, GATE_ID_PREFIX, GateId, IdError, IdGenerator,

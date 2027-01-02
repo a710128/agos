@@ -577,3 +577,45 @@ fn inv_pers_1_job_started_must_match_tool_call_turn_and_reply() {
     assert!(storage.is_thread_degraded(&thread_id));
     let _ = head;
 }
+
+#[test]
+fn inv_pers_6_graph_rejects_invalid_thread_hook_state_rows() {
+    // INV-PERS-6 / INV-PERS-12: load_history_graph fail-closed validates
+    // thread_hook_state scope/key/value.
+    let dir = TempDir::new();
+    let ids = DeterministicIdGenerator::new(1_700_000_000_000);
+    let mut clock = Clock::new();
+    let mut storage = open_manual(&dir.db_path(), 16);
+    let bot_id = setup_bot(&storage, &ids, &mut clock);
+    let thread_id = ids.next_thread_id();
+    let mut head = create_thread(&storage, &ids, &mut clock, &bot_id, &thread_id, vec![]);
+    append_thread_payloads(
+        &storage,
+        &ids,
+        &mut clock,
+        &bot_id,
+        &thread_id,
+        &mut head,
+        vec![EventPayload::ThreadHookStateUpdated(
+            ThreadHookStateUpdatedPayload::new(
+                HookStateScope::Thread,
+                "memory.last_memory_revision",
+                JsonValue::Integer(1),
+            )
+            .unwrap(),
+        )],
+    );
+    storage.load_history_graph().unwrap();
+    storage.shutdown().unwrap();
+    {
+        let conn = raw_connection(&dir.db_path());
+        conn.execute(
+            "UPDATE thread_hook_state SET key = 'bad key' WHERE thread_id = ?1",
+            rusqlite::params![thread_id.as_str()],
+        )
+        .unwrap();
+    }
+    let storage = open_manual(&dir.db_path(), 16);
+    let error = storage.load_history_graph().unwrap_err();
+    assert!(matches!(error, StorageError::CorruptHistory { .. }));
+}

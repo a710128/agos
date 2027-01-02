@@ -30,7 +30,7 @@
 | [`architecture/persistence.md`](architecture/persistence.md) | 领域事件模型（信封/批次/payload/durable 与 volatile）、订阅契约、`event_log` 与共享段链存储 schema、同步入队与有界 FIFO writer、fail-stop degraded、投影重建、启动恢复、fork 存储 |
 | [`architecture/models.md`](architecture/models.md) | `ModelDriver` 边界、`agos-model`/`agos-model-rig` 划分、`ModelInput`/`ModelEvent`/`ModelError`/取消、Mock、canonical special block 表示与投影、静态 `SystemSection`、归一化与指纹、缓存前缀、真实驱动 |
 | [`architecture/tools.md`](architecture/tools.md) | `ToolSpec`/`ToolPolicy`、工具注册与单一 owner、派发与幂等、Job/wait/subagent、waitability、工具权限/失效/后台快照/未完成调用 special block、通知、fake 边界、只读服务适配器 |
-| [`architecture/memory-store.md`](architecture/memory-store.md) | `agos-bot` memory 模块的存储面：文件布局与格式、journal/state、单写者与原子提交、保护/版本/evidence、degraded 页、Bot memory revision 与变更历史、`last_memory_revision` 语义、恢复与 fail-closed、`MemoryConfig`/`MemorySubsystem` |
+| [`architecture/memory-store.md`](architecture/memory-store.md) | `agos-bot` memory 模块的存储面：文件布局与格式、journal/state、单写者与原子提交、保护/版本/evidence、degraded 页、Bot memory revision 与变更历史、HookState `memory.last_memory_revision` 语义、恢复与 fail-closed、`MemoryConfig`/`MemorySubsystem` |
 | [`architecture/memory-retrieval.md`](architecture/memory-retrieval.md) | 记忆启动序列与 journal 对账、recall、collector、tidy、`MemoryContext`/`MemoryChange` special block、任务指令/纠错 special block、4 个只读工具、special block 过滤、prompt 资产与版本 |
 | [`architecture/protocol.md`](architecture/protocol.md) | JSON-RPC 2.0 + NDJSON 线格式、v0 方法表与错误码、UDS 与 EventHub、volatile 订阅与快照对账、Internal 过滤、组合历史、client/CLI 表面 |
 | [`architecture/repository.md`](architecture/repository.md) | workspace 与 15-crate 地图、L0/L1/L2 依赖矩阵与禁止边、类型/trait 唯一定义点、工具链与 MSRV、门禁脚本/xtask/CI |

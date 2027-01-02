@@ -9,7 +9,7 @@
 - `agos-bot::memory` 的文件布局与格式、Bot 命名空间隔离、journal 行、`state.json`、Bot memory revision 与变更历史。
 - 单写者串行队列、`BotStore::commit` 原子提交协议、redo-tx 恢复、外部修改检测与文件锁。
 - 保护/版本/evidence 规则、不可变版本、degraded 页、`next_ids` 与 `state.corrupt` 保守恢复。
-- `MemoryChangeBlock` 变更块语义/三档降级、per-thread `last_memory_revision` 游标语义（懒注入、wake sync、fork/恢复/新线程初值、仅 User-origin 主聊天同步）。
+- `MemoryChangeBlock` 变更块语义/三档降级、per-thread `memory.last_memory_revision` HookState 语义（懒注入、wake sync、fork/恢复/新线程初值、仅 User-origin 主聊天同步）。
 - `MemoryConfig`/`MemorySubsystem` 的定义归属（默认值与校验唯一定义在 `agos-bot`）。
 
 不负责：
@@ -62,14 +62,14 @@
 - **degraded 页**：非法元数据/未知字段/缺失字段/重复 ID（页内或跨 healthy active 页）/kind 不匹配/正文或字段校验失败 → 该页标 degraded（只读诊断 `diagnostics`，不注入不检索，保留原始字节）。新 add 目标为 degraded 页时重定向到同 kind 健康溢出页（`<kind>/overflow.md`，被占/降级时递增 `overflow-2.md`…）并记 warning；对 degraded 页内条目的修改/归档/移动 op 跳过（该 op 不应用）但同批 journal 照写并记 warnings，不阻塞队列。
 - 机械分片安全阀：页内容超过硬阈值（默认 256KiB 或 2000 行）且页非 degraded/frozen 时，helper 生成把全部完整条目按阈值打包 `MoveEntry` 到子页 `<page-stem>/part-NN.md` 的 ops，并以 `SetPageHeader` 在父页 header 追加 `Directory:\n- page:...` 索引（单条超大条目保留完整不拆），不丢条目；degraded/frozen 页返回 None。`BotStore::commit` 在最终 plan 前对本次触及的健康非 archive 页自动应用该安全阀（可迭代至有界）；tidy 成功 unit 的 no-op 也由运行时显式附加当前页安全阀 ops，park 前对全部健康 active 页执行同安全阀原子提交（独立于模型、不推进 tidy 游标/水位，若产生实际布局变更则按规则推进 revision 并写 change 记录）；模型失败也已分片。
 
-## MemoryChangeBlock、游标与 wake sync
+## MemoryChangeBlock、HookState 与 wake sync
 
-- **MemoryChangeBlock（canonical `MemoryChange` special block 的 payload/块）**：包含 `from_revision`、`to_revision`、`tier`（`details|files|invalidated`）、`changes[]`/`pages[]`/`summary` 等逻辑引用与摘要；不含完整记忆正文、不含真实磁盘路径；按逻辑页/ref 确定性排序；不可变、追加后永不改写/删除。同一 `(from_revision,to_revision)` 不重复追加（扩展扫描只读历史中 canonical `MemoryChange` 块判断；同一区间已存在则不追加块，若线程同步位置落后（异常恢复）则仅提议推进游标到该块的 `to_revision`，不写块；不依赖 `metadata` 幂等键）。
-- **三档降级**：① `details`（小规模）：详细 diff 条目 `{op:"added"|"updated"|"superseded"|"merged"|"removed", ref, kind, page, summary}`（逻辑引用/逻辑页 + 摘要）；② `files`（较大规模）：变更逻辑页/文件列表 `{pages:[{page, kind, summary}]}`；③ `invalidated`（条目/页过多、超过字节上限、或无法安全 diff/`changes.jsonl` 缺口/损坏）：单条失效通知，提示此前同步的记忆可能已过期，应重新读取记忆索引/检索。档位判定确定：计算 details 候选条目数/清洗转义后渲染字节；具备安全 diff 且条目数与字节不超阈值用 details，否则计算变更逻辑页列表/清洗后字节，不超阈值用 files，否则 invalidated；无法安全 diff 直接 invalidated。**无论哪档游标都推进**，旧块永久保留；不按每次写入广播或堆积 inbox。
-- **阈值配置（`MemoryConfig` 新增，默认值与校验唯一定义在 `agos-bot`）**：`change_block_detail_max_entries=32`（>0）、`change_block_file_list_max_pages=32`（>0）、`change_block_max_bytes=8192`（>0）、`change_block_summary_max_chars=160`（>0）；非 0/非法配置校验失败。阈值只影响档位选择，不改变 revision/游标语义。
-- **per-thread `last_memory_revision` 与懒注入**：每个 Thread 持久化一个游标（作为通用扩展游标映射中的 `last_memory_revision` 键；事件/存储形状见 [`persistence.md`](persistence.md)）；**新线程初始游标 = 创建时 Bot 当前 revision**（首次唤醒不回补 0..当前）；**fork 继承源线程游标**（共享前缀已含源已同步块，不重复追加）；恢复/重启从持久游标与已持久块重建，末尾批次丢失时按旧游标用 change history 重算并在下次唤醒追加（不重复已持久块）。
-- **wake sync 边界与原子性**：仅 **User-origin 主聊天线程**（`origin==User`、非 internal、无 task_tag）在唤醒触发时、pre-response gate/recall fork 之前由 Thread lane 比较游标与 Bot 当前 revision；落后则计算区间 diff、在 Thread own 段末尾追加**恰好一个** `MemoryChange` special block，并在**同一 durable 批**推进游标到当前 revision（复用 `message.appended` + 通用游标更新事件/投影，同一 `ThreadEventBatch`/段）；未落后不产生块。Automated recall/collector/tidy/subagent 不做动态 `MemoryChange`/`MemoryContext` 同步（仍共享静态 usage 并按任务指令/静态索引获取信息）；新线程/空记忆/Store 不可用/只读不阻塞（Store 不可用跳过且不推进游标，下次唤醒重试）。
-- **恢复/崩溃窗口**：块追加与游标推进同批原子落盘；若该批末尾丢失，重启后按持久旧游标重算并追加一次；已持久块/游标不重复追加；storage rebuild 从 event_log 重放同批事件恢复；fork 继承捕获时点源游标；`status terminated/deleted/tombstone` 后不再追加（已追加块/游标不回滚）。MemoryChange 与 MemoryContext 并存分工：Change 只给自上次同步后的懒增量逻辑引用/摘要，Context 给本轮完整相关记忆正文；顺序为 wake sync 追加 Change → gate/recall → 触发消息交付 → 首请求前追加 MemoryContext（变化时）。
+- **MemoryChangeBlock（canonical `MemoryChange` special block 的 payload/块）**：包含 `from_revision`、`to_revision`、`tier`（`details|files|invalidated`）、`changes[]`/`pages[]`/`summary` 等逻辑引用与摘要；不含完整记忆正文、不含真实磁盘路径；按逻辑页/ref 确定性排序；不可变、追加后永不改写/删除。同一 `(from_revision,to_revision)` 不重复追加：正常路径以 Thread-scope HookState `memory.last_memory_revision` 为准，落后时写一个块并同批推进状态；异常恢复若状态落后但只读历史已有同区间 canonical `MemoryChange` 块，则仅提议把状态推进到该块 `to_revision`，不写块；不依赖 `metadata`。
+- **三档降级**：① `details`（小规模）：详细 diff 条目 `{op:"added"|"updated"|"superseded"|"merged"|"removed", ref, kind, page, summary}`（逻辑引用/逻辑页 + 摘要）；② `files`（较大规模）：变更逻辑页/文件列表 `{pages:[{page, kind, summary}]}`；③ `invalidated`（条目/页过多、超过字节上限、或无法安全 diff/`changes.jsonl` 缺口/损坏）：单条失效通知，提示此前同步的记忆可能已过期，应重新读取记忆索引/检索。档位判定确定：计算 details 候选条目数/清洗转义后渲染字节；具备安全 diff 且条目数与字节不超阈值用 details，否则计算变更逻辑页列表/清洗后字节，不超阈值用 files，否则 invalidated；无法安全 diff 直接 invalidated。**无论哪档 HookState 都推进**，旧块永久保留；不按每次写入广播或堆积 inbox。
+- **阈值配置（`MemoryConfig` 新增，默认值与校验唯一定义在 `agos-bot`）**：`change_block_detail_max_entries=32`（>0）、`change_block_file_list_max_pages=32`（>0）、`change_block_max_bytes=8192`（>0）、`change_block_summary_max_chars=160`（>0）；非 0/非法配置校验失败。阈值只影响档位选择，不改变 revision/HookState 语义。
+- **per-thread memory HookState 与懒注入**：每个 Thread 在 Thread-scope HookState 保存 `memory.last_memory_revision`（非负整数）；**新线程初值 = 创建时 Bot 当前 revision**（首次唤醒不回补 0..当前）；**fork 继承源线程 Thread-scope 状态**（共享前缀已含源已同步块，不重复追加）；恢复/重启从持久 HookState 与已持久块重建，末尾批次丢失时按旧状态用 change history 重算并在下次唤醒追加（不重复已持久块）。
+- **wake sync 边界与原子性**：仅 **User-origin 主聊天线程**（`origin==User`、非 internal、无 task_tag）在唤醒触发时、pre-response gate/recall fork 之前由 Thread lane 读取 Thread-scope `memory.last_memory_revision` 与 Bot 当前 revision；落后则计算区间 diff、在 Thread own 段末尾追加**恰好一个** `MemoryChange` special block，并在**同一 durable 批**推进 HookState 到当前 revision（复用 `message.appended` + `thread.hook_state_updated` 事件/投影，同一 `ThreadEventBatch`/段）；未落后不产生块。Automated recall/collector/tidy/subagent 不做动态 `MemoryChange`/`MemoryContext` 同步（仍共享静态 usage 并按任务指令/静态索引获取信息）；新线程/空记忆/Store 不可用/只读不阻塞（Store 不可用跳过且不推进状态，下次唤醒重试）。
+- **恢复/崩溃窗口**：块追加与 HookState 更新同批原子落盘；若该批末尾丢失，重启后按持久旧 HookState 重算并追加一次；已持久块/状态不重复追加；storage rebuild 从 event_log 重放同批事件恢复；fork 继承捕获时点源 Thread-scope HookState；`status terminated/deleted/tombstone` 后不再追加（已追加块/状态不回滚）。MemoryChange 与 MemoryContext 并存分工：Change 只给自上次同步后的懒增量逻辑引用/摘要，Context 给本轮完整相关记忆正文；顺序为 wake sync 追加 Change → gate/recall → 触发消息交付 → 首请求前追加 MemoryContext（变化时）。
 
 ## 约束
 
@@ -84,14 +84,14 @@
 - **INV-MEM-9**：`next_ids` 丢失时扫描全部页面原始字节取 max+1 绝不复用；`state.json` 损坏隔离为一次性 `state.corrupt`，tidy 水位保守置最新 journal 日，revision 保守推进并标记不可 diff（下次第三档），不伪造条目 diff。
 - **INV-MEM-10**：启动恢复序列固定（打开合法 Bot Store、redo roll-forward、撕裂行处理、载 revision/校验 change history、pending 载入、journal 对账见 [`memory-retrieval.md`](memory-retrieval.md)），缺页/Store 结构损坏/tx 损坏/旧 schema fail-closed 或拒绝启动。
 - **INV-MEM-21**：Bot memory revision 与变更历史：每次实际改变记忆内容/布局的提交（collector/tidy/机械分片/离线对账）使 `revision` 恰递增 1 并在同一原子批追加一条 `changes.jsonl` 逻辑变更记录（其余 state-only/journal-only 不递增）；记录仅含逻辑引用/逻辑页/摘要与 digest，不含完整记忆正文或真实磁盘路径，足以计算任意两 revision 间 diff；历史缺口/损坏/无法安全 diff 时不得伪造 diff，只能第三档失效通知；旧记录不可改写。
-- **INV-MEM-22**：MemoryChangeBlock 懒同步与三档降级：仅 User-origin 主聊天线程在唤醒触发时、gate/recall fork 前比较 `last_memory_revision` 与 Bot 当前 revision；落后时在 Thread own 段末尾追加恰好一个不可变 `MemoryChange` special block 并在同一 durable 批推进游标到当前 revision，未落后不追加；不按每次记忆写入广播/堆积；三档降级按配置阈值确定性选择（details/files/invalidated），任何档位都推进游标；块只含 revision 区间、档位、逻辑引用/逻辑页/摘要（自由文本摘要确定性中和外 marker），不含完整正文或真实路径；旧块永久保留；`Automated` 线程不执行该同步。
-- **INV-MEM-23**：`last_memory_revision` 生命周期：每 Thread 持久化（通用扩展游标），新线程初值=创建时 Bot 当前 revision（首次唤醒不回补历史），fork 继承源捕获游标（不重复已随共享前缀继承的块），恢复/重启从持久游标与块重建，末尾批次丢失按旧游标重算且不重复已持久块；块与游标同批原子；Store 不可用跳过且不推进游标/不阻塞；已终止/墓碑后不再追加且不回滚既有块/游标；静态 usage 与可见 tools 不被同步行为改变。
+- **INV-MEM-22**：MemoryChangeBlock 懒同步与三档降级：仅 User-origin 主聊天线程在唤醒触发时、gate/recall fork 前比较 Thread-scope HookState `memory.last_memory_revision` 与 Bot 当前 revision；落后时在 Thread own 段末尾追加恰好一个不可变 `MemoryChange` special block 并在同一 durable 批推进 HookState 到当前 revision，未落后不追加；不按每次记忆写入广播/堆积；三档降级按配置阈值确定性选择（details/files/invalidated），任何档位都推进状态；块只含 revision 区间、档位、逻辑引用/逻辑页/摘要（自由文本摘要确定性中和外 marker），不含完整正文或真实路径；旧块永久保留；`Automated` 线程不执行该同步。
+- **INV-MEM-23**：`memory.last_memory_revision` 生命周期：每 Thread Thread-scope HookState 持久化，新线程初值=创建时 Bot 当前 revision（首次唤醒不回补历史），fork 继承源捕获的 Thread scope（不重复已随共享前缀继承的块），恢复/重启从持久状态与块重建，末尾批次丢失按旧状态重算且不重复已持久块；块与状态同批原子；Store 不可用跳过且不推进状态/不阻塞；已终止/墓碑后不再追加且不回滚既有块/状态；静态 usage 与可见 tools 不被同步行为改变。
 
 ## 实现入口
 
 - `agos-bot` 的 `memory` 模块（`Spec: docs/architecture/memory-store.md`）：`fs`（唯一受限 IO/路径/锁/权限）、`config`、`model`、`state`、`journal`、`changes`/revision 变更历史、`batch`（`Batch`/`MemoryModel`/`plan_batch`/`mechanical_shard_ops`）、`store`（`BotStore`/`MemoryView`/`MemoryViewHandle`/tx 恢复/提交前安全阀与 tidy 按需 archive 载入）、`render`/`tools`/`prompts`/`tidy`/`tidy_runtime`/`subsystem` 见 [`memory-retrieval.md`](memory-retrieval.md)。
 - 外部依赖只允许 `agos-domain`、`agos-thread`、`agos-model`、`serde_json`；仅 `memory/fs.rs` 允许使用 `std::fs`（其余模块经 `fs` 封装）。
-- S5a 提供完整存储/恢复/读侧基础；S5b1 已接真实历史证据解析、启动 pending/journal 对账与 collector 单写者调用；S5b2a 补齐 tidy 状态 schema、提交前机械分片安全阀与 tidy 按需 archive 载入；真实评测接线与模型驱动接线由后续 S5b2 完成；Bot 删除拒绝由 kernel/gateway 注入；S8 落地 revision/change history/`MemoryChangeBlock`/`last_memory_revision` 与 schema bump（旧数据目录拒绝）。
+- S5a 提供完整存储/恢复/读侧基础；S5b1 已接真实历史证据解析、启动 pending/journal 对账与 collector 单写者调用；S5b2a 补齐 tidy 状态 schema、提交前机械分片安全阀与 tidy 按需 archive 载入；真实评测接线与模型驱动接线由后续 S5b2 完成；Bot 删除拒绝由 kernel/gateway 注入；S8 落地 revision/change history/`MemoryChangeBlock`/Thread-scope HookState `memory.last_memory_revision` 与 schema bump（旧数据目录拒绝）。
 
 ## 待定问题
 

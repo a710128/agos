@@ -35,8 +35,8 @@ pub enum EventKind {
     ThreadCreated,
     /// `thread.forked` (durable).
     ThreadForked,
-    /// `thread.cursor_updated` (durable).
-    ThreadCursorUpdated,
+    /// `thread.hook_state_updated` (durable).
+    ThreadHookStateUpdated,
     /// `thread.terminated` (durable).
     ThreadTerminated,
     /// `thread.deleted` (durable).
@@ -97,7 +97,7 @@ pub const DURABLE_EVENT_KINDS: [EventKind; 25] = [
     EventKind::BotDeleted,
     EventKind::ThreadCreated,
     EventKind::ThreadForked,
-    EventKind::ThreadCursorUpdated,
+    EventKind::ThreadHookStateUpdated,
     EventKind::ThreadTerminated,
     EventKind::ThreadDeleted,
     EventKind::InboxEnqueued,
@@ -137,7 +137,7 @@ impl EventKind {
         EventKind::BotDeleted,
         EventKind::ThreadCreated,
         EventKind::ThreadForked,
-        EventKind::ThreadCursorUpdated,
+        EventKind::ThreadHookStateUpdated,
         EventKind::ThreadTerminated,
         EventKind::ThreadDeleted,
         EventKind::InboxEnqueued,
@@ -173,7 +173,7 @@ impl EventKind {
             Self::BotDeleted => "bot.deleted",
             Self::ThreadCreated => "thread.created",
             Self::ThreadForked => "thread.forked",
-            Self::ThreadCursorUpdated => "thread.cursor_updated",
+            Self::ThreadHookStateUpdated => "thread.hook_state_updated",
             Self::ThreadTerminated => "thread.terminated",
             Self::ThreadDeleted => "thread.deleted",
             Self::InboxEnqueued => "inbox.enqueued",
@@ -210,7 +210,7 @@ impl EventKind {
             "bot.deleted" => Ok(Self::BotDeleted),
             "thread.created" => Ok(Self::ThreadCreated),
             "thread.forked" => Ok(Self::ThreadForked),
-            "thread.cursor_updated" => Ok(Self::ThreadCursorUpdated),
+            "thread.hook_state_updated" => Ok(Self::ThreadHookStateUpdated),
             "thread.terminated" => Ok(Self::ThreadTerminated),
             "thread.deleted" => Ok(Self::ThreadDeleted),
             "inbox.enqueued" => Ok(Self::InboxEnqueued),
@@ -250,7 +250,7 @@ impl EventKind {
             | Self::BotDeleted
             | Self::ThreadCreated
             | Self::ThreadForked
-            | Self::ThreadCursorUpdated
+            | Self::ThreadHookStateUpdated
             | Self::ThreadTerminated
             | Self::ThreadDeleted
             | Self::InboxEnqueued

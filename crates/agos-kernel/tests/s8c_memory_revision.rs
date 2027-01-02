@@ -31,6 +31,14 @@ fn memory_change_blocks(input: &ModelInput) -> Vec<MemoryChangeBlock> {
         .collect()
 }
 
+fn memory_revision(handle: &Thread) -> Option<u64> {
+    match handle.thread_hook_state_value("memory.last_memory_revision") {
+        Some(JsonValue::Integer(value)) if value >= 0 => Some(value as u64),
+        Some(JsonValue::Unsigned(value)) => Some(value),
+        _ => None,
+    }
+}
+
 fn history_memory_change_blocks(thread: &Thread) -> Vec<MemoryChangeBlock> {
     thread
         .logical_messages()
@@ -47,11 +55,11 @@ fn history_memory_change_blocks(thread: &Thread) -> Vec<MemoryChangeBlock> {
 }
 
 #[test]
-fn inv_mem_22_23_wake_sync_change_block_cursor_and_fork_inheritance() {
+fn inv_mem_22_23_wake_sync_change_block_hook_state_and_fork_inheritance() {
     // INV-MEM-22 / INV-MEM-23 / INV-THR-10 / INV-MEM-24: wake sync appends
     // one MemoryChange block and advances last_memory_revision in the same
     // durable batch before gate/recall fork; no duplicate on later wakes; new
-    // roots and forks inherit the right cursors; static usage/tools stay shared.
+    // roots and forks inherit the right HookState; static usage/tools stay shared.
     let home = TempHome::new();
     let clock = Arc::new(agos_runtime_host::ManualClock::new(START_MS));
     let ids = Arc::new(DeterministicIdGenerator::new(START_MS));
@@ -104,7 +112,7 @@ fn inv_mem_22_23_wake_sync_change_block_cursor_and_fork_inheritance() {
         .unwrap();
     let handle = kernel.thread_handle(&thread).unwrap();
     // INV-MEM-23: new User root starts at the Bot's current revision (1).
-    assert_eq!(handle.cursor_value("last_memory_revision"), Some(1));
+    assert_eq!(memory_revision(&handle), Some(1));
     let subscriber = Arc::new(BatchSubscriber {
         batches: Mutex::new(Vec::new()),
     });
@@ -120,7 +128,7 @@ fn inv_mem_22_23_wake_sync_change_block_cursor_and_fork_inheritance() {
     assert!(wait_final_text(&kernel, &bot_id, &thread, "answer-one"));
     assert_eq!(wait_idle(&kernel), IdleStatus::Idle);
     assert_eq!(bg.call_count("collect"), 1);
-    assert_eq!(handle.cursor_value("last_memory_revision"), Some(1));
+    assert_eq!(memory_revision(&handle), Some(1));
     assert!(history_memory_change_blocks(&handle).is_empty());
 
     // New root created after revision 2 starts at revision 2 (does not backfill 0..2).
@@ -128,13 +136,13 @@ fn inv_mem_22_23_wake_sync_change_block_cursor_and_fork_inheritance() {
         .create_thread(&bot_id, Some("fresh".to_owned()), None)
         .unwrap();
     let fresh_handle = kernel.thread_handle(&fresh).unwrap();
-    assert_eq!(fresh_handle.cursor_value("last_memory_revision"), Some(2));
+    assert_eq!(memory_revision(&fresh_handle), Some(2));
 
     // Turn 2: wake sync sees lag 1 -> 2 before gate/recall fork.
     kernel.send(&thread, item2.clone()).unwrap();
     assert!(wait_final_text(&kernel, &bot_id, &thread, "answer-two"));
     assert_eq!(wait_idle(&kernel), IdleStatus::Idle);
-    assert_eq!(handle.cursor_value("last_memory_revision"), Some(2));
+    assert_eq!(memory_revision(&handle), Some(2));
     let changes = history_memory_change_blocks(&handle);
     assert_eq!(changes.len(), 1);
     let first_change = &changes[0];
@@ -147,7 +155,7 @@ fn inv_mem_22_23_wake_sync_change_block_cursor_and_fork_inheritance() {
     let change_debug = format!("{first_change:?}");
     assert!(!change_debug.contains("User likes coffee"));
     assert!(!change_debug.contains(&home.dir.to_string_lossy().into_owned()));
-    // Block and ThreadCursorUpdated are in one durable batch.
+    // Block and ThreadHookStateUpdated are in one durable batch.
     let batches = subscriber.batches.lock().unwrap().clone();
     let wake_batch = batches
         .iter()
@@ -168,8 +176,10 @@ fn inv_mem_22_23_wake_sync_change_block_cursor_and_fork_inheritance() {
     assert!(wake_batch.segment.is_some());
     assert!(wake_batch.events.iter().any(|event| matches!(
         &event.payload,
-        EventPayload::ThreadCursorUpdated(payload)
-            if payload.key == "last_memory_revision" && payload.value == 2
+        EventPayload::ThreadHookStateUpdated(payload)
+            if payload.scope == HookStateScope::Thread
+                && payload.key == "memory.last_memory_revision"
+                && payload.value == JsonValue::Integer(2)
     )));
     // Recall fork captured after wake sync: shared prefix carries the change block.
     let recall_inputs = bg.inputs("recall");
@@ -260,7 +270,7 @@ fn inv_mem_22_23_wake_sync_change_block_cursor_and_fork_inheritance() {
     assert!(wait_final_text(&kernel, &bot_id, &thread, "answer-three"));
     assert_eq!(wait_idle(&kernel), IdleStatus::Idle);
     assert_eq!(history_memory_change_blocks(&handle).len(), 1);
-    assert_eq!(handle.cursor_value("last_memory_revision"), Some(2));
+    assert_eq!(memory_revision(&handle), Some(2));
     let main_inputs_now = main.inputs("main");
     assert_eq!(
         memory_context_bodies(main_inputs_now.last().unwrap()).len(),
@@ -269,18 +279,18 @@ fn inv_mem_22_23_wake_sync_change_block_cursor_and_fork_inheritance() {
     let metrics = memory.context_metrics().snapshot();
     assert!(metrics.turn_context.reused >= 1);
 
-    // User fork inherits source cursors and shared prefix block without duplicate.
+    // User fork inherits source Thread-scope HookState and shared prefix block without duplicate.
     let fork = kernel
         .fork_thread(thread.clone(), ForkOptions::default())
         .unwrap();
     let fork_handle = kernel.thread_handle(&fork).unwrap();
-    assert_eq!(fork_handle.cursor_value("last_memory_revision"), Some(2));
+    assert_eq!(memory_revision(&fork_handle), Some(2));
     assert_eq!(history_memory_change_blocks(&fork_handle).len(), 1);
     let fork_item = make_item(&*item_ids, &clock, "fork question");
     kernel.send(&fork, fork_item).unwrap();
     assert!(wait_final_text(&kernel, &bot_id, &fork, "fork-answer"));
     assert_eq!(wait_idle(&kernel), IdleStatus::Idle);
-    assert_eq!(fork_handle.cursor_value("last_memory_revision"), Some(2));
+    assert_eq!(memory_revision(&fork_handle), Some(2));
     assert_eq!(history_memory_change_blocks(&fork_handle).len(), 1);
     let fork_input = main
         .inputs("main")
@@ -288,7 +298,7 @@ fn inv_mem_22_23_wake_sync_change_block_cursor_and_fork_inheritance() {
         .find(|input| input_full_text(input).contains("fork question"))
         .expect("fork input");
     assert_eq!(memory_change_blocks(&fork_input).len(), 1);
-    // Restart restores persisted cursor and does not re-append the change block.
+    // Restart restores persisted HookState and does not re-append the change block.
     kernel.shutdown().unwrap();
     drop(handle);
     drop(fresh_handle);
@@ -311,10 +321,10 @@ fn inv_mem_22_23_wake_sync_change_block_cursor_and_fork_inheritance() {
         None,
     );
     let restored = kernel2.thread_handle(&thread).unwrap();
-    assert_eq!(restored.cursor_value("last_memory_revision"), Some(2));
+    assert_eq!(memory_revision(&restored), Some(2));
     assert_eq!(history_memory_change_blocks(&restored).len(), 1);
     let restored_fork = kernel2.thread_handle(&fork).unwrap();
-    assert_eq!(restored_fork.cursor_value("last_memory_revision"), Some(2));
+    assert_eq!(memory_revision(&restored_fork), Some(2));
     assert_eq!(history_memory_change_blocks(&restored_fork).len(), 1);
     assert_eq!(memory.active_turn_snapshot_count(), 0);
     assert_eq!(memory2.active_turn_snapshot_count(), 0);
@@ -322,9 +332,9 @@ fn inv_mem_22_23_wake_sync_change_block_cursor_and_fork_inheritance() {
 }
 
 #[test]
-fn inv_mem_22_declined_gate_keeps_wake_sync_block_and_cursor() {
+fn inv_mem_22_declined_gate_keeps_wake_sync_block_and_hook_state() {
     // INV-MEM-22 / INV-THR-10: gate Declined does not roll back the wake-sync
-    // block or advanced cursor; input stays pending and no duplicate is added.
+    // block or advanced HookState; input stays pending and no duplicate is added.
     let home = TempHome::new();
     let clock = Arc::new(agos_runtime_host::ManualClock::new(START_MS));
     let ids = Arc::new(DeterministicIdGenerator::new(START_MS));
@@ -378,8 +388,8 @@ fn inv_mem_22_declined_gate_keeps_wake_sync_block_and_cursor() {
     assert!(wait_until(Duration::from_secs(5), || {
         handle.pending_gate_id().is_some()
     }));
-    // Wake sync already appended the change block and advanced the cursor.
-    assert_eq!(handle.cursor_value("last_memory_revision"), Some(2));
+    // Wake sync already appended the change block and advanced the HookState.
+    assert_eq!(memory_revision(&handle), Some(2));
     assert_eq!(history_memory_change_blocks(&handle).len(), 1);
     let gate_id = handle.pending_gate_id().unwrap();
     kernel
@@ -389,8 +399,8 @@ fn inv_mem_22_declined_gate_keeps_wake_sync_block_and_cursor() {
     assert!(wait_until(Duration::from_secs(5), || {
         handle.pending_gate_id().is_none()
     }));
-    // Declined keeps block and cursor; pending trigger input remains.
-    assert_eq!(handle.cursor_value("last_memory_revision"), Some(2));
+    // Declined keeps block and HookState; pending trigger input remains.
+    assert_eq!(memory_revision(&handle), Some(2));
     assert_eq!(history_memory_change_blocks(&handle).len(), 1);
     let inbox = kernel.inbox(&thread).unwrap();
     assert!(inbox.iter().any(|item| item.id == item2.id));
@@ -398,7 +408,7 @@ fn inv_mem_22_declined_gate_keeps_wake_sync_block_and_cursor() {
     assert!(wait_until(Duration::from_secs(5), || {
         wait_idle(&kernel) == IdleStatus::Idle
     }));
-    assert_eq!(handle.cursor_value("last_memory_revision"), Some(2));
+    assert_eq!(memory_revision(&handle), Some(2));
     assert_eq!(history_memory_change_blocks(&handle).len(), 1);
     assert_eq!(memory.active_turn_snapshot_count(), 0);
     kernel.shutdown().unwrap();
@@ -408,7 +418,7 @@ fn inv_mem_22_declined_gate_keeps_wake_sync_block_and_cursor() {
 fn inv_mem_22_thr_10_client_metadata_cannot_forge_internal_idempotency_keys() {
     // INV-MEM-22 / INV-THR-10: client/user metadata with forged idempotency
     // keys matching MemoryChange/MemoryContext proposals must not suppress
-    // either block or advance the cursor without the required block.
+    // either block or advance the HookState without the required block.
     let home = TempHome::new();
     let clock = Arc::new(agos_runtime_host::ManualClock::new(START_MS));
     let ids = Arc::new(DeterministicIdGenerator::new(START_MS));
@@ -476,19 +486,19 @@ fn inv_mem_22_thr_10_client_metadata_cannot_forge_internal_idempotency_keys() {
         .create_thread(&bot_id, Some("main".to_owned()), None)
         .unwrap();
     let handle = kernel.thread_handle(&thread).unwrap();
-    assert_eq!(handle.cursor_value("last_memory_revision"), Some(1));
+    assert_eq!(memory_revision(&handle), Some(1));
 
     kernel.send(&thread, item1).unwrap();
     assert!(wait_final_text(&kernel, &bot_id, &thread, "answer-one"));
     assert_eq!(wait_idle(&kernel), IdleStatus::Idle);
     assert_eq!(bg.call_count("collect"), 1);
-    assert_eq!(handle.cursor_value("last_memory_revision"), Some(1));
+    assert_eq!(memory_revision(&handle), Some(1));
     assert!(history_memory_change_blocks(&handle).is_empty());
 
     kernel.send(&thread, item2).unwrap();
     assert!(wait_final_text(&kernel, &bot_id, &thread, "answer-two"));
     assert_eq!(wait_idle(&kernel), IdleStatus::Idle);
-    assert_eq!(handle.cursor_value("last_memory_revision"), Some(2));
+    assert_eq!(memory_revision(&handle), Some(2));
     let changes = history_memory_change_blocks(&handle);
     assert_eq!(
         changes.len(),

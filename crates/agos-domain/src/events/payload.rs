@@ -60,19 +60,26 @@ pub struct ThreadForkedPayload {
     pub referenced_active_jobs: Vec<JobSnapshot>,
 }
 
-/// `thread.cursor_updated` payload (generic extension state key/value).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ThreadCursorUpdatedPayload {
-    /// Cursor key (for example `last_memory_revision`).
+/// `thread.hook_state_updated` payload (server-owned scoped hook execution state).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ThreadHookStateUpdatedPayload {
+    /// State scope (Thread, RootTurn, or Message).
+    pub scope: crate::hook_state::HookStateScope,
+    /// Namespaced extension key.
     pub key: String,
-    /// Non-negative extension value.
-    pub value: u64,
+    /// Small canonical JSON value.
+    pub value: JsonValue,
 }
 
-impl ThreadCursorUpdatedPayload {
-    /// Construct and validate a thread state update payload.
-    pub fn new(key: impl Into<String>, value: u64) -> Result<Self, String> {
+impl ThreadHookStateUpdatedPayload {
+    /// Construct and validate one hook-state update payload.
+    pub fn new(
+        scope: crate::hook_state::HookStateScope,
+        key: impl Into<String>,
+        value: JsonValue,
+    ) -> Result<Self, String> {
         let payload = Self {
+            scope,
             key: key.into(),
             value,
         };
@@ -80,26 +87,27 @@ impl ThreadCursorUpdatedPayload {
         Ok(payload)
     }
 
-    /// Validate key syntax and value range.
+    /// Validate scope/key/value rules.
     pub fn validate(&self) -> Result<(), String> {
-        if self.key.is_empty() {
-            return Err("thread.cursor_updated key must not be empty".to_owned());
+        crate::hook_state::HookStateEntry {
+            scope: self.scope.clone(),
+            key: self.key.clone(),
+            value: self.value.clone(),
         }
-        if self.key.len() > 128 {
-            return Err("thread.cursor_updated key exceeds 128 bytes".to_owned());
-        }
-        if !self
-            .key
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
-        {
-            return Err("thread.cursor_updated key contains invalid characters".to_owned());
-        }
-        Ok(())
+        .validate()
+    }
+
+    /// Convert into a validated hook-state entry.
+    pub fn to_entry(&self) -> Result<crate::hook_state::HookStateEntry, String> {
+        crate::hook_state::HookStateEntry::new(
+            self.scope.clone(),
+            self.key.clone(),
+            self.value.clone(),
+        )
     }
 }
 
-impl<'de> Deserialize<'de> for ThreadCursorUpdatedPayload {
+impl<'de> Deserialize<'de> for ThreadHookStateUpdatedPayload {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
@@ -107,11 +115,13 @@ impl<'de> Deserialize<'de> for ThreadCursorUpdatedPayload {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Raw {
+            scope: crate::hook_state::HookStateScope,
             key: String,
-            value: u64,
+            value: JsonValue,
         }
         let raw = Raw::deserialize(deserializer)?;
         let payload = Self {
+            scope: raw.scope,
             key: raw.key,
             value: raw.value,
         };
@@ -521,7 +531,7 @@ define_event_payloads! {
     BotDeleted => (BotDeleted, "bot.deleted", BotDeletedPayload),
     ThreadCreated => (ThreadCreated, "thread.created", ThreadCreatedPayload),
     ThreadForked => (ThreadForked, "thread.forked", ThreadForkedPayload),
-    ThreadCursorUpdated => (ThreadCursorUpdated, "thread.cursor_updated", ThreadCursorUpdatedPayload),
+    ThreadHookStateUpdated => (ThreadHookStateUpdated, "thread.hook_state_updated", ThreadHookStateUpdatedPayload),
     ThreadTerminated => (ThreadTerminated, "thread.terminated", ThreadTerminatedPayload),
     ThreadDeleted => (ThreadDeleted, "thread.deleted", ThreadDeletedPayload),
     InboxEnqueued => (InboxEnqueued, "inbox.enqueued", InboxEnqueuedPayload),

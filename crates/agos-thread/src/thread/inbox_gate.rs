@@ -97,7 +97,7 @@ impl Thread {
     ///
     /// Hooks are called with a frozen read-only snapshot outside the state
     /// lock; the lane validates proposals and appends at most one canonical
-    /// block together with any generic extension cursors updates in one durable
+    /// block together with any generic extension-state updates in one durable
     /// batch.
     fn run_wake_sync(self: &Arc<Self>, root: &RootTurnKey) {
         let snapshot = {
@@ -124,11 +124,11 @@ impl Thread {
                 state.task_context(),
                 state.task_tag.clone(),
                 state.chain.logical_history(),
-                state.cursors.clone(),
+                state.hook_state.clone(),
                 self.hooks.context_hooks.clone(),
             )
         };
-        let (task_context, task_tag, history, cursors, hooks) = snapshot;
+        let (task_context, task_tag, history, hook_state, hooks) = snapshot;
         let wake_ctx = WakeCtx {
             bot_id: self.bot_id.clone(),
             thread_id: self.id.clone(),
@@ -138,7 +138,7 @@ impl Thread {
             task_context,
             history: history.clone(),
             delivered_message_ids: Vec::new(),
-            cursors: cursors.clone(),
+            hook_state,
         };
         let mut proposals = Vec::new();
         for hook in &hooks {
@@ -147,7 +147,8 @@ impl Thread {
         if proposals.is_empty() {
             return;
         }
-        let (mut accepted, cursor_updates) = special::filter_proposals(proposals, &history);
+        let (mut accepted, state_updates) =
+            special::filter_proposals(proposals, &history, Some(&root.trigger_message_id));
         if accepted.len() > 1 {
             accepted.truncate(1);
         }
@@ -163,7 +164,7 @@ impl Thread {
                 messages.push(message);
             }
         }
-        if messages.is_empty() && cursor_updates.is_empty() {
+        if messages.is_empty() && state_updates.is_empty() {
             return;
         }
         let batch = {
@@ -181,18 +182,11 @@ impl Thread {
                 .iter()
                 .map(|message| self.event(now, EventPayload::MessageAppended(message.clone())))
                 .collect();
-            for (key, value) in &cursor_updates {
-                if state
-                    .cursors
-                    .get(key)
-                    .is_some_and(|current| *value <= *current)
-                {
-                    continue;
-                }
-                if let Ok(payload) = ThreadCursorUpdatedPayload::new(key.clone(), *value) {
-                    state.cursors.insert(key.clone(), *value);
-                    events.push(self.event(now, EventPayload::ThreadCursorUpdated(payload)));
-                }
+            if self
+                .apply_hook_state_updates(&mut state, &mut events, state_updates, now)
+                .is_err()
+            {
+                return;
             }
             if events.is_empty() {
                 return;
@@ -404,23 +398,51 @@ impl Thread {
                     }),
                 ));
                 if is_user && let Some(error) = state.pending_error_for_user.clone() {
-                    match special::build_error_context_message(
-                        &self.id,
-                        self.host.ids().next_message_id(),
-                        &error,
-                        now,
-                    ) {
-                        Ok(context_message) => {
-                            state.pending_error_for_user = None;
-                            active_message_ids.push(context_message.id.clone());
-                            messages.push(context_message.clone());
-                            events.push(
-                                self.event(now, EventPayload::MessageAppended(context_message)),
-                            );
-                        }
-                        Err(_) => {
-                            // Explicit degrade: keep the pending error for the
-                            // next user delivery instead of dropping it.
+                    if state
+                        .hook_state
+                        .message_value(&message.id, special::ERROR_CONTEXT_STATE_KEY)
+                        .is_some()
+                    {
+                        state.pending_error_for_user = None;
+                    } else {
+                        match special::build_error_context_message(
+                            &self.id,
+                            self.host.ids().next_message_id(),
+                            &error,
+                            now,
+                        ) {
+                            Ok(context_message) => {
+                                state.pending_error_for_user = None;
+                                active_message_ids.push(context_message.id.clone());
+                                messages.push(context_message.clone());
+                                events.push(self.event(
+                                    now,
+                                    EventPayload::MessageAppended(context_message.clone()),
+                                ));
+                                match special::error_context_state_entry(
+                                    &message.id,
+                                    &context_message.id,
+                                ) {
+                                    Ok(entry) => {
+                                        if self
+                                            .apply_hook_state_updates(
+                                                &mut state,
+                                                &mut events,
+                                                vec![entry],
+                                                now,
+                                            )
+                                            .is_err()
+                                        {
+                                            continue;
+                                        }
+                                    }
+                                    Err(_) => continue,
+                                }
+                            }
+                            Err(_) => {
+                                // Explicit degrade: keep the pending error for the
+                                // next user delivery instead of dropping it.
+                            }
                         }
                     }
                 }

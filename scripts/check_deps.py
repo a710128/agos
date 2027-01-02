@@ -102,6 +102,9 @@ OBSOLETE_TERMS = [
     r"\bTailBlock\b", r"\bTailBlockKind\b", r"\btail_blocks\b", r"\bcompose_tail_blocks\b",
     r"\brender_tail_block\b", r"\bappend_tail_blocks\b", r"\brender_memory_tail_block\b",
     r"\bContextBlock\b", "尾部 overlay",
+    "thread.cursor_updated", "thread_cursors", "ThreadCursorUpdatedPayload",
+    "ThreadCursorUpdated", "cursor_updates", "initial_cursors",
+    "history_has_idempotency_key", "context_bound_to_root", "metadata.idempotency_key",
 ]
 
 def _text_files(base: Path, suffixes: set[str] | None = None) -> list[Path]:
@@ -334,8 +337,18 @@ def self_test() -> int:
         failures.append("self-test: bench positive special block wording must pass")
     if check_obsolete_text("bench/memory/cases/x.json", "cursor replay wording", ALLOWLIST):
         failures.append("self-test: frozen bench cursor/replay case wording must be allowed")
-    if check_obsolete_text("docs/x.md", "MemoryRevision last_memory_revision MemoryChangeBlock", {}):
-        failures.append("self-test: restored memory revision terms must be allowed")
+    if check_obsolete_text(
+        "docs/x.md", "HookState memory.last_memory_revision MemoryChangeBlock", {}
+    ):
+        failures.append("self-test: current hook-state and memory terms must be allowed")
+    expect_error(
+        "obsolete thread cursor event",
+        check_obsolete_text("docs/x.md", "uses thread.cursor_updated", {}),
+    )
+    expect_error(
+        "obsolete thread cursor table",
+        check_obsolete_text("crates/x/src/lib.rs", "thread_cursors", {}),
+    )
     if check_file_line_limit("crates/x/src/ok.rs", MAX_FILE_LINES):
         failures.append("self-test: line limit boundary must pass")
     expect_error("line limit negative", check_file_line_limit("crates/x/src/bad.rs", MAX_FILE_LINES + 1))

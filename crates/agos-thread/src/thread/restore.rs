@@ -118,8 +118,8 @@ pub struct ThreadRestoreData {
     pub steer_changed_inbox_ids: Vec<MessageId>,
     /// Whether this thread is eligible for top-level automatic turn resume.
     pub auto_resume: bool,
-    /// Generic extension cursors restored from storage.
-    pub cursors: BTreeMap<String, u64>,
+    /// Server-owned hook execution state restored from storage.
+    pub hook_state: HookStateSnapshot,
 }
 
 /// Thread restore/recover error.
@@ -236,7 +236,7 @@ impl Thread {
             closed_notified: status != LifecycleState::Active,
             stop_fenced: false,
             attempt_counter: 0,
-            cursors: data.cursors,
+            hook_state: data.hook_state,
             recovery: Some(RecoveryInput {
                 fork: data.fork,
                 tools: data.tool_calls,
@@ -543,6 +543,7 @@ impl Thread {
                 .saturating_add(1)
         });
 
+        let mut recover_state_updates: Vec<HookStateEntry> = Vec::new();
         // Restart recovery boundary: collect read-only ToolUnavailable proposals
         // from context hooks against the frozen pre-cleanup logical history.
         if !logical_history.is_empty() {
@@ -561,11 +562,11 @@ impl Thread {
                 task_context,
                 history: logical_history.clone(),
                 delivered_message_ids: Vec::new(),
-                cursors: self
+                hook_state: self
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .cursors
+                    .hook_state
                     .clone(),
             };
             let mut proposals = Vec::new();
@@ -573,7 +574,11 @@ impl Thread {
                 proposals
                     .extend(hook.special_proposals(&wake_ctx, SpecialBoundary::RestartRecovery));
             }
-            let (accepted, cursor_updates) = special::filter_proposals(proposals, &logical_history);
+            let (accepted, state_updates) = special::filter_proposals(
+                proposals,
+                &logical_history,
+                Some(&wake_ctx.root.trigger_message_id),
+            );
             for proposal in accepted {
                 let message = special::proposal_message(
                     &self.id,
@@ -586,24 +591,7 @@ impl Thread {
                     .push(self.event(now, EventPayload::MessageAppended(message.clone())));
                 cleanup_messages.push(message);
             }
-            for (key, value) in cursor_updates {
-                let mut state = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if state
-                    .cursors
-                    .get(&key)
-                    .is_some_and(|current| value <= *current)
-                {
-                    continue;
-                }
-                if let Ok(payload) = ThreadCursorUpdatedPayload::new(key.clone(), value) {
-                    state.cursors.insert(key, value);
-                    cleanup_events
-                        .push(self.event(now, EventPayload::ThreadCursorUpdated(payload)));
-                }
-            }
+            recover_state_updates = state_updates;
         }
 
         // Merge cleanup events into a single durable batch.
@@ -615,6 +603,18 @@ impl Thread {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for item in &inbox_additions {
                 let _ = state.inbox.enqueue(item.clone());
+            }
+            if !recover_state_updates.is_empty()
+                && self
+                    .apply_hook_state_updates(
+                        &mut state,
+                        &mut cleanup_events,
+                        std::mem::take(&mut recover_state_updates),
+                        now,
+                    )
+                    .is_err()
+            {
+                return Err(ThreadError::new("hook state update failed"));
             }
             if !cleanup_events.is_empty() {
                 cleanup_batch = Some(self.seal_durable(

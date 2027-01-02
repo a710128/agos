@@ -724,7 +724,7 @@ fn inv_mem_17_tidy_restart_resumes_from_persisted_cursor_without_duplicate_units
 
 #[test]
 fn inv_mem_17_multi_bot_tidy_state_is_independent() {
-    // INV-MEM-5 / INV-MEM-17: timers, cursors, and watermarks are per Bot.
+    // INV-MEM-5 / INV-MEM-17: timers, tidy run positions, and watermarks are per Bot.
     let home = TempHome::new();
     let clock = Arc::new(ManualClock::new(TIDY_MS));
     let ids = Arc::new(DeterministicIdGenerator::new(TIDY_MS));

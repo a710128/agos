@@ -112,9 +112,14 @@ fn sample_payloads(g: &DeterministicIdGenerator) -> Vec<(EventKind, EventPayload
             }),
         ),
         (
-            EventKind::ThreadCursorUpdated,
-            EventPayload::ThreadCursorUpdated(
-                ThreadCursorUpdatedPayload::new("last_memory_revision", 2).expect("thread value"),
+            EventKind::ThreadHookStateUpdated,
+            EventPayload::ThreadHookStateUpdated(
+                ThreadHookStateUpdatedPayload::new(
+                    agos_domain::HookStateScope::Thread,
+                    "memory.last_memory_revision",
+                    agos_domain::JsonValue::Integer(2),
+                )
+                .expect("thread state"),
             ),
         ),
         (
@@ -558,7 +563,7 @@ fn inv_dom_3_durable_and_volatile_partition_all_event_kinds() {
     let durable_expected = [
         "thread.created",
         "thread.forked",
-        "thread.cursor_updated",
+        "thread.hook_state_updated",
         "thread.terminated",
         "thread.deleted",
         "bot.created",

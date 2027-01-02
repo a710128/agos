@@ -3,6 +3,7 @@
 //! Spec: docs/architecture/threads.md
 
 use super::*;
+use crate::projection::permission_state_matches;
 use agos_domain::{
     BackgroundTaskJob, BackgroundTaskSnapshotPayload, ForkHintPayload, JobStatus, SpecialBlock,
     UnfinishedToolCall, UnfinishedToolCallsPayload,
@@ -78,13 +79,19 @@ impl Thread {
                 referenced_active_jobs: point.active_jobs.clone(),
             }),
         ));
-        for (key, value) in &point.cursors {
-            if let Ok(payload) = ThreadCursorUpdatedPayload::new(key.clone(), *value) {
+        let mut fork_hook_state = HookStateSnapshot::new();
+        fork_hook_state.inherit_thread_scope(&point.hook_state);
+        for entry in fork_hook_state.thread_entries() {
+            if let Ok(payload) = ThreadHookStateUpdatedPayload::new(
+                entry.scope.clone(),
+                entry.key.clone(),
+                entry.value.clone(),
+            ) {
                 events.push(EventEnvelope::for_thread(
                     point.bot.clone(),
                     thread_id.clone(),
                     created_at,
-                    EventPayload::ThreadCursorUpdated(payload),
+                    EventPayload::ThreadHookStateUpdated(payload),
                 ));
             }
         }
@@ -192,7 +199,7 @@ impl Thread {
             task_context: task_context.clone(),
             history: fork_history.clone(),
             delivered_message_ids: Vec::new(),
-            cursors: point.cursors.clone(),
+            hook_state: fork_hook_state.clone(),
         };
         let mut append_special = |payload: SpecialPayload,
                                   source: MessageSource,
@@ -320,8 +327,13 @@ impl Thread {
                 false,
             )?;
         }
-        // 4. ToolPermissions once when restricted.
-        if let Some(payload) = tool_permissions_payload(&opts.tool_policy, &visible_names) {
+        let mut pending_state_entries: Vec<HookStateEntry> = Vec::new();
+        // 4. ToolPermissions once when restricted and not already applied by
+        // inherited Thread-scope hook state.
+        if !permission_state_matches(&fork_hook_state, &opts.tool_policy, &visible_names)
+            && let Some(entry) = permission_state_entry(&opts.tool_policy, &visible_names)
+            && let Some(payload) = tool_permissions_payload(&opts.tool_policy, &visible_names)
+        {
             append_special(
                 SpecialPayload::ToolPermissions(payload),
                 MessageSource::System,
@@ -330,14 +342,17 @@ impl Thread {
                 None,
                 false,
             )?;
+            pending_state_entries.push(entry);
         }
-        // 5. ToolUnavailable when missing-tool signature changed at init.
+        // 5. ToolUnavailable/extension proposals at init, with hook state in
+        // the same durable init batch.
         if !fork_history.is_empty() {
             let mut proposals = Vec::new();
             for hook in &env.hooks.context_hooks {
                 proposals.extend(hook.special_proposals(&wake_ctx, SpecialBoundary::ForkInit));
             }
-            let (accepted, _) = special::filter_proposals(proposals, &fork_history);
+            let (accepted, state_updates) =
+                special::filter_proposals(proposals, &fork_history, None);
             for proposal in accepted {
                 let Some(payload) = proposal.payload else {
                     continue;
@@ -350,6 +365,23 @@ impl Thread {
                     None,
                     false,
                 )?;
+            }
+            pending_state_entries.extend(state_updates);
+        }
+        drop(append_special);
+        for entry in pending_state_entries {
+            if let Ok(state_payload) = ThreadHookStateUpdatedPayload::new(
+                entry.scope.clone(),
+                entry.key.clone(),
+                entry.value.clone(),
+            ) {
+                fork_hook_state.insert_entry(entry);
+                events.push(EventEnvelope::for_thread(
+                    point.bot.clone(),
+                    thread_id.clone(),
+                    created_at,
+                    EventPayload::ThreadHookStateUpdated(state_payload),
+                ));
             }
         }
         let segment_id = env.host.ids().next_segment_id();
@@ -409,7 +441,7 @@ impl Thread {
             closed_notified: false,
             stop_fenced: false,
             attempt_counter: 0,
-            cursors: point.cursors.clone(),
+            hook_state: fork_hook_state,
             recovery: None,
         };
         let hooks = env.hooks;
@@ -493,7 +525,11 @@ impl Thread {
             active_jobs: state.active_jobs.clone(),
             source_base_priority: state.base_priority,
             bot_base_priority: state.bot_base_priority,
-            cursors: state.cursors.clone(),
+            hook_state: {
+                let mut snapshot = HookStateSnapshot::new();
+                snapshot.inherit_thread_scope(&state.hook_state);
+                snapshot
+            },
         }
     }
 

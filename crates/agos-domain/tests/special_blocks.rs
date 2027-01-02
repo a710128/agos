@@ -1,4 +1,4 @@
-//! Domain tests for canonical special blocks (INV-MOD-6) and thread.cursor_updated events.
+//! Domain tests for canonical special blocks (INV-MOD-6) and thread.hook_state_updated events.
 
 use agos_domain::special::*;
 use agos_domain::*;
@@ -500,33 +500,139 @@ fn inv_mod_6_special_message_constraints_and_history_text_filter() {
 }
 
 #[test]
-fn inv_pers_12_cursor_event_wire_is_strict_and_roundtrips() {
-    // INV-PERS-12: thread.cursor_updated payload has strict key/value validation.
-    let payload = ThreadCursorUpdatedPayload::new("last_memory_revision", 7).expect("valid");
-    let value = serde_json::to_value(EventPayload::ThreadCursorUpdated(payload.clone()))
-        .expect("payload json");
-    assert_eq!(value["kind"], json!("thread.cursor_updated"));
-    assert_eq!(value["payload"]["key"], json!("last_memory_revision"));
-    assert_eq!(value["payload"]["value"], json!(7));
-    let decoded: EventPayload = serde_json::from_value(value).expect("decode payload");
-    assert_eq!(decoded, EventPayload::ThreadCursorUpdated(payload));
+fn inv_pers_12_hook_state_event_wire_is_strict_and_roundtrips() {
+    // INV-PERS-12: thread.hook_state_updated validates scope/key/value and
+    // round-trips Thread, RootTurn, and Message scopes.
+    let g = generator();
+    let (_, thread_id, message_id, _, _) = ids(&g);
+    let _ = thread_id;
+    for (scope, json_scope) in [
+        (HookStateScope::Thread, json!({"kind": "thread"})),
+        (
+            HookStateScope::RootTurn {
+                trigger_message_id: message_id.clone(),
+            },
+            json!({"kind": "root_turn", "trigger_message_id": message_id}),
+        ),
+        (
+            HookStateScope::Message {
+                message_id: message_id.clone(),
+            },
+            json!({"kind": "message", "message_id": message_id}),
+        ),
+    ] {
+        let payload = ThreadHookStateUpdatedPayload::new(
+            scope.clone(),
+            "memory.last_memory_revision",
+            JsonValue::Integer(7),
+        )
+        .expect("valid");
+        let value = serde_json::to_value(EventPayload::ThreadHookStateUpdated(payload.clone()))
+            .expect("payload json");
+        assert_eq!(value["kind"], json!("thread.hook_state_updated"));
+        assert_eq!(value["payload"]["scope"], json_scope);
+        assert_eq!(
+            value["payload"]["key"],
+            json!("memory.last_memory_revision")
+        );
+        assert_eq!(value["payload"]["value"], json!(7));
+        let decoded: EventPayload = serde_json::from_value(value).expect("decode payload");
+        assert_eq!(decoded, EventPayload::ThreadHookStateUpdated(payload));
+    }
 
-    assert!(ThreadCursorUpdatedPayload::new("", 1).is_err());
-    assert!(ThreadCursorUpdatedPayload::new("bad key", 1).is_err());
+    // Namespaced key validation.
     assert!(
-        serde_json::from_value::<ThreadCursorUpdatedPayload>(json!({"key": "", "value": 1}))
+        ThreadHookStateUpdatedPayload::new(HookStateScope::Thread, "", JsonValue::Unsigned(1))
             .is_err()
     );
     assert!(
-        serde_json::from_value::<ThreadCursorUpdatedPayload>(
-            json!({"key": "last_memory_revision", "value": -1})
+        ThreadHookStateUpdatedPayload::new(
+            HookStateScope::Thread,
+            "bad key",
+            JsonValue::Unsigned(1)
         )
         .is_err()
     );
     assert!(
-        serde_json::from_value::<ThreadCursorUpdatedPayload>(
-            json!({"key": "last_memory_revision", "value": 1, "extra": true})
+        ThreadHookStateUpdatedPayload::new(
+            HookStateScope::Thread,
+            "no_namespace",
+            JsonValue::Unsigned(1)
         )
+        .is_err()
+    );
+    // Values reject null/float and oversized JSON.
+    assert!(
+        ThreadHookStateUpdatedPayload::new(HookStateScope::Thread, "ext.null", JsonValue::Null)
+            .is_err()
+    );
+    assert!(
+        ThreadHookStateUpdatedPayload::new(
+            HookStateScope::Thread,
+            "ext.array_null",
+            JsonValue::Array(vec![JsonValue::Null])
+        )
+        .is_err()
+    );
+    assert!(
+        ThreadHookStateUpdatedPayload::new(
+            HookStateScope::Thread,
+            "ext.object_null",
+            JsonValue::Object(
+                [("nested".to_owned(), JsonValue::Null)]
+                    .into_iter()
+                    .collect()
+            )
+        )
+        .is_err()
+    );
+    assert!(
+        ThreadHookStateUpdatedPayload::new(
+            HookStateScope::Thread,
+            "ext.float",
+            JsonValue::Float(1.5)
+        )
+        .is_err()
+    );
+    assert!(
+        ThreadHookStateUpdatedPayload::new(
+            HookStateScope::Thread,
+            "ext.big",
+            JsonValue::String("x".repeat(5000))
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<ThreadHookStateUpdatedPayload>(json!({
+            "scope": {"kind": "thread"},
+            "key": "",
+            "value": 1
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<ThreadHookStateUpdatedPayload>(json!({
+            "scope": {"kind": "thread"},
+            "key": "ext.value",
+            "value": null
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<ThreadHookStateUpdatedPayload>(json!({
+            "scope": {"kind": "unknown"},
+            "key": "ext.value",
+            "value": 1
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<ThreadHookStateUpdatedPayload>(json!({
+            "scope": {"kind": "thread"},
+            "key": "ext.value",
+            "value": 1,
+            "extra": true
+        }))
         .is_err()
     );
 }

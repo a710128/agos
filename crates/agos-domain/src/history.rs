@@ -6,7 +6,7 @@ use crate::events::{EventEnvelope, EventPayload, SegmentMeta};
 use crate::id::{BotId, MessageId, SegmentId, ThreadId, ToolCallId, TurnId};
 use crate::message::{ContentBlock, Message};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// Immutable shared history segment.
@@ -223,7 +223,7 @@ pub struct ForkRestore {
 }
 
 /// Storage DTO needed to restore one Thread from its own segments and head reference.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ThreadRestoreInput {
     /// Owning Bot identifier.
     pub bot_id: BotId,
@@ -233,8 +233,8 @@ pub struct ThreadRestoreInput {
     pub head_segment_id: Option<SegmentId>,
     /// Fork metadata, if this Thread was created by a fork.
     pub fork: Option<ForkRestore>,
-    /// Generic extension cursors (including `last_memory_revision`).
-    pub cursors: BTreeMap<String, u64>,
+    /// Server-owned hook execution state restored from storage.
+    pub hook_state: crate::HookStateSnapshot,
 }
 
 fn normalize_text_char_offset(offset: usize, total: usize) -> usize {
