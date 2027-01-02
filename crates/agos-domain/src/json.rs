@@ -35,6 +35,12 @@ pub enum JsonValue {
     Object(BTreeMap<String, JsonValue>),
 }
 
+impl Default for JsonValue {
+    fn default() -> Self {
+        Self::Object(BTreeMap::new())
+    }
+}
+
 impl Serialize for JsonValue {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where

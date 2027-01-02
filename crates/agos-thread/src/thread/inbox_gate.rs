@@ -133,12 +133,11 @@ impl Thread {
                 state.task_context(),
                 state.task_tag.clone(),
                 state.chain.logical_history(),
-                state.hook_state.clone(),
                 self.hooks.context_hooks.clone(),
                 root_is_restart,
             )
         };
-        let (task_context, task_tag, history, hook_state, hooks, root_is_restart) = snapshot;
+        let (task_context, task_tag, history, hooks, root_is_restart) = snapshot;
         let effective_root =
             special::effective_root_trigger(&history, &root.trigger_message_id, root_is_restart);
         let wake_root = RootTurnKey {
@@ -148,39 +147,64 @@ impl Thread {
         let wake_ctx = WakeCtx {
             bot_id: self.bot_id.clone(),
             thread_id: self.id.clone(),
-            root: wake_root,
+            root: wake_root.clone(),
             trigger_message_id: effective_root.clone(),
             task_tag,
-            task_context,
+            task_context: task_context.clone(),
             history: history.clone(),
             delivered_message_ids: Vec::new(),
-            hook_state,
+            core_state: {
+                let state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.core_state.clone()
+            },
         };
+        let now = self.host.now();
+        let mut messages = Vec::new();
         let mut proposals = Vec::new();
         for hook in &hooks {
             proposals.extend(hook.special_proposals(&wake_ctx, SpecialBoundary::WakeSync));
         }
-        if proposals.is_empty() {
-            return;
-        }
-        let (mut accepted, state_updates) =
-            special::filter_proposals(proposals, &history, Some(&effective_root), &[]);
-        if accepted.len() > 1 {
-            accepted.truncate(1);
-        }
-        let now = self.host.now();
-        let mut messages = Vec::new();
-        for proposal in &accepted {
+        for proposal in special::filter_proposals(proposals, &history, Some(&effective_root), &[]) {
             if let Ok(message) = special::proposal_message(
                 &self.id,
                 self.host.ids().next_message_id(),
-                proposal,
+                &proposal,
                 now,
             ) {
                 messages.push(message);
             }
         }
-        if messages.is_empty() && state_updates.is_empty() {
+        let executed = BTreeSet::new();
+        let results = self.invoke_plugin_hooks_raw(
+            ThreadHookStage::WakeSync,
+            &history,
+            Some(&wake_root),
+            Some(&effective_root),
+            &[],
+            &task_context,
+            0,
+            &executed,
+            now,
+        );
+        let previous_batch = messages.clone();
+        let (accepted, diagnostics) = special::accept_plugin_results(
+            results,
+            ThreadHookStage::WakeSync,
+            &self.id,
+            now,
+            self.host.ids(),
+            &previous_batch,
+        );
+        for diagnostic in diagnostics {
+            let _ = diagnostic;
+        }
+        for hook in accepted {
+            messages.extend(hook.messages);
+        }
+        if messages.is_empty() {
             return;
         }
         let batch = {
@@ -194,16 +218,10 @@ impl Thread {
             {
                 return;
             }
-            let mut events: Vec<EventEnvelope> = messages
+            let events: Vec<EventEnvelope> = messages
                 .iter()
                 .map(|message| self.event(now, EventPayload::MessageAppended(message.clone())))
                 .collect();
-            if self
-                .apply_hook_state_updates(&mut state, &mut events, state_updates, now)
-                .is_err()
-            {
-                return;
-            }
             if events.is_empty() {
                 return;
             }
@@ -241,7 +259,7 @@ impl Thread {
         if let Some(root) = wake_root {
             self.run_wake_sync(&root);
         }
-        let (ctx, gates, batch_ids) = {
+        let (ctx, gates, batch_ids, history, task_context, info) = {
             let state = self
                 .state
                 .lock()
@@ -292,8 +310,61 @@ impl Thread {
                 pending_inbox_ids: pending.iter().map(|item| item.id.clone()).collect(),
                 trigger_messages,
             };
-            (ctx, self.hooks.pre_response_gates.clone(), batch_ids)
+            (
+                ctx,
+                self.hooks.pre_response_gates.clone(),
+                batch_ids,
+                state.chain.logical_history(),
+                state.task_context(),
+                state.thread_info(),
+            )
         };
+        let mut pending_from_plugin: Option<GateId> = None;
+        if run_gate && let Some(runtime) = &self.hooks.plugin_runtime {
+            let executed = BTreeSet::new();
+            let call = ThreadHookCall {
+                stage: ThreadHookStage::PreResponseGate,
+                thread: &info,
+                root: Some(&ctx.root),
+                trigger_message_id: Some(&ctx.root.trigger_message_id),
+                history: &history,
+                delivered_message_ids: &[],
+                task_context: &task_context,
+                occurrence: 0,
+                executed_plugins: &executed,
+                now: ctx.now,
+                turn_settled: None,
+                trigger_messages: &ctx.trigger_messages,
+            };
+            for result in runtime.invoke_hook(ThreadHookStage::PreResponseGate, &call) {
+                if result.failed {
+                    continue;
+                }
+                if let HookOutcome::Gate(PluginGateDecision::Pending(gate_id)) = result.outcome {
+                    pending_from_plugin = Some(gate_id);
+                    break;
+                }
+            }
+        }
+        if let Some(gate_id) = pending_from_plugin {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.lifecycle == LifecycleState::Active
+                && state.active.is_none()
+                && state.pending_gate.is_none()
+            {
+                state.gate_fence = state.gate_fence.wrapping_add(1);
+                state.pending_gate = Some(PendingGate {
+                    gate_id,
+                    root: ctx.root.clone(),
+                    batch_ids,
+                });
+                state.phase = ExecutionPhase::GatePending;
+            }
+            return;
+        }
         if run_gate {
             for gate in gates {
                 match gate.prepare_turn(&ctx, &*self.host) {
@@ -381,6 +452,7 @@ impl Thread {
             let mut messages = Vec::new();
             let mut delivered_ids = Vec::new();
             let mut active_message_ids = Vec::new();
+            let mut core_state_dirty = false;
             let ids: Vec<MessageId> = selected.iter().map(|item| item.id.clone()).collect();
             let items = match state.inbox.take_pending(&ids) {
                 Ok(items) => items,
@@ -415,9 +487,9 @@ impl Thread {
                 ));
                 if is_user && let Some(error) = state.pending_error_for_user.clone() {
                     if state
-                        .hook_state
-                        .message_value(&message.id, special::ERROR_CONTEXT_STATE_KEY)
-                        .is_some()
+                        .core_state
+                        .error_context_attached
+                        .contains_key(&message.id)
                     {
                         state.pending_error_for_user = None;
                     } else {
@@ -429,31 +501,17 @@ impl Thread {
                         ) {
                             Ok(context_message) => {
                                 state.pending_error_for_user = None;
+                                state
+                                    .core_state
+                                    .error_context_attached
+                                    .insert(message.id.clone(), context_message.id.clone());
+                                core_state_dirty = true;
                                 active_message_ids.push(context_message.id.clone());
                                 messages.push(context_message.clone());
                                 events.push(self.event(
                                     now,
                                     EventPayload::MessageAppended(context_message.clone()),
                                 ));
-                                match special::error_context_state_entry(
-                                    &message.id,
-                                    &context_message.id,
-                                ) {
-                                    Ok(entry) => {
-                                        if self
-                                            .apply_hook_state_updates(
-                                                &mut state,
-                                                &mut events,
-                                                vec![entry],
-                                                now,
-                                            )
-                                            .is_err()
-                                        {
-                                            continue;
-                                        }
-                                    }
-                                    Err(_) => continue,
-                                }
                             }
                             Err(_) => {
                                 // Explicit degrade: keep the pending error for the
@@ -462,6 +520,9 @@ impl Thread {
                         }
                     }
                 }
+            }
+            if core_state_dirty {
+                self.push_core_state_event(&mut state, &mut events, now);
             }
             let batch = self.seal_durable(&mut state, events, messages);
             let active = ActiveRoot {

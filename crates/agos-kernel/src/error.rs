@@ -3,6 +3,7 @@
 //! Spec: docs/architecture/kernel.md
 
 use agos_bot::DirectoryError;
+use agos_plugin::PluginError;
 use agos_storage::StorageError;
 use agos_thread::{ExtError, ForkError, HostError as ThreadHostError, SpawnError, ThreadError};
 use std::fmt;
@@ -18,6 +19,8 @@ pub enum KernelError {
     Directory(DirectoryError),
     /// Extension runtime or hook failure.
     Extension(ExtError),
+    /// Plugin framework/lifecycle/validation error.
+    Plugin(PluginError),
     /// Thread host error.
     Host(ThreadHostError),
     /// Thread restore/recover error.
@@ -53,6 +56,7 @@ impl fmt::Display for KernelError {
             Self::History(message) => write!(f, "history error: {message}"),
             Self::Directory(error) => write!(f, "directory error: {error}"),
             Self::Extension(error) => write!(f, "extension error: {error}"),
+            Self::Plugin(error) => write!(f, "plugin error: {error}"),
             Self::Host(error) => write!(f, "host error: {error}"),
             Self::Thread(error) => write!(f, "thread error: {error}"),
             Self::Fork(error) => write!(f, "fork error: {error}"),
@@ -105,6 +109,12 @@ impl From<ThreadError> for KernelError {
 impl From<ForkError> for KernelError {
     fn from(error: ForkError) -> Self {
         Self::Fork(error)
+    }
+}
+
+impl From<PluginError> for KernelError {
+    fn from(error: PluginError) -> Self {
+        Self::Plugin(error)
     }
 }
 

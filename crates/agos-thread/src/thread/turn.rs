@@ -3,7 +3,7 @@
 //! Spec: docs/architecture/threads.md
 
 use super::*;
-use crate::projection::permission_state_matches;
+use crate::projection::permission_matches;
 
 impl Thread {
     fn build_snapshot(
@@ -12,6 +12,13 @@ impl Thread {
         root: &RootTurnKey,
         delivered_ids: Vec<MessageId>,
     ) -> ProjectionSnapshot {
+        let history = state.chain.logical_history();
+        let mut plugin_system_sections = Vec::new();
+        let mut tool_sources = hooks.tool_sources.clone();
+        if let Some(runtime) = &hooks.plugin_runtime {
+            plugin_system_sections = runtime.system_sections_for_thread(&state.bot_id, &history);
+            tool_sources.extend(runtime.tool_sources(&state.bot_id));
+        }
         ProjectionSnapshot {
             bot_id: state.bot_id.clone(),
             thread_id: state.id.clone(),
@@ -19,16 +26,17 @@ impl Thread {
             trigger_message_id: root.trigger_message_id.clone(),
             task_tag: state.task_tag.clone(),
             task_context: state.task_context(),
-            history: state.chain.logical_history(),
+            history,
             delivered_message_ids: delivered_ids,
-            hook_state: state.hook_state.clone(),
             context_hooks: hooks.context_hooks.clone(),
+            plugin_system_sections,
+            tool_sources,
+            core_state: state.core_state.clone(),
         }
     }
 
     /// Collect and append canonical special blocks required before the first
-    /// model request of a root turn (generic tool-permission fallback and hook
-    /// proposals). Hooks run outside the state lock.
+    /// model request of a root turn, plus core execution ledger/core state.
     fn prepare_first_request_specials(self: &Arc<Self>) {
         let now = self.host.now();
         let preparation = {
@@ -67,20 +75,31 @@ impl Thread {
                 state.chain.logical_history(),
                 state.task_context(),
                 state.tool_policy.clone(),
-                state.hook_state.clone(),
+                state.core_state.clone(),
+                state.core_ledger.clone(),
                 self.hooks.context_hooks.clone(),
-                self.hooks.tool_sources.clone(),
+                self.current_tool_sources(),
             )
         };
-        let (root, delivered_ids, history, task_context, tool_policy, hook_state, hooks, sources) =
-            preparation;
+        let (
+            root,
+            delivered_ids,
+            history,
+            task_context,
+            tool_policy,
+            core_state,
+            core_ledger,
+            hooks,
+            sources,
+        ) = preparation;
         let mut messages = Vec::new();
-        let mut state_updates: BTreeMap<(HookStateScope, String), HookStateEntry> = BTreeMap::new();
+        let mut permissions_patch: Option<CorePermissionsState> = None;
+        let mut core_state_dirty = false;
         if !matches!(tool_policy, ToolPolicy::All) {
             let owners = resolve_tool_sources(&sources, &task_context);
             let names: Vec<&str> = owners.keys().map(|name| name.as_str()).collect();
-            if !permission_state_matches(&hook_state, &tool_policy, &names)
-                && let Some(entry) = permission_state_entry(&tool_policy, &names)
+            if !permission_matches(&core_state, &tool_policy, &names)
+                && let Some(permissions) = permissions_state(&tool_policy, &names)
                 && let Some(payload) = tool_permissions_payload(&tool_policy, &names)
                 && let Ok(message) = special::build_special_message(
                     &self.id,
@@ -94,40 +113,40 @@ impl Thread {
                     now,
                 )
             {
-                state_updates.insert((entry.scope.clone(), entry.key.clone()), entry);
+                permissions_patch = Some(permissions);
+                core_state_dirty = true;
                 messages.push(message);
             }
         }
+        let effective_root =
+            special::effective_root_trigger(&history, &root.trigger_message_id, false);
+        let wake_root = RootTurnKey {
+            thread_id: self.id.clone(),
+            trigger_message_id: effective_root.clone(),
+        };
         if !history.is_empty() {
-            let effective_root =
-                special::effective_root_trigger(&history, &root.trigger_message_id, false);
-            let wake_root = RootTurnKey {
-                thread_id: self.id.clone(),
-                trigger_message_id: effective_root.clone(),
-            };
             let wake_ctx = WakeCtx {
                 bot_id: self.bot_id.clone(),
                 thread_id: self.id.clone(),
-                root: wake_root,
+                root: wake_root.clone(),
                 trigger_message_id: effective_root.clone(),
                 task_tag: task_context.task_tag.clone(),
-                task_context,
+                task_context: task_context.clone(),
                 history: history.clone(),
                 delivered_message_ids: delivered_ids.clone(),
-                hook_state,
+                core_state: core_state.clone(),
             };
             let mut proposals = Vec::new();
             for hook in &hooks {
                 proposals
                     .extend(hook.special_proposals(&wake_ctx, SpecialBoundary::FirstModelRequest));
             }
-            let (accepted, hook_updates) = special::filter_proposals(
+            for proposal in special::filter_proposals(
                 proposals,
                 &history,
                 Some(&effective_root),
                 &delivered_ids,
-            );
-            for proposal in accepted {
+            ) {
                 if let Ok(message) = special::proposal_message(
                     &self.id,
                     self.host.ids().next_message_id(),
@@ -137,14 +156,61 @@ impl Thread {
                     messages.push(message);
                 }
             }
-            for entry in hook_updates {
-                state_updates.insert((entry.scope.clone(), entry.key.clone()), entry);
+        }
+        let scope = CoreHookScope::RootTurn {
+            trigger_message_id: effective_root.clone(),
+        };
+        let executed: BTreeSet<String> = core_ledger
+            .iter()
+            .filter_map(|record| {
+                if record.scope == scope
+                    && record.stage == CoreHookStage::FirstModelRequest
+                    && record.occurrence == 0
+                    && let CoreHookOwner::Plugin { plugin_id } = &record.owner
+                {
+                    Some(plugin_id.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let results = self.invoke_plugin_hooks_raw(
+            ThreadHookStage::FirstModelRequest,
+            &history,
+            Some(&wake_root),
+            Some(&effective_root),
+            &delivered_ids,
+            &task_context,
+            0,
+            &executed,
+            now,
+        );
+        let previous_batch = messages.clone();
+        let (accepted, diagnostics) = special::accept_plugin_results(
+            results,
+            ThreadHookStage::FirstModelRequest,
+            &self.id,
+            now,
+            self.host.ids(),
+            &previous_batch,
+        );
+        for diagnostic in diagnostics {
+            let _ = diagnostic;
+        }
+        let mut accepted = accepted;
+        for hook in &mut accepted {
+            for message in &hook.messages {
+                if let [ContentBlock::Special(block)] = message.content.as_slice()
+                    && let Some(state) = special::core_tool_unavailable_patch(&block.payload)
+                    && core_state.tool_unavailable.as_ref() != Some(&state)
+                {
+                    core_state_dirty = true;
+                }
             }
         }
-        if messages.is_empty() && state_updates.is_empty() {
+        if messages.is_empty() && accepted.is_empty() && !core_state_dirty {
             return;
         }
-        let state_updates: Vec<HookStateEntry> = state_updates.into_values().collect();
         let batch = {
             let mut state = self
                 .state
@@ -161,21 +227,51 @@ impl Thread {
             if !valid {
                 return;
             }
-            let mut events: Vec<EventEnvelope> = messages
+            if let Some(permissions) = permissions_patch {
+                state.core_state.permissions = Some(permissions);
+            }
+            let mut all_messages = messages;
+            let mut plugin_messages = Vec::new();
+            for hook in &accepted {
+                plugin_messages.extend(hook.messages.iter().cloned());
+            }
+            for message in &plugin_messages {
+                if let [ContentBlock::Special(block)] = message.content.as_slice()
+                    && let Some(patch) = special::core_tool_unavailable_patch(&block.payload)
+                    && state.core_state.tool_unavailable.as_ref() != Some(&patch)
+                {
+                    state.core_state.tool_unavailable = Some(patch);
+                    core_state_dirty = true;
+                }
+            }
+            all_messages.extend(plugin_messages);
+            let mut events: Vec<EventEnvelope> = all_messages
                 .iter()
                 .map(|message| self.event(now, EventPayload::MessageAppended(message.clone())))
                 .collect();
-            if self
-                .apply_hook_state_updates(&mut state, &mut events, state_updates, now)
-                .is_err()
-            {
-                return;
+            for hook in accepted {
+                self.push_core_ledger(
+                    &mut state,
+                    &mut events,
+                    now,
+                    scope.clone(),
+                    CoreHookOwner::Plugin {
+                        plugin_id: hook.plugin_id,
+                    },
+                    CoreHookStage::FirstModelRequest,
+                    0,
+                    hook.outcome,
+                    hook.block_ids,
+                );
             }
-            let batch = self.seal_durable(&mut state, events, messages.clone());
+            if core_state_dirty {
+                self.push_core_state_event(&mut state, &mut events, now);
+            }
+            let batch = self.seal_durable(&mut state, events, all_messages.clone());
             if let Some(active) = state.active.as_mut() {
                 active
                     .message_ids
-                    .extend(messages.iter().map(|message| message.id.clone()));
+                    .extend(all_messages.iter().map(|message| message.id.clone()));
             }
             batch
         };
@@ -425,7 +521,6 @@ impl Thread {
         }
         let host = Arc::clone(&self.host);
         let thread = Arc::clone(self);
-        let sources = self.hooks.tool_sources.clone();
         let slot_guard = SlotReleaseGuard {
             host: Arc::clone(&host),
             thread_id: self.id.clone(),
@@ -435,11 +530,11 @@ impl Thread {
             let mut slot_guard = Some(slot_guard);
             let result = catch_unwind(AssertUnwindSafe(|| {
                 let wake_ctx = snapshot.wake_ctx();
-                let mut system_sections = Vec::new();
+                let mut system_sections = snapshot.plugin_system_sections.clone();
                 for hook in &snapshot.context_hooks {
                     system_sections.extend(hook.system_sections(&wake_ctx));
                 }
-                let owners = resolve_tool_sources(&sources, &snapshot.task_context);
+                let owners = resolve_tool_sources(&snapshot.tool_sources, &snapshot.task_context);
                 let specs = tool_specs_list(&owners);
                 let tools = tool_definitions(&specs);
                 let input: ModelInput =
@@ -1101,7 +1196,7 @@ impl Thread {
                 turn.turn_id.clone(),
                 turn.reply_message_id.clone(),
                 turn.tool_calls.clone(),
-                self.hooks.tool_sources.clone(),
+                self.current_tool_sources(),
             )
         };
         let (task_context, turn_id, reply_message_id, tool_calls, sources) = plan;
@@ -1407,6 +1502,7 @@ impl Thread {
             let mut messages = Vec::new();
             let mut delivered_ids = Vec::new();
             let mut extra_ids = Vec::new();
+            let mut core_state_dirty = false;
             for item in items {
                 let message = Message::from_parts(
                     item.id.clone(),
@@ -1436,9 +1532,9 @@ impl Thread {
                 ));
                 if is_user && let Some(error) = state.pending_error_for_user.clone() {
                     if state
-                        .hook_state
-                        .message_value(&delivered_message_id, special::ERROR_CONTEXT_STATE_KEY)
-                        .is_some()
+                        .core_state
+                        .error_context_attached
+                        .contains_key(&delivered_message_id)
                     {
                         state.pending_error_for_user = None;
                     } else {
@@ -1450,26 +1546,17 @@ impl Thread {
                         ) {
                             Ok(context_message) => {
                                 state.pending_error_for_user = None;
+                                state.core_state.error_context_attached.insert(
+                                    delivered_message_id.clone(),
+                                    context_message.id.clone(),
+                                );
+                                core_state_dirty = true;
                                 extra_ids.push(context_message.id.clone());
                                 messages.push(context_message.clone());
                                 events.push(self.event(
                                     now,
                                     EventPayload::MessageAppended(context_message.clone()),
                                 ));
-                                if let Ok(entry) = special::error_context_state_entry(
-                                    &delivered_message_id,
-                                    &context_message.id,
-                                ) && self
-                                    .apply_hook_state_updates(
-                                        &mut state,
-                                        &mut events,
-                                        vec![entry],
-                                        now,
-                                    )
-                                    .is_err()
-                                {
-                                    continue;
-                                }
                             }
                             Err(_) => {
                                 // Explicit degrade: retain the pending error for the
@@ -1478,6 +1565,9 @@ impl Thread {
                         }
                     }
                 }
+            }
+            if core_state_dirty {
+                self.push_core_state_event(&mut state, &mut events, now);
             }
             let batch = self.seal_durable(&mut state, events, messages);
             if let Some(active) = state.active.as_mut() {

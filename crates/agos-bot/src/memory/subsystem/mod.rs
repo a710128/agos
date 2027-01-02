@@ -6,6 +6,7 @@
 use crate::memory::collect::COLLECT_TASK_TAG;
 use crate::memory::config::MemoryConfig;
 use crate::memory::evidence::HistorySourceAdapter;
+use crate::memory::fs as memio;
 use crate::memory::queue::{
     BusySlot, CollectorJob, ParkedJob, ParkedTidy, RecallAttempt, TIDY_TASK_TAG, TidyJob,
     civil_date_from_unix_ms,
@@ -18,16 +19,16 @@ use crate::memory::render::{
 use crate::memory::store::{BotStore, MemoryViewHandle};
 use crate::memory::tools::{HistoryPort, MemoryTools};
 use agos_domain::{
-    BotId, ContentBlock, HookStateEntry, HookStateScope, ItemType, JsonValue, MemoryContextPayload,
-    MessageSource, Provenance, RootTurnKey, SpecialKind, SpecialPayload, ThreadId, ThreadOrigin,
-    TurnSettled,
+    BotId, ContentBlock, ItemType, LogicalHistory, MemoryContextPayload, MessageSource, Provenance,
+    RootTurnKey, SpecialKind, SpecialPayload, ThreadId, ThreadOrigin, TurnSettled,
 };
 use agos_model::{SystemSection, render_marked_block, render_special, render_special_block};
+use agos_thread::plugin_hooks::ThreadLifecycleEvent;
 use agos_thread::{
     BusySnapshot, ContextHook, ExtError, ExtensionRuntime, GateDecision, HistorySource, HookHost,
     IdleStatus, LifecycleObserver, PreResponseCtx, PreResponseGate, RestoreCtx,
-    SpecialBlockProposal, SpecialBoundary, TaskContext, ThreadHost, ToolCallRequest, ToolError,
-    ToolExecution, ToolSource, ToolSpec, WorkCounts,
+    SpecialBlockProposal, SpecialBoundary, TaskContext, ThreadHost, ThreadInfoView,
+    ToolCallRequest, ToolError, ToolExecution, ToolSource, ToolSpec, WorkCounts,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -309,6 +310,11 @@ impl MemorySubsystem {
         self.inner.lock_state().turn_snapshots.len()
     }
 
+    /// Current persisted baseline revision for one Thread (if recorded).
+    pub fn thread_baseline(&self, bot_id: &BotId, thread_id: &ThreadId) -> Option<u64> {
+        self.inner.read_thread_baseline(bot_id, thread_id)
+    }
+
     /// Current diagnostics snapshot (tests and troubleshooting).
     pub fn diagnostics(&self) -> Vec<String> {
         let state = self
@@ -317,18 +323,6 @@ impl MemorySubsystem {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.diagnostics.clone()
-    }
-}
-
-const MEMORY_REVISION_STATE_KEY: &str = "memory.last_memory_revision";
-const MEMORY_CONTEXT_THREAD_STATE_KEY: &str = "memory.last_context";
-const MEMORY_CONTEXT_ROOT_STATE_KEY: &str = "memory.context";
-
-fn state_u64(value: Option<&JsonValue>) -> Option<u64> {
-    match value {
-        Some(JsonValue::Unsigned(value)) => Some(*value),
-        Some(JsonValue::Integer(value)) if *value >= 0 => u64::try_from(*value).ok(),
-        _ => None,
     }
 }
 
@@ -341,41 +335,40 @@ fn body_hash(body: &str) -> String {
     format!("{hash:016x}")
 }
 
-fn context_thread_state_value(hash: &str, body: &str) -> JsonValue {
-    JsonValue::Object(BTreeMap::from([
-        (
-            "chars".to_owned(),
-            JsonValue::Integer(body.chars().count() as i64),
-        ),
-        ("hash".to_owned(), JsonValue::String(hash.to_owned())),
-    ]))
-}
-
-fn context_turn_state_value(status: &str, hash: Option<&str>) -> JsonValue {
-    let mut map = BTreeMap::from([("status".to_owned(), JsonValue::String(status.to_owned()))]);
-    if let Some(hash) = hash {
-        map.insert("hash".to_owned(), JsonValue::String(hash.to_owned()));
-    }
-    JsonValue::Object(map)
-}
-
-fn state_hash(value: Option<&JsonValue>) -> Option<String> {
-    match value {
-        Some(JsonValue::Object(map)) => match map.get("hash") {
-            Some(JsonValue::String(hash)) => Some(hash.clone()),
+fn latest_memory_block(
+    history: &LogicalHistory,
+    kind: SpecialKind,
+) -> Option<(String, Option<agos_domain::MemoryChangeBlock>)> {
+    let messages: Vec<&agos_domain::Message> = history.iter_messages().collect();
+    messages.into_iter().rev().find_map(|message| {
+        if message.item_type != Some(ItemType::Synthetic) || message.content.len() != 1 {
+            return None;
+        }
+        let [ContentBlock::Special(special)] = message.content.as_slice() else {
+            return None;
+        };
+        if special.kind != kind {
+            return None;
+        }
+        match (&special.payload, kind) {
+            (SpecialPayload::MemoryContext(payload), SpecialKind::MemoryContext) => {
+                Some((payload.body.clone(), None))
+            }
+            (SpecialPayload::MemoryChange(block), SpecialKind::MemoryChange) => {
+                Some((String::new(), Some(block.clone())))
+            }
             _ => None,
-        },
-        _ => None,
-    }
+        }
+    })
 }
 
-fn revision_state_entry(value: u64) -> Option<HookStateEntry> {
-    HookStateEntry::new(
-        HookStateScope::Thread,
-        MEMORY_REVISION_STATE_KEY,
-        JsonValue::Integer(value as i64),
-    )
-    .ok()
+fn latest_context_body(history: &LogicalHistory) -> Option<String> {
+    latest_memory_block(history, SpecialKind::MemoryContext).map(|(body, _)| body)
+}
+
+fn latest_change_revision(history: &LogicalHistory) -> Option<u64> {
+    latest_memory_block(history, SpecialKind::MemoryChange)
+        .and_then(|(_, block)| block.map(|block| block.to_revision))
 }
 
 struct MemoryContextHook {
@@ -389,58 +382,10 @@ impl MemoryContextHook {
             && ctx.task_tag.is_none()
     }
 
-    fn effective_root_trigger(ctx: &agos_thread::WakeCtx) -> agos_domain::MessageId {
-        let trigger_is_restart = ctx.history.iter_messages().any(|message| {
-            message.id == ctx.root.trigger_message_id
-                && message.content.iter().any(|block| match block {
-                    ContentBlock::Special(special) => special.kind == SpecialKind::RestartNotice,
-                    _ => false,
-                })
-        });
-        if trigger_is_restart {
-            ctx.history
-                .iter_events()
-                .filter_map(|event| match &event.payload {
-                    agos_domain::EventPayload::TurnResumed(payload) => {
-                        Some(payload.trigger_message_id.clone())
-                    }
-                    _ => None,
-                })
-                .last()
-                .unwrap_or_else(|| ctx.root.trigger_message_id.clone())
-        } else {
-            ctx.root.trigger_message_id.clone()
-        }
+    fn thread_baseline(&self, bot_id: &BotId, thread_id: &ThreadId) -> Option<u64> {
+        self.inner.read_thread_baseline(bot_id, thread_id)
     }
 
-    fn existing_change_to_revision(
-        history: &agos_domain::LogicalHistory,
-        from: u64,
-        to: u64,
-    ) -> Option<u64> {
-        history.iter_messages().find_map(|message| {
-            if message.item_type != Some(ItemType::Synthetic) || message.content.len() != 1 {
-                return None;
-            }
-            let [ContentBlock::Special(special)] = message.content.as_slice() else {
-                return None;
-            };
-            if special.kind != SpecialKind::MemoryChange {
-                return None;
-            }
-            match &special.payload {
-                SpecialPayload::MemoryChange(block)
-                    if block.from_revision == from && block.to_revision == to =>
-                {
-                    Some(block.to_revision)
-                }
-                _ => None,
-            }
-        })
-    }
-}
-
-impl MemoryContextHook {
     fn wake_sync_proposals(&self, ctx: &agos_thread::WakeCtx) -> Vec<SpecialBlockProposal> {
         if !Self::is_user_chat(ctx) {
             return Vec::new();
@@ -464,17 +409,11 @@ impl MemoryContextHook {
             return Vec::new();
         }
         let current = view.revision();
-        let from = state_u64(ctx.hook_state.thread_value(MEMORY_REVISION_STATE_KEY)).unwrap_or(0);
-        if current <= from {
+        let from = latest_change_revision(&ctx.history)
+            .or_else(|| self.thread_baseline(&ctx.bot_id, &ctx.thread_id))
+            .unwrap_or(0);
+        if from >= current {
             return Vec::new();
-        }
-        // Conservative recovery guard: if readonly history already contains the
-        // exact canonical MemoryChange interval while hook state lags, only
-        // advance hook state to that block's to_revision without appending.
-        if let Some(to_revision) = Self::existing_change_to_revision(&ctx.history, from, current)
-            && let Some(entry) = revision_state_entry(to_revision)
-        {
-            return vec![SpecialBlockProposal::state_update().with_state_update(entry)];
         }
         let Some(block) = view.memory_change_block(&self.inner.config, from, current) else {
             return Vec::new();
@@ -487,13 +426,11 @@ impl MemoryContextHook {
                 rendered.len() as u64,
             );
         }
-        let Some(entry) = revision_state_entry(current) else {
-            return Vec::new();
-        };
-        vec![
-            SpecialBlockProposal::new(MessageSource::Memory, Provenance::Memory, payload)
-                .with_state_update(entry),
-        ]
+        vec![SpecialBlockProposal::new(
+            MessageSource::Memory,
+            Provenance::Memory,
+            payload,
+        )]
     }
 }
 
@@ -509,43 +446,18 @@ impl ContextHook for MemoryContextHook {
         if boundary != SpecialBoundary::FirstModelRequest || !Self::is_user_chat(ctx) {
             return Vec::new();
         }
-        let root_trigger = Self::effective_root_trigger(ctx);
-        if ctx
-            .hook_state
-            .root_value(&root_trigger, MEMORY_CONTEXT_ROOT_STATE_KEY)
-            .is_some()
-        {
-            return Vec::new();
-        }
-        let root_entry = |status: &str, hash: Option<&str>| {
-            HookStateEntry::new(
-                HookStateScope::RootTurn {
-                    trigger_message_id: root_trigger.clone(),
-                },
-                MEMORY_CONTEXT_ROOT_STATE_KEY,
-                context_turn_state_value(status, hash),
-            )
-            .ok()
-        };
         let Some(snapshot) = self.inner.ensure_turn_snapshot(&ctx.bot_id, &ctx.root) else {
-            return root_entry("skipped", None)
-                .map(|entry| vec![SpecialBlockProposal::state_update().with_state_update(entry)])
-                .unwrap_or_default();
+            return Vec::new();
         };
         let Some(body) = snapshot.content else {
-            return root_entry("skipped", None)
-                .map(|entry| vec![SpecialBlockProposal::state_update().with_state_update(entry)])
-                .unwrap_or_default();
+            return Vec::new();
         };
-        let hash = body_hash(&body);
-        if state_hash(ctx.hook_state.thread_value(MEMORY_CONTEXT_THREAD_STATE_KEY)).as_deref()
-            == Some(hash.as_str())
-        {
+        if latest_context_body(&ctx.history).as_deref() == Some(body.as_str()) {
             self.inner.context_metrics.record_turn_reuse(&ctx.bot_id);
-            return root_entry("reused", Some(&hash))
-                .map(|entry| vec![SpecialBlockProposal::state_update().with_state_update(entry)])
-                .unwrap_or_default();
+            return Vec::new();
         }
+        let hash = body_hash(&body);
+        let _ = hash;
         self.inner.context_metrics.record_turn_append(&ctx.bot_id);
         let payload = SpecialPayload::MemoryContext(MemoryContextPayload { body: body.clone() })
             .sanitize_markers();
@@ -556,46 +468,31 @@ impl ContextHook for MemoryContextHook {
                 rendered.len() as u64,
             );
         }
-        let Some(thread_entry) = HookStateEntry::new(
-            HookStateScope::Thread,
-            MEMORY_CONTEXT_THREAD_STATE_KEY,
-            context_thread_state_value(&hash, &body),
-        )
-        .ok() else {
-            return Vec::new();
-        };
-        let Some(root_entry) = root_entry("appended", Some(&hash)) else {
-            return Vec::new();
-        };
-        vec![
-            SpecialBlockProposal::new(MessageSource::Memory, Provenance::Memory, payload)
-                .with_state_update(thread_entry)
-                .with_state_update(root_entry),
-        ]
+        vec![SpecialBlockProposal::new(
+            MessageSource::Memory,
+            Provenance::Memory,
+            payload,
+        )]
     }
 
-    fn initial_hook_state(&self, ctx: &TaskContext) -> Vec<HookStateEntry> {
-        let view_handle = {
-            let state = self
-                .inner
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.shutting_down {
-                return Vec::new();
+    fn on_legacy_thread_lifecycle(&self, event: ThreadLifecycleEvent, thread: &ThreadInfoView) {
+        match event {
+            ThreadLifecycleEvent::Creating => {
+                self.inner.record_thread_baseline(
+                    &thread.bot_id,
+                    &thread.thread_id,
+                    thread.fork_source.as_ref(),
+                );
             }
-            match state.bots.get(&ctx.bot_id) {
-                Some(slot) if !slot.deleted => slot.view.clone(),
-                _ => return Vec::new(),
+            ThreadLifecycleEvent::Forking => {
+                self.inner.record_thread_baseline(
+                    &thread.bot_id,
+                    &thread.thread_id,
+                    thread.fork_source.as_ref(),
+                );
             }
-        };
-        let view = view_handle.snapshot();
-        if !view.is_available() {
-            return Vec::new();
+            ThreadLifecycleEvent::Restoring | ThreadLifecycleEvent::Attached => {}
         }
-        revision_state_entry(view.revision())
-            .map(|entry| vec![entry])
-            .unwrap_or_default()
     }
 
     fn system_sections(&self, ctx: &agos_thread::WakeCtx) -> Vec<SystemSection> {
@@ -820,6 +717,43 @@ impl CoreState {
 }
 
 impl Inner {
+    fn read_thread_baseline(&self, bot_id: &BotId, thread_id: &ThreadId) -> Option<u64> {
+        let root = self.root_for(bot_id);
+        let rel = format!("threads/{}.json", thread_id.as_str());
+        let text = memio::read_text(&root, &rel).ok()??;
+        let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+        value.get("revision")?.as_u64()
+    }
+
+    fn record_thread_baseline(
+        &self,
+        bot_id: &BotId,
+        thread_id: &ThreadId,
+        source: Option<&ThreadId>,
+    ) {
+        let view_handle = {
+            let state = self.lock_state();
+            if state.shutting_down {
+                return;
+            }
+            match state.bots.get(bot_id) {
+                Some(slot) if !slot.deleted => slot.view.clone(),
+                _ => return,
+            }
+        };
+        let revision = source
+            .and_then(|source| self.read_thread_baseline(bot_id, source))
+            .unwrap_or_else(|| view_handle.snapshot().revision());
+        let root = self.root_for(bot_id);
+        if memio::ensure_root(&root).is_err() {
+            return;
+        }
+        let _ = memio::ensure_dir(&root, "threads");
+        let rel = format!("threads/{}.json", thread_id.as_str());
+        let text = format!("{{\"schema_version\":1,\"revision\":{revision}}}\n");
+        let _ = memio::write_file_atomic(&root, &rel, text.as_bytes());
+    }
+
     /// Return the frozen per-root-turn dynamic memory snapshot, materializing
     /// it exactly once at the first request of the root turn.
     pub(super) fn ensure_turn_snapshot(

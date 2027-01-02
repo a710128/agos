@@ -94,6 +94,7 @@ fn inv_hist_5_linear_cost_t100_500_1000_constant_rows_per_fork() {
                         priority: 128,
 
                         origin: agos_domain::ThreadOrigin::User,
+                        created_by_plugin: None,
                     }),
                 );
                 let seg = ids.next_segment_id();
@@ -207,6 +208,7 @@ fn inv_hist_5_fork_of_fork_cost_and_s7_chain_query_baseline_counts() {
                     priority: 128,
 
                     origin: agos_domain::ThreadOrigin::User,
+                    created_by_plugin: None,
                 }),
             );
             let seg = ids.next_segment_id();

@@ -35,6 +35,7 @@ fn bot_aggregate_lifecycle_and_events() {
         EventPayload::BotCreated(BotCreatedPayload {
             name: None,
             priority: 128,
+            plugins: Vec::new(),
         })
     );
     created.validate().expect("valid created batch");

@@ -5,16 +5,18 @@
 use crate::error::StorageError;
 use rusqlite::Connection;
 
-/// Current v0 storage schema version.
-pub const CURRENT_SCHEMA_VERSION: u32 = 3;
+/// Current v0 storage schema version (P1a plugin ledger/core state schema).
+pub const CURRENT_SCHEMA_VERSION: u32 = 4;
 
-const REQUIRED_TABLES: [&str; 21] = [
+const REQUIRED_TABLES: [&str; 23] = [
     "schema_meta",
     "event_log",
     "history_segments",
     "forks",
     "threads",
-    "thread_hook_state",
+    "thread_hook_ledger",
+    "thread_core_state",
+    "bot_plugins",
     "bots",
     "messages",
     "thread_history",
@@ -100,20 +102,32 @@ CREATE TABLE threads (
     head_segment_id TEXT,
     created_at INTEGER NOT NULL,
     created_seq INTEGER NOT NULL,
-    tombstone_reason TEXT
+    tombstone_reason TEXT,
+    created_by_plugin TEXT
 );
 
 CREATE INDEX idx_threads_bot ON threads (bot_id);
 CREATE INDEX idx_threads_parent ON threads (parent_thread_id);
 
-CREATE TABLE thread_hook_state (
+CREATE TABLE thread_hook_ledger (
     thread_id TEXT NOT NULL,
     scope_kind TEXT NOT NULL CHECK (scope_kind IN ('thread', 'root_turn', 'message')),
     scope_id TEXT NOT NULL,
-    key TEXT NOT NULL,
-    value_json TEXT NOT NULL,
-    PRIMARY KEY (thread_id, scope_kind, scope_id, key),
+    owner_kind TEXT NOT NULL CHECK (owner_kind IN ('core', 'plugin')),
+    owner_id TEXT NOT NULL,
+    stage TEXT NOT NULL CHECK (stage IN ('thread_init', 'fork_init', 'first_model_request', 'restart_recovery', 'turn_settled', 'thread_closed', 'inbox_delivered')),
+    occurrence INTEGER NOT NULL CHECK (occurrence >= 0),
+    outcome TEXT NOT NULL CHECK (outcome IN ('empty', 'appended', 'gate_proceed', 'gate_pending', 'observed', 'failed')),
+    block_ids_json TEXT NOT NULL,
+    PRIMARY KEY (thread_id, scope_kind, scope_id, owner_kind, owner_id, stage, occurrence),
     CHECK ((scope_kind = 'thread' AND scope_id = '') OR (scope_kind IN ('root_turn', 'message') AND scope_id <> ''))
+);
+
+CREATE INDEX idx_thread_hook_ledger_thread ON thread_hook_ledger (thread_id, stage, owner_kind, owner_id);
+
+CREATE TABLE thread_core_state (
+    thread_id TEXT PRIMARY KEY,
+    core_state_json TEXT NOT NULL
 );
 
 CREATE TABLE bots (
@@ -124,6 +138,20 @@ CREATE TABLE bots (
     created_at INTEGER NOT NULL,
     created_seq INTEGER NOT NULL
 );
+
+CREATE TABLE bot_plugins (
+    bot_id TEXT NOT NULL,
+    plugin_id TEXT NOT NULL,
+    version_major INTEGER NOT NULL CHECK (version_major >= 0),
+    version_minor INTEGER NOT NULL CHECK (version_minor >= 0),
+    version_patch INTEGER NOT NULL CHECK (version_patch >= 0),
+    config_json TEXT NOT NULL,
+    order_seq INTEGER NOT NULL CHECK (order_seq >= 0),
+    registered_seq INTEGER NOT NULL,
+    PRIMARY KEY (bot_id, plugin_id)
+);
+
+CREATE INDEX idx_bot_plugins_order ON bot_plugins (bot_id, order_seq, plugin_id);
 
 CREATE TABLE messages (
     id TEXT PRIMARY KEY,

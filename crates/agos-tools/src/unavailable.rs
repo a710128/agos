@@ -4,7 +4,7 @@
 
 use agos_domain::special::{TOOL_AVAILABLE_MESSAGE, TOOL_UNAVAILABLE_MESSAGE};
 use agos_domain::{
-    ContentBlock, EventPayload, HookStateEntry, HookStateScope, JsonValue, LogicalHistory, Message,
+    ContentBlock, CoreToolUnavailableState, EventPayload, JsonValue, LogicalHistory, Message,
     MessageId, MessageSource, Provenance, ToolCallId, ToolUnavailablePayload,
     ToolUnavailableStatus,
 };
@@ -13,8 +13,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Marker constant re-exported for callers building notices.
 pub const TOOL_UNAVAILABLE_MARKER_TEXT: &str = TOOL_UNAVAILABLE_MARKER;
-/// Thread-scope hook-state key recording the latest unavailable-tool signature.
-pub const TOOL_UNAVAILABLE_STATE_KEY: &str = "tools.unavailable";
 
 /// Reference provenance kind for one referenced tool name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -360,81 +358,25 @@ fn available_payload(tools: Vec<String>) -> ToolUnavailablePayload {
     }
 }
 
-/// Parsed Thread-scope `tools.unavailable` state value.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ToolUnavailableState {
-    status: ToolUnavailableStatus,
-    tools: Vec<String>,
-    digest: String,
-}
-
-impl ToolUnavailableState {
-    fn from_json(value: &JsonValue) -> Option<Self> {
-        let JsonValue::Object(map) = value else {
-            return None;
-        };
-        let status = match map.get("status") {
-            Some(JsonValue::String(status)) if status == "unavailable" => {
-                ToolUnavailableStatus::Unavailable
-            }
-            Some(JsonValue::String(status)) if status == "available" => {
-                ToolUnavailableStatus::Available
-            }
-            _ => return None,
-        };
-        let JsonValue::Array(items) = map.get("tools")? else {
-            return None;
-        };
-        let mut tools = Vec::with_capacity(items.len());
-        for item in items {
-            match item {
-                JsonValue::String(tool) if !tool.is_empty() => tools.push(tool.clone()),
-                _ => return None,
-            }
-        }
-        let JsonValue::String(digest) = map.get("digest")? else {
-            return None;
-        };
-        Some(Self {
-            status,
-            tools,
-            digest: digest.clone(),
-        })
-    }
-
-    fn to_json(&self) -> JsonValue {
-        JsonValue::Object(BTreeMap::from([
-            ("digest".to_owned(), JsonValue::String(self.digest.clone())),
-            (
-                "status".to_owned(),
-                JsonValue::String(
-                    match self.status {
-                        ToolUnavailableStatus::Unavailable => "unavailable",
-                        ToolUnavailableStatus::Available => "available",
-                    }
-                    .to_owned(),
-                ),
+/// Convert a core ToolUnavailable state into its canonical JSON diagnostic shape.
+pub fn tool_unavailable_state_json(state: &CoreToolUnavailableState) -> JsonValue {
+    JsonValue::Object(BTreeMap::from([
+        ("digest".to_owned(), JsonValue::String(state.digest.clone())),
+        (
+            "status".to_owned(),
+            JsonValue::String(state.status.as_str().to_owned()),
+        ),
+        (
+            "tools".to_owned(),
+            JsonValue::Array(
+                state
+                    .tools
+                    .iter()
+                    .map(|tool| JsonValue::String(tool.clone()))
+                    .collect(),
             ),
-            (
-                "tools".to_owned(),
-                JsonValue::Array(
-                    self.tools
-                        .iter()
-                        .map(|tool| JsonValue::String(tool.clone()))
-                        .collect(),
-                ),
-            ),
-        ]))
-    }
-
-    fn to_entry(&self) -> Option<HookStateEntry> {
-        HookStateEntry::new(
-            HookStateScope::Thread,
-            TOOL_UNAVAILABLE_STATE_KEY,
-            self.to_json(),
-        )
-        .ok()
-    }
+        ),
+    ]))
 }
 
 fn content_digest(content: &str) -> String {
@@ -446,37 +388,35 @@ fn content_digest(content: &str) -> String {
     format!("{hash:016x}")
 }
 
-/// Compute the canonical `ToolUnavailable` payload and next Thread-scope
-/// `tools.unavailable` state value from current history references, registry
-/// membership, and the previously persisted hook state. History is scanned
-/// only for referenced tool names/signature; duplicate suppression relies on
-/// hook state, not last-block lookup.
+/// Compute the canonical `ToolUnavailable` payload and next core-owned
+/// ToolUnavailable state from current history references, registry membership,
+/// and the previous core state. History is scanned only for referenced tool
+/// names/signature; duplicate suppression relies on core state, not last-block lookup.
 pub fn tool_unavailable_proposal_for_history(
     history: &LogicalHistory,
     is_available: impl Fn(&str) -> bool,
-    previous_state: Option<&JsonValue>,
-) -> Option<(ToolUnavailablePayload, HookStateEntry)> {
+    previous_state: Option<&CoreToolUnavailableState>,
+) -> Option<(ToolUnavailablePayload, CoreToolUnavailableState)> {
     let references = collect_tool_references(history);
     let missing = missing_tool_names(&references, is_available);
-    let previous = previous_state.and_then(ToolUnavailableState::from_json);
     let digest = if missing.is_empty() {
         String::new()
     } else {
         let content = tool_unavailable_content(&references, &missing);
         content_digest(&content)
     };
-    match (missing.is_empty(), previous) {
+    match (missing.is_empty(), previous_state) {
         (true, Some(prev)) if prev.status == ToolUnavailableStatus::Unavailable => {
             if prev.tools.is_empty() {
                 return None;
             }
             let payload = available_payload(prev.tools.clone());
-            let state = ToolUnavailableState {
+            let state = CoreToolUnavailableState {
                 status: ToolUnavailableStatus::Available,
-                tools: prev.tools,
+                tools: prev.tools.clone(),
                 digest,
             };
-            Some((payload, state.to_entry()?))
+            Some((payload, state))
         }
         (true, _) => None,
         (false, Some(prev))
@@ -488,12 +428,32 @@ pub fn tool_unavailable_proposal_for_history(
         }
         (false, _) => {
             let payload = unavailable_payload(missing.clone());
-            let state = ToolUnavailableState {
+            let state = CoreToolUnavailableState {
                 status: ToolUnavailableStatus::Unavailable,
                 tools: missing,
                 digest,
             };
-            Some((payload, state.to_entry()?))
+            Some((payload, state))
         }
+    }
+}
+
+/// Compute the minimal core state patch carried by one accepted ToolUnavailable
+/// payload together with the current history reference digest.
+pub fn core_state_for_unavailable_block(
+    history: &LogicalHistory,
+    payload: &ToolUnavailablePayload,
+) -> CoreToolUnavailableState {
+    let digest = if payload.status == ToolUnavailableStatus::Available {
+        String::new()
+    } else {
+        let references = collect_tool_references(history);
+        let missing: Vec<String> = payload.tools.clone();
+        content_digest(&tool_unavailable_content(&references, &missing))
+    };
+    CoreToolUnavailableState {
+        status: payload.status,
+        tools: payload.tools.clone(),
+        digest,
     }
 }

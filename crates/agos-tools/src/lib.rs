@@ -9,6 +9,7 @@ pub mod error;
 pub mod extension;
 pub mod idempotency;
 pub mod job_types;
+pub mod plugin;
 pub mod recovery;
 pub mod runtime;
 pub mod schema;
@@ -32,6 +33,7 @@ pub use idempotency::{
     canonical_arguments,
 };
 pub use job_types::{DEFAULT_RETENTION_LIMIT, RetentionPolicy, RetentionReport};
+pub use plugin::ToolsPluginFactory;
 pub use recovery::{RecoveryNotification, RecoveryReport, ToolRecoveryPlan, plan_tool_recovery};
 pub use runtime::{
     DispatchEnv, DispatchOptions, ThreadExecutor, ToolCallContext, ToolExecutor, ToolHandler,
@@ -43,7 +45,7 @@ pub use subagent::{
     subagent_tool_parameters, subagent_tool_spec,
 };
 pub use unavailable::{
-    TOOL_UNAVAILABLE_STATE_KEY, ToolReference, ToolReferenceKind, collect_tool_references,
+    ToolReference, ToolReferenceKind, collect_tool_references, core_state_for_unavailable_block,
     missing_tool_names, restored_tool_references, tool_unavailable_content,
     tool_unavailable_proposal_for_history,
 };

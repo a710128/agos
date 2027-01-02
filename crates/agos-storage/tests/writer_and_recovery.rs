@@ -42,6 +42,7 @@ fn inv_pers_2_5_fifo_writer_orders_bot_and_thread_batches_globally() {
                     priority: 10,
 
                     origin: agos_domain::ThreadOrigin::User,
+                    created_by_plugin: None,
                 })],
                 &mut clock,
             ))
@@ -114,6 +115,7 @@ fn inv_dom_2_3_volatile_batch_is_rejected_without_rows_or_head_advance() {
         priority: 128,
 
         origin: agos_domain::ThreadOrigin::User,
+        created_by_plugin: None,
     })];
     events.push(EventPayload::TurnStarted(TurnStartedPayload {
         turn_id,
@@ -476,6 +478,7 @@ fn inv_pers_10_shutdown_and_flush_drain_queued_batches() {
             priority: 128,
 
             origin: agos_domain::ThreadOrigin::User,
+            created_by_plugin: None,
         }),
     );
     let seg = ids.next_segment_id();
@@ -587,6 +590,7 @@ fn inv_pers_2_publish_is_o1_while_writer_is_paused() {
                     priority: 128,
 
                     origin: agos_domain::ThreadOrigin::User,
+                    created_by_plugin: None,
                 }),
             );
         }
@@ -723,5 +727,5 @@ fn schema_old_data_directory_is_rejected_and_new_schema_version_matches() {
     let dir3 = TempDir::new();
     let storage = open_manual(&dir3.db_path(), 4);
     assert_eq!(storage.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
-    assert_eq!(CURRENT_SCHEMA_VERSION, 3);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 4);
 }

@@ -3,9 +3,13 @@
 //! Spec: docs/architecture/kernel.md
 
 use crate::error::KernelError;
+use crate::plugins::PluginState;
 use crate::ports::{KernelHooks, RuntimeHostConfig};
 use agos_bot::{BotDirectory, BotRecord};
-use agos_domain::{BotId, IdGenerator, SubscriptionId, ThreadEventBatch, ThreadId, Timestamp};
+use agos_domain::{
+    BotId, BotPluginRegistration, IdGenerator, SubscriptionId, ThreadEventBatch, ThreadId,
+    Timestamp,
+};
 use agos_model::ModelDriver;
 use agos_runtime_host::{ExecutionPool, HostClock, SchedulerHost, TimerService, TimerToken};
 use agos_scheduler::{
@@ -41,6 +45,9 @@ pub(crate) struct Core {
     pub(crate) directory: Mutex<BotDirectory>,
     pub(crate) bots: Mutex<BTreeMap<BotId, BotRecord>>,
     pub(crate) thread_hooks: Mutex<Option<ThreadHooks>>,
+    pub(crate) plugin_state: Mutex<PluginState>,
+    pub(crate) plugin_data_root: OnceLock<std::path::PathBuf>,
+    pub(crate) default_plugins: Mutex<Vec<BotPluginRegistration>>,
     pub(crate) lifecycle_hooks: Mutex<Vec<Arc<dyn LifecycleObserver>>>,
     pub(crate) context_hooks: Mutex<Vec<Arc<dyn ContextHook>>>,
     pub(crate) pre_response_gates: Mutex<Vec<Arc<dyn PreResponseGate>>>,
@@ -155,6 +162,9 @@ impl Core {
             directory: Mutex::new(BotDirectory::new()),
             bots: Mutex::new(BTreeMap::new()),
             thread_hooks: Mutex::new(None),
+            plugin_state: Mutex::new(PluginState::default()),
+            plugin_data_root: OnceLock::new(),
+            default_plugins: Mutex::new(Vec::new()),
             lifecycle_hooks: Mutex::new(Vec::new()),
             context_hooks: Mutex::new(Vec::new()),
             pre_response_gates: Mutex::new(Vec::new()),
@@ -253,7 +263,7 @@ impl Core {
             .clone()
     }
 
-    pub(crate) fn install_hooks(&self, hooks: KernelHooks) {
+    pub(crate) fn install_hooks(self: &Arc<Self>, hooks: KernelHooks) {
         let KernelHooks {
             context_hooks,
             tool_hooks,
@@ -270,6 +280,7 @@ impl Core {
             tool_sources: vec![composite as Arc<dyn agos_thread::ToolSource>],
             lifecycle_observers: lifecycle_hooks.clone(),
             pre_response_gates: pre_response_gates.clone(),
+            plugin_runtime: Some(Arc::clone(self) as Arc<dyn agos_thread::ThreadPluginRuntime>),
         };
         *self
             .thread_hooks
@@ -474,9 +485,6 @@ impl Core {
 
     pub(crate) fn sync_extension_work_counts(&self) {
         let runtimes = self.extension_runtimes();
-        if runtimes.is_empty() {
-            return;
-        }
         let mut running = 0usize;
         let mut backgrounded = 0usize;
         for runtime in runtimes {
@@ -484,6 +492,9 @@ impl Core {
             running = running.saturating_add(counts.running_jobs);
             backgrounded = backgrounded.saturating_add(counts.backgrounded_jobs);
         }
+        let plugin_counts = self.plugin_work_counts();
+        running = running.saturating_add(plugin_counts.running_jobs);
+        backgrounded = backgrounded.saturating_add(plugin_counts.backgrounded_jobs);
         self.scheduler_submit_lossy(SchedulerCommand::UpdateJobCounts {
             running,
             backgrounded,
@@ -599,9 +610,6 @@ impl Core {
             return IdleStatus::ShuttingDown;
         }
         let runtimes = self.extension_runtimes();
-        if runtimes.is_empty() {
-            return IdleStatus::Idle;
-        }
         let deadline = std::time::Instant::now() + timeout;
         loop {
             if self.shutting_down.load(Ordering::SeqCst) || !self.accepting.load(Ordering::SeqCst) {
@@ -622,6 +630,21 @@ impl Core {
                     IdleStatus::ParkedRemain { count } => {
                         parked = parked.saturating_add(count);
                     }
+                    IdleStatus::ShuttingDown => return IdleStatus::ShuttingDown,
+                }
+            }
+            // Aggregate plugin instance health without a second tracking set.
+            for instance in self.all_plugin_instances() {
+                if self.shutting_down.load(Ordering::SeqCst)
+                    || !self.accepting.load(Ordering::SeqCst)
+                {
+                    return IdleStatus::ShuttingDown;
+                }
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                match instance.plugin.wait_idle(remaining) {
+                    IdleStatus::Idle => {}
+                    IdleStatus::Busy(_) | IdleStatus::Timeout => busy = true,
+                    IdleStatus::ParkedRemain { count } => parked = parked.saturating_add(count),
                     IdleStatus::ShuttingDown => return IdleStatus::ShuttingDown,
                 }
             }
@@ -678,7 +701,24 @@ impl Core {
             });
         }
 
-        // 2. Shut down extensions in registration order.
+        // 2. Shut down Bot plugin instances in factory order.
+        let bot_ids: Vec<BotId> = self
+            .bots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect();
+        for bot_id in bot_ids {
+            if let Err(error) =
+                self.shutdown_bot_plugins(&bot_id, crate::plugins::ShutdownReason::ServiceShutdown)
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+        }
+
+        // 3. Shut down legacy extension runtimes in registration order.
         for runtime in self.extension_runtimes() {
             if let Err(error) = runtime.shutdown()
                 && first_error.is_none()

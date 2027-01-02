@@ -100,6 +100,7 @@ fn scenario_01_crash_before_source_prefix_write_leaves_no_fork() {
         priority: 128,
 
         origin: agos_domain::ThreadOrigin::User,
+        created_by_plugin: None,
     })];
     all.extend(payloads);
     storage

@@ -243,7 +243,7 @@ impl ToolEngineSink for ToolKernelSink {
             ToolEmission::Event {
                 thread_id, payload, ..
             } => {
-                let _ = self.host.publish_extension_event(&thread_id, payload);
+                let _ = self.host.publish_core_event(&thread_id, payload);
             }
             ToolEmission::Notification {
                 thread_id, item, ..

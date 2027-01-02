@@ -146,7 +146,7 @@ pub struct PersistedThreadState {
 }
 
 /// Pure persisted ownership snapshot fed into restore and restart convergence.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct PersistedState {
     /// Persisted Bot lifecycle records.
     pub bots: Vec<BotRecord>,

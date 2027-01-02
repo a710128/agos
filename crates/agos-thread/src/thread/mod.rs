@@ -17,23 +17,25 @@ pub(crate) use restore::RecoveryInput;
 
 use crate::history::{HistoryChain, SubscriptionRegistry};
 use crate::json_parse::parse_tool_input;
+use crate::plugin_hooks::*;
 use crate::projection::{
-    ProjectionSnapshot, build_projection_input, permission_denied_message, permission_state_entry,
-    tool_definitions, tool_permissions_payload,
+    ProjectionSnapshot, build_projection_input, permission_denied_message, permission_matches,
+    permissions_state, tool_definitions, tool_permissions_payload,
 };
 use crate::types::*;
 use agos_domain::{
-    BotId, ContentBlock, Delivery, EventEnvelope, EventPayload, ExecutionInterruptedPayload,
-    FinishReason, GateId, HistorySegment, HookStateEntry, HookStateScope, HookStateSnapshot,
+    BotId, ContentBlock, CoreHookExecution, CoreHookOutcome, CoreHookOwner, CoreHookScope,
+    CoreHookStage, CorePermissionsState, CoreThreadState, CoreToolUnavailableState, Delivery,
+    EventEnvelope, EventPayload, ExecutionInterruptedPayload, FinishReason, GateId, HistorySegment,
     InboxDeliveredPayload, InboxDeliveryChangedPayload, InboxEnqueuedPayload, InboxItem, ItemType,
     JobSnapshot, JsonValue, LogicalHistory, Message, MessageId, MessageSource, ModelFailedPayload,
-    ModelRequestedPayload, ModelRespondedPayload, Provenance, RootTurnKey, SegmentMeta,
-    SpecialKind, SpecialPayload, StepCheckpointedPayload, TaskTag, ThreadCreatedPayload,
-    ThreadDeletedPayload, ThreadEventBatch, ThreadForkedPayload, ThreadHookStateUpdatedPayload,
-    ThreadId, ThreadOrigin, ThreadSubscriber, ThreadTerminatedPayload, Timestamp,
-    ToolCallCompletedPayload, ToolCallFailedPayload, ToolCallId, ToolCallStartedPayload,
-    ToolCompletedStatus, TurnBlockStartedPayload, TurnCompletedPayload, TurnFailedPayload, TurnId,
-    TurnOutcome, TurnSettled, TurnStartedPayload, TurnTextDeltaPayload,
+    ModelRequestedPayload, ModelRespondedPayload, PluginId, Provenance, RootTurnKey, SegmentMeta,
+    SpecialKind, SpecialPayload, StepCheckpointedPayload, TaskTag, ThreadCoreStateUpdatedPayload,
+    ThreadCreatedPayload, ThreadDeletedPayload, ThreadEventBatch, ThreadForkedPayload, ThreadId,
+    ThreadOrigin, ThreadSubscriber, ThreadTerminatedPayload, Timestamp, ToolCallCompletedPayload,
+    ToolCallFailedPayload, ToolCallId, ToolCallStartedPayload, ToolCompletedStatus,
+    TurnBlockStartedPayload, TurnCompletedPayload, TurnFailedPayload, TurnId, TurnOutcome,
+    TurnSettled, TurnStartedPayload, TurnTextDeltaPayload,
 };
 use agos_model::{
     CancellationToken, FinishReason as ModelFinishReason, ModelDriver, ModelError, ModelEvent,
@@ -58,22 +60,25 @@ pub fn current_lane_thread() -> Option<ThreadId> {
     ACTIVE_LANES.with(|lanes| lanes.borrow().last().cloned())
 }
 
-/// Owner-provided hooks and tool sources registered on a thread.
+/// Owner-provided plugin runtime and transitional legacy hooks/tool sources.
 #[derive(Default)]
 pub struct ThreadHooks {
-    /// Read-only context hooks invoked outside the state lock for proposals/system sections.
+    /// New plugin runtime bridge (primary path).
+    pub plugin_runtime: Option<Arc<dyn ThreadPluginRuntime>>,
+    /// Transitional read-only legacy context hooks for adapter/tests.
     pub context_hooks: Vec<Arc<dyn ContextHook>>,
-    /// Tool sources providing specs and dispatch.
+    /// Additional static/legacy tool sources providing specs and dispatch.
     pub tool_sources: Vec<Arc<dyn ToolSource>>,
-    /// Lifecycle observers notified about settled turns and closes.
+    /// Transitional lifecycle observers notified about settled turns and closes.
     pub lifecycle_observers: Vec<Arc<dyn LifecycleObserver>>,
-    /// Pre-response gates invoked in registration order.
+    /// Transitional pre-response gates invoked in registration order.
     pub pre_response_gates: Vec<Arc<dyn PreResponseGate>>,
 }
 
 impl Clone for ThreadHooks {
     fn clone(&self) -> Self {
         Self {
+            plugin_runtime: self.plugin_runtime.clone(),
             context_hooks: self.context_hooks.clone(),
             tool_sources: self.tool_sources.clone(),
             lifecycle_observers: self.lifecycle_observers.clone(),
@@ -138,6 +143,8 @@ pub struct ThreadConfig {
     pub budgets: TaskBudgets,
     /// Maximum retryable model error retries per turn (default 3).
     pub max_model_retries: u32,
+    /// Plugin that created this thread as an owned task, if any.
+    pub created_by_plugin: Option<PluginId>,
     /// Environment services.
     pub env: ThreadEnv,
 }
@@ -164,6 +171,7 @@ impl ThreadConfig {
             task_tag: None,
             budgets: TaskBudgets::default(),
             max_model_retries: 3,
+            created_by_plugin: None,
             env: ThreadEnv::new(host, driver),
         }
     }
@@ -381,6 +389,8 @@ struct ThreadState {
     task_tag: Option<TaskTag>,
     budgets: TaskBudgets,
     max_model_retries: u32,
+    created_by_plugin: Option<PluginId>,
+    fork_source: Option<ThreadId>,
     lifecycle: LifecycleState,
     phase: ExecutionPhase,
     chain: HistoryChain,
@@ -396,7 +406,8 @@ struct ThreadState {
     closed_notified: bool,
     stop_fenced: bool,
     attempt_counter: u64,
-    hook_state: HookStateSnapshot,
+    core_state: CoreThreadState,
+    core_ledger: Vec<CoreHookExecution>,
     recovery: Option<RecoveryInput>,
 }
 
@@ -412,6 +423,42 @@ impl ThreadState {
             tool_policy: self.tool_policy.clone(),
             task_tag: self.task_tag.clone(),
             budgets: self.budgets.clone(),
+        }
+    }
+
+    fn thread_info(&self) -> ThreadInfoView {
+        let is_internal = !(self.origin == ThreadOrigin::User
+            && self.durability == Durability::Durable
+            && self.task_tag.is_none());
+        let visibility = if is_internal {
+            ThreadVisibility::Internal
+        } else {
+            ThreadVisibility::Public
+        };
+        ThreadInfoView {
+            bot_id: self.bot_id.clone(),
+            thread_id: self.id.clone(),
+            title: self.title.clone(),
+            parent: self.parent_thread_id.clone(),
+            priority: self.base_priority,
+            origin: self.origin,
+            durability: self.durability,
+            ownership: self.ownership,
+            task_tag: self.task_tag.clone(),
+            visibility,
+            fork_source: self.fork_source.clone(),
+            fork_restore: self
+                .recovery
+                .as_ref()
+                .and_then(|recovery| recovery.fork.clone()),
+            created_by_plugin: self.created_by_plugin.clone(),
+            active: self.lifecycle == LifecycleState::Active,
+            current_root_trigger: self
+                .active
+                .as_ref()
+                .map(|active| active.root.trigger_message_id.clone()),
+            is_internal,
+            is_user_thread: self.origin == ThreadOrigin::User && !is_internal,
         }
     }
 }
@@ -526,6 +573,8 @@ impl Thread {
             task_tag: config.task_tag,
             budgets: config.budgets,
             max_model_retries: config.max_model_retries,
+            created_by_plugin: config.created_by_plugin,
+            fork_source: None,
             lifecycle: LifecycleState::Active,
             phase: ExecutionPhase::Idle,
             chain: HistoryChain::new(),
@@ -541,7 +590,8 @@ impl Thread {
             closed_notified: false,
             stop_fenced: false,
             attempt_counter: 0,
-            hook_state: HookStateSnapshot::new(),
+            core_state: CoreThreadState::new(),
+            core_ledger: Vec::new(),
             recovery: None,
         };
         let hooks = config.env.hooks;
@@ -565,11 +615,20 @@ impl Thread {
     /// Construct a root thread and seal its `thread.created` init segment.
     ///
     /// A restricted thread appends its canonical `ToolPermissions` special
-    /// block once in the init segment before any model request.
+    /// block once in the init segment before any model request. Plugin
+    /// lifecycle failure is fatal in [`Thread::try_new_root`].
     pub fn new_root(config: ThreadConfig) -> Arc<Self> {
+        Self::try_new_root(config).unwrap_or_else(|error| {
+            panic!("thread new_root lifecycle failed: {error}");
+        })
+    }
+
+    /// Fallible root thread construction used by the kernel for fail-closed
+    /// plugin lifecycle registration.
+    pub fn try_new_root(config: ThreadConfig) -> Result<Arc<Self>, PluginError> {
         let thread = Self::new(config);
         let now = thread.host.now();
-        let (title, parent, priority, origin, task_context, tool_policy, context_hooks) = {
+        let (title, parent, priority, origin, task_context, tool_policy, context_hooks, info) = {
             let state = thread
                 .state
                 .lock()
@@ -582,15 +641,20 @@ impl Thread {
                 state.task_context(),
                 state.tool_policy.clone(),
                 thread.hooks.context_hooks.clone(),
+                state.thread_info(),
             )
         };
-        let mut initial_state: BTreeMap<(HookStateScope, String), HookStateEntry> = BTreeMap::new();
         for hook in &context_hooks {
-            for entry in hook.initial_hook_state(&task_context) {
-                if entry.scope == HookStateScope::Thread && entry.validate().is_ok() {
-                    initial_state.insert((entry.scope.clone(), entry.key.clone()), entry);
-                }
-            }
+            hook.on_legacy_thread_lifecycle(ThreadLifecycleEvent::Creating, &info);
+        }
+        if let Some(runtime) = &thread.hooks.plugin_runtime {
+            runtime.on_thread_lifecycle(
+                ThreadLifecycleEvent::Creating,
+                info.clone(),
+                None,
+                None,
+                None,
+            )?;
         }
         let mut events = vec![thread.event(
             now,
@@ -599,22 +663,27 @@ impl Thread {
                 parent_thread_id: parent,
                 priority,
                 origin,
+                created_by_plugin: info.created_by_plugin.clone(),
             }),
         )];
-        for entry in initial_state.values() {
-            if let Ok(payload) = ThreadHookStateUpdatedPayload::new(
-                entry.scope.clone(),
-                entry.key.clone(),
-                entry.value.clone(),
-            ) {
-                events.push(thread.event(now, EventPayload::ThreadHookStateUpdated(payload)));
-            }
-        }
         let mut messages = Vec::new();
+        let mut core_state_dirty = false;
+        let mut tool_sources = thread.hooks.tool_sources.clone();
+        if let Some(runtime) = &thread.hooks.plugin_runtime {
+            tool_sources.extend(runtime.tool_sources(&thread.bot_id));
+        }
         if !matches!(tool_policy, ToolPolicy::All) {
-            let owners = resolve_tool_sources(&thread.hooks.tool_sources, &task_context);
+            let owners = resolve_tool_sources(&tool_sources, &task_context);
             let names: Vec<&str> = owners.keys().map(|name| name.as_str()).collect();
-            if let Some(entry) = permission_state_entry(&tool_policy, &names)
+            let current_state = {
+                let state = thread
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.core_state.clone()
+            };
+            if !permission_matches(&current_state, &tool_policy, &names)
+                && let Some(permissions) = permissions_state(&tool_policy, &names)
                 && let Some(payload) = tool_permissions_payload(&tool_policy, &names)
                 && let Ok(message) = special::build_special_message(
                     &thread.id,
@@ -627,25 +696,92 @@ impl Thread {
                     None,
                     now,
                 )
-                && let Ok(state_payload) = ThreadHookStateUpdatedPayload::new(
-                    entry.scope.clone(),
-                    entry.key.clone(),
-                    entry.value.clone(),
-                )
             {
-                initial_state.insert((entry.scope.clone(), entry.key.clone()), entry);
+                let mut state = thread
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.core_state.permissions = Some(permissions);
+                core_state_dirty = true;
+                drop(state);
                 events.push(thread.event(now, EventPayload::MessageAppended(message.clone())));
-                events.push(thread.event(now, EventPayload::ThreadHookStateUpdated(state_payload)));
                 messages.push(message);
             }
         }
+        // ThreadInit plugin hook boundary: empty history before init seals.
+        let empty_history = LogicalHistory::from_head(None);
+        let executed = BTreeSet::new();
+        let results = thread.invoke_plugin_hooks_raw(
+            ThreadHookStage::ThreadInit,
+            &empty_history,
+            None,
+            None,
+            &[],
+            &task_context,
+            0,
+            &executed,
+            now,
+        );
+        let previous_batch = messages.clone();
+        let (accepted, diagnostics) = special::accept_plugin_results(
+            results,
+            ThreadHookStage::ThreadInit,
+            &thread.id,
+            now,
+            thread.host.ids(),
+            &previous_batch,
+        );
+        for diagnostic in diagnostics {
+            let _ = diagnostic;
+        }
+        let accepted_ids: Vec<MessageId> = accepted
+            .iter()
+            .flat_map(|hook| hook.block_ids.iter().cloned())
+            .collect();
+        let _ = accepted_ids;
         {
             let mut state = thread
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for entry in initial_state.into_values() {
-                state.hook_state.insert_entry(entry);
+            // Core fixed ToolPermissions block ledger record (if any).
+            let core_block_ids: Vec<MessageId> = messages.iter().map(|m| m.id.clone()).collect();
+            if !core_block_ids.is_empty() {
+                thread.push_core_ledger(
+                    &mut state,
+                    &mut events,
+                    now,
+                    CoreHookScope::Thread,
+                    CoreHookOwner::Core {
+                        stage: CoreHookStage::ThreadInit,
+                    },
+                    CoreHookStage::ThreadInit,
+                    0,
+                    CoreHookOutcome::Appended,
+                    core_block_ids,
+                );
+            }
+            for hook in accepted {
+                for message in &hook.messages {
+                    events.push(thread.event(now, EventPayload::MessageAppended(message.clone())));
+                    messages.push(message.clone());
+                }
+                thread.push_core_ledger(
+                    &mut state,
+                    &mut events,
+                    now,
+                    CoreHookScope::Thread,
+                    CoreHookOwner::Plugin {
+                        plugin_id: hook.plugin_id,
+                    },
+                    CoreHookStage::ThreadInit,
+                    0,
+                    hook.outcome,
+                    hook.block_ids,
+                );
+            }
+            if core_state_dirty {
+                thread.push_core_state_event(&mut state, &mut events, now);
             }
             let batch = thread.seal_durable(&mut state, events, messages);
             *thread
@@ -653,7 +789,7 @@ impl Thread {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(batch);
         }
-        thread
+        Ok(thread)
     }
 
     /// Peek the init batch if it has not been delivered or taken yet.
@@ -725,33 +861,30 @@ impl Thread {
             .base_priority
     }
 
-    /// Snapshot of server-owned hook execution state for this thread.
-    pub fn hook_state(&self) -> HookStateSnapshot {
+    /// Snapshot of core-owned structured state for this thread.
+    pub fn core_state(&self) -> CoreThreadState {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .hook_state
+            .core_state
             .clone()
     }
 
-    /// Read one scoped hook-state value.
-    pub fn hook_state_value(&self, scope: &HookStateScope, key: &str) -> Option<JsonValue> {
+    /// Snapshot of core-owned hook execution ledger records for this thread.
+    pub fn core_ledger(&self) -> Vec<CoreHookExecution> {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .hook_state
-            .get(scope, key)
-            .cloned()
+            .core_ledger
+            .clone()
     }
 
-    /// Read one Thread-scope hook-state value.
-    pub fn thread_hook_state_value(&self, key: &str) -> Option<JsonValue> {
+    /// Read-only thread metadata view.
+    pub fn info_view(&self) -> ThreadInfoView {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .hook_state
-            .thread_value(key)
-            .cloned()
+            .thread_info()
     }
 
     /// Snapshot of the task context.
@@ -1132,7 +1265,7 @@ impl Thread {
                 let _ = reply.send(point);
             }
             ThreadCommand::SlotGranted { serial } => self.handle_slot_granted(serial),
-            ThreadCommand::ExtensionEvent { payload } => self.handle_extension_event(payload),
+            ThreadCommand::CoreEvent { payload } => self.handle_extension_event(payload),
         }
     }
 
@@ -1188,24 +1321,145 @@ impl Thread {
         EventEnvelope::for_thread(self.bot_id.clone(), self.id.clone(), now, payload)
     }
 
-    fn apply_hook_state_updates(
+    pub(crate) fn current_tool_sources(&self) -> Vec<Arc<dyn ToolSource>> {
+        let mut sources = self.hooks.tool_sources.clone();
+        if let Some(runtime) = &self.hooks.plugin_runtime {
+            sources.extend(runtime.tool_sources(&self.bot_id));
+        }
+        sources
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_core_ledger(
         &self,
         state: &mut ThreadState,
         events: &mut Vec<EventEnvelope>,
-        updates: Vec<HookStateEntry>,
         now: Timestamp,
-    ) -> Result<(), ThreadError> {
-        for entry in updates {
-            let payload = ThreadHookStateUpdatedPayload::new(
-                entry.scope.clone(),
-                entry.key.clone(),
-                entry.value.clone(),
-            )
-            .map_err(ThreadError::new)?;
-            state.hook_state.insert_entry(entry);
-            events.push(self.event(now, EventPayload::ThreadHookStateUpdated(payload)));
+        scope: CoreHookScope,
+        owner: CoreHookOwner,
+        stage: CoreHookStage,
+        occurrence: u32,
+        outcome: CoreHookOutcome,
+        block_ids: Vec<MessageId>,
+    ) {
+        let record = CoreHookExecution {
+            scope,
+            owner,
+            stage,
+            occurrence,
+            outcome,
+            block_ids,
+        };
+        if record.validate().is_err() {
+            return;
         }
-        Ok(())
+        state.core_ledger.push(record.clone());
+        events.push(self.event(now, EventPayload::ThreadHookExecuted(record)));
+    }
+
+    fn push_core_state_event(
+        &self,
+        state: &mut ThreadState,
+        events: &mut Vec<EventEnvelope>,
+        now: Timestamp,
+    ) {
+        if state.core_state.validate().is_err() {
+            return;
+        }
+        if let Ok(payload) = ThreadCoreStateUpdatedPayload::new(state.core_state.clone()) {
+            events.push(self.event(now, EventPayload::ThreadCoreStateUpdated(payload)));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn invoke_plugin_hooks_raw(
+        &self,
+        stage: ThreadHookStage,
+        history: &LogicalHistory,
+        root: Option<&RootTurnKey>,
+        trigger_message_id: Option<&MessageId>,
+        delivered_message_ids: &[MessageId],
+        task_context: &TaskContext,
+        occurrence: u32,
+        executed_plugins: &BTreeSet<String>,
+        now: Timestamp,
+    ) -> Vec<PluginHookResult> {
+        let Some(runtime) = &self.hooks.plugin_runtime else {
+            return Vec::new();
+        };
+        let info = self.info_view();
+        let call = ThreadHookCall {
+            stage,
+            thread: &info,
+            root,
+            trigger_message_id,
+            history,
+            delivered_message_ids,
+            task_context,
+            occurrence,
+            executed_plugins,
+            now,
+            turn_settled: None,
+            trigger_messages: &[],
+        };
+        runtime.invoke_hook(stage, &call)
+    }
+
+    fn executed_plugin_ids(
+        &self,
+        state: &ThreadState,
+        scope: &CoreHookScope,
+        stage: CoreHookStage,
+        occurrence: u32,
+    ) -> BTreeSet<String> {
+        state
+            .core_ledger
+            .iter()
+            .filter_map(|record| {
+                if &record.scope == scope
+                    && record.stage == stage
+                    && record.occurrence == occurrence
+                    && let CoreHookOwner::Plugin { plugin_id } = &record.owner
+                {
+                    Some(plugin_id.clone())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_accepted_plugin_hooks(
+        &self,
+        state: &mut ThreadState,
+        events: &mut Vec<EventEnvelope>,
+        messages: &mut Vec<Message>,
+        now: Timestamp,
+        scope: CoreHookScope,
+        stage: CoreHookStage,
+        occurrence: u32,
+        accepted: Vec<special::AcceptedPluginHook>,
+    ) {
+        for hook in accepted {
+            for message in &hook.messages {
+                events.push(self.event(now, EventPayload::MessageAppended(message.clone())));
+                messages.push(message.clone());
+            }
+            self.push_core_ledger(
+                state,
+                events,
+                now,
+                scope.clone(),
+                CoreHookOwner::Plugin {
+                    plugin_id: hook.plugin_id,
+                },
+                stage,
+                occurrence,
+                hook.outcome,
+                hook.block_ids,
+            );
+        }
     }
 
     fn seal_durable(
@@ -1262,12 +1516,32 @@ impl Thread {
     }
 
     fn notify_settled(&self, settled: TurnSettled) {
+        self.notify_observation_hook(
+            ThreadHookStage::TurnSettled,
+            CoreHookScope::RootTurn {
+                trigger_message_id: settled.root.trigger_message_id.clone(),
+            },
+            Some(&settled.root),
+            Some(&settled.root.trigger_message_id),
+            &[],
+            Some(&settled),
+            &[],
+        );
         for observer in &self.hooks.lifecycle_observers {
             observer.on_turn_settled(&settled);
         }
     }
 
     fn notify_closed(&self) {
+        self.notify_observation_hook(
+            ThreadHookStage::ThreadClosed,
+            CoreHookScope::Thread,
+            None,
+            None,
+            &[],
+            None,
+            &[],
+        );
         for observer in &self.hooks.lifecycle_observers {
             observer.on_thread_closed(&self.bot_id, &self.id);
         }
@@ -1275,10 +1549,124 @@ impl Thread {
 
     fn notify_inbox_delivered(&self, delivered: &[MessageId]) {
         for inbox_id in delivered {
+            self.notify_observation_hook(
+                ThreadHookStage::InboxDelivered,
+                CoreHookScope::Message {
+                    message_id: inbox_id.clone(),
+                },
+                None,
+                Some(inbox_id),
+                &[],
+                None,
+                &[],
+            );
             for observer in &self.hooks.lifecycle_observers {
                 observer.on_inbox_delivered(&self.bot_id, &self.id, inbox_id);
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn notify_observation_hook(
+        &self,
+        stage: ThreadHookStage,
+        scope: CoreHookScope,
+        root: Option<&RootTurnKey>,
+        trigger: Option<&MessageId>,
+        delivered: &[MessageId],
+        turn_settled: Option<&TurnSettled>,
+        trigger_messages: &[Message],
+    ) {
+        let Some(runtime) = self.hooks.plugin_runtime.clone() else {
+            return;
+        };
+        let Some(core_stage) = stage.core_stage() else {
+            return;
+        };
+        let (history, info, task_context, executed) = {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                state.chain.logical_history(),
+                state.thread_info(),
+                state.task_context(),
+                self.executed_plugin_ids(&state, &scope, core_stage, 0),
+            )
+        };
+        if matches!(
+            core_stage,
+            CoreHookStage::ThreadClosed
+                | CoreHookStage::TurnSettled
+                | CoreHookStage::InboxDelivered
+        ) {
+            // A closed/terminated thread can still record once observation hooks; storage rejects
+            // writes after tombstone; skip if Deleted lifecycle.
+            let active = self.lifecycle_state() == LifecycleState::Active;
+            if !active && !matches!(core_stage, CoreHookStage::ThreadClosed) {
+                return;
+            }
+        }
+        let now = self.host.now();
+        let call = ThreadHookCall {
+            stage,
+            thread: &info,
+            root,
+            trigger_message_id: trigger,
+            history: &history,
+            delivered_message_ids: delivered,
+            task_context: &task_context,
+            occurrence: 0,
+            executed_plugins: &executed,
+            now,
+            turn_settled,
+            trigger_messages,
+        };
+        let results = runtime.invoke_hook(stage, &call);
+        let previous_batch: Vec<Message> = Vec::new();
+        let (accepted, diagnostics) = special::accept_plugin_results(
+            results,
+            stage,
+            &self.id,
+            now,
+            self.host.ids(),
+            &previous_batch,
+        );
+        for diagnostic in diagnostics {
+            let _ = diagnostic;
+        }
+        if accepted.is_empty() {
+            return;
+        }
+        let batch = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut events = Vec::new();
+            let mut messages = Vec::new();
+            if state.lifecycle == LifecycleState::Deleted
+                && !matches!(core_stage, CoreHookStage::ThreadClosed)
+            {
+                return;
+            }
+            self.append_accepted_plugin_hooks(
+                &mut state,
+                &mut events,
+                &mut messages,
+                now,
+                scope,
+                core_stage,
+                0,
+                accepted,
+            );
+            if events.is_empty() {
+                return;
+            }
+            self.seal_durable(&mut state, events, messages)
+        };
+        self.publish(vec![batch]);
     }
 
     fn settled_from_active(

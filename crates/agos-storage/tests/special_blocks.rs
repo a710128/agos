@@ -48,7 +48,7 @@ fn inv_pers_11_special_block_roundtrip_rebuild_and_fail_closed_validation() {
     let bot_id = setup_bot(&storage, &ids, &mut clock);
     let thread_id = ids.next_thread_id();
     let mut head = create_thread(&storage, &ids, &mut clock, &bot_id, &thread_id, vec![]);
-    assert_eq!(storage.schema_version().unwrap(), 3);
+    assert_eq!(storage.schema_version().unwrap(), 4);
     assert_eq!(storage.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
 
     let special = special_memory_message(
@@ -197,9 +197,10 @@ fn inv_pers_11_storage_rejects_invalid_special_append_and_corrupt_persisted_spec
 }
 
 #[test]
-fn inv_pers_12_hook_state_atomic_batch_projection_rebuild_and_fork_inheritance() {
-    // INV-PERS-12: hook-state value and special block persistence are atomic;
-    // projection, rebuild, restore snapshot, and Thread-scope fork inheritance.
+fn inv_plg_6_core_ledger_and_state_atomic_projection_rebuild_and_fork_inheritance() {
+    // INV-PLG-6 / INV-PERS-12 / INV-PERS-1: core ledger and core state records
+    // are atomic with canonical blocks, rebuild from event_log, restore, and
+    // inherit Thread-scope ledger/core state on fork without copying RootTurn/Message scopes.
     let storage = open_manual_memory(32);
     let ids = DeterministicIdGenerator::new(1_700_000_000_000);
     let mut clock = Clock::new();
@@ -218,20 +219,35 @@ fn inv_pers_12_hook_state_atomic_batch_projection_rebuild_and_fork_inheritance()
         user_message_payloads(&ids, &mut clock, &thread_id, "root trigger", true);
     let (msg_id, msg_events) =
         user_message_payloads(&ids, &mut clock, &thread_id, "second message", false);
-    let thread_state = |value: i64| {
-        EventPayload::ThreadHookStateUpdated(
-            ThreadHookStateUpdatedPayload::new(
-                HookStateScope::Thread,
-                "memory.last_memory_revision",
-                JsonValue::Integer(value),
-            )
+    let thread_init_record = CoreHookExecution::new(
+        CoreHookScope::Thread,
+        CoreHookOwner::Plugin {
+            plugin_id: "memory".to_owned(),
+        },
+        CoreHookStage::ThreadInit,
+        0,
+        CoreHookOutcome::Empty,
+        vec![],
+    )
+    .unwrap();
+    let state = |allowed: &str| {
+        EventPayload::ThreadCoreStateUpdated(
+            ThreadCoreStateUpdatedPayload::new(CoreThreadState {
+                permissions: Some(CorePermissionsState {
+                    allowed: vec![allowed.to_owned()],
+                    forbidden: vec![],
+                    applied: true,
+                }),
+                ..CoreThreadState::default()
+            })
             .unwrap(),
         )
     };
     let mut initial_payloads = vec![EventPayload::MessageAppended(special)];
     initial_payloads.extend(root_events);
     initial_payloads.extend(msg_events);
-    initial_payloads.push(thread_state(3));
+    initial_payloads.push(EventPayload::ThreadHookExecuted(thread_init_record.clone()));
+    initial_payloads.push(state("read"));
     append_thread_payloads(
         &storage,
         &ids,
@@ -242,27 +258,49 @@ fn inv_pers_12_hook_state_atomic_batch_projection_rebuild_and_fork_inheritance()
         initial_payloads,
     );
     let record = storage.get_thread(&thread_id).unwrap().unwrap();
+    assert_eq!(record.core_ledger, vec![thread_init_record.clone()]);
     assert_eq!(
         record
-            .hook_state
-            .thread_value("memory.last_memory_revision"),
-        Some(&JsonValue::Integer(3))
+            .core_state
+            .permissions
+            .as_ref()
+            .map(|permissions| permissions.allowed.clone()),
+        Some(vec!["read".to_owned()])
     );
     let snapshot = storage.thread_recovery_snapshot(&thread_id).unwrap();
-    assert_eq!(
-        snapshot
-            .hook_state
-            .thread_value("memory.last_memory_revision"),
-        Some(&JsonValue::Integer(3))
-    );
+    assert_eq!(snapshot.core_ledger, record.core_ledger);
+    assert_eq!(snapshot.core_state, record.core_state);
     let restore = storage.thread_restore_input(&thread_id).unwrap();
-    assert_eq!(
-        restore
-            .hook_state
-            .thread_value("memory.last_memory_revision"),
-        Some(&JsonValue::Integer(3))
-    );
-    // RootTurn/Message scopes persist too but are not copied by fork init.
+    assert_eq!(restore.core_ledger, record.core_ledger);
+    assert_eq!(restore.core_state, record.core_state);
+
+    // RootTurn/Message scopes persist too.
+    let first_model = CoreHookExecution::new(
+        CoreHookScope::RootTurn {
+            trigger_message_id: root_trigger.clone(),
+        },
+        CoreHookOwner::Plugin {
+            plugin_id: "memory".to_owned(),
+        },
+        CoreHookStage::FirstModelRequest,
+        0,
+        CoreHookOutcome::Appended,
+        vec![special_id.clone()],
+    )
+    .unwrap();
+    let delivered = CoreHookExecution::new(
+        CoreHookScope::Message {
+            message_id: msg_id.clone(),
+        },
+        CoreHookOwner::Plugin {
+            plugin_id: "memory".to_owned(),
+        },
+        CoreHookStage::InboxDelivered,
+        0,
+        CoreHookOutcome::Observed,
+        vec![],
+    )
+    .unwrap();
     append_thread_payloads(
         &storage,
         &ids,
@@ -271,55 +309,24 @@ fn inv_pers_12_hook_state_atomic_batch_projection_rebuild_and_fork_inheritance()
         &thread_id,
         &mut head,
         vec![
-            EventPayload::ThreadHookStateUpdated(
-                ThreadHookStateUpdatedPayload::new(
-                    HookStateScope::RootTurn {
-                        trigger_message_id: root_trigger.clone(),
-                    },
-                    "memory.context",
-                    JsonValue::String("appended".to_owned()),
-                )
-                .unwrap(),
-            ),
-            EventPayload::ThreadHookStateUpdated(
-                ThreadHookStateUpdatedPayload::new(
-                    HookStateScope::Message {
-                        message_id: msg_id.clone(),
-                    },
-                    "thread.error_context",
-                    JsonValue::String("attached".to_owned()),
-                )
-                .unwrap(),
-            ),
+            EventPayload::ThreadHookExecuted(first_model.clone()),
+            EventPayload::ThreadHookExecuted(delivered.clone()),
         ],
     );
     storage.rebuild_projections().unwrap();
     let rebuilt = storage.get_thread(&thread_id).unwrap().unwrap();
-    assert_eq!(
-        rebuilt
-            .hook_state
-            .thread_value("memory.last_memory_revision"),
-        Some(&JsonValue::Integer(3))
-    );
-    assert_eq!(
-        rebuilt
-            .hook_state
-            .root_value(&root_trigger, "memory.context"),
-        Some(&JsonValue::String("appended".to_owned()))
-    );
-    assert_eq!(
-        rebuilt
-            .hook_state
-            .message_value(&msg_id, "thread.error_context"),
-        Some(&JsonValue::String("attached".to_owned()))
-    );
+    assert_eq!(rebuilt.core_ledger.len(), 3);
+    assert!(rebuilt.core_ledger.contains(&thread_init_record));
+    assert!(rebuilt.core_ledger.contains(&first_model));
+    assert!(rebuilt.core_ledger.contains(&delivered));
+    assert_eq!(rebuilt.core_state, record.core_state);
     let page = storage
         .thread_history_page(&thread_id, &HistoryQuery::default())
         .unwrap();
     assert!(page.messages.iter().any(|message| message.id == special_id));
     storage.load_history_graph().unwrap();
 
-    // Hook-state update advances without changing stored messages.
+    // Ledger/state update advances without changing stored messages.
     let before_update = storage.counts().unwrap();
     append_thread_payloads(
         &storage,
@@ -328,34 +335,45 @@ fn inv_pers_12_hook_state_atomic_batch_projection_rebuild_and_fork_inheritance()
         &bot_id,
         &thread_id,
         &mut head,
-        vec![thread_state(5)],
+        vec![state("write")],
     );
     assert_eq!(
         storage
             .get_thread(&thread_id)
             .unwrap()
             .unwrap()
-            .hook_state
-            .thread_value("memory.last_memory_revision"),
-        Some(&JsonValue::Integer(5))
+            .core_state
+            .permissions
+            .as_ref()
+            .map(|permissions| permissions.allowed.clone()),
+        Some(vec!["write".to_owned()])
     );
     assert_eq!(storage.counts().unwrap().messages, before_update.messages);
 
-    // Invalid payload in a thread-state batch rolls back the earlier valid update.
+    // Invalid ledger block reference rolls back the earlier valid update.
     let counts_before_failure = storage.counts().unwrap();
-    let invalid_state = ThreadHookStateUpdatedPayload {
-        scope: HookStateScope::Thread,
-        key: String::new(),
-        value: JsonValue::Integer(9),
-    };
+    let missing = MessageId::parse("msg_018f0000-0000-7000-8000-0000000000aa").unwrap();
+    let invalid_record = CoreHookExecution::new(
+        CoreHookScope::Message {
+            message_id: msg_id.clone(),
+        },
+        CoreHookOwner::Plugin {
+            plugin_id: "memory".to_owned(),
+        },
+        CoreHookStage::InboxDelivered,
+        0,
+        CoreHookOutcome::Appended,
+        vec![missing],
+    )
+    .unwrap();
     let batch = thread_batch(
         &bot_id,
         &thread_id,
         ids.next_segment_id(),
         Some(head.clone()),
         vec![
-            thread_state(7),
-            EventPayload::ThreadHookStateUpdated(invalid_state),
+            state("admin"),
+            EventPayload::ThreadHookExecuted(invalid_record),
         ],
         &mut clock,
     );
@@ -371,13 +389,15 @@ fn inv_pers_12_hook_state_atomic_batch_projection_rebuild_and_fork_inheritance()
             .get_thread(&thread_id)
             .unwrap()
             .unwrap()
-            .hook_state
-            .thread_value("memory.last_memory_revision"),
-        Some(&JsonValue::Integer(5))
+            .core_state
+            .permissions
+            .as_ref()
+            .map(|permissions| permissions.allowed.clone()),
+        Some(vec!["write".to_owned()])
     );
 
-    // Fork init inherits captured Thread-scope state; RootTurn/Message scopes do not copy.
-    let prefix_msg_id = msg_id.clone();
+    // Fork init carries inherited Thread-scope ledger/core state and ForkInit
+    // record; RootTurn/Message scopes are not copied by the storage layer.
     let (fork_thread_id, _, batch) = fork_init_batch(
         &ids,
         &mut clock,
@@ -387,14 +407,18 @@ fn inv_pers_12_hook_state_atomic_batch_projection_rebuild_and_fork_inheritance()
         false,
         |_, _, _| {
             vec![
-                thread_state(5),
-                EventPayload::ThreadHookStateUpdated(
-                    ThreadHookStateUpdatedPayload::new(
-                        HookStateScope::Message {
-                            message_id: prefix_msg_id.clone(),
+                EventPayload::ThreadHookExecuted(thread_init_record.clone()),
+                state("read"),
+                EventPayload::ThreadHookExecuted(
+                    CoreHookExecution::new(
+                        CoreHookScope::Thread,
+                        CoreHookOwner::Plugin {
+                            plugin_id: "memory".to_owned(),
                         },
-                        "fork.seen",
-                        JsonValue::String("shared-prefix".to_owned()),
+                        CoreHookStage::ForkInit,
+                        0,
+                        CoreHookOutcome::Empty,
+                        vec![],
                     )
                     .unwrap(),
                 ),
@@ -403,35 +427,28 @@ fn inv_pers_12_hook_state_atomic_batch_projection_rebuild_and_fork_inheritance()
     );
     enqueue_and_flush(&storage, batch);
     let fork_snapshot = storage.thread_recovery_snapshot(&fork_thread_id).unwrap();
-    assert_eq!(
+    assert_eq!(fork_snapshot.core_ledger.len(), 2);
+    assert!(
         fork_snapshot
-            .hook_state
-            .thread_value("memory.last_memory_revision"),
-        Some(&JsonValue::Integer(5))
+            .core_ledger
+            .iter()
+            .all(|record| matches!(record.scope, CoreHookScope::Thread))
     );
     assert_eq!(
         fork_snapshot
-            .hook_state
-            .root_value(&root_trigger, "memory.context"),
-        None
-    );
-    assert_eq!(
-        fork_snapshot
-            .hook_state
-            .message_value(&msg_id, "thread.error_context"),
-        None
-    );
-    assert_eq!(
-        fork_snapshot.hook_state.message_value(&msg_id, "fork.seen"),
-        Some(&JsonValue::String("shared-prefix".to_owned())),
-        "explicit fork state may target a shared-prefix message"
+            .core_state
+            .permissions
+            .as_ref()
+            .map(|permissions| permissions.allowed.clone()),
+        Some(vec!["read".to_owned()])
     );
     let fork_restore = storage.thread_restore_input(&fork_thread_id).unwrap();
-    assert_eq!(
-        fork_restore
-            .hook_state
-            .thread_value("memory.last_memory_revision"),
-        Some(&JsonValue::Integer(5))
+    assert_eq!(fork_restore.core_ledger.len(), 2);
+    assert!(
+        !fork_restore
+            .core_ledger
+            .iter()
+            .any(|record| record.scope != CoreHookScope::Thread)
     );
     storage.load_history_graph().unwrap();
 }

@@ -12,7 +12,7 @@ use crate::view::{
 use agos_domain::{BotEventBatch, BotId, ThreadEventBatch, ThreadId};
 use rusqlite::{Connection, TransactionBehavior};
 use std::collections::{BTreeMap, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
@@ -55,6 +55,7 @@ struct FaultState {
 
 pub(crate) struct Shared {
     pub(crate) conn: Mutex<Connection>,
+    pub(crate) database_path: Option<PathBuf>,
     queue: Mutex<QueueState>,
     queue_cond: Condvar,
     diagnostics: Mutex<DiagnosticsState>,
@@ -358,8 +359,9 @@ impl Storage {
         path: impl AsRef<Path>,
         options: StorageOptions,
     ) -> Result<Self, StorageError> {
+        let path = path.as_ref();
         let conn = Connection::open(path)?;
-        Self::from_connection(conn, options)
+        Self::from_connection(conn, options, Some(path.to_path_buf()))
     }
 
     /// Open a fresh in-memory storage database with default options.
@@ -370,12 +372,13 @@ impl Storage {
     /// Open a fresh in-memory storage database with explicit options.
     pub fn open_in_memory_with_options(options: StorageOptions) -> Result<Self, StorageError> {
         let conn = Connection::open_in_memory()?;
-        Self::from_connection(conn, options)
+        Self::from_connection(conn, options, None)
     }
 
     fn from_connection(
         mut conn: Connection,
         options: StorageOptions,
+        database_path: Option<PathBuf>,
     ) -> Result<Self, StorageError> {
         conn.busy_timeout(std::time::Duration::from_millis(5_000))?;
         let _mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
@@ -388,6 +391,7 @@ impl Storage {
         };
         let shared = Arc::new(Shared {
             conn: Mutex::new(conn),
+            database_path,
             queue: Mutex::new(QueueState {
                 items: VecDeque::new(),
                 next_id: 0,
@@ -419,6 +423,11 @@ impl Storage {
             manual_writer: options.manual_writer,
             queue_capacity: capacity,
         })
+    }
+
+    /// Filesystem path of the SQLite database, if opened from a file.
+    pub fn database_path(&self) -> Option<&Path> {
+        self.shared.database_path.as_deref()
     }
 
     pub(crate) fn lock_conn(&self) -> Result<MutexGuard<'_, Connection>, StorageError> {

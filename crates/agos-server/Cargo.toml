@@ -7,6 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+agos-plugin = { path = "../agos-plugin" }
 agos-kernel = { path = "../agos-kernel" }
 agos-bot = { path = "../agos-bot" }
 agos-protocol = { path = "../agos-protocol" }

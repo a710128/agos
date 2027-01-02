@@ -10,6 +10,7 @@ mod directory;
 mod host;
 pub mod memory;
 mod plan;
+mod plugin;
 
 pub use bot::{
     Bot, BotRecord, BotStatus, DEFAULT_BOT_PRIORITY, bot_created_batch, bot_deleted_batch,
@@ -26,3 +27,4 @@ pub use plan::{
 
 pub use memory::config::MemoryConfig;
 pub use memory::subsystem::{MemorySubsystem, MemorySubsystemError};
+pub use plugin::{MemoryPluginFactory, default_memory_registration};

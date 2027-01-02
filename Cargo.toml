@@ -8,6 +8,7 @@ members = [
     "crates/agos-storage",
     "crates/agos-runtime-host",
     "crates/agos-kernel",
+    "crates/agos-plugin",
     "crates/agos-bot",
     "crates/agos-protocol",
     "crates/agos-tools",

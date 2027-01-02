@@ -8,6 +8,7 @@ version = "0.0.0"
 dependencies = [
  "agos-domain",
  "agos-model",
+ "agos-plugin",
  "agos-thread",
  "serde_json",
 ]
@@ -17,7 +18,9 @@ name = "agos-cli"
 version = "0.0.0"
 dependencies = [
  "agos-domain",
+ "agos-kernel",
  "agos-protocol",
+ "agos-server",
  "agos-testkit",
  "serde",
  "serde_json",
@@ -38,6 +41,7 @@ dependencies = [
  "agos-bot",
  "agos-domain",
  "agos-model",
+ "agos-plugin",
  "agos-runtime-host",
  "agos-scheduler",
  "agos-storage",
@@ -54,6 +58,7 @@ dependencies = [
  "agos-kernel",
  "agos-model",
  "agos-model-rig",
+ "agos-plugin",
  "agos-runtime-host",
  "agos-storage",
  "agos-thread",
@@ -79,6 +84,15 @@ dependencies = [
  "rig-core",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "agos-plugin"
+version = "0.0.0"
+dependencies = [
+ "agos-domain",
+ "agos-model",
+ "agos-thread",
 ]
 
 [[package]]
@@ -115,6 +129,7 @@ dependencies = [
  "agos-kernel",
  "agos-model",
  "agos-model-rig",
+ "agos-plugin",
  "agos-protocol",
  "agos-runtime-host",
  "agos-scheduler",
@@ -157,6 +172,7 @@ version = "0.0.0"
 dependencies = [
  "agos-domain",
  "agos-model",
+ "agos-plugin",
  "agos-thread",
  "serde_json",
 ]

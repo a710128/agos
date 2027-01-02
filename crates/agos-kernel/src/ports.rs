@@ -140,6 +140,31 @@ impl KernelHooks {
     }
 }
 
+/// Input accepted by [`crate::Kernel::assemble`]: either transitional legacy
+/// hooks or a compiled plugin factory registry.
+pub trait KernelAssemblyInput {
+    /// Convert into installation pieces consumed by restore assembly.
+    fn into_assembly_parts(self) -> (KernelHooks, Option<agos_plugin::PluginRegistry>);
+}
+
+impl KernelAssemblyInput for KernelHooks {
+    fn into_assembly_parts(self) -> (KernelHooks, Option<agos_plugin::PluginRegistry>) {
+        (self, None)
+    }
+}
+
+impl KernelAssemblyInput for agos_plugin::PluginRegistry {
+    fn into_assembly_parts(self) -> (KernelHooks, Option<agos_plugin::PluginRegistry>) {
+        (KernelHooks::default(), Some(self))
+    }
+}
+
+impl KernelAssemblyInput for (KernelHooks, agos_plugin::PluginRegistry) {
+    fn into_assembly_parts(self) -> (KernelHooks, Option<agos_plugin::PluginRegistry>) {
+        (self.0, Some(self.1))
+    }
+}
+
 /// Cloneable read-only history port produced in phase one.
 #[derive(Clone)]
 pub struct HistoryPort {
@@ -254,6 +279,18 @@ impl KernelPorts {
     ) -> Self {
         let core = Core::new(storage, main_driver, clock, ids, config);
         Self { core }
+    }
+
+    /// Set the root directory for per-Bot plugin data directories.
+    pub fn with_plugin_data_root(self, root: std::path::PathBuf) -> Self {
+        self.core.set_plugin_data_root(root);
+        self
+    }
+
+    /// Set the default initial plugin registrations for newly created Bots.
+    pub fn with_default_plugins(self, plugins: Vec<agos_domain::BotPluginRegistration>) -> Self {
+        self.core.set_default_plugins(plugins);
+        self
     }
 
     /// Replace the default background/internal driver (None keeps main driver).

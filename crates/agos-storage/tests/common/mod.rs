@@ -98,6 +98,7 @@ pub fn bot_created(bot_id: &BotId, clock: &mut Clock, priority: u8) -> BotEventB
             EventPayload::BotCreated(BotCreatedPayload {
                 name: Some("test-bot".to_owned()),
                 priority,
+                plugins: Vec::new(),
             }),
         )],
     )
@@ -355,6 +356,7 @@ pub fn create_thread(
         priority: 128,
 
         origin: agos_domain::ThreadOrigin::User,
+        created_by_plugin: None,
     })];
     payloads.extend(extra_payloads);
     enqueue_and_flush(
@@ -410,6 +412,7 @@ where
             priority: 128,
 
             origin: agos_domain::ThreadOrigin::User,
+            created_by_plugin: None,
         }),
         EventPayload::ThreadForked(ThreadForkedPayload {
             source_thread_id: source_thread.clone(),

@@ -78,6 +78,12 @@ enabled = true
 # change_block_max_bytes = 8192
 # change_block_summary_max_chars = 160
 
+[plugins.defaults.tools]
+# config = {}
+
+[plugins.defaults.memory]
+# config = {}
+
 [server]
 outbound_queue_capacity = 64
 # max_connections = 64

@@ -10,6 +10,7 @@ publish.workspace = true
 test-support = []
 
 [dependencies]
+agos-plugin = { path = "../agos-plugin" }
 agos-domain = { path = "../agos-domain" }
 agos-thread = { path = "../agos-thread" }
 agos-model = { path = "../agos-model" }

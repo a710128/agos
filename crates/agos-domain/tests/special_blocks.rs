@@ -1,4 +1,4 @@
-//! Domain tests for canonical special blocks (INV-MOD-6) and thread.hook_state_updated events.
+//! Domain tests for canonical special blocks (INV-MOD-6) and core ledger events.
 
 use agos_domain::special::*;
 use agos_domain::*;
@@ -500,172 +500,137 @@ fn inv_mod_6_special_message_constraints_and_history_text_filter() {
 }
 
 #[test]
-fn inv_pers_12_hook_state_event_wire_is_strict_and_roundtrips() {
-    // INV-PERS-12: thread.hook_state_updated validates scope/key/value and
-    // round-trips Thread, RootTurn, and Message scopes.
+fn inv_pers_12_core_ledger_and_core_state_event_wire_is_strict_and_roundtrips() {
+    // INV-PERS-12 / INV-PLG-6: thread.hook_executed and thread.core_state_updated
+    // validate core-defined fields and round-trip Thread/RootTurn/Message scopes.
     let g = generator();
     let (_, thread_id, message_id, _, _) = ids(&g);
     let _ = thread_id;
-    for (scope, json_scope) in [
-        (HookStateScope::Thread, json!({"kind": "thread"})),
+    for (scope, json_scope, stage) in [
         (
-            HookStateScope::RootTurn {
+            CoreHookScope::Thread,
+            json!({"kind": "thread"}),
+            CoreHookStage::ThreadInit,
+        ),
+        (
+            CoreHookScope::RootTurn {
                 trigger_message_id: message_id.clone(),
             },
             json!({"kind": "root_turn", "trigger_message_id": message_id}),
+            CoreHookStage::FirstModelRequest,
         ),
         (
-            HookStateScope::Message {
+            CoreHookScope::Message {
                 message_id: message_id.clone(),
             },
             json!({"kind": "message", "message_id": message_id}),
+            CoreHookStage::InboxDelivered,
         ),
     ] {
-        let payload = ThreadHookStateUpdatedPayload::new(
-            scope.clone(),
-            "memory.last_memory_revision",
-            JsonValue::Integer(7),
+        let record = CoreHookExecution::new(
+            scope,
+            CoreHookOwner::Plugin {
+                plugin_id: "memory".to_owned(),
+            },
+            stage,
+            0,
+            CoreHookOutcome::Empty,
+            vec![],
         )
-        .expect("valid");
-        let value = serde_json::to_value(EventPayload::ThreadHookStateUpdated(payload.clone()))
-            .expect("payload json");
-        assert_eq!(value["kind"], json!("thread.hook_state_updated"));
+        .expect("valid record");
+        let payload = EventPayload::ThreadHookExecuted(record.clone());
+        let value = serde_json::to_value(payload.clone()).expect("payload json");
+        assert_eq!(value["kind"], json!("thread.hook_executed"));
         assert_eq!(value["payload"]["scope"], json_scope);
-        assert_eq!(
-            value["payload"]["key"],
-            json!("memory.last_memory_revision")
-        );
-        assert_eq!(value["payload"]["value"], json!(7));
+        assert_eq!(value["payload"]["owner"]["kind"], json!("plugin"));
+        assert_eq!(value["payload"]["owner"]["plugin_id"], json!("memory"));
+        assert_eq!(value["payload"]["stage"], json!(stage.as_str()));
         let decoded: EventPayload = serde_json::from_value(value).expect("decode payload");
-        assert_eq!(decoded, EventPayload::ThreadHookStateUpdated(payload));
+        assert_eq!(decoded, payload);
     }
 
-    // Namespaced key validation.
-    assert!(
-        ThreadHookStateUpdatedPayload::new(HookStateScope::Thread, "", JsonValue::Unsigned(1))
-            .is_err()
+    // Core-owned state is a closed structured object and rejects invalid bounds.
+    let state = CoreThreadState {
+        permissions: Some(CorePermissionsState {
+            allowed: vec!["read".to_owned()],
+            forbidden: vec![],
+            applied: true,
+        }),
+        ..CoreThreadState::default()
+    };
+    let payload = EventPayload::ThreadCoreStateUpdated(
+        ThreadCoreStateUpdatedPayload::new(state).expect("valid state"),
     );
+    let value = serde_json::to_value(&payload).expect("payload json");
+    assert_eq!(value["kind"], json!("thread.core_state_updated"));
+    let decoded: EventPayload = serde_json::from_value(value).expect("decode payload");
+    assert_eq!(decoded, payload);
+
+    // Validation failures: stage/scope mismatch, duplicate permissions, bad tokens.
     assert!(
-        ThreadHookStateUpdatedPayload::new(
-            HookStateScope::Thread,
-            "bad key",
-            JsonValue::Unsigned(1)
+        CoreHookExecution::new(
+            CoreHookScope::Message {
+                message_id: message_id.clone(),
+            },
+            CoreHookOwner::Plugin {
+                plugin_id: "memory".to_owned(),
+            },
+            CoreHookStage::ThreadInit,
+            0,
+            CoreHookOutcome::Empty,
+            vec![],
         )
         .is_err()
     );
     assert!(
-        ThreadHookStateUpdatedPayload::new(
-            HookStateScope::Thread,
-            "no_namespace",
-            JsonValue::Unsigned(1)
-        )
-        .is_err()
-    );
-    // Values reject null/float and oversized JSON.
-    assert!(
-        ThreadHookStateUpdatedPayload::new(HookStateScope::Thread, "ext.null", JsonValue::Null)
-            .is_err()
-    );
-    assert!(
-        ThreadHookStateUpdatedPayload::new(
-            HookStateScope::Thread,
-            "ext.array_null",
-            JsonValue::Array(vec![JsonValue::Null])
+        CoreHookExecution::new(
+            CoreHookScope::Thread,
+            CoreHookOwner::Core {
+                stage: CoreHookStage::ForkInit,
+            },
+            CoreHookStage::ThreadInit,
+            0,
+            CoreHookOutcome::Empty,
+            vec![],
         )
         .is_err()
     );
     assert!(
-        ThreadHookStateUpdatedPayload::new(
-            HookStateScope::Thread,
-            "ext.object_null",
-            JsonValue::Object(
-                [("nested".to_owned(), JsonValue::Null)]
-                    .into_iter()
-                    .collect()
-            )
+        CoreHookExecution::new(
+            CoreHookScope::Thread,
+            CoreHookOwner::Plugin {
+                plugin_id: "bad id".to_owned(),
+            },
+            CoreHookStage::ThreadInit,
+            0,
+            CoreHookOutcome::Empty,
+            vec![],
         )
         .is_err()
     );
     assert!(
-        ThreadHookStateUpdatedPayload::new(
-            HookStateScope::Thread,
-            "ext.float",
-            JsonValue::Float(1.5)
+        CoreHookExecution::new(
+            CoreHookScope::Thread,
+            CoreHookOwner::Plugin {
+                plugin_id: "memory".to_owned(),
+            },
+            CoreHookStage::ThreadInit,
+            0,
+            CoreHookOutcome::Appended,
+            vec![],
         )
         .is_err()
     );
     assert!(
-        ThreadHookStateUpdatedPayload::new(
-            HookStateScope::Thread,
-            "ext.big",
-            JsonValue::String("x".repeat(5000))
-        )
-        .is_err()
-    );
-    assert!(
-        serde_json::from_value::<ThreadHookStateUpdatedPayload>(json!({
-            "scope": {"kind": "thread"},
-            "key": "",
-            "value": 1
-        }))
-        .is_err()
-    );
-    assert!(
-        serde_json::from_value::<ThreadHookStateUpdatedPayload>(json!({
-            "scope": {"kind": "thread"},
-            "key": "ext.value",
-            "value": null
-        }))
-        .is_err()
-    );
-    assert!(
-        serde_json::from_value::<ThreadHookStateUpdatedPayload>(json!({
-            "scope": {"kind": "unknown"},
-            "key": "ext.value",
-            "value": 1
-        }))
-        .is_err()
-    );
-    assert!(
-        serde_json::from_value::<ThreadHookStateUpdatedPayload>(json!({
-            "scope": {"kind": "thread"},
-            "key": "ext.value",
-            "value": 1,
-            "extra": true
-        }))
-        .is_err()
-    );
-    // Nested scope objects strictly reject unknown or mismatched fields.
-    assert!(
-        serde_json::from_value::<ThreadHookStateUpdatedPayload>(json!({
-            "scope": {"kind": "thread", "extra": 1},
-            "key": "ext.value",
-            "value": 1
-        }))
-        .is_err()
-    );
-    assert!(
-        serde_json::from_value::<ThreadHookStateUpdatedPayload>(json!({
-            "scope": {"kind": "root_turn", "trigger_message_id": message_id, "extra": 1},
-            "key": "memory.context",
-            "value": 1
-        }))
-        .is_err()
-    );
-    assert!(
-        serde_json::from_value::<ThreadHookStateUpdatedPayload>(json!({
-            "scope": {"kind": "root_turn", "trigger_message_id": message_id, "message_id": message_id},
-            "key": "memory.context",
-            "value": 1
-        }))
-        .is_err()
-    );
-    assert!(
-        serde_json::from_value::<ThreadHookStateUpdatedPayload>(json!({
-            "scope": {"kind": "message", "message_id": message_id, "trigger_message_id": message_id},
-            "key": "thread.error_context",
-            "value": 1
-        }))
+        CoreThreadState {
+            permissions: Some(CorePermissionsState {
+                allowed: vec!["read".to_owned(), "read".to_owned()],
+                forbidden: vec![],
+                applied: true,
+            }),
+            ..CoreThreadState::default()
+        }
+        .validate()
         .is_err()
     );
 }

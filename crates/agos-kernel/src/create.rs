@@ -4,11 +4,12 @@
 
 use crate::core::Core;
 use crate::error::KernelError;
+use crate::kernel::BotCreateSpec;
 use agos_bot::{
     BotCascadeStep, BotRecord, BotStatus, BotThreadHost, CloseRequest, ThreadKind, ThreadMeta,
     bot_deleted_batch,
 };
-use agos_domain::{BotId, ThreadId, ThreadOrigin};
+use agos_domain::{BotId, PluginId, ThreadId, ThreadOrigin};
 use agos_model::ModelDriver;
 use agos_scheduler::SchedulerCommand;
 use agos_thread::{
@@ -23,18 +24,80 @@ impl Core {
         name: Option<String>,
         priority: Option<u8>,
     ) -> Result<BotId, KernelError> {
+        let plugins = self.default_plugins();
+        self.create_bot_spec_internal(BotCreateSpec {
+            name,
+            priority,
+            plugins,
+        })
+    }
+
+    pub(crate) fn create_bot_spec_internal(
+        self: &Arc<Self>,
+        spec: BotCreateSpec,
+    ) -> Result<BotId, KernelError> {
         self.ensure_recovering_or_running()?;
         let bot_id = self.ids.next_bot_id();
+        let plugins = if spec.plugins.is_empty() {
+            self.default_plugins()
+        } else {
+            spec.plugins
+        };
+        let now = self.now();
+        let set = self.open_bot_plugins_create(&bot_id, &plugins, now)?;
+        let registrations: Vec<_> = set
+            .plugins
+            .iter()
+            .map(|instance| instance.registration.clone())
+            .collect();
         let record = BotRecord::with_profile(
             bot_id.clone(),
-            name,
-            priority.unwrap_or(agos_bot::DEFAULT_BOT_PRIORITY),
-        );
-        self.install_bot(record)?;
+            spec.name,
+            spec.priority.unwrap_or(agos_bot::DEFAULT_BOT_PRIORITY),
+        )
+        .with_plugins(registrations);
+        if let Err(error) = self.stage_bot(record.clone()) {
+            let _ = self
+                .shutdown_bot_plugins_reverse(&bot_id, crate::plugins::ShutdownReason::BotDeleted);
+            return Err(error);
+        }
+        self.install_bot_plugin_set(bot_id.clone(), set);
+        if let Err(error) =
+            self.startup_bot_plugins(&bot_id, &self.plugin_set_for_bot(&bot_id), now)
+        {
+            let _ = self
+                .shutdown_bot_plugins_reverse(&bot_id, crate::plugins::ShutdownReason::BotDeleted);
+            {
+                let mut directory = self
+                    .directory
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                directory.mark_bot_deleted(&bot_id);
+            }
+            self.bots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&bot_id);
+            return Err(error);
+        }
+        self.publish_bot_created(&record)?;
         Ok(bot_id)
     }
 
-    pub(crate) fn install_bot(&self, record: BotRecord) -> Result<(), KernelError> {
+    fn publish_bot_created(&self, record: &BotRecord) -> Result<(), KernelError> {
+        let now = self.now();
+        let batch = record
+            .created_batch(now)
+            .map_err(|error| KernelError::Batch(error.to_string()))?;
+        if let Err(error) = self.enqueue.enqueue_bot(batch)
+            && !matches!(error, agos_storage::StorageError::Closed)
+        {
+            return Err(KernelError::Storage(error));
+        }
+        Ok(())
+    }
+
+    fn stage_bot(&self, record: BotRecord) -> Result<(), KernelError> {
         let bot_id = record.bot_id.clone();
         if self.bot_record(&bot_id).is_some() {
             return Err(KernelError::Conflict(format!(
@@ -63,16 +126,7 @@ impl Core {
         self.bots
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(bot_id.clone(), record.clone());
-        let now = self.now();
-        let batch = record
-            .created_batch(now)
-            .map_err(|error| KernelError::Batch(error.to_string()))?;
-        if let Err(error) = self.enqueue.enqueue_bot(batch)
-            && !matches!(error, agos_storage::StorageError::Closed)
-        {
-            return Err(KernelError::Storage(error));
-        }
+            .insert(bot_id.clone(), record);
         Ok(())
     }
 
@@ -97,7 +151,7 @@ impl Core {
             bot.priority,
             Arc::clone(&self.main_driver) as Arc<dyn ModelDriver>,
         );
-        let thread = Thread::new_root(config);
+        let thread = Thread::try_new_root(config)?;
         let meta = ThreadMeta::root(bot_id.clone(), thread_id.clone(), base_priority);
         self.register_new_thread(thread, meta, None, false, false)?;
         Ok(thread_id)
@@ -142,7 +196,7 @@ impl Core {
         }
         let source_driver = source_thread.driver();
         let point = source_thread.capture_fork_point_via_lane();
-        self.create_fork_from_point(point, options, None, source_driver, false, false)
+        self.create_fork_from_point(point, options, None, source_driver, false, false, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -154,6 +208,7 @@ impl Core {
         env_driver: Arc<dyn ModelDriver>,
         force_task: bool,
         internal: bool,
+        created_by_plugin: Option<PluginId>,
     ) -> Result<ThreadId, KernelError> {
         let bot_id = point.bot.clone();
         let bot = self.bot_record(&bot_id).ok_or(KernelError::NotFound)?;
@@ -188,8 +243,8 @@ impl Core {
             )));
         }
         let env = self.thread_env(env_driver);
-        let thread =
-            Thread::from_fork_titled(point, options, env, title).map_err(KernelError::Fork)?;
+        let thread = Thread::from_fork_titled_owned(point, options, env, title, created_by_plugin)
+            .map_err(KernelError::Fork)?;
         let thread_id = thread.id().clone();
         let parent = match ownership {
             Ownership::SourceSubthread => Some(source_meta.thread_id.clone()),
@@ -231,6 +286,14 @@ impl Core {
     pub(crate) fn spawn_task_thread_internal(
         self: &Arc<Self>,
         spec: TaskSpec,
+    ) -> Result<ThreadId, KernelError> {
+        self.spawn_task_thread_owned(spec, None)
+    }
+
+    pub(crate) fn spawn_task_thread_owned(
+        self: &Arc<Self>,
+        spec: TaskSpec,
+        created_by_plugin: Option<PluginId>,
     ) -> Result<ThreadId, KernelError> {
         self.ensure_recovering_or_running()?;
         let bot = self.bot_record(&spec.bot_id).ok_or(KernelError::NotFound)?;
@@ -278,9 +341,17 @@ impl Core {
                     .driver
                     .clone()
                     .unwrap_or_else(|| source_thread.driver());
-                self.create_fork_from_point(point, options, Some(spec.title), driver, true, true)
+                self.create_fork_from_point(
+                    point,
+                    options,
+                    Some(spec.title),
+                    driver,
+                    true,
+                    true,
+                    created_by_plugin,
+                )
             }
-            TaskOrigin::Fresh => self.create_fresh_task(&spec, bot.priority),
+            TaskOrigin::Fresh => self.create_fresh_task(&spec, bot.priority, created_by_plugin),
         }
     }
 
@@ -288,6 +359,15 @@ impl Core {
         self: &Arc<Self>,
         point: ForkPoint,
         spec: TaskSpec,
+    ) -> Result<ThreadId, KernelError> {
+        self.spawn_task_thread_at_owned(point, spec, None)
+    }
+
+    pub(crate) fn spawn_task_thread_at_owned(
+        self: &Arc<Self>,
+        point: ForkPoint,
+        spec: TaskSpec,
+        created_by_plugin: Option<PluginId>,
     ) -> Result<ThreadId, KernelError> {
         self.ensure_recovering_or_running()?;
         let bot = self.bot_record(&spec.bot_id).ok_or(KernelError::NotFound)?;
@@ -312,13 +392,22 @@ impl Core {
                 .map(|thread| thread.driver())
                 .unwrap_or_else(|| self.background_driver())
         });
-        self.create_fork_from_point(point, options, Some(spec.title), driver, true, true)
+        self.create_fork_from_point(
+            point,
+            options,
+            Some(spec.title),
+            driver,
+            true,
+            true,
+            created_by_plugin,
+        )
     }
 
     fn create_fresh_task(
         self: &Arc<Self>,
         spec: &TaskSpec,
         bot_priority: u8,
+        created_by_plugin: Option<PluginId>,
     ) -> Result<ThreadId, KernelError> {
         let options = &spec.options;
         if options.durability == Durability::Durable {
@@ -352,7 +441,8 @@ impl Core {
         config.tool_policy = options.tool_policy.clone();
         config.task_tag = options.task_tag.clone();
         config.budgets = options.budgets.clone();
-        let thread = Thread::new_root(config);
+        config.created_by_plugin = created_by_plugin;
+        let thread = Thread::try_new_root(config)?;
         let meta = ThreadMeta::task(
             spec.bot_id.clone(),
             thread_id.clone(),
@@ -497,6 +587,9 @@ impl Core {
             }
             Err(error) => return Err(KernelError::Batch(error.to_string())),
         }
+        // Cancel plugin-owned tasks/background/timers and flush before cascade.
+        self.cancel_bot_plugin_work(bot_id);
+        let _ = self.flush_storage();
         let mut first_error: Option<KernelError> = None;
         for runtime in self.extension_runtimes() {
             if let Err(error) = runtime.bot_deleted(bot_id)
@@ -514,6 +607,12 @@ impl Core {
                 };
                 self.close_thread(request);
             }
+        }
+        if let Err(error) =
+            self.shutdown_bot_plugins(bot_id, crate::plugins::ShutdownReason::BotDeleted)
+            && first_error.is_none()
+        {
+            first_error = Some(error);
         }
         // Bot gate rejects new work after convergence too.
         match first_error {

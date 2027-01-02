@@ -3,6 +3,8 @@
 //! Spec: docs/architecture/protocol.md
 
 use agos_bot::memory::config::MemoryConfig;
+use agos_domain::JsonValue;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -189,6 +191,14 @@ impl Default for MemorySettings {
     }
 }
 
+/// Plugin defaults configured from `[plugins]`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PluginsSettings {
+    /// Ordered per-factory default config keyed by compiled factory id. Empty
+    /// means "register every compiled built-in factory with empty config".
+    pub defaults: BTreeMap<String, JsonValue>,
+}
+
 /// Server transport/scheduling limits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeSettings {
@@ -211,7 +221,7 @@ impl Default for RuntimeSettings {
 }
 
 /// Fully validated server configuration.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ServerConfig {
     /// Product home directory.
     pub home: PathBuf,
@@ -225,6 +235,8 @@ pub struct ServerConfig {
     pub tools: ToolsSettings,
     /// Memory subsystem settings.
     pub memory: MemorySettings,
+    /// Plugin default config template/settings.
+    pub plugins: PluginsSettings,
     /// Server transport settings.
     pub server: RuntimeSettings,
 }
@@ -239,6 +251,7 @@ impl ServerConfig {
             scheduler: SchedulerSettings::default(),
             tools: ToolsSettings::default(),
             memory: MemorySettings::default(),
+            plugins: PluginsSettings::default(),
             server: RuntimeSettings::default(),
         }
     }
@@ -292,6 +305,8 @@ struct RawConfig {
     tools: RawTools,
     #[serde(default)]
     memory: RawMemory,
+    #[serde(default)]
+    plugins: RawPlugins,
     #[serde(default)]
     server: RawServer,
 }
@@ -421,6 +436,20 @@ struct RawMemory {
     change_block_max_bytes: Option<usize>,
     #[serde(default)]
     change_block_summary_max_chars: Option<usize>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPlugins {
+    #[serde(default)]
+    defaults: BTreeMap<String, RawPluginDefault>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPluginDefault {
+    #[serde(default)]
+    config: Option<toml::Value>,
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -743,6 +772,30 @@ impl RawConfig {
             shutdown_timeout_ms,
         };
 
+        let mut plugin_defaults = BTreeMap::new();
+        for (plugin_id, raw) in self.plugins.defaults {
+            agos_domain::PluginId::new(plugin_id.clone()).map_err(|error| {
+                ConfigError::new(format!("plugins.defaults.{plugin_id}: {error}"))
+            })?;
+            let config = match raw.config {
+                None => JsonValue::Object(BTreeMap::new()),
+                Some(value) => {
+                    let raw = serde_json::to_value(value).map_err(|error| {
+                        ConfigError::new(format!("plugins.defaults.{plugin_id}.config: {error}"))
+                    })?;
+                    serde_json::from_value(raw).map_err(|error| {
+                        ConfigError::new(format!("plugins.defaults.{plugin_id}.config: {error}"))
+                    })?
+                }
+            };
+            agos_domain::validate_plugin_config(&config).map_err(|error| {
+                ConfigError::new(format!("plugins.defaults.{plugin_id}.config: {error}"))
+            })?;
+            plugin_defaults.insert(plugin_id, config);
+        }
+        let plugins = PluginsSettings {
+            defaults: plugin_defaults,
+        };
         Ok(ServerConfig {
             home,
             socket,
@@ -750,6 +803,7 @@ impl RawConfig {
             scheduler,
             tools,
             memory,
+            plugins,
             server,
         })
     }

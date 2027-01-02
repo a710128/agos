@@ -78,6 +78,11 @@ impl Core {
                         false,
                     );
                 }
+                let _ = self.plugin_cancel_thread_work(
+                    &thread_id,
+                    request.reason.as_deref().unwrap_or("terminated"),
+                    false,
+                );
                 if let Some(thread) = self.registry_get(&thread_id) {
                     if agos_thread::in_lane_of(&thread_id) {
                         thread.terminate(request.reason.clone());
@@ -111,6 +116,11 @@ impl Core {
                         false,
                     );
                 }
+                let _ = self.plugin_cancel_thread_work(
+                    &thread_id,
+                    request.reason.as_deref().unwrap_or("deleted"),
+                    false,
+                );
                 let bot_deleted = self.bot_deleted(&meta.bot_id);
                 if let Some(thread) = self.registry_get(&thread_id) {
                     if agos_thread::in_lane_of(&thread_id) {
@@ -178,6 +188,7 @@ impl Core {
         for runtime in self.extension_runtimes() {
             let _ = runtime.cancel_thread_work(thread_id, "thread retired", false);
         }
+        let _ = self.plugin_cancel_thread_work(thread_id, "thread retired", false);
         let removed = {
             let mut directory = self
                 .directory
@@ -212,6 +223,12 @@ impl Core {
     fn converge_closed(&self, closed: &[ThreadId]) {
         for runtime in self.extension_runtimes() {
             let _ = runtime.converge_closed_threads(closed);
+        }
+        self.plugin_converge_closed_threads(closed);
+        for thread_id in closed {
+            if let Some(meta) = self.thread_meta(thread_id) {
+                self.plugin_thread_closed(&meta.bot_id, thread_id);
+            }
         }
     }
 }

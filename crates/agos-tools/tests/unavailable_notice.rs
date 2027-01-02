@@ -11,8 +11,8 @@ use agos_thread::{
     ToolExecution, ToolName, ToolPolicy, ToolSpec, WakeCtx,
 };
 use agos_tools::{
-    TOOL_UNAVAILABLE_STATE_KEY, ToolCallContext, ToolInvoker, ToolReference, ToolRuntime,
-    collect_tool_references, missing_tool_names, tool_unavailable_proposal_for_history,
+    ToolCallContext, ToolInvoker, ToolReference, ToolRuntime, collect_tool_references,
+    core_state_for_unavailable_block, missing_tool_names, tool_unavailable_proposal_for_history,
 };
 use std::sync::Arc;
 
@@ -215,25 +215,25 @@ fn unavailable_payload_sorts_dedups_and_is_idempotent_until_signature_changes() 
         first.message,
         agos_domain::special::TOOL_UNAVAILABLE_MESSAGE
     );
-    assert_eq!(first_entry.key, TOOL_UNAVAILABLE_STATE_KEY);
+    assert_eq!(first_entry.status, ToolUnavailableStatus::Unavailable);
+    assert!(!first_entry.digest.is_empty());
 
-    // Persisted hook state with the same signature is a no-op.
+    // Persisted core state with the same signature is a no-op.
     assert!(
-        tool_unavailable_proposal_for_history(&history, available, Some(&first_entry.value))
-            .is_none()
+        tool_unavailable_proposal_for_history(&history, available, Some(&first_entry)).is_none()
     );
 
     // A new reference changes the stored reference digest -> one new block/state.
     let with_new_ref = append_tool_call(&history, 101);
     let (repeated, repeated_entry) =
-        tool_unavailable_proposal_for_history(&with_new_ref, available, Some(&first_entry.value))
+        tool_unavailable_proposal_for_history(&with_new_ref, available, Some(&first_entry))
             .expect("new reference signature");
     assert_eq!(repeated, first);
-    assert_ne!(repeated_entry.value, first_entry.value);
+    assert_ne!(repeated_entry.digest, first_entry.digest);
 
     // When all previously unavailable tools recover, one available block is emitted.
     let (recovered, recovered_entry) =
-        tool_unavailable_proposal_for_history(&history, |_| true, Some(&repeated_entry.value))
+        tool_unavailable_proposal_for_history(&history, |_| true, Some(&repeated_entry))
             .expect("recovery available payload");
     assert_eq!(recovered.status, ToolUnavailableStatus::Available);
     assert_eq!(recovered.tools, first.tools);
@@ -242,8 +242,7 @@ fn unavailable_payload_sorts_dedups_and_is_idempotent_until_signature_changes() 
         agos_domain::special::TOOL_AVAILABLE_MESSAGE
     );
     assert!(
-        tool_unavailable_proposal_for_history(&history, |_| true, Some(&recovered_entry.value))
-            .is_none()
+        tool_unavailable_proposal_for_history(&history, |_| true, Some(&recovered_entry)).is_none()
     );
 }
 
@@ -314,7 +313,7 @@ fn inv_dom_4_context_hook_proposes_special_block_from_current_registry_only() {
         },
         history: history.clone(),
         delivered_message_ids: Vec::new(),
-        hook_state: Default::default(),
+        core_state: Default::default(),
     };
     assert!(
         runtime
@@ -337,19 +336,8 @@ fn inv_dom_4_context_hook_proposes_special_block_from_current_registry_only() {
     assert_eq!(proposals.len(), 1);
     assert_eq!(proposals[0].source, MessageSource::System);
     assert_eq!(proposals[0].provenance, Provenance::System);
-    assert_eq!(
-        proposals[0]
-            .payload
-            .as_ref()
-            .expect("ToolUnavailable payload")
-            .kind(),
-        SpecialKind::ToolUnavailable
-    );
-    match proposals[0]
-        .payload
-        .as_ref()
-        .expect("ToolUnavailable payload")
-    {
+    assert_eq!(proposals[0].payload.kind(), SpecialKind::ToolUnavailable);
+    match &proposals[0].payload {
         SpecialPayload::ToolUnavailable(payload) => {
             assert_eq!(payload.status, ToolUnavailableStatus::Unavailable);
             assert_eq!(
@@ -359,9 +347,9 @@ fn inv_dom_4_context_hook_proposes_special_block_from_current_registry_only() {
         }
         other => panic!("unexpected payload {other:?}"),
     }
-    assert_eq!(proposals[0].state_updates.len(), 1);
-    assert_eq!(
-        proposals[0].state_updates[0].key,
-        TOOL_UNAVAILABLE_STATE_KEY
-    );
+    let SpecialPayload::ToolUnavailable(payload) = &proposals[0].payload else {
+        panic!("expected ToolUnavailable payload");
+    };
+    let state = core_state_for_unavailable_block(&history, payload);
+    assert_eq!(state.status, ToolUnavailableStatus::Unavailable);
 }

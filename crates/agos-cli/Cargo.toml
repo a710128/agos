@@ -12,6 +12,8 @@ path = "src/main.rs"
 
 [dependencies]
 agos-protocol = { path = "../agos-protocol" }
+agos-server = { path = "../agos-server" }
+agos-kernel = { path = "../agos-kernel" }
 agos-domain = { path = "../agos-domain" }
 serde = { workspace = true }
 serde_json = { workspace = true }

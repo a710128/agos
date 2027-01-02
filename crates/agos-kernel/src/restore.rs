@@ -4,7 +4,7 @@
 
 use crate::core::Core;
 use crate::error::KernelError;
-use crate::ports::KernelHooks;
+use crate::ports::{KernelAssemblyInput, KernelHooks};
 use agos_bot::CloseRequest;
 use agos_bot::{
     BotDirectory, BotRecord, PersistedState, PersistedThreadState, ThreadKind,
@@ -45,6 +45,7 @@ fn map_stored_bot(record: agos_storage::BotRecord) -> BotRecord {
         name: record.name,
         priority: record.priority,
         status,
+        plugins: record.plugins,
     }
 }
 
@@ -179,7 +180,8 @@ fn convert_snapshot(
         thread_id: snapshot.thread_id.clone(),
         head_segment_id: snapshot.head_segment_id.clone(),
         fork: snapshot.fork.clone(),
-        hook_state: snapshot.hook_state.clone(),
+        core_state: snapshot.core_state.clone(),
+        core_ledger: snapshot.core_ledger.clone(),
     };
     let mut tool_calls = Vec::new();
     for tool in &snapshot.tool_calls {
@@ -278,7 +280,8 @@ fn convert_snapshot(
         interrupted_suspended: snapshot.interrupted_suspended,
         steer_changed_inbox_ids: snapshot.steer_changed_inbox_ids,
         auto_resume,
-        hook_state: snapshot.hook_state.clone(),
+        core_state: snapshot.core_state.clone(),
+        core_ledger: snapshot.core_ledger,
     };
     Ok((data, snapshot.fork, restore_input))
 }
@@ -352,6 +355,7 @@ fn restore_threads(
         };
         config.tool_policy = ToolPolicy::All;
         config.task_tag = None;
+        config.created_by_plugin = record.created_by_plugin.clone();
         config.max_model_retries = core.runtime_config.max_model_retries;
         config.env = env;
         let thread = Thread::restore(config, data).map_err(KernelError::Thread)?;
@@ -401,7 +405,19 @@ fn converge_and_recover(core: &Arc<Core>, loaded: &LoadedState) -> Result<(), Ke
     Ok(())
 }
 
-pub(crate) fn assemble_core(core: Arc<Core>, hooks: KernelHooks) -> Result<(), KernelError> {
+pub(crate) fn assemble_input(
+    core: Arc<Core>,
+    input: impl KernelAssemblyInput,
+) -> Result<(), KernelError> {
+    let (hooks, registry) = input.into_assembly_parts();
+    assemble_core(core, hooks, registry)
+}
+
+pub(crate) fn assemble_core(
+    core: Arc<Core>,
+    hooks: KernelHooks,
+    registry: Option<agos_plugin::PluginRegistry>,
+) -> Result<(), KernelError> {
     // 1. Validate/load the shared history graph once (fail-closed).
     let graph = core.with_storage(|storage| storage.load_history_graph())?;
     let segments = convert_graph(graph)?;
@@ -418,8 +434,11 @@ pub(crate) fn assemble_core(core: Arc<Core>, hooks: KernelHooks) -> Result<(), K
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = loaded.bots.clone();
 
-    // 3. Install hooks and start runtime host primitives.
+    // 3. Install hooks/plugin registry and start runtime host primitives.
     core.install_hooks(hooks);
+    if let Some(registry) = registry {
+        core.install_plugin_registry(registry)?;
+    }
     if let Err(error) = core.start_runtime() {
         core.shutdown_components_on_failure();
         return Err(error);
@@ -436,16 +455,22 @@ pub(crate) fn assemble_core(core: Arc<Core>, hooks: KernelHooks) -> Result<(), K
 
     let mut active_runtimes: Vec<Arc<dyn ExtensionRuntime>> = Vec::new();
     let result = (|| -> Result<(), KernelError> {
-        // 4. Restore every durable thread from own snapshot plus shared head Arc.
+        // 4. Open plugin instances for every persisted Bot before thread restore.
+        core.restore_bot_plugins(&loaded.bots)?;
+
+        // 5. Restore every durable thread from own snapshot plus shared head Arc.
         restore_threads(&core, &loaded, &segments, &mut active_runtimes)?;
 
-        // 5. Tombstone/Bot deletion convergence before recover.
+        // 6. Tombstone/Bot deletion convergence before recover.
         converge_and_recover(&core, &loaded)?;
         // Flush recovery/reconvergence writes before extensions read durable
         // history during startup reconciliation.
         core.flush_storage()?;
 
-        // 6. Extension startup for active bots in registration order.
+        // 7. Plugin post-restore startup reconciliation in factory order.
+        core.startup_all_bot_plugins()?;
+
+        // 8. Legacy extension startup for active bots in registration order.
         let active_bots: Vec<BotId> = loaded
             .persisted
             .bots
@@ -528,6 +553,7 @@ pub(crate) fn assemble_core(core: Arc<Core>, hooks: KernelHooks) -> Result<(), K
             Ok(())
         }
         Err(error) => {
+            core.shutdown_all_bot_plugins(crate::plugins::ShutdownReason::ServiceShutdown);
             for runtime in active_runtimes.into_iter().rev() {
                 let _ = runtime.shutdown();
             }

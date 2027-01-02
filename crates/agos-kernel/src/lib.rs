@@ -10,15 +10,16 @@ mod create;
 mod error;
 mod history_query;
 mod kernel;
+mod plugins;
 mod ports;
 mod ports_impl;
 mod restore;
 mod tools;
 
 pub use error::KernelError;
-pub use kernel::{Kernel, ThreadInfo, ThreadVisibility};
+pub use kernel::{BotCreateSpec, Kernel, ThreadInfo, ThreadVisibility};
 pub use ports::{
-    ForkFactory, HistoryPort, KernelHooks, KernelPorts, RuntimeHostConfig,
+    ForkFactory, HistoryPort, KernelAssemblyInput, KernelHooks, KernelPorts, RuntimeHostConfig,
     default_runtime_host_config, idle_timeout,
 };
 

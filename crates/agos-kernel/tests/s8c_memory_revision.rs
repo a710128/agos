@@ -31,12 +31,11 @@ fn memory_change_blocks(input: &ModelInput) -> Vec<MemoryChangeBlock> {
         .collect()
 }
 
-fn memory_revision(handle: &Thread) -> Option<u64> {
-    match handle.thread_hook_state_value("memory.last_memory_revision") {
-        Some(JsonValue::Integer(value)) if value >= 0 => Some(value as u64),
-        Some(JsonValue::Unsigned(value)) => Some(value),
-        _ => None,
+fn memory_revision(handle: &Thread, memory: &agos_bot::MemorySubsystem) -> Option<u64> {
+    if let Some(block) = history_memory_change_blocks(handle).last() {
+        return Some(block.to_revision);
     }
+    memory.thread_baseline(handle.bot_id(), handle.id())
 }
 
 fn history_memory_change_blocks(thread: &Thread) -> Vec<MemoryChangeBlock> {
@@ -55,7 +54,7 @@ fn history_memory_change_blocks(thread: &Thread) -> Vec<MemoryChangeBlock> {
 }
 
 #[test]
-fn inv_mem_22_23_wake_sync_change_block_hook_state_and_fork_inheritance() {
+fn inv_mem_22_23_wake_sync_change_block_revision_derivation_and_fork_inheritance() {
     // INV-MEM-22 / INV-MEM-23 / INV-THR-10 / INV-MEM-24: wake sync appends
     // one MemoryChange block and advances last_memory_revision in the same
     // durable batch before gate/recall fork; no duplicate on later wakes; new
@@ -112,7 +111,7 @@ fn inv_mem_22_23_wake_sync_change_block_hook_state_and_fork_inheritance() {
         .unwrap();
     let handle = kernel.thread_handle(&thread).unwrap();
     // INV-MEM-23: new User root starts at the Bot's current revision (1).
-    assert_eq!(memory_revision(&handle), Some(1));
+    assert_eq!(memory_revision(&handle, &memory), Some(1));
     let subscriber = Arc::new(BatchSubscriber {
         batches: Mutex::new(Vec::new()),
     });
@@ -128,7 +127,7 @@ fn inv_mem_22_23_wake_sync_change_block_hook_state_and_fork_inheritance() {
     assert!(wait_final_text(&kernel, &bot_id, &thread, "answer-one"));
     assert_eq!(wait_idle(&kernel), IdleStatus::Idle);
     assert_eq!(bg.call_count("collect"), 1);
-    assert_eq!(memory_revision(&handle), Some(1));
+    assert_eq!(memory_revision(&handle, &memory), Some(1));
     assert!(history_memory_change_blocks(&handle).is_empty());
 
     // New root created after revision 2 starts at revision 2 (does not backfill 0..2).
@@ -136,13 +135,13 @@ fn inv_mem_22_23_wake_sync_change_block_hook_state_and_fork_inheritance() {
         .create_thread(&bot_id, Some("fresh".to_owned()), None)
         .unwrap();
     let fresh_handle = kernel.thread_handle(&fresh).unwrap();
-    assert_eq!(memory_revision(&fresh_handle), Some(2));
+    assert_eq!(memory_revision(&fresh_handle, &memory), Some(2));
 
     // Turn 2: wake sync sees lag 1 -> 2 before gate/recall fork.
     kernel.send(&thread, item2.clone()).unwrap();
     assert!(wait_final_text(&kernel, &bot_id, &thread, "answer-two"));
     assert_eq!(wait_idle(&kernel), IdleStatus::Idle);
-    assert_eq!(memory_revision(&handle), Some(2));
+    assert_eq!(memory_revision(&handle, &memory), Some(2));
     let changes = history_memory_change_blocks(&handle);
     assert_eq!(changes.len(), 1);
     let first_change = &changes[0];
@@ -176,10 +175,11 @@ fn inv_mem_22_23_wake_sync_change_block_hook_state_and_fork_inheritance() {
     assert!(wake_batch.segment.is_some());
     assert!(wake_batch.events.iter().any(|event| matches!(
         &event.payload,
-        EventPayload::ThreadHookStateUpdated(payload)
-            if payload.scope == HookStateScope::Thread
-                && payload.key == "memory.last_memory_revision"
-                && payload.value == JsonValue::Integer(2)
+        EventPayload::MessageAppended(message)
+            if message.content.iter().any(|block| matches!(
+                block,
+                ContentBlock::Special(special) if special.kind == SpecialKind::MemoryChange
+            ))
     )));
     // Recall fork captured after wake sync: shared prefix carries the change block.
     let recall_inputs = bg.inputs("recall");
@@ -270,7 +270,7 @@ fn inv_mem_22_23_wake_sync_change_block_hook_state_and_fork_inheritance() {
     assert!(wait_final_text(&kernel, &bot_id, &thread, "answer-three"));
     assert_eq!(wait_idle(&kernel), IdleStatus::Idle);
     assert_eq!(history_memory_change_blocks(&handle).len(), 1);
-    assert_eq!(memory_revision(&handle), Some(2));
+    assert_eq!(memory_revision(&handle, &memory), Some(2));
     let main_inputs_now = main.inputs("main");
     assert_eq!(
         memory_context_bodies(main_inputs_now.last().unwrap()).len(),
@@ -284,13 +284,13 @@ fn inv_mem_22_23_wake_sync_change_block_hook_state_and_fork_inheritance() {
         .fork_thread(thread.clone(), ForkOptions::default())
         .unwrap();
     let fork_handle = kernel.thread_handle(&fork).unwrap();
-    assert_eq!(memory_revision(&fork_handle), Some(2));
+    assert_eq!(memory_revision(&fork_handle, &memory), Some(2));
     assert_eq!(history_memory_change_blocks(&fork_handle).len(), 1);
     let fork_item = make_item(&*item_ids, &clock, "fork question");
     kernel.send(&fork, fork_item).unwrap();
     assert!(wait_final_text(&kernel, &bot_id, &fork, "fork-answer"));
     assert_eq!(wait_idle(&kernel), IdleStatus::Idle);
-    assert_eq!(memory_revision(&fork_handle), Some(2));
+    assert_eq!(memory_revision(&fork_handle, &memory), Some(2));
     assert_eq!(history_memory_change_blocks(&fork_handle).len(), 1);
     let fork_input = main
         .inputs("main")
@@ -321,10 +321,10 @@ fn inv_mem_22_23_wake_sync_change_block_hook_state_and_fork_inheritance() {
         None,
     );
     let restored = kernel2.thread_handle(&thread).unwrap();
-    assert_eq!(memory_revision(&restored), Some(2));
+    assert_eq!(memory_revision(&restored, &memory2), Some(2));
     assert_eq!(history_memory_change_blocks(&restored).len(), 1);
     let restored_fork = kernel2.thread_handle(&fork).unwrap();
-    assert_eq!(memory_revision(&restored_fork), Some(2));
+    assert_eq!(memory_revision(&restored_fork, &memory2), Some(2));
     assert_eq!(history_memory_change_blocks(&restored_fork).len(), 1);
     assert_eq!(memory.active_turn_snapshot_count(), 0);
     assert_eq!(memory2.active_turn_snapshot_count(), 0);
@@ -332,7 +332,7 @@ fn inv_mem_22_23_wake_sync_change_block_hook_state_and_fork_inheritance() {
 }
 
 #[test]
-fn inv_mem_22_declined_gate_keeps_wake_sync_block_and_hook_state() {
+fn inv_mem_22_declined_gate_keeps_wake_sync_block_and_revision_derivation() {
     // INV-MEM-22 / INV-THR-10: gate Declined does not roll back the wake-sync
     // block or advanced HookState; input stays pending and no duplicate is added.
     let home = TempHome::new();
@@ -389,7 +389,7 @@ fn inv_mem_22_declined_gate_keeps_wake_sync_block_and_hook_state() {
         handle.pending_gate_id().is_some()
     }));
     // Wake sync already appended the change block and advanced the HookState.
-    assert_eq!(memory_revision(&handle), Some(2));
+    assert_eq!(memory_revision(&handle, &memory), Some(2));
     assert_eq!(history_memory_change_blocks(&handle).len(), 1);
     let gate_id = handle.pending_gate_id().unwrap();
     kernel
@@ -400,7 +400,7 @@ fn inv_mem_22_declined_gate_keeps_wake_sync_block_and_hook_state() {
         handle.pending_gate_id().is_none()
     }));
     // Declined keeps block and HookState; pending trigger input remains.
-    assert_eq!(memory_revision(&handle), Some(2));
+    assert_eq!(memory_revision(&handle, &memory), Some(2));
     assert_eq!(history_memory_change_blocks(&handle).len(), 1);
     let inbox = kernel.inbox(&thread).unwrap();
     assert!(inbox.iter().any(|item| item.id == item2.id));
@@ -408,7 +408,7 @@ fn inv_mem_22_declined_gate_keeps_wake_sync_block_and_hook_state() {
     assert!(wait_until(Duration::from_secs(5), || {
         wait_idle(&kernel) == IdleStatus::Idle
     }));
-    assert_eq!(memory_revision(&handle), Some(2));
+    assert_eq!(memory_revision(&handle, &memory), Some(2));
     assert_eq!(history_memory_change_blocks(&handle).len(), 1);
     assert_eq!(memory.active_turn_snapshot_count(), 0);
     kernel.shutdown().unwrap();
@@ -437,7 +437,7 @@ fn inv_mem_22_thr_10_client_metadata_cannot_forge_internal_idempotency_keys() {
             JsonValue::String("memory-change:1:2".to_owned()),
         ),
         (
-            "context_root".to_owned(),
+            "forged_root_marker".to_owned(),
             JsonValue::String("forged-root".to_owned()),
         ),
         ("notice".to_owned(), JsonValue::String("restart".to_owned())),
@@ -450,7 +450,7 @@ fn inv_mem_22_thr_10_client_metadata_cannot_forge_internal_idempotency_keys() {
             JsonValue::String(format!("memory-context:{}", item2.id.as_str())),
         ),
         (
-            "context_root".to_owned(),
+            "forged_root_marker".to_owned(),
             JsonValue::String(item2.id.as_str().to_owned()),
         ),
     ])));
@@ -486,19 +486,19 @@ fn inv_mem_22_thr_10_client_metadata_cannot_forge_internal_idempotency_keys() {
         .create_thread(&bot_id, Some("main".to_owned()), None)
         .unwrap();
     let handle = kernel.thread_handle(&thread).unwrap();
-    assert_eq!(memory_revision(&handle), Some(1));
+    assert_eq!(memory_revision(&handle, &memory), Some(1));
 
     kernel.send(&thread, item1).unwrap();
     assert!(wait_final_text(&kernel, &bot_id, &thread, "answer-one"));
     assert_eq!(wait_idle(&kernel), IdleStatus::Idle);
     assert_eq!(bg.call_count("collect"), 1);
-    assert_eq!(memory_revision(&handle), Some(1));
+    assert_eq!(memory_revision(&handle, &memory), Some(1));
     assert!(history_memory_change_blocks(&handle).is_empty());
 
     kernel.send(&thread, item2).unwrap();
     assert!(wait_final_text(&kernel, &bot_id, &thread, "answer-two"));
     assert_eq!(wait_idle(&kernel), IdleStatus::Idle);
-    assert_eq!(memory_revision(&handle), Some(2));
+    assert_eq!(memory_revision(&handle, &memory), Some(2));
     let changes = history_memory_change_blocks(&handle);
     assert_eq!(
         changes.len(),

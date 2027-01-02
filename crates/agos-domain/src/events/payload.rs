@@ -15,13 +15,30 @@ use serde::ser::Serializer;
 use serde::{Deserialize, Serialize};
 
 /// `bot.created` payload.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BotCreatedPayload {
     /// Optional Bot name.
     #[serde(default)]
     pub name: Option<String>,
     /// Bot priority in `0..=255` (0 highest).
     pub priority: u8,
+    /// Ordered initial plugin registrations.
+    #[serde(default)]
+    pub plugins: Vec<crate::plugin::BotPluginRegistration>,
+}
+
+impl BotCreatedPayload {
+    /// Validate initial plugin registration records.
+    pub fn validate(&self) -> Result<(), String> {
+        let mut plugin_ids = std::collections::BTreeSet::new();
+        for plugin in &self.plugins {
+            plugin.validate()?;
+            if !plugin_ids.insert(plugin.plugin_id.as_str()) {
+                return Err(format!("duplicate plugin id {}", plugin.plugin_id));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// `bot.deleted` payload.
@@ -30,6 +47,37 @@ pub struct BotDeletedPayload {
     /// Optional deletion reason.
     #[serde(default)]
     pub reason: Option<String>,
+}
+
+/// `bot.plugin_registered` payload.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BotPluginRegisteredPayload {
+    /// Newly registered plugin identifier.
+    pub plugin_id: crate::plugin::PluginId,
+    /// Registered plugin version.
+    pub version: crate::plugin::PluginVersion,
+    /// Validated plugin configuration (contains no secrets).
+    #[serde(default)]
+    pub config: JsonValue,
+}
+
+impl BotPluginRegisteredPayload {
+    /// Validate registration fields.
+    pub fn validate(&self) -> Result<(), String> {
+        crate::plugin::BotPluginRegistration::new(
+            self.plugin_id.clone(),
+            self.version,
+            self.config.clone(),
+        )
+        .validate()
+    }
+}
+
+/// `bot.plugin_unregistered` payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotPluginUnregisteredPayload {
+    /// Unregistered plugin identifier.
+    pub plugin_id: crate::plugin::PluginId,
 }
 
 /// `thread.created` payload.
@@ -45,6 +93,9 @@ pub struct ThreadCreatedPayload {
     pub priority: u8,
     /// Immutable thread origin (`user` chat vs `automated` code fork/task).
     pub origin: ThreadOrigin,
+    /// Plugin that created this thread as an owned task, if any.
+    #[serde(default)]
+    pub created_by_plugin: Option<crate::plugin::PluginId>,
 }
 
 /// `thread.forked` payload.
@@ -58,76 +109,6 @@ pub struct ThreadForkedPayload {
     /// Active source Jobs referenced by the fork, without output.
     #[serde(default)]
     pub referenced_active_jobs: Vec<JobSnapshot>,
-}
-
-/// `thread.hook_state_updated` payload (server-owned scoped hook execution state).
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct ThreadHookStateUpdatedPayload {
-    /// State scope (Thread, RootTurn, or Message).
-    pub scope: crate::hook_state::HookStateScope,
-    /// Namespaced extension key.
-    pub key: String,
-    /// Small canonical JSON value.
-    pub value: JsonValue,
-}
-
-impl ThreadHookStateUpdatedPayload {
-    /// Construct and validate one hook-state update payload.
-    pub fn new(
-        scope: crate::hook_state::HookStateScope,
-        key: impl Into<String>,
-        value: JsonValue,
-    ) -> Result<Self, String> {
-        let payload = Self {
-            scope,
-            key: key.into(),
-            value,
-        };
-        payload.validate()?;
-        Ok(payload)
-    }
-
-    /// Validate scope/key/value rules.
-    pub fn validate(&self) -> Result<(), String> {
-        crate::hook_state::HookStateEntry {
-            scope: self.scope.clone(),
-            key: self.key.clone(),
-            value: self.value.clone(),
-        }
-        .validate()
-    }
-
-    /// Convert into a validated hook-state entry.
-    pub fn to_entry(&self) -> Result<crate::hook_state::HookStateEntry, String> {
-        crate::hook_state::HookStateEntry::new(
-            self.scope.clone(),
-            self.key.clone(),
-            self.value.clone(),
-        )
-    }
-}
-
-impl<'de> Deserialize<'de> for ThreadHookStateUpdatedPayload {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Raw {
-            scope: crate::hook_state::HookStateScope,
-            key: String,
-            value: JsonValue,
-        }
-        let raw = Raw::deserialize(deserializer)?;
-        let payload = Self {
-            scope: raw.scope,
-            key: raw.key,
-            value: raw.value,
-        };
-        payload.validate().map_err(serde::de::Error::custom)?;
-        Ok(payload)
-    }
 }
 
 /// `thread.terminated` payload.
@@ -529,9 +510,12 @@ pub(crate) struct PayloadBody<'a>(pub(crate) &'a EventPayload);
 define_event_payloads! {
     BotCreated => (BotCreated, "bot.created", BotCreatedPayload),
     BotDeleted => (BotDeleted, "bot.deleted", BotDeletedPayload),
+    BotPluginRegistered => (BotPluginRegistered, "bot.plugin_registered", BotPluginRegisteredPayload),
+    BotPluginUnregistered => (BotPluginUnregistered, "bot.plugin_unregistered", BotPluginUnregisteredPayload),
     ThreadCreated => (ThreadCreated, "thread.created", ThreadCreatedPayload),
     ThreadForked => (ThreadForked, "thread.forked", ThreadForkedPayload),
-    ThreadHookStateUpdated => (ThreadHookStateUpdated, "thread.hook_state_updated", ThreadHookStateUpdatedPayload),
+    ThreadHookExecuted => (ThreadHookExecuted, "thread.hook_executed", crate::core_ledger::ThreadHookExecutedPayload),
+    ThreadCoreStateUpdated => (ThreadCoreStateUpdated, "thread.core_state_updated", crate::core_ledger::ThreadCoreStateUpdatedPayload),
     ThreadTerminated => (ThreadTerminated, "thread.terminated", ThreadTerminatedPayload),
     ThreadDeleted => (ThreadDeleted, "thread.deleted", ThreadDeletedPayload),
     InboxEnqueued => (InboxEnqueued, "inbox.enqueued", InboxEnqueuedPayload),

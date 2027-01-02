@@ -7,7 +7,7 @@ use crate::codec;
 use crate::error::StorageError;
 use crate::graph::{rebuild_in_conn, validate_history_graph_conn};
 use crate::json;
-use crate::projection::{logical_message_exists, thread_chain_segments};
+use crate::projection::thread_chain_segments;
 use crate::store::Storage;
 use crate::view::{
     BackgroundJobQuery, BackgroundJobRecord, BotRecord, BotStatus, ForkRecord, HistoryGraph,
@@ -40,7 +40,6 @@ struct ChainSegment {
     first_seq: i64,
     last_seq: i64,
 }
-
 pub(crate) fn parse_stored_thread(
     value: &str,
     thread_id: Option<&ThreadId>,
@@ -54,7 +53,6 @@ pub(crate) fn parse_stored_thread(
         )
     })
 }
-
 fn chain_segments(
     conn: &Connection,
     thread_id: &ThreadId,
@@ -84,7 +82,6 @@ fn chain_segments(
     }
     Ok(segments)
 }
-
 fn corrupt_decode<E: std::fmt::Display>(
     thread_id: &ThreadId,
     segment_id: &SegmentId,
@@ -96,7 +93,6 @@ fn corrupt_decode<E: std::fmt::Display>(
         format!("failed to decode stored row: {error}"),
     )
 }
-
 fn load_segment_events(
     conn: &Connection,
     segment: &ChainSegment,
@@ -200,7 +196,6 @@ fn load_segment_events(
     }
     Ok(events)
 }
-
 fn load_segment_messages_with_seq(
     conn: &Connection,
     segment: &ChainSegment,
@@ -231,7 +226,6 @@ fn load_segment_messages_with_seq(
     }
     Ok(messages)
 }
-
 fn load_segment_dto(
     conn: &Connection,
     segment: &ChainSegment,
@@ -249,7 +243,6 @@ fn load_segment_dto(
         messages,
     })
 }
-
 fn load_logical_history(
     conn: &Connection,
     thread_id: &ThreadId,
@@ -444,7 +437,56 @@ fn load_bot_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotRecord> {
         status,
         created_at,
         created_seq,
+        plugins: Vec::new(),
     })
+}
+
+fn load_bot_plugins(
+    conn: &Connection,
+    bot_id: &BotId,
+) -> Result<Vec<agos_domain::BotPluginRegistration>, StorageError> {
+    let mut stmt = conn.prepare(
+        "SELECT plugin_id, version_major, version_minor, version_patch, config_json, order_seq
+         FROM bot_plugins WHERE bot_id = ?1 ORDER BY order_seq ASC, plugin_id ASC",
+    )?;
+    let rows = stmt.query_map(params![bot_id.as_str()], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, i64>(5)?,
+        ))
+    })?;
+    let mut plugins = Vec::new();
+    for row in rows {
+        let (plugin_id, major, minor, patch, config_json, order_seq) = row?;
+        let plugin_id = agos_domain::PluginId::new(plugin_id).map_err(|error| {
+            StorageError::InvalidEvent(format!("invalid bot_plugins plugin id: {error}"))
+        })?;
+        let to_u16 = |value: i64, name: &str| -> Result<u16, StorageError> {
+            u16::try_from(value)
+                .map_err(|_| StorageError::InvalidEvent(format!("invalid bot_plugins {name}")))
+        };
+        let version = agos_domain::PluginVersion::new(
+            to_u16(major, "version_major")?,
+            to_u16(minor, "version_minor")?,
+            to_u16(patch, "version_patch")?,
+        );
+        let config = crate::json::parse(&config_json).map_err(|error| {
+            StorageError::InvalidEvent(format!("invalid bot_plugins config json: {error}"))
+        })?;
+        let order_seq = u64::try_from(order_seq)
+            .map_err(|_| StorageError::InvalidEvent("invalid bot_plugins order_seq".to_owned()))?;
+        let _ = order_seq;
+        let registration = agos_domain::BotPluginRegistration::new(plugin_id, version, config);
+        registration
+            .validate()
+            .map_err(StorageError::InvalidEvent)?;
+        plugins.push(registration);
+    }
+    Ok(plugins)
 }
 
 fn load_thread_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadRecord> {
@@ -459,6 +501,16 @@ fn load_thread_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadRecord>
     let created_at: i64 = row.get(8)?;
     let created_seq: i64 = row.get(9)?;
     let tombstone_reason: Option<String> = row.get(10)?;
+    let created_by_plugin_raw: Option<String> = row.get(11)?;
+    let created_by_plugin = created_by_plugin_raw
+        .map(|raw| {
+            agos_domain::PluginId::new(raw).map_err(|error| {
+                sql_conv(StorageError::InvalidEvent(format!(
+                    "invalid created_by_plugin: {error}"
+                )))
+            })
+        })
+        .transpose()?;
     let thread_id = ThreadId::parse(&id).map_err(|error| {
         sql_conv(StorageError::InvalidEvent(format!(
             "invalid thread id: {error}"
@@ -524,17 +576,50 @@ fn load_thread_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadRecord>
         created_at,
         created_seq,
         tombstone_reason,
-        hook_state: agos_domain::HookStateSnapshot::new(),
+        created_by_plugin,
+        core_state: agos_domain::CoreThreadState::new(),
+        core_ledger: Vec::new(),
     })
 }
 
-fn load_thread_hook_state(
+fn load_thread_core_state(
     conn: &Connection,
     thread_id: &ThreadId,
-) -> Result<agos_domain::HookStateSnapshot, StorageError> {
+) -> Result<agos_domain::CoreThreadState, StorageError> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT core_state_json FROM thread_core_state WHERE thread_id = ?1",
+            params![thread_id.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(raw) = raw else {
+        return Ok(agos_domain::CoreThreadState::new());
+    };
+    let value = crate::json::parse(&raw).map_err(|error| {
+        StorageError::corrupt(
+            Some(thread_id),
+            None,
+            format!("invalid thread_core_state json: {error}"),
+        )
+    })?;
+    crate::codec::decode_core_thread_state_value(&value).map_err(|error| {
+        StorageError::corrupt(
+            Some(thread_id),
+            None,
+            format!("invalid thread_core_state record: {error}"),
+        )
+    })
+}
+
+fn load_thread_core_ledger(
+    conn: &Connection,
+    thread_id: &ThreadId,
+) -> Result<Vec<agos_domain::CoreHookExecution>, StorageError> {
     let mut stmt = conn.prepare(
-        "SELECT scope_kind, scope_id, key, value_json FROM thread_hook_state
-         WHERE thread_id = ?1 ORDER BY scope_kind ASC, scope_id ASC, key ASC",
+        "SELECT scope_kind, scope_id, owner_kind, owner_id, stage, occurrence, outcome, block_ids_json
+         FROM thread_hook_ledger WHERE thread_id = ?1
+         ORDER BY scope_kind ASC, scope_id ASC, owner_kind ASC, owner_id ASC, stage ASC, occurrence ASC",
     )?;
     let rows = stmt.query_map(params![thread_id.as_str()], |row| {
         Ok((
@@ -542,28 +627,41 @@ fn load_thread_hook_state(
             row.get::<_, String>(1)?,
             row.get::<_, String>(2)?,
             row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, i64>(5)?,
+            row.get::<_, String>(6)?,
+            row.get::<_, String>(7)?,
         ))
     })?;
-    let mut state = agos_domain::HookStateSnapshot::new();
+    let mut records = Vec::new();
     for row in rows {
-        let (scope_kind, scope_id, key, value_json) = row?;
+        let (
+            scope_kind,
+            scope_id,
+            owner_kind,
+            owner_id,
+            stage,
+            occurrence,
+            outcome,
+            block_ids_json,
+        ) = row?;
         let scope = match scope_kind.as_str() {
-            "thread" if scope_id.is_empty() => agos_domain::HookStateScope::Thread,
-            "root_turn" => agos_domain::HookStateScope::RootTurn {
+            "thread" if scope_id.is_empty() => agos_domain::CoreHookScope::Thread,
+            "root_turn" => agos_domain::CoreHookScope::RootTurn {
                 trigger_message_id: MessageId::parse(&scope_id).map_err(|error| {
                     StorageError::corrupt(
                         Some(thread_id),
                         None,
-                        format!("invalid thread_hook_state root trigger id: {error}"),
+                        format!("invalid ledger root_turn trigger: {error}"),
                     )
                 })?,
             },
-            "message" => agos_domain::HookStateScope::Message {
+            "message" => agos_domain::CoreHookScope::Message {
                 message_id: MessageId::parse(&scope_id).map_err(|error| {
                     StorageError::corrupt(
                         Some(thread_id),
                         None,
-                        format!("invalid thread_hook_state message id: {error}"),
+                        format!("invalid ledger message id: {error}"),
                     )
                 })?,
             },
@@ -571,43 +669,185 @@ fn load_thread_hook_state(
                 return Err(StorageError::corrupt(
                     Some(thread_id),
                     None,
-                    format!("invalid thread_hook_state scope kind {other:?}"),
+                    format!("invalid ledger scope kind {other:?}"),
                 ));
             }
         };
-        let target = match &scope {
-            agos_domain::HookStateScope::Thread => None,
-            agos_domain::HookStateScope::RootTurn { trigger_message_id } => {
-                Some(trigger_message_id)
+        let owner = match owner_kind.as_str() {
+            "core" => agos_domain::CoreHookOwner::Core {
+                stage: decode_core_stage_for_query(&stage, thread_id)?,
+            },
+            "plugin" => {
+                agos_domain::PluginId::new(owner_id.clone()).map_err(|error| {
+                    StorageError::corrupt(
+                        Some(thread_id),
+                        None,
+                        format!("invalid ledger plugin id: {error}"),
+                    )
+                })?;
+                agos_domain::CoreHookOwner::Plugin {
+                    plugin_id: owner_id,
+                }
             }
-            agos_domain::HookStateScope::Message { message_id } => Some(message_id),
+            other => {
+                return Err(StorageError::corrupt(
+                    Some(thread_id),
+                    None,
+                    format!("invalid ledger owner kind {other:?}"),
+                ));
+            }
+        };
+        let stage = decode_core_stage_for_query(&stage, thread_id)?;
+        let occurrence = u32::try_from(occurrence).map_err(|_| {
+            StorageError::corrupt(
+                Some(thread_id),
+                None,
+                "invalid ledger occurrence".to_owned(),
+            )
+        })?;
+        let outcome = match outcome.as_str() {
+            "empty" => agos_domain::CoreHookOutcome::Empty,
+            "appended" => agos_domain::CoreHookOutcome::Appended,
+            "gate_proceed" => agos_domain::CoreHookOutcome::GateProceed,
+            "gate_pending" => agos_domain::CoreHookOutcome::GatePending,
+            "observed" => agos_domain::CoreHookOutcome::Observed,
+            "failed" => agos_domain::CoreHookOutcome::Failed,
+            other => {
+                return Err(StorageError::corrupt(
+                    Some(thread_id),
+                    None,
+                    format!("invalid ledger outcome {other:?}"),
+                ));
+            }
+        };
+        let block_value = crate::json::parse(&block_ids_json).map_err(|error| {
+            StorageError::corrupt(
+                Some(thread_id),
+                None,
+                format!("invalid ledger block_ids json: {error}"),
+            )
+        })?;
+        let agos_domain::JsonValue::Array(items) = block_value else {
+            return Err(StorageError::corrupt(
+                Some(thread_id),
+                None,
+                "ledger block_ids must be an array".to_owned(),
+            ));
+        };
+        let mut block_ids = Vec::new();
+        for item in items {
+            let agos_domain::JsonValue::String(id) = item else {
+                return Err(StorageError::corrupt(
+                    Some(thread_id),
+                    None,
+                    "ledger block_ids entries must be strings".to_owned(),
+                ));
+            };
+            block_ids.push(MessageId::parse(&id).map_err(|error| {
+                StorageError::corrupt(
+                    Some(thread_id),
+                    None,
+                    format!("invalid ledger block id: {error}"),
+                )
+            })?);
+        }
+        let record = agos_domain::CoreHookExecution::new(
+            scope, owner, stage, occurrence, outcome, block_ids,
+        )
+        .map_err(|error| {
+            StorageError::corrupt(
+                Some(thread_id),
+                None,
+                format!("invalid ledger record: {error}"),
+            )
+        })?;
+        records.push(record);
+    }
+    Ok(records)
+}
+
+fn validate_thread_core_targets(
+    conn: &Connection,
+    thread_id: &ThreadId,
+    ledger: &[agos_domain::CoreHookExecution],
+    state: &agos_domain::CoreThreadState,
+) -> Result<(), StorageError> {
+    for record in ledger {
+        record
+            .validate()
+            .map_err(|error| StorageError::corrupt(Some(thread_id), None, error))?;
+        let target = match &record.scope {
+            agos_domain::CoreHookScope::Thread => None,
+            agos_domain::CoreHookScope::RootTurn { trigger_message_id } => Some(trigger_message_id),
+            agos_domain::CoreHookScope::Message { message_id } => Some(message_id),
         };
         if let Some(target) = target
-            && !logical_message_exists(conn, thread_id, target)?
+            && !crate::projection::logical_message_exists(conn, thread_id, target)?
         {
             return Err(StorageError::corrupt(
                 Some(thread_id),
                 None,
-                format!("thread_hook_state scope target {target} is not in thread logical history"),
+                format!("core ledger scope target {target} is not in thread logical history"),
             ));
         }
-        let value = crate::json::parse(&value_json).map_err(|error| {
-            StorageError::corrupt(
-                Some(thread_id),
-                None,
-                format!("invalid thread_hook_state value json: {error}"),
-            )
-        })?;
-        let entry = agos_domain::HookStateEntry::new(scope, key, value).map_err(|error| {
-            StorageError::corrupt(
-                Some(thread_id),
-                None,
-                format!("invalid thread_hook_state record: {error}"),
-            )
-        })?;
-        state.insert_entry(entry);
+        for block_id in &record.block_ids {
+            if !crate::projection::logical_message_exists(conn, thread_id, block_id)? {
+                return Err(StorageError::corrupt(
+                    Some(thread_id),
+                    None,
+                    format!(
+                        "core ledger block reference {block_id} is not in thread logical history"
+                    ),
+                ));
+            }
+        }
     }
-    Ok(state)
+    state
+        .validate()
+        .map_err(|error| StorageError::corrupt(Some(thread_id), None, error))?;
+    for (user_message, context_message) in &state.error_context_attached {
+        for target in [user_message, context_message] {
+            if !crate::projection::logical_message_exists(conn, thread_id, target)? {
+                return Err(StorageError::corrupt(
+                    Some(thread_id),
+                    None,
+                    format!(
+                        "core state error_context target {target} is not in thread logical history"
+                    ),
+                ));
+            }
+        }
+    }
+    for trigger in state.restart_recovery.keys() {
+        if !crate::projection::logical_message_exists(conn, thread_id, trigger)? {
+            return Err(StorageError::corrupt(
+                Some(thread_id),
+                None,
+                format!("core state recovery trigger {trigger} is not in thread logical history"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn decode_core_stage_for_query(
+    stage: &str,
+    thread_id: &ThreadId,
+) -> Result<agos_domain::CoreHookStage, StorageError> {
+    match stage {
+        "thread_init" => Ok(agos_domain::CoreHookStage::ThreadInit),
+        "fork_init" => Ok(agos_domain::CoreHookStage::ForkInit),
+        "first_model_request" => Ok(agos_domain::CoreHookStage::FirstModelRequest),
+        "restart_recovery" => Ok(agos_domain::CoreHookStage::RestartRecovery),
+        "turn_settled" => Ok(agos_domain::CoreHookStage::TurnSettled),
+        "thread_closed" => Ok(agos_domain::CoreHookStage::ThreadClosed),
+        "inbox_delivered" => Ok(agos_domain::CoreHookStage::InboxDelivered),
+        other => Err(StorageError::corrupt(
+            Some(thread_id),
+            None,
+            format!("invalid ledger stage {other:?}"),
+        )),
+    }
 }
 
 fn load_fork_record(
@@ -1040,7 +1280,9 @@ impl Storage {
         let rows = stmt.query_map([], load_bot_record)?;
         let mut bots = Vec::new();
         for row in rows {
-            bots.push(row?);
+            let mut bot = row?;
+            bot.plugins = load_bot_plugins(&conn, &bot.bot_id)?;
+            bots.push(bot);
         }
         Ok(bots)
     }
@@ -1048,14 +1290,45 @@ impl Storage {
     /// Load one persisted Bot by identifier.
     pub fn get_bot(&self, bot_id: &BotId) -> Result<Option<BotRecord>, StorageError> {
         let conn = self.lock_conn()?;
-        conn.query_row(
-            "SELECT id, name, priority, status, created_at, created_seq
-             FROM bots WHERE id = ?1",
-            params![bot_id.as_str()],
-            load_bot_record,
-        )
-        .optional()
-        .map_err(StorageError::from)
+        let mut bot: Option<BotRecord> = conn
+            .query_row(
+                "SELECT id, name, priority, status, created_at, created_seq
+                 FROM bots WHERE id = ?1",
+                params![bot_id.as_str()],
+                load_bot_record,
+            )
+            .optional()?;
+        if let Some(bot) = &mut bot {
+            bot.plugins = load_bot_plugins(&conn, &bot.bot_id)?;
+        }
+        Ok(bot)
+    }
+
+    /// List active plugin registrations for one Bot in order.
+    pub fn list_bot_plugins(
+        &self,
+        bot_id: &BotId,
+    ) -> Result<Vec<agos_domain::BotPluginRegistration>, StorageError> {
+        let conn = self.lock_conn()?;
+        load_bot_plugins(&conn, bot_id)
+    }
+
+    /// Read the core hook execution ledger projection for one Thread.
+    pub fn thread_hook_ledger(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<Vec<agos_domain::CoreHookExecution>, StorageError> {
+        let conn = self.lock_conn()?;
+        load_thread_core_ledger(&conn, thread_id)
+    }
+
+    /// Read the core-owned structured thread state for one Thread.
+    pub fn thread_core_state(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<agos_domain::CoreThreadState, StorageError> {
+        let conn = self.lock_conn()?;
+        load_thread_core_state(&conn, thread_id)
     }
 
     /// List all persisted Threads in creation order.
@@ -1063,14 +1336,21 @@ impl Storage {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             "SELECT id, bot_id, title, parent_thread_id, priority, origin, status, head_segment_id,
-                    created_at, created_seq, tombstone_reason
+                    created_at, created_seq, tombstone_reason, created_by_plugin
              FROM threads ORDER BY rowid ASC",
         )?;
         let rows = stmt.query_map([], load_thread_record)?;
         let mut threads = Vec::new();
         for row in rows {
             let mut thread = row?;
-            thread.hook_state = load_thread_hook_state(&conn, &thread.thread_id)?;
+            thread.core_state = load_thread_core_state(&conn, &thread.thread_id)?;
+            thread.core_ledger = load_thread_core_ledger(&conn, &thread.thread_id)?;
+            validate_thread_core_targets(
+                &conn,
+                &thread.thread_id,
+                &thread.core_ledger,
+                &thread.core_state,
+            )?;
             threads.push(thread);
         }
         Ok(threads)
@@ -1082,14 +1362,21 @@ impl Storage {
         let mut thread: Option<ThreadRecord> = conn
             .query_row(
                 "SELECT id, bot_id, title, parent_thread_id, priority, origin, status, head_segment_id,
-                        created_at, created_seq, tombstone_reason
+                        created_at, created_seq, tombstone_reason, created_by_plugin
                  FROM threads WHERE id = ?1",
                 params![thread_id.as_str()],
                 load_thread_record,
             )
             .optional()?;
         if let Some(thread) = &mut thread {
-            thread.hook_state = load_thread_hook_state(&conn, &thread.thread_id)?;
+            thread.core_state = load_thread_core_state(&conn, &thread.thread_id)?;
+            thread.core_ledger = load_thread_core_ledger(&conn, &thread.thread_id)?;
+            validate_thread_core_targets(
+                &conn,
+                &thread.thread_id,
+                &thread.core_ledger,
+                &thread.core_state,
+            )?;
         }
         Ok(thread)
     }
@@ -1243,7 +1530,7 @@ impl Storage {
         let thread = conn
             .query_row(
                 "SELECT id, bot_id, title, parent_thread_id, priority, origin, status, head_segment_id,
-                        created_at, created_seq, tombstone_reason
+                        created_at, created_seq, tombstone_reason, created_by_plugin
                  FROM threads WHERE id = ?1",
                 params![thread_id.as_str()],
                 load_thread_record,
@@ -1299,6 +1586,9 @@ impl Storage {
         let terminal_error = terminal_error_from_actions(&own_actions);
         let all_actions = chain_actions(&conn, &segments)?;
         let logical_terminal_error = terminal_error_from_actions(&all_actions);
+        let core_state = load_thread_core_state(&conn, thread_id)?;
+        let core_ledger = load_thread_core_ledger(&conn, thread_id)?;
+        validate_thread_core_targets(&conn, thread_id, &core_ledger, &core_state)?;
         Ok(ThreadRecoverySnapshot {
             bot_id: thread.bot_id,
             thread_id: thread.thread_id,
@@ -1321,7 +1611,9 @@ impl Storage {
             logical_terminal_error,
             interrupted_suspended,
             steer_changed_inbox_ids,
-            hook_state: load_thread_hook_state(&conn, thread_id)?,
+            created_by_plugin: thread.created_by_plugin,
+            core_state,
+            core_ledger,
         })
     }
 
@@ -1334,7 +1626,7 @@ impl Storage {
         let thread = conn
             .query_row(
                 "SELECT id, bot_id, title, parent_thread_id, priority, origin, status, head_segment_id,
-                        created_at, created_seq, tombstone_reason
+                        created_at, created_seq, tombstone_reason, created_by_plugin
                  FROM threads WHERE id = ?1",
                 params![thread_id.as_str()],
                 load_thread_record,
@@ -1345,13 +1637,16 @@ impl Storage {
                 id: thread_id.to_string(),
             })?;
         let fork = load_fork_record(&conn, thread_id)?.map(|record| record.to_restore());
-        let hook_state = load_thread_hook_state(&conn, thread_id)?;
+        let core_state = load_thread_core_state(&conn, thread_id)?;
+        let core_ledger = load_thread_core_ledger(&conn, thread_id)?;
+        validate_thread_core_targets(&conn, thread_id, &core_ledger, &core_state)?;
         Ok(ThreadRestoreInput {
             bot_id: thread.bot_id,
             thread_id: thread.thread_id,
             head_segment_id: thread.head_segment_id,
             fork,
-            hook_state,
+            core_ledger,
+            core_state,
         })
     }
 

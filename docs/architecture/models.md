@@ -89,7 +89,7 @@
 
 ## 实现入口
 
-- `agos-model`（`Spec: docs/architecture/models.md`）：中性类型/trait/取消/Mock/投影 helper/核心 10 类与 Plugin 信封归一化、通用净化与渲染/归一化与指纹。当前 S8 基线仍按 14 类（含 memory 4 类）与核心内部 HookState 实现；P1b 引入 `SpecialKind::Plugin` 通用信封与未知容忍，P2 将 memory 4 类迁为 Plugin 块并删除核心 4 类/marker/render helper，P3/P4 完成投影/缓存/抓包验收。
+- `agos-model`（`Spec: docs/architecture/models.md`）：中性类型/trait/取消/Mock/投影 helper/核心 10 类与 Plugin 信封归一化、通用净化与渲染/归一化与指纹。当前 P1a 基线仍按 14 类（含 memory 4 类）实现；P1b 引入 `SpecialKind::Plugin` 通用信封与未知容忍，P2 将 memory 4 类迁为 Plugin 块并删除核心 4 类/marker/render helper，P3/P4 完成投影/缓存/抓包验收。
 - `agos-model-rig`（`Spec: docs/architecture/models.md`）：真实驱动适配已实现离线的转换/流归一化/错误映射/取消/共享 runtime 与 provider 缓存前缀分析（`src/{config,error,mapping,cache,runtime,stream}.rs`）；S6b 已在 `agos-server` 组合根按 config 构造并注入（构造失败显式报错，key 经 env/key_file 解析不落日志/Debug）；S7 live 验证留后续切片；P1b/P2 适配 Plugin 块渲染与未知旧块通用投影，P4 抓包核对。
 
 ## 待定问题

@@ -3,7 +3,7 @@
 本目录是 Agos 当前设计的唯一规范来源。代码、测试与提交说明必须与本目录一致。
 本文件是维护者的操作手册：文档地图、维护规则与校验方式。
 
-当前状态：**P0 完成文档、15-crate 骨架与门禁重建；S1–S8 已合入 `main`（基线 `acd41e2`）**；插件重构（S9/P0–P4）按 [`roadmap.md`](roadmap.md) 推进，架构规范以 `plugins.md` 及各归属文档的 v4 目标为准。旧基线 `main` 的 `17b863b` 已打 tag `m2-final`。
+当前状态：**P0 文档与门禁完成；S1–S8 已合入 `main`（基线 `acd41e2`）；P1a（`agos-plugin` 最小框架/核心账本/核心状态/动态 generation/线程 lifecycle hooks/薄 tools+memory 适配器）已落地**；P1b–P4 按 [`roadmap.md`](roadmap.md) 推进，架构规范以 `plugins.md` 及各归属文档的 v4 目标为准。旧基线 `main` 的 `17b863b` 已打 tag `m2-final`。
 
 ## 文档模型与权威顺序
 
@@ -31,10 +31,10 @@
 | [`architecture/persistence.md`](architecture/persistence.md) | 领域事件模型（信封/批次/payload/durable 与 volatile，含核心账本/Bot 插件注册事件）、订阅契约、`event_log` 与共享段链存储 schema、核心账本投影与核心状态表、Bot 插件注册投影、同步入队与有界 FIFO writer、fail-stop degraded、投影重建、启动恢复、fork 存储、Plugin 块严格 codec |
 | [`architecture/models.md`](architecture/models.md) | `ModelDriver` 边界、`agos-model`/`agos-model-rig` 划分、`ModelInput`/`ModelEvent`/`ModelError`/取消、Mock、canonical special block（核心 10 类 + `Plugin` 信封）表示/投影/净化/marker/未知容忍、静态 `SystemSection`、归一化与指纹、缓存前缀、真实驱动 |
 | [`architecture/tools.md`](architecture/tools.md) | `ToolSpec`/`ToolPolicy`、工具注册与单一 owner、派发与幂等、Job/wait/subagent、waitability、工具权限/失效/后台快照/未完成调用核心 special block、通知、fake 边界、只读服务适配器、tools 插件化后的职责与只读 ledger 恢复 |
-| [`architecture/memory-store.md`](architecture/memory-store.md) | memory 插件（`agos-plugin-memory`，P2 起）的存储面：`(Bot,memory)` 目录/保留文件布局与格式、journal/state、单写者与原子提交、保护/版本/evidence、degraded 页、Bot memory revision 与变更历史、无 HookState 的同步位置推导（最新块/目录基线/共享前缀）、插件生命周期/恢复/降级、`MemoryConfig`/`MemorySubsystem` |
+| [`architecture/memory-store.md`](architecture/memory-store.md) | memory 插件（`agos-plugin-memory`，P2 起）的存储面：`(Bot,memory)` 目录/保留文件布局与格式、journal/state、单写者与原子提交、保护/版本/evidence、degraded 页、Bot memory revision 与变更历史、同步位置由最新块/目录基线/共享前缀推导、插件生命周期/恢复/降级、`MemoryConfig`/`MemorySubsystem` |
 | [`architecture/memory-retrieval.md`](architecture/memory-retrieval.md) | memory 插件启动对账与 owned tasks、recall、collector、tidy、memory 4 类 `PluginBlock` 契约（context/change/task_instruction/correction）、静态 usage/4 只读工具 Bot 级全局、仅 User 源线程 lifecycle 注册动态 hooks、special block 过滤、prompt 资产与版本、指标/bench 适配 |
 | [`architecture/protocol.md`](architecture/protocol.md) | JSON-RPC 2.0 + NDJSON 线格式、v0 方法表与错误码、UDS 与 EventHub、volatile 订阅与快照对账、Internal 过滤、组合历史、client/CLI 表面 |
-| [`architecture/repository.md`](architecture/repository.md) | workspace 与 15-crate 当前地图、planned `agos-plugin`/`agos-plugin-memory` 与 `agos-bot`/`agos-tools` 归属、L0/L1/L2 依赖矩阵与禁止边、类型/trait 唯一定义点、`std::fs` 归属/禁词范围、工具链与 MSRV、门禁脚本/xtask/CI |
+| [`architecture/repository.md`](architecture/repository.md) | workspace 与 16-crate 当前地图（含 `agos-plugin`）、planned `agos-plugin-memory` 与 `agos-bot`/`agos-tools` 归属、L0/L1/L2 依赖矩阵与禁止边、类型/trait 唯一定义点、`std::fs` 归属/禁词范围、工具链与 MSRV、门禁脚本/xtask/CI |
 | [`architecture/testing.md`](architecture/testing.md) | 测试布局、确定性 Mock 与夹具、INV 引用规则、崩溃/恢复/性能/防作弊验证、S9/P0–P4 插件重构测试矩阵、检查命令与验收门槛 |
 | [`roadmap.md`](roadmap.md) | v0 范围、非目标、P0–S8 切片内容与验收（S8 已合）、S9/P0–P4 插件重构范围/验收与旧概念清理清单 |
 

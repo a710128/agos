@@ -5,22 +5,22 @@
 use crate::adapters::{
     DeferredThreadService, StorageHookLedger, StorageIdempotencyGuard, ToolKernelSink,
 };
-use crate::config::{ModelEndpointConfig, ModelKind, ServerConfig};
-use agos_bot::MemorySubsystem;
-use agos_domain::{DeterministicIdGenerator, IdGenerator};
-use agos_kernel::{
-    ContextHook, ExtensionRuntime, Kernel, KernelHooks, KernelPorts, LifecycleObserver,
-    RuntimeHostConfig, ToolSource,
-};
+use crate::config::{ModelEndpointConfig, ModelKind, PluginsSettings, ServerConfig};
+use agos_bot::{MemoryPluginFactory, MemorySubsystem};
+use agos_domain::{BotPluginRegistration, DeterministicIdGenerator, IdGenerator, JsonValue};
+use agos_kernel::{Kernel, KernelPorts, RuntimeHostConfig};
 use agos_model::{MockDriver, MockScript, ModelDriver};
 use agos_model_rig::{ModelRigConfig, RigProvider, build_rig_driver};
+use agos_plugin::{PluginFactory, PluginRegistry};
 use agos_runtime_host::{HostClock, SystemClock};
 use agos_scheduler::{ModelPoolSpec, SchedulerConfig};
 use agos_storage::{Storage, StorageHandle, StorageOptions};
 use agos_thread::HistorySource;
 use agos_tools::{
-    DispatchEnv, RetentionPolicy, ToolRuntime, register_subagent_tool, register_wait_tool,
+    DispatchEnv, RetentionPolicy, ToolRuntime, ToolsPluginFactory, register_subagent_tool,
+    register_wait_tool,
 };
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
@@ -184,6 +184,7 @@ impl ServerBuilder {
             Arc::clone(&ids),
             runtime_config,
         )
+        .with_plugin_data_root(self.config.home.clone())
         .with_background_driver(background_driver)
         .map_err(|error| ServerError::Kernel(error.to_string()))?;
         let hook_host = ports.hook_host();
@@ -233,31 +234,18 @@ impl ServerBuilder {
             None
         };
 
-        let mut context_hooks: Vec<Arc<dyn ContextHook>> =
-            vec![Arc::clone(&tools) as Arc<dyn ContextHook>];
-        let mut tool_hooks: Vec<Arc<dyn ToolSource>> =
-            vec![Arc::clone(&tools) as Arc<dyn ToolSource>];
-        let mut lifecycle_hooks: Vec<Arc<dyn LifecycleObserver>> =
-            vec![Arc::clone(&tools) as Arc<dyn LifecycleObserver>];
-        let mut pre_response_gates = Vec::new();
-        let mut extension_runtimes: Vec<Arc<dyn ExtensionRuntime>> =
-            vec![Arc::clone(&tools) as Arc<dyn ExtensionRuntime>];
+        // Composition-root canonical order: tools factory first, memory second.
+        let mut factories: Vec<Arc<dyn PluginFactory>> =
+            vec![ToolsPluginFactory::shared(Arc::clone(&tools))];
         if let Some(memory) = &memory {
-            context_hooks.extend(memory.context_hooks());
-            tool_hooks.extend(memory.tool_hooks());
-            lifecycle_hooks.extend(memory.lifecycle_hooks());
-            pre_response_gates.extend(memory.pre_response_gate());
-            extension_runtimes.push(memory.runtime());
+            factories.push(MemoryPluginFactory::shared(Arc::clone(memory)));
         }
-        let hooks = KernelHooks {
-            context_hooks,
-            tool_hooks,
-            lifecycle_hooks,
-            pre_response_gates,
-            extension_runtimes,
-        };
+        let defaults = default_plugin_registrations(&factories, &self.config.plugins)?;
+        let ports = ports.with_default_plugins(defaults);
+        let registry = PluginRegistry::try_from_factories(factories)
+            .map_err(|error| ServerError::Kernel(error.to_string()))?;
         let kernel = Arc::new(
-            Kernel::assemble(ports, hooks)
+            Kernel::assemble(ports, registry)
                 .map_err(|error| ServerError::Kernel(error.to_string()))?,
         );
         deferred_thread_service.bind(&kernel);
@@ -270,6 +258,45 @@ impl ServerBuilder {
             clock: clock_for_server,
         })
     }
+}
+
+fn default_plugin_registrations(
+    factories: &[Arc<dyn PluginFactory>],
+    settings: &PluginsSettings,
+) -> Result<Vec<BotPluginRegistration>, ServerError> {
+    let mut registrations = Vec::with_capacity(factories.len());
+    let mut known = BTreeSet::new();
+    for factory in factories {
+        let manifest = factory.manifest();
+        known.insert(manifest.id.as_str().to_owned());
+    }
+    for configured in settings.defaults.keys() {
+        if !known.contains(configured) {
+            return Err(ServerError::Config(format!(
+                "plugins.defaults references unknown compiled plugin factory {configured}"
+            )));
+        }
+    }
+    for factory in factories {
+        let manifest = factory.manifest();
+        let config = if settings.defaults.is_empty() {
+            JsonValue::Object(Default::default())
+        } else {
+            let Some(config) = settings.defaults.get(manifest.id.as_str()) else {
+                continue;
+            };
+            config.clone()
+        };
+        factory
+            .validate_config(&config)
+            .map_err(|error| ServerError::Config(format!("plugin {}: {error}", manifest.id)))?;
+        registrations.push(BotPluginRegistration::new(
+            manifest.id.clone(),
+            manifest.version,
+            config,
+        ));
+    }
+    Ok(registrations)
 }
 
 fn default_ids() -> Arc<dyn IdGenerator> {

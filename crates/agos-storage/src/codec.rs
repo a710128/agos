@@ -8,21 +8,24 @@
 use crate::error::StorageError;
 use crate::json;
 use agos_domain::events::{
-    BotCreatedPayload, BotDeletedPayload, ExecutionInterruptedPayload, InboxCancelReason,
-    InboxCancelledPayload, InboxDeliveredPayload, InboxDeliveryChangedPayload,
-    InboxEnqueuedPayload, JobBackgroundedPayload, JobCompletedPayload, JobStartedPayload,
-    JobWaitConsumedPayload, ModelFailedPayload, ModelRequestedPayload, ModelRespondedPayload,
-    StepCheckpointedPayload, ThreadCreatedPayload, ThreadDeletedPayload, ThreadForkedPayload,
-    ThreadHookStateUpdatedPayload, ThreadTerminatedPayload, ToolCallCompletedPayload,
-    ToolCallFailedPayload, ToolCallStartedPayload, ToolCompletedStatus, ToolProgressPayload,
-    TurnBlockStartedPayload, TurnCompletedPayload, TurnFailedPayload, TurnResumedPayload,
-    TurnStartedPayload, TurnTextDeltaPayload,
+    BotCreatedPayload, BotDeletedPayload, BotPluginRegisteredPayload, BotPluginUnregisteredPayload,
+    ExecutionInterruptedPayload, InboxCancelReason, InboxCancelledPayload, InboxDeliveredPayload,
+    InboxDeliveryChangedPayload, InboxEnqueuedPayload, JobBackgroundedPayload, JobCompletedPayload,
+    JobStartedPayload, JobWaitConsumedPayload, ModelFailedPayload, ModelRequestedPayload,
+    ModelRespondedPayload, StepCheckpointedPayload, ThreadCreatedPayload, ThreadDeletedPayload,
+    ThreadForkedPayload, ThreadTerminatedPayload, ToolCallCompletedPayload, ToolCallFailedPayload,
+    ToolCallStartedPayload, ToolCompletedStatus, ToolProgressPayload, TurnBlockStartedPayload,
+    TurnCompletedPayload, TurnFailedPayload, TurnResumedPayload, TurnStartedPayload,
+    TurnTextDeltaPayload,
 };
 use agos_domain::{
-    ContentBlock, Delivery, EventKind, EventPayload, FinishReason, HookStateScope, InboxItem,
-    ItemType, JobSnapshot, JobStatus, JobType, JsonValue, Message, MessageId, MessageSource,
-    Provenance, SegmentId, SpecialBlock, TerminalErrorRef, ThreadId, ThreadOrigin, Timestamp,
-    ToolCallId, TurnId, validate_special_inbox_item, validate_special_message,
+    BotPluginRegistration, ContentBlock, CoreHookExecution, CoreHookOutcome, CoreHookOwner,
+    CoreHookScope, CoreHookStage, CorePermissionsState, CoreThreadState, CoreToolUnavailableState,
+    Delivery, EventKind, EventPayload, FinishReason, InboxItem, ItemType, JobSnapshot, JobStatus,
+    JobType, JsonValue, Message, MessageId, MessageSource, PluginId, PluginVersion, Provenance,
+    SegmentId, SpecialBlock, TerminalErrorRef, ThreadCoreStateUpdatedPayload, ThreadId,
+    ThreadOrigin, Timestamp, ToolCallId, ToolUnavailableStatus, TurnId,
+    validate_special_inbox_item, validate_special_message,
 };
 use std::collections::BTreeMap;
 
@@ -76,39 +79,81 @@ fn ensure_object_fields(
     Ok(())
 }
 
-fn encode_hook_state_scope(scope: &HookStateScope) -> JsonValue {
+fn encode_plugin_version(version: &PluginVersion) -> JsonValue {
+    object(vec![
+        ("major", JsonValue::Unsigned(u64::from(version.major))),
+        ("minor", JsonValue::Unsigned(u64::from(version.minor))),
+        ("patch", JsonValue::Unsigned(u64::from(version.patch))),
+    ])
+}
+
+fn decode_plugin_version(value: &JsonValue) -> Result<PluginVersion, StorageError> {
+    ensure_object_fields(value, &["major", "minor", "patch"], "plugin version")?;
+    let major = u64_field(value, "major")?;
+    let minor = u64_field(value, "minor")?;
+    let patch = u64_field(value, "patch")?;
+    let to_u16 = |value: u64, name: &str| {
+        u16::try_from(value)
+            .map_err(|_| StorageError::InvalidEvent(format!("plugin version {name} overflow")))
+    };
+    Ok(PluginVersion::new(
+        to_u16(major, "major")?,
+        to_u16(minor, "minor")?,
+        to_u16(patch, "patch")?,
+    ))
+}
+
+fn encode_plugin_registration(reg: &BotPluginRegistration) -> JsonValue {
+    object(vec![
+        ("plugin_id", s(reg.plugin_id.as_str())),
+        ("version", encode_plugin_version(&reg.version)),
+        ("config", reg.config.clone()),
+    ])
+}
+
+fn decode_plugin_registration(value: &JsonValue) -> Result<BotPluginRegistration, StorageError> {
+    ensure_object_fields(
+        value,
+        &["plugin_id", "version", "config"],
+        "bot plugin registration",
+    )?;
+    let plugin_id = PluginId::new(str_field(value, "plugin_id")?)
+        .map_err(|error| StorageError::InvalidEvent(error.to_string()))?;
+    let version = decode_plugin_version(field(value, "version")?)?;
+    let config = field(value, "config")?.clone();
+    let reg = BotPluginRegistration::new(plugin_id, version, config);
+    reg.validate().map_err(StorageError::InvalidEvent)?;
+    Ok(reg)
+}
+
+fn encode_core_hook_scope(scope: &CoreHookScope) -> JsonValue {
     match scope {
-        HookStateScope::Thread => object(vec![("kind", s("thread"))]),
-        HookStateScope::RootTurn { trigger_message_id } => object(vec![
+        CoreHookScope::Thread => object(vec![("kind", s("thread"))]),
+        CoreHookScope::RootTurn { trigger_message_id } => object(vec![
             ("kind", s("root_turn")),
             ("trigger_message_id", id_value(trigger_message_id.as_str())),
         ]),
-        HookStateScope::Message { message_id } => object(vec![
+        CoreHookScope::Message { message_id } => object(vec![
             ("kind", s("message")),
             ("message_id", id_value(message_id.as_str())),
         ]),
     }
 }
 
-fn decode_hook_state_scope(value: &JsonValue) -> Result<HookStateScope, StorageError> {
-    ensure_object_fields(
-        value,
-        &["kind", "trigger_message_id", "message_id"],
-        "hook state scope",
-    )?;
+fn decode_core_hook_scope(value: &JsonValue) -> Result<CoreHookScope, StorageError> {
     let kind = str_field(value, "kind")?;
     match kind.as_str() {
         "thread" => {
-            ensure_object_fields(value, &["kind"], "thread hook state scope")?;
-            Ok(HookStateScope::Thread)
+            ensure_object_fields(value, &["kind"], "thread core hook scope")?;
+            Ok(CoreHookScope::Thread)
         }
         "root_turn" => {
             ensure_object_fields(
                 value,
                 &["kind", "trigger_message_id"],
-                "root_turn hook state scope",
+                "root_turn core hook scope",
             )?;
-            Ok(HookStateScope::RootTurn {
+            Ok(CoreHookScope::RootTurn {
                 trigger_message_id: parse_message_id(
                     field(value, "trigger_message_id")?,
                     "trigger_message_id",
@@ -116,15 +161,342 @@ fn decode_hook_state_scope(value: &JsonValue) -> Result<HookStateScope, StorageE
             })
         }
         "message" => {
-            ensure_object_fields(value, &["kind", "message_id"], "message hook state scope")?;
-            Ok(HookStateScope::Message {
+            ensure_object_fields(value, &["kind", "message_id"], "message core hook scope")?;
+            Ok(CoreHookScope::Message {
                 message_id: parse_message_id(field(value, "message_id")?, "message_id")?,
             })
         }
         other => Err(StorageError::InvalidEvent(format!(
-            "unknown hook state scope kind {other:?}"
+            "unknown core hook scope kind {other:?}"
         ))),
     }
+}
+
+fn decode_core_hook_stage(value: &str) -> Result<CoreHookStage, StorageError> {
+    match value {
+        "thread_init" => Ok(CoreHookStage::ThreadInit),
+        "fork_init" => Ok(CoreHookStage::ForkInit),
+        "first_model_request" => Ok(CoreHookStage::FirstModelRequest),
+        "restart_recovery" => Ok(CoreHookStage::RestartRecovery),
+        "turn_settled" => Ok(CoreHookStage::TurnSettled),
+        "thread_closed" => Ok(CoreHookStage::ThreadClosed),
+        "inbox_delivered" => Ok(CoreHookStage::InboxDelivered),
+        other => Err(StorageError::InvalidEvent(format!(
+            "unknown core hook stage {other:?}"
+        ))),
+    }
+}
+
+fn decode_core_hook_outcome(value: &str) -> Result<CoreHookOutcome, StorageError> {
+    match value {
+        "empty" => Ok(CoreHookOutcome::Empty),
+        "appended" => Ok(CoreHookOutcome::Appended),
+        "gate_proceed" => Ok(CoreHookOutcome::GateProceed),
+        "gate_pending" => Ok(CoreHookOutcome::GatePending),
+        "observed" => Ok(CoreHookOutcome::Observed),
+        "failed" => Ok(CoreHookOutcome::Failed),
+        other => Err(StorageError::InvalidEvent(format!(
+            "unknown core hook outcome {other:?}"
+        ))),
+    }
+}
+
+fn encode_core_hook_owner(owner: &CoreHookOwner) -> JsonValue {
+    match owner {
+        CoreHookOwner::Core { stage } => {
+            object(vec![("kind", s("core")), ("stage", s(stage.as_str()))])
+        }
+        CoreHookOwner::Plugin { plugin_id } => {
+            object(vec![("kind", s("plugin")), ("plugin_id", s(plugin_id))])
+        }
+    }
+}
+
+fn decode_core_hook_owner(value: &JsonValue) -> Result<CoreHookOwner, StorageError> {
+    let kind = str_field(value, "kind")?;
+    match kind.as_str() {
+        "core" => {
+            ensure_object_fields(value, &["kind", "stage"], "core hook owner")?;
+            Ok(CoreHookOwner::Core {
+                stage: decode_core_hook_stage(&str_field(value, "stage")?)?,
+            })
+        }
+        "plugin" => {
+            ensure_object_fields(value, &["kind", "plugin_id"], "plugin hook owner")?;
+            let plugin_id = str_field(value, "plugin_id")?;
+            PluginId::new(plugin_id.clone())
+                .map_err(|error| StorageError::InvalidEvent(error.to_string()))?;
+            Ok(CoreHookOwner::Plugin { plugin_id })
+        }
+        other => Err(StorageError::InvalidEvent(format!(
+            "unknown core hook owner kind {other:?}"
+        ))),
+    }
+}
+
+fn encode_core_hook_execution(execution: &CoreHookExecution) -> JsonValue {
+    object(vec![
+        ("scope", encode_core_hook_scope(&execution.scope)),
+        ("owner", encode_core_hook_owner(&execution.owner)),
+        ("stage", s(execution.stage.as_str())),
+        (
+            "occurrence",
+            JsonValue::Unsigned(u64::from(execution.occurrence)),
+        ),
+        ("outcome", s(execution.outcome.as_str())),
+        (
+            "block_ids",
+            JsonValue::Array(
+                execution
+                    .block_ids
+                    .iter()
+                    .map(|id| s(id.as_str()))
+                    .collect(),
+            ),
+        ),
+    ])
+}
+
+fn decode_core_hook_execution(value: &JsonValue) -> Result<CoreHookExecution, StorageError> {
+    ensure_object_fields(
+        value,
+        &[
+            "scope",
+            "owner",
+            "stage",
+            "occurrence",
+            "outcome",
+            "block_ids",
+        ],
+        "thread.hook_executed",
+    )?;
+    let scope = decode_core_hook_scope(field(value, "scope")?)?;
+    let owner = decode_core_hook_owner(field(value, "owner")?)?;
+    let stage = decode_core_hook_stage(&str_field(value, "stage")?)?;
+    let occurrence = u32_field(value, "occurrence")?;
+    let outcome = decode_core_hook_outcome(&str_field(value, "outcome")?)?;
+    let block_ids = array_field(value, "block_ids")?
+        .iter()
+        .map(|item| parse_message_id(item, "block_ids"))
+        .collect::<Result<Vec<_>, _>>()?;
+    CoreHookExecution::new(scope, owner, stage, occurrence, outcome, block_ids)
+        .map_err(StorageError::InvalidEvent)
+}
+
+fn encode_core_thread_state(state: &CoreThreadState) -> JsonValue {
+    let mut map = BTreeMap::new();
+    if let Some(permissions) = &state.permissions {
+        map.insert(
+            "permissions".to_owned(),
+            object(vec![
+                (
+                    "allowed",
+                    JsonValue::Array(permissions.allowed.iter().map(|name| s(name)).collect()),
+                ),
+                ("applied", JsonValue::Bool(permissions.applied)),
+                (
+                    "forbidden",
+                    JsonValue::Array(permissions.forbidden.iter().map(|name| s(name)).collect()),
+                ),
+            ]),
+        );
+    }
+    if let Some(unavailable) = &state.tool_unavailable {
+        map.insert(
+            "tool_unavailable".to_owned(),
+            object(vec![
+                ("digest", s(&unavailable.digest)),
+                ("status", s(unavailable.status.as_str())),
+                (
+                    "tools",
+                    JsonValue::Array(unavailable.tools.iter().map(|name| s(name)).collect()),
+                ),
+            ]),
+        );
+    }
+    if !state.error_context_attached.is_empty() {
+        map.insert(
+            "error_context_attached".to_owned(),
+            JsonValue::Object(
+                state
+                    .error_context_attached
+                    .iter()
+                    .map(|(user, context)| {
+                        (
+                            user.as_str().to_owned(),
+                            JsonValue::String(context.as_str().to_owned()),
+                        )
+                    })
+                    .collect(),
+            ),
+        );
+    }
+    if !state.restart_recovery.is_empty() {
+        map.insert(
+            "restart_recovery".to_owned(),
+            JsonValue::Object(
+                state
+                    .restart_recovery
+                    .iter()
+                    .map(|(trigger, count)| {
+                        (
+                            trigger.as_str().to_owned(),
+                            JsonValue::Unsigned(u64::from(*count)),
+                        )
+                    })
+                    .collect(),
+            ),
+        );
+    }
+    JsonValue::Object(map)
+}
+
+fn decode_core_thread_state(value: &JsonValue) -> Result<CoreThreadState, StorageError> {
+    let JsonValue::Object(map) = value else {
+        return Err(StorageError::InvalidEvent(
+            "core state must be a JSON object".to_owned(),
+        ));
+    };
+    for key in map.keys() {
+        if !matches!(
+            key.as_str(),
+            "permissions" | "tool_unavailable" | "error_context_attached" | "restart_recovery"
+        ) {
+            return Err(StorageError::InvalidEvent(format!(
+                "unknown core state field {key:?}"
+            )));
+        }
+    }
+    let permissions = match map.get("permissions") {
+        None => None,
+        Some(value) => {
+            ensure_object_fields(
+                value,
+                &["allowed", "applied", "forbidden"],
+                "core permissions",
+            )?;
+            let parse_names = |name: &str| -> Result<Vec<String>, StorageError> {
+                array_field(value, name)?
+                    .iter()
+                    .map(|item| match item {
+                        JsonValue::String(text) => Ok(text.clone()),
+                        _ => Err(StorageError::InvalidEvent(format!(
+                            "core permissions {name} must contain strings"
+                        ))),
+                    })
+                    .collect()
+            };
+            Some(CorePermissionsState {
+                allowed: parse_names("allowed")?,
+                forbidden: parse_names("forbidden")?,
+                applied: bool_field(value, "applied")?,
+            })
+        }
+    };
+    let tool_unavailable = match map.get("tool_unavailable") {
+        None => None,
+        Some(value) => {
+            ensure_object_fields(
+                value,
+                &["digest", "status", "tools"],
+                "core tool_unavailable",
+            )?;
+            let status = match str_field(value, "status")?.as_str() {
+                "unavailable" => ToolUnavailableStatus::Unavailable,
+                "available" => ToolUnavailableStatus::Available,
+                other => {
+                    return Err(StorageError::InvalidEvent(format!(
+                        "invalid core tool_unavailable status {other:?}"
+                    )));
+                }
+            };
+            let tools = array_field(value, "tools")?
+                .iter()
+                .map(|item| match item {
+                    JsonValue::String(text) => Ok(text.clone()),
+                    _ => Err(StorageError::InvalidEvent(
+                        "core tool_unavailable tools must be strings".to_owned(),
+                    )),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Some(CoreToolUnavailableState {
+                status,
+                tools,
+                digest: str_field(value, "digest")?,
+            })
+        }
+    };
+    let mut error_context_attached = BTreeMap::new();
+    if let Some(value) = map.get("error_context_attached") {
+        let JsonValue::Object(entries) = value else {
+            return Err(StorageError::InvalidEvent(
+                "core error_context_attached must be an object".to_owned(),
+            ));
+        };
+        for (user, context) in entries {
+            let JsonValue::String(context) = context else {
+                return Err(StorageError::InvalidEvent(
+                    "core error_context_attached values must be message ids".to_owned(),
+                ));
+            };
+            error_context_attached.insert(
+                parse_message_id(&JsonValue::String(user.clone()), "error_context_attached")?,
+                parse_message_id(
+                    &JsonValue::String(context.clone()),
+                    "error_context_attached",
+                )?,
+            );
+        }
+    }
+    let mut restart_recovery = BTreeMap::new();
+    if let Some(value) = map.get("restart_recovery") {
+        let JsonValue::Object(entries) = value else {
+            return Err(StorageError::InvalidEvent(
+                "core restart_recovery must be an object".to_owned(),
+            ));
+        };
+        for (trigger, count) in entries {
+            let count = match count {
+                JsonValue::Unsigned(value) => u32::try_from(*value).map_err(|_| {
+                    StorageError::InvalidEvent("core restart_recovery count overflow".to_owned())
+                })?,
+                JsonValue::Integer(value) if *value >= 0 => {
+                    u32::try_from(*value).map_err(|_| {
+                        StorageError::InvalidEvent(
+                            "core restart_recovery count overflow".to_owned(),
+                        )
+                    })?
+                }
+                _ => {
+                    return Err(StorageError::InvalidEvent(
+                        "core restart_recovery count must be an integer".to_owned(),
+                    ));
+                }
+            };
+            restart_recovery.insert(
+                parse_message_id(&JsonValue::String(trigger.clone()), "restart_recovery")?,
+                count,
+            );
+        }
+    }
+    let state = CoreThreadState {
+        permissions,
+        tool_unavailable,
+        error_context_attached,
+        restart_recovery,
+    };
+    state.validate().map_err(StorageError::InvalidEvent)?;
+    Ok(state)
+}
+
+pub(crate) fn encode_core_thread_state_value(state: &CoreThreadState) -> JsonValue {
+    encode_core_thread_state(state)
+}
+
+pub(crate) fn decode_core_thread_state_value(
+    value: &JsonValue,
+) -> Result<CoreThreadState, StorageError> {
+    decode_core_thread_state(value)
 }
 
 fn field<'a>(value: &'a JsonValue, name: &str) -> Result<&'a JsonValue, StorageError> {
@@ -756,13 +1128,32 @@ pub(crate) fn encode_payload(payload: &EventPayload) -> JsonValue {
         EventPayload::BotCreated(payload) => object(vec![
             ("name", opt_s(&payload.name)),
             ("priority", JsonValue::Unsigned(u64::from(payload.priority))),
+            (
+                "plugins",
+                JsonValue::Array(
+                    payload
+                        .plugins
+                        .iter()
+                        .map(encode_plugin_registration)
+                        .collect(),
+                ),
+            ),
         ]),
         EventPayload::BotDeleted(payload) => object(vec![("reason", opt_s(&payload.reason))]),
+        EventPayload::BotPluginRegistered(payload) => object(vec![
+            ("plugin_id", s(payload.plugin_id.as_str())),
+            ("version", encode_plugin_version(&payload.version)),
+            ("config", payload.config.clone()),
+        ]),
+        EventPayload::BotPluginUnregistered(payload) => {
+            object(vec![("plugin_id", s(payload.plugin_id.as_str()))])
+        }
         EventPayload::ThreadCreated(payload) => object(vec![
             ("title", opt_s(&payload.title)),
             ("parent_thread_id", opt_id(&payload.parent_thread_id)),
             ("priority", JsonValue::Unsigned(u64::from(payload.priority))),
             ("origin", s(payload.origin.as_str())),
+            ("created_by_plugin", opt_id(&payload.created_by_plugin)),
         ]),
         EventPayload::ThreadForked(payload) => object(vec![
             (
@@ -784,11 +1175,10 @@ pub(crate) fn encode_payload(payload: &EventPayload) -> JsonValue {
                 ),
             ),
         ]),
-        EventPayload::ThreadHookStateUpdated(payload) => object(vec![
-            ("scope", encode_hook_state_scope(&payload.scope)),
-            ("key", s(&payload.key)),
-            ("value", payload.value.clone()),
-        ]),
+        EventPayload::ThreadHookExecuted(payload) => encode_core_hook_execution(payload),
+        EventPayload::ThreadCoreStateUpdated(payload) => {
+            object(vec![("state", encode_core_thread_state(&payload.state))])
+        }
         EventPayload::ThreadTerminated(payload) => object(vec![
             ("reason", opt_s(&payload.reason)),
             (
@@ -1028,19 +1418,68 @@ pub(crate) fn decode_payload(
     value: &JsonValue,
 ) -> Result<EventPayload, StorageError> {
     let payload = match kind {
-        EventKind::BotCreated => EventPayload::BotCreated(BotCreatedPayload {
-            name: opt_str_field(value, "name")?,
-            priority: u8_field(value, "priority")?,
-        }),
+        EventKind::BotCreated => {
+            let plugins = match opt_array_field(value, "plugins")? {
+                [] => Vec::new(),
+                items => items
+                    .iter()
+                    .map(decode_plugin_registration)
+                    .collect::<Result<Vec<_>, _>>()?,
+            };
+            let payload = BotCreatedPayload {
+                name: opt_str_field(value, "name")?,
+                priority: u8_field(value, "priority")?,
+                plugins,
+            };
+            payload.validate().map_err(StorageError::InvalidEvent)?;
+            EventPayload::BotCreated(payload)
+        }
         EventKind::BotDeleted => EventPayload::BotDeleted(BotDeletedPayload {
             reason: opt_str_field(value, "reason")?,
         }),
-        EventKind::ThreadCreated => EventPayload::ThreadCreated(ThreadCreatedPayload {
-            title: opt_str_field(value, "title")?,
-            parent_thread_id: parse_opt_thread_field(value, "parent_thread_id")?,
-            priority: u8_field(value, "priority")?,
-            origin: parse_thread_origin(field(value, "origin")?)?,
-        }),
+        EventKind::BotPluginRegistered => {
+            ensure_object_fields(
+                value,
+                &["plugin_id", "version", "config"],
+                "bot.plugin_registered",
+            )?;
+            let payload = BotPluginRegisteredPayload {
+                plugin_id: PluginId::new(str_field(value, "plugin_id")?)
+                    .map_err(|error| StorageError::InvalidEvent(error.to_string()))?,
+                version: decode_plugin_version(field(value, "version")?)?,
+                config: field(value, "config")?.clone(),
+            };
+            payload.validate().map_err(StorageError::InvalidEvent)?;
+            EventPayload::BotPluginRegistered(payload)
+        }
+        EventKind::BotPluginUnregistered => {
+            ensure_object_fields(value, &["plugin_id"], "bot.plugin_unregistered")?;
+            EventPayload::BotPluginUnregistered(BotPluginUnregisteredPayload {
+                plugin_id: PluginId::new(str_field(value, "plugin_id")?)
+                    .map_err(|error| StorageError::InvalidEvent(error.to_string()))?,
+            })
+        }
+        EventKind::ThreadCreated => {
+            let created_by_plugin = match opt_field(value, "created_by_plugin")? {
+                None => None,
+                Some(JsonValue::String(plugin_id)) => Some(
+                    PluginId::new(plugin_id.clone())
+                        .map_err(|error| StorageError::InvalidEvent(error.to_string()))?,
+                ),
+                Some(other) => {
+                    return Err(StorageError::InvalidEvent(format!(
+                        "thread.created created_by_plugin must be a string or null, got {other:?}"
+                    )));
+                }
+            };
+            EventPayload::ThreadCreated(ThreadCreatedPayload {
+                title: opt_str_field(value, "title")?,
+                parent_thread_id: parse_opt_thread_field(value, "parent_thread_id")?,
+                priority: u8_field(value, "priority")?,
+                origin: parse_thread_origin(field(value, "origin")?)?,
+                created_by_plugin,
+            })
+        }
         EventKind::ThreadForked => EventPayload::ThreadForked(ThreadForkedPayload {
             source_thread_id: parse_thread_field(value, "source_thread_id")?,
             prefix_head_segment_id: parse_opt_segment_field(value, "prefix_head_segment_id")?,
@@ -1049,18 +1488,15 @@ pub(crate) fn decode_payload(
                 .map(decode_job_snapshot)
                 .collect::<Result<Vec<_>, _>>()?,
         }),
-        EventKind::ThreadHookStateUpdated => {
-            ensure_object_fields(
-                value,
-                &["scope", "key", "value"],
-                "thread.hook_state_updated",
-            )?;
-            let scope = decode_hook_state_scope(field(value, "scope")?)?;
-            let key = str_field(value, "key")?;
-            let hook_value = field(value, "value")?.clone();
-            let payload = ThreadHookStateUpdatedPayload::new(scope, key, hook_value)
-                .map_err(StorageError::InvalidEvent)?;
-            EventPayload::ThreadHookStateUpdated(payload)
+        EventKind::ThreadHookExecuted => {
+            EventPayload::ThreadHookExecuted(decode_core_hook_execution(value)?)
+        }
+        EventKind::ThreadCoreStateUpdated => {
+            ensure_object_fields(value, &["state"], "thread.core_state_updated")?;
+            let state = decode_core_thread_state(field(value, "state")?)?;
+            EventPayload::ThreadCoreStateUpdated(
+                ThreadCoreStateUpdatedPayload::new(state).map_err(StorageError::InvalidEvent)?,
+            )
         }
         EventKind::ThreadTerminated => EventPayload::ThreadTerminated(ThreadTerminatedPayload {
             reason: opt_str_field(value, "reason")?,

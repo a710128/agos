@@ -4,17 +4,14 @@
 
 use crate::types::{TaskContext, ToolSpec};
 use agos_domain::{
-    HookStateEntry, HookStateScope, HookStateSnapshot, JsonValue, LogicalHistory, Message,
-    MessageId, RootTurnKey, ThreadId, ToolPermissionsPayload,
+    CorePermissionsState, CoreThreadState, LogicalHistory, Message, MessageId, RootTurnKey,
+    ThreadId, ToolPermissionsPayload,
 };
 use agos_model::{ModelInput, ModelOptions, SystemSection, ToolDefinition, assemble_full_input};
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Stable marker for the canonical `ToolPermissions` special block.
 pub const TOOL_PERMISSION_MARKER: &str = agos_domain::special::TOOL_PERMISSIONS_MARKER;
-/// Thread-scope hook-state key recording the applied tool-permission fingerprint.
-pub const THREAD_PERMISSIONS_STATE_KEY: &str = "thread.permissions";
 
 /// Read-only snapshot collected after draft sealing and before hook execution.
 pub(crate) struct ProjectionSnapshot {
@@ -26,8 +23,10 @@ pub(crate) struct ProjectionSnapshot {
     pub(crate) task_context: TaskContext,
     pub(crate) history: LogicalHistory,
     pub(crate) delivered_message_ids: Vec<MessageId>,
-    pub(crate) hook_state: agos_domain::HookStateSnapshot,
     pub(crate) context_hooks: Vec<Arc<dyn crate::types::ContextHook>>,
+    pub(crate) plugin_system_sections: Vec<SystemSection>,
+    pub(crate) tool_sources: Vec<Arc<dyn crate::types::ToolSource>>,
+    pub(crate) core_state: agos_domain::CoreThreadState,
 }
 
 impl ProjectionSnapshot {
@@ -41,7 +40,7 @@ impl ProjectionSnapshot {
             task_context: self.task_context.clone(),
             history: self.history.clone(),
             delivered_message_ids: self.delivered_message_ids.clone(),
-            hook_state: self.hook_state.clone(),
+            core_state: self.core_state.clone(),
         }
     }
 }
@@ -123,44 +122,31 @@ pub fn tool_permissions_payload(
     })
 }
 
-/// Build the Thread-scope hook-state entry recording the current permission
-/// policy/visible-tool fingerprint. Returns `None` for unrestricted policy.
-pub fn permission_state_entry(
+/// Build the core-owned structured permissions state for a restricted policy.
+/// Returns `None` for unrestricted policy.
+pub fn permissions_state(
     policy: &crate::types::ToolPolicy,
     visible_tools: &[&str],
-) -> Option<HookStateEntry> {
+) -> Option<CorePermissionsState> {
     let payload = tool_permissions_payload(policy, visible_tools)?;
-    let value = JsonValue::Object(BTreeMap::from([
-        (
-            "allowed".to_owned(),
-            JsonValue::Array(payload.allowed.into_iter().map(JsonValue::String).collect()),
-        ),
-        ("applied".to_owned(), JsonValue::Bool(true)),
-        (
-            "forbidden".to_owned(),
-            JsonValue::Array(
-                payload
-                    .forbidden
-                    .into_iter()
-                    .map(JsonValue::String)
-                    .collect(),
-            ),
-        ),
-    ]));
-    HookStateEntry::new(HookStateScope::Thread, THREAD_PERMISSIONS_STATE_KEY, value).ok()
+    Some(CorePermissionsState {
+        allowed: payload.allowed,
+        forbidden: payload.forbidden,
+        applied: true,
+    })
 }
 
-/// Whether Thread-scope hook state already records the exact permission
+/// Whether core-owned structured state already records the exact permission
 /// fingerprint for this policy and visible tool list.
-pub fn permission_state_matches(
-    state: &HookStateSnapshot,
+pub fn permission_matches(
+    state: &CoreThreadState,
     policy: &crate::types::ToolPolicy,
     visible_tools: &[&str],
 ) -> bool {
-    let Some(expected) = permission_state_entry(policy, visible_tools) else {
+    let Some(expected) = permissions_state(policy, visible_tools) else {
         return true;
     };
-    state.thread_value(THREAD_PERMISSIONS_STATE_KEY) == Some(&expected.value)
+    state.permissions.as_ref() == Some(&expected)
 }
 
 /// Render the permission note text for a restricted ToolPolicy. Returns

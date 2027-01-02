@@ -345,6 +345,7 @@ fn restart_convergence_deleted_bot_closes_forest_including_detached_inv_bot_4() 
                 name: Some("gone".to_owned()),
                 priority: 128,
                 status: BotStatus::Deleted,
+                plugins: Vec::new(),
             },
             BotRecord::new(active_bot.clone()),
         ],

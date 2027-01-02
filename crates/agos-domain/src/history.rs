@@ -233,8 +233,10 @@ pub struct ThreadRestoreInput {
     pub head_segment_id: Option<SegmentId>,
     /// Fork metadata, if this Thread was created by a fork.
     pub fork: Option<ForkRestore>,
-    /// Server-owned hook execution state restored from storage.
-    pub hook_state: crate::HookStateSnapshot,
+    /// Core-owned hook execution ledger records restored from storage.
+    pub core_ledger: Vec<crate::core_ledger::CoreHookExecution>,
+    /// Core-owned structured thread state restored from storage.
+    pub core_state: crate::core_ledger::CoreThreadState,
 }
 
 fn normalize_text_char_offset(offset: usize, total: usize) -> usize {

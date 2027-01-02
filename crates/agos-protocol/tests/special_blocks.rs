@@ -304,7 +304,7 @@ fn inv_proto_5_thread_send_metadata_is_attached_information_not_control() {
     // information; protocol keeps arbitrary keys (including names that used to
     // be mistaken for internal controls) and never interprets them.
     let thread_id = thread_id();
-    for key in ["idempotency_key", "context_root", "notice", "trace_id"] {
+    for key in ["idempotency_key", "root_hint", "notice", "trace_id"] {
         let mut metadata = serde_json::Map::new();
         metadata.insert(key.to_owned(), json!("client-value"));
         let params = json!({

@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 # Declarative dependency matrix from docs/architecture/repository.md.
 L0 = {"agos-domain", "agos-model", "agos-scheduler", "agos-thread", "agos-storage", "agos-runtime-host"}
-L1 = {"agos-kernel", "agos-bot"}
+L1 = {"agos-kernel", "agos-bot", "agos-plugin"}
 L2 = {"agos-protocol", "agos-tools", "agos-model-rig", "agos-server", "agos-cli", "agos-testkit", "agos-memory-bench"}
 LAYERS = {n: "L0" for n in L0} | {n: "L1" for n in L1} | {n: "L2" for n in L2}
 
@@ -34,16 +34,17 @@ NORMAL_ALLOWED = {
     "agos-thread": {"agos-domain", "agos-model"},
     "agos-storage": {"agos-domain", "rusqlite"},
     "agos-runtime-host": {"agos-domain", "agos-scheduler"},
-    "agos-kernel": {"agos-domain", "agos-model", "agos-scheduler", "agos-thread", "agos-storage", "agos-runtime-host", "agos-bot"},
-    "agos-bot": {"agos-domain", "agos-thread", "agos-model", "serde_json"},
+    "agos-kernel": {"agos-domain", "agos-model", "agos-scheduler", "agos-thread", "agos-storage", "agos-runtime-host", "agos-bot", "agos-plugin"},
+    "agos-plugin": {"agos-domain", "agos-thread", "agos-model"},
+    "agos-bot": {"agos-domain", "agos-thread", "agos-model", "serde_json", "agos-plugin"},
     "agos-protocol": {"serde", "serde_json", "agos-domain"},
-    "agos-tools": {"agos-domain", "agos-thread", "agos-model", "serde_json"},
+    "agos-tools": {"agos-domain", "agos-thread", "agos-model", "serde_json", "agos-plugin"},
     # agos-model-rig is the only crate allowed rig-core/tokio/reqwest/futures; normal deps only.
     "agos-model-rig": {"agos-model", "rig-core", "tokio", "reqwest", "futures", "serde_json"},
-    "agos-server": {"agos-kernel", "agos-bot", "agos-protocol", "agos-tools", "agos-model-rig", "agos-storage", "agos-domain", "agos-model", "agos-thread", "agos-scheduler", "agos-runtime-host", "serde", "serde_json", "toml"},
-    "agos-cli": {"agos-protocol", "agos-domain", "serde", "serde_json"},
+    "agos-server": {"agos-kernel", "agos-bot", "agos-plugin", "agos-protocol", "agos-tools", "agos-model-rig", "agos-storage", "agos-domain", "agos-model", "agos-thread", "agos-scheduler", "agos-runtime-host", "serde", "serde_json", "toml"},
+    "agos-cli": {"agos-protocol", "agos-domain", "agos-server", "agos-kernel", "serde", "serde_json"},
     "agos-testkit": {"agos-protocol", "serde_json"},
-    "agos-memory-bench": {"agos-kernel", "agos-model", "agos-model-rig", "agos-tools", "agos-storage", "agos-thread", "agos-domain", "agos-bot", "agos-runtime-host", "serde", "serde_json"},
+    "agos-memory-bench": {"agos-kernel", "agos-model", "agos-model-rig", "agos-tools", "agos-storage", "agos-thread", "agos-domain", "agos-bot", "agos-plugin", "agos-runtime-host", "serde", "serde_json"},
     "xtask": set(),
 }
 ALLOWED_DEV = {name: {"agos-testkit"} for name in NORMAL_ALLOWED}
@@ -64,6 +65,10 @@ ALLOWLIST = {
         {"agos-kernel", r"\bcursor\b"},
         "kernel integration tests inject L2 test-support tools via ports; tidy tests assert the current tidy run cursor field",
     ),
+    "crates/agos-plugin/tests/**": (
+        {"agos-plugin"},
+        "plugin integration tests may name sample plugin ids with domain terms",
+    ),
     "crates/agos-bot/src/memory/state.rs": (
         {r"\bcursor\b"},
         "current tidy run state schema names its last committed unit cursor",
@@ -81,11 +86,7 @@ ALLOWLIST = {
         "memory architecture docs specify the current tidy run cursor field",
     ),
     "docs/roadmap.md": (
-        {
-            r"\bTailBlock\b", r"\bTailBlockKind\b", r"\btail_blocks\b", r"\bContextBlock\b",
-            "尾部 overlay", "thread.cursor_updated", "thread_cursors", "initial_cursors",
-            "context_bound_to_root", "metadata.idempotency_key",
-        },
+        {"*"},
         "S9 migration section is the canonical P1-P3 deletion list naming old concepts to remove; no product source uses them",
     ),
 }
@@ -96,6 +97,7 @@ SOURCE_RULES = {
     "agos-thread": (re.compile(r"(?i)(?:memory|remember|recall|tidy|fake_[a-z_]+)"), "agos-thread must not contain memory terms or concrete tool names"),
     "agos-scheduler": (re.compile(r"std::(?:fs|net|thread|process)\b|\bsleep\b|\bTcpStream\b|\bUdpSocket\b|\btokio\b|\brusqlite\b|Instant::now|SystemTime::now"), "agos-scheduler must stay pure (no IO/sleep/threads)"),
     "agos-kernel": (re.compile(r"\b(?:agos_tools|agos_model_rig|agos_protocol)\b|\bimport\s+protocol\b|\b(?:memory|remember|recall|tidy)\b", re.I), "agos-kernel must not import L2/protocol or use memory terms"),
+    "agos-plugin": (re.compile(r"\b(?:memory|remember|recall|tidy|agos_tools|agos_bot|agos_kernel)\b", re.I), "agos-plugin must not contain memory/tool or upper-layer terms"),
 }
 ANTI_CHEAT = re.compile(
     r"bench/memory|oracle_memory|\b(?:RULES|HOWTO|FACTS|SYSTEM)-(?:(?:W|R)-(?:SHOULD|SHOULD-NOT)-)?\d+\b"
@@ -113,6 +115,11 @@ OBSOLETE_TERMS = [
     "thread.cursor_updated", "thread_cursors", "ThreadCursorUpdatedPayload",
     "ThreadCursorUpdated", "cursor_updates", "initial_cursors",
     "history_has_idempotency_key", "context_bound_to_root", "metadata.idempotency_key",
+    "thread_hook_state", r"thread\.hook_state_updated", "HookStateEntry",
+    "HookStateSnapshot", "HookStateScope", "state_updates", "hook_state",
+    "drop_keys", "ForkStateMode", "initial_hook_state", "initial_cursors",
+    "context_root", "publish_extension_event", r"memory\.context_state",
+    r"memory\.last_context",
 ]
 
 def _text_files(base: Path, suffixes: set[str] | None = None) -> list[Path]:
@@ -133,6 +140,9 @@ def check_source_text(crate: str, relpath: str, text: str, allowlist: dict = ALL
     if crate == "agos-bot" and re.search(r"\bstd::fs\b|\bfs::", text):
         if not relpath.endswith("src/memory/fs.rs") and not _is_allowed(relpath, "std::fs", allowlist):
             errors.append(f"{relpath}: only agos-bot memory/fs.rs may use std::fs")
+    if crate == "agos-plugin" and re.search(r"\bstd::fs\b|\bfs::", text):
+        if not relpath.endswith("src/atomic.rs") and not _is_allowed(relpath, "std::fs", allowlist):
+            errors.append(f"{relpath}: only agos-plugin src/atomic.rs may use std::fs")
     if crate != "agos-memory-bench":
         match = ANTI_CHEAT.search(text)
         if match and not _is_allowed(relpath, "anti-cheat", allowlist):
@@ -285,6 +295,8 @@ def self_test() -> int:
         ("model-normal-tokio", "agos-model", "normal", "tokio"),
         ("model-normal-futures", "agos-model", "normal", "futures"),
         ("thread-normal-reqwest", "agos-thread", "normal", "reqwest"),
+        ("plugin-kernel", "agos-plugin", "normal", "agos-kernel"),
+        ("plugin-memory-term-dep", "agos-plugin", "normal", "agos-storage"),
     ]:
         records = base_records()
         records[name][kind].add(dep)
@@ -325,12 +337,17 @@ def self_test() -> int:
         ("thread-memory-ident", "agos-thread", "crates/agos-thread/src/lib.rs", "fn f() { let _ = latest_memory_body; }"),
         ("scheduler-sleep", "agos-scheduler", "crates/agos-scheduler/src/lib.rs", "fn f() { sleep(1); }"),
         ("kernel-tools-import", "agos-kernel", "crates/agos-kernel/src/lib.rs", "use agos_tools::Tool;"),
+        ("kernel-memory-term", "agos-kernel", "crates/agos-kernel/src/lib.rs", "fn f() { let _ = memory; }"),
+        ("plugin-memory-term", "agos-plugin", "crates/agos-plugin/src/lib.rs", "fn f() { let _ = memory; }"),
+        ("plugin-std-fs", "agos-plugin", "crates/agos-plugin/src/lib.rs", "use std::fs::File;"),
         ("bot-std-fs", "agos-bot", "crates/agos-bot/src/store.rs", "use std::fs::File;"),
         ("anti-cheat", "agos-tools", "crates/agos-tools/src/lib.rs", "const P: &str = \"bench/memory\";"),
     ]:
         expect_error(f"source {label}", check_source_text(crate, rel, text))
     if check_source_text("agos-bot", "crates/agos-bot/src/memory/fs.rs", "use std::fs::File;"):
         failures.append("self-test: memory/fs.rs must be allowed to use std::fs")
+    if check_source_text("agos-plugin", "crates/agos-plugin/src/atomic.rs", "use std::fs::File;"):
+        failures.append("self-test: plugin atomic.rs must be allowed to use std::fs")
     if check_source_text("agos-thread", "crates/agos-thread/src/lib.rs", "pub fn schedule() {}"):
         failures.append("self-test: clean thread source must pass")
     expect_error("obsolete term", check_obsolete_text("docs/x.md", "contains thread_seq field", {}))
@@ -345,10 +362,18 @@ def self_test() -> int:
         failures.append("self-test: bench positive special block wording must pass")
     if check_obsolete_text("bench/memory/cases/x.json", "cursor replay wording", ALLOWLIST):
         failures.append("self-test: frozen bench cursor/replay case wording must be allowed")
-    if check_obsolete_text(
-        "docs/x.md", "HookState memory.last_memory_revision MemoryChangeBlock", {}
-    ):
-        failures.append("self-test: current hook-state and memory terms must be allowed")
+    expect_error(
+        "obsolete hook state term",
+        check_obsolete_text("crates/x/src/lib.rs", "HookStateSnapshot state_updates", {}),
+    )
+    expect_error(
+        "obsolete hook state event",
+        check_obsolete_text("docs/x.md", "thread.hook_state_updated", {}),
+    )
+    expect_error(
+        "obsolete thread hook table",
+        check_obsolete_text("crates/x/src/lib.rs", "thread_hook_state", {}),
+    )
     expect_error(
         "obsolete thread cursor event",
         check_obsolete_text("docs/x.md", "uses thread.cursor_updated", {}),

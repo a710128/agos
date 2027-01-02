@@ -579,9 +579,9 @@ fn inv_pers_1_job_started_must_match_tool_call_turn_and_reply() {
 }
 
 #[test]
-fn inv_pers_6_graph_rejects_invalid_thread_hook_state_rows() {
-    // INV-PERS-6 / INV-PERS-12: load_history_graph fail-closed validates
-    // thread_hook_state scope/key/value.
+fn inv_pers_6_graph_rejects_invalid_thread_hook_ledger_rows() {
+    // INV-PERS-6 / INV-PLG-6: load_history_graph fail-closed validates
+    // thread_hook_ledger core-defined fields.
     let dir = TempDir::new();
     let ids = DeterministicIdGenerator::new(1_700_000_000_000);
     let mut clock = Clock::new();
@@ -596,11 +596,16 @@ fn inv_pers_6_graph_rejects_invalid_thread_hook_state_rows() {
         &bot_id,
         &thread_id,
         &mut head,
-        vec![EventPayload::ThreadHookStateUpdated(
-            ThreadHookStateUpdatedPayload::new(
-                HookStateScope::Thread,
-                "memory.last_memory_revision",
-                JsonValue::Integer(1),
+        vec![EventPayload::ThreadHookExecuted(
+            CoreHookExecution::new(
+                CoreHookScope::Thread,
+                CoreHookOwner::Plugin {
+                    plugin_id: "memory".to_owned(),
+                },
+                CoreHookStage::ThreadInit,
+                0,
+                CoreHookOutcome::Empty,
+                vec![],
             )
             .unwrap(),
         )],
@@ -610,7 +615,7 @@ fn inv_pers_6_graph_rejects_invalid_thread_hook_state_rows() {
     {
         let conn = raw_connection(&dir.db_path());
         conn.execute(
-            "UPDATE thread_hook_state SET key = 'bad key' WHERE thread_id = ?1",
+            "UPDATE thread_hook_ledger SET owner_id = 'bad plugin id' WHERE thread_id = ?1",
             rusqlite::params![thread_id.as_str()],
         )
         .unwrap();
@@ -621,9 +626,9 @@ fn inv_pers_6_graph_rejects_invalid_thread_hook_state_rows() {
 }
 
 #[test]
-fn inv_pers_12_storage_rejects_hook_state_append_with_unknown_target() {
-    // INV-PERS-12: RootTurn/Message scope targets must already belong to the
-    // thread logical history; a hanging target rolls back the durable batch.
+fn inv_pers_12_storage_rejects_ledger_append_with_unknown_target() {
+    // INV-PERS-12 / INV-PLG-6: RootTurn/Message scope targets must already belong
+    // to the thread logical history; a hanging target rolls back the durable batch.
     for root_scope in [false, true] {
         let storage = open_manual_memory(16);
         let ids = DeterministicIdGenerator::new(1_700_000_000_000);
@@ -632,14 +637,20 @@ fn inv_pers_12_storage_rejects_hook_state_append_with_unknown_target() {
         let thread_id = ids.next_thread_id();
         let head = create_thread(&storage, &ids, &mut clock, &bot_id, &thread_id, vec![]);
         let missing = MessageId::parse("msg_018f0000-0000-7000-8000-0000000000fe").unwrap();
-        let scope = if root_scope {
-            HookStateScope::RootTurn {
-                trigger_message_id: missing.clone(),
-            }
+        let (scope, stage) = if root_scope {
+            (
+                CoreHookScope::RootTurn {
+                    trigger_message_id: missing.clone(),
+                },
+                CoreHookStage::FirstModelRequest,
+            )
         } else {
-            HookStateScope::Message {
-                message_id: missing.clone(),
-            }
+            (
+                CoreHookScope::Message {
+                    message_id: missing.clone(),
+                },
+                CoreHookStage::InboxDelivered,
+            )
         };
         let before = storage.counts().unwrap();
         let batch = thread_batch(
@@ -647,9 +658,18 @@ fn inv_pers_12_storage_rejects_hook_state_append_with_unknown_target() {
             &thread_id,
             ids.next_segment_id(),
             Some(head.clone()),
-            vec![EventPayload::ThreadHookStateUpdated(
-                ThreadHookStateUpdatedPayload::new(scope, "ext.bad", JsonValue::Integer(1))
-                    .unwrap(),
+            vec![EventPayload::ThreadHookExecuted(
+                CoreHookExecution::new(
+                    scope,
+                    CoreHookOwner::Plugin {
+                        plugin_id: "memory".to_owned(),
+                    },
+                    stage,
+                    0,
+                    CoreHookOutcome::Empty,
+                    vec![],
+                )
+                .unwrap(),
             )],
             &mut clock,
         );
@@ -672,10 +692,9 @@ fn inv_pers_12_storage_rejects_hook_state_append_with_unknown_target() {
 }
 
 #[test]
-fn inv_pers_6_inv_pers_12_graph_and_query_reject_hanging_hook_state_target() {
-    // INV-PERS-6 / INV-PERS-12: graph, thread query, recovery snapshot, and
-    // restore input fail closed when a RootTurn/Message scope target does not
-    // exist in the thread logical history.
+fn inv_pers_6_inv_pers_12_graph_and_query_reject_hanging_core_ledger_target() {
+    // INV-PERS-6 / INV-PERS-12: graph, thread query, and restore input fail
+    // closed when a ledger scope target does not exist in logical history.
     let dir = TempDir::new();
     let ids = DeterministicIdGenerator::new(1_700_000_000_000);
     let mut clock = Clock::new();
@@ -692,8 +711,9 @@ fn inv_pers_6_inv_pers_12_graph_and_query_reject_hanging_hook_state_target() {
     {
         let conn = raw_connection(&dir.db_path());
         conn.execute(
-            "INSERT INTO thread_hook_state (thread_id, scope_kind, scope_id, key, value_json)
-             VALUES (?1, 'root_turn', ?2, 'memory.context', '1')",
+            "INSERT INTO thread_hook_ledger
+             (thread_id, scope_kind, scope_id, owner_kind, owner_id, stage, occurrence, outcome, block_ids_json)
+             VALUES (?1, 'root_turn', ?2, 'plugin', 'memory', 'first_model_request', 0, 'empty', '[]')",
             rusqlite::params![thread_id.as_str(), missing.as_str()],
         )
         .unwrap();
@@ -719,7 +739,7 @@ fn inv_pers_6_inv_pers_12_graph_and_query_reject_hanging_hook_state_target() {
 }
 
 #[test]
-fn inv_pers_6_inv_pers_12_graph_and_query_reject_cross_thread_hook_state_target() {
+fn inv_pers_6_inv_pers_12_graph_and_query_reject_cross_thread_core_ledger_target() {
     // INV-PERS-6 / INV-PERS-12: a scope target belonging to another thread is
     // rejected even though the message id itself exists in storage.
     let dir = TempDir::new();
@@ -756,8 +776,9 @@ fn inv_pers_6_inv_pers_12_graph_and_query_reject_cross_thread_hook_state_target(
     {
         let conn = raw_connection(&dir.db_path());
         conn.execute(
-            "INSERT INTO thread_hook_state (thread_id, scope_kind, scope_id, key, value_json)
-             VALUES (?1, 'message', ?2, 'thread.error_context', '1')",
+            "INSERT INTO thread_hook_ledger
+             (thread_id, scope_kind, scope_id, owner_kind, owner_id, stage, occurrence, outcome, block_ids_json)
+             VALUES (?1, 'message', ?2, 'plugin', 'memory', 'inbox_delivered', 0, 'observed', '[]')",
             rusqlite::params![first.as_str(), second_msg.as_str()],
         )
         .unwrap();
@@ -774,15 +795,15 @@ fn inv_pers_6_inv_pers_12_graph_and_query_reject_cross_thread_hook_state_target(
     ));
     assert!(
         storage.get_thread(&second).unwrap().is_some(),
-        "unrelated thread without invalid state remains readable"
+        "unrelated thread without invalid ledger remains readable"
     );
 }
 
 #[test]
-fn inv_pers_12_rebuild_fails_closed_on_hook_state_event_with_dangling_target() {
-    // INV-PERS-12 / INV-PERS-4: rebuilding projections from a hook-state event
+fn inv_pers_12_rebuild_fails_closed_on_core_ledger_event_with_dangling_target() {
+    // INV-PERS-12 / INV-PERS-4: rebuilding projections from a ledger event
     // whose scope target is absent from thread logical history fails closed and
-    // rolls back instead of recreating a dangling state row.
+    // rolls back instead of recreating a dangling ledger row.
     let dir = TempDir::new();
     let ids = DeterministicIdGenerator::new(1_700_000_000_000);
     let mut clock = Clock::new();
@@ -801,13 +822,18 @@ fn inv_pers_12_rebuild_fails_closed_on_hook_state_event_with_dangling_target() {
         &bot_id,
         &thread_id,
         &mut head,
-        vec![EventPayload::ThreadHookStateUpdated(
-            ThreadHookStateUpdatedPayload::new(
-                HookStateScope::Message {
+        vec![EventPayload::ThreadHookExecuted(
+            CoreHookExecution::new(
+                CoreHookScope::Message {
                     message_id: msg_id.clone(),
                 },
-                "thread.error_context",
-                JsonValue::Integer(1),
+                CoreHookOwner::Plugin {
+                    plugin_id: "memory".to_owned(),
+                },
+                CoreHookStage::InboxDelivered,
+                0,
+                CoreHookOutcome::Observed,
+                vec![],
             )
             .unwrap(),
         )],
@@ -818,7 +844,7 @@ fn inv_pers_12_rebuild_fails_closed_on_hook_state_event_with_dangling_target() {
         let conn = raw_connection(&dir.db_path());
         let payload: String = conn
             .query_row(
-                "SELECT payload FROM event_log WHERE kind = 'thread.hook_state_updated'",
+                "SELECT payload FROM event_log WHERE kind = 'thread.hook_executed'",
                 [],
                 |row| row.get(0),
             )
@@ -826,7 +852,7 @@ fn inv_pers_12_rebuild_fails_closed_on_hook_state_event_with_dangling_target() {
         let corrupted = payload.replacen(msg_id.as_str(), missing.as_str(), 1);
         assert_ne!(corrupted, payload);
         conn.execute(
-            "UPDATE event_log SET payload = ?1 WHERE kind = 'thread.hook_state_updated'",
+            "UPDATE event_log SET payload = ?1 WHERE kind = 'thread.hook_executed'",
             rusqlite::params![corrupted],
         )
         .unwrap();

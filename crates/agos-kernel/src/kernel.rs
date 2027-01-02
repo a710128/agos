@@ -4,7 +4,7 @@
 
 use crate::core::Core;
 use crate::error::KernelError;
-use crate::ports::{ForkFactory, HistoryPort, KernelHooks, KernelPorts};
+use crate::ports::{ForkFactory, HistoryPort, KernelAssemblyInput, KernelPorts};
 use agos_bot::BotRecord;
 use agos_domain::{
     BotId, Delivery, HistoryPage, HistoryQuery, HistorySnapshot, IdGenerator, InboxItem, MessageId,
@@ -60,6 +60,42 @@ pub struct ThreadInfo {
     pub visibility: ThreadVisibility,
 }
 
+/// Bot creation specification including initial plugin registrations.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BotCreateSpec {
+    /// Optional Bot name.
+    pub name: Option<String>,
+    /// Optional base priority (0 highest, 255 lowest).
+    pub priority: Option<u8>,
+    /// Ordered initial plugin registrations (empty uses composition defaults).
+    pub plugins: Vec<agos_domain::BotPluginRegistration>,
+}
+
+impl BotCreateSpec {
+    /// Construct an empty spec using defaults.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the Bot name.
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    /// Set the Bot priority.
+    pub fn with_priority(mut self, priority: u8) -> Self {
+        self.priority = Some(priority);
+        self
+    }
+
+    /// Set initial plugin registrations.
+    pub fn with_plugins(mut self, plugins: Vec<agos_domain::BotPluginRegistration>) -> Self {
+        self.plugins = plugins;
+        self
+    }
+}
+
 /// Assembled kernel facade.
 pub struct Kernel {
     core: Arc<Core>,
@@ -68,9 +104,12 @@ pub struct Kernel {
 impl Kernel {
     /// Phase-three assembly: register hooks, restore state, recover, and mark
     /// `recovery_done`. Failure is explicit and never partially started.
-    pub fn assemble(ports: KernelPorts, hooks: KernelHooks) -> Result<Kernel, KernelError> {
+    pub fn assemble(
+        ports: KernelPorts,
+        hooks: impl KernelAssemblyInput,
+    ) -> Result<Kernel, KernelError> {
         let core = ports.into_core();
-        crate::restore::assemble_core(Arc::clone(&core), hooks)?;
+        crate::restore::assemble_input(Arc::clone(&core), hooks)?;
         Ok(Kernel { core })
     }
 
@@ -89,6 +128,25 @@ impl Kernel {
         core.create_bot_internal(name, priority)
     }
 
+    /// Create a Bot from a structured specification including initial plugins.
+    pub fn create_bot_with_spec(&self, spec: BotCreateSpec) -> Result<BotId, KernelError> {
+        let core = self.recovered_core()?;
+        core.create_bot_spec_internal(spec)
+    }
+
+    /// Manifest of one compiled plugin factory registered in this kernel.
+    pub fn plugin_manifest(
+        &self,
+        plugin_id: &agos_domain::PluginId,
+    ) -> Option<agos_plugin::PluginManifest> {
+        self.core.manifest_for_plugin(plugin_id)
+    }
+
+    /// Alias of [`Kernel::create_bot_with_spec`].
+    pub fn create_bot_spec(&self, spec: BotCreateSpec) -> Result<BotId, KernelError> {
+        self.create_bot_with_spec(spec)
+    }
+
     /// Look up a Bot record.
     pub fn get_bot(&self, bot_id: &BotId) -> Result<BotRecord, KernelError> {
         let core = self.recovered_core()?;
@@ -105,6 +163,67 @@ impl Kernel {
             .values()
             .cloned()
             .collect())
+    }
+
+    /// List active plugin registrations for one Bot.
+    pub fn bot_plugin_list(
+        &self,
+        bot_id: &BotId,
+    ) -> Result<Vec<agos_domain::BotPluginRegistration>, KernelError> {
+        let core = self.recovered_core()?;
+        let bot = core.bot_record(bot_id).ok_or(KernelError::NotFound)?;
+        Ok(bot.plugins)
+    }
+
+    /// Alias of [`Kernel::bot_plugin_list`].
+    pub fn list_bot_plugins(
+        &self,
+        bot_id: &BotId,
+    ) -> Result<Vec<agos_domain::BotPluginRegistration>, KernelError> {
+        self.bot_plugin_list(bot_id)
+    }
+
+    /// Dynamically register one compiled plugin on an Active Bot.
+    pub fn bot_plugin_register(
+        &self,
+        bot_id: &BotId,
+        registration: agos_domain::BotPluginRegistration,
+    ) -> Result<(), KernelError> {
+        let core = self.recovered_core()?;
+        core.register_bot_plugin_internal(bot_id, registration)
+    }
+
+    /// Alias of [`Kernel::bot_plugin_register`].
+    pub fn register_bot_plugin(
+        &self,
+        bot_id: &BotId,
+        registration: agos_domain::BotPluginRegistration,
+    ) -> Result<(), KernelError> {
+        self.bot_plugin_register(bot_id, registration)
+    }
+
+    /// Dynamically unregister one plugin from an Active Bot.
+    pub fn bot_plugin_unregister(
+        &self,
+        bot_id: &BotId,
+        plugin_id: &agos_domain::PluginId,
+    ) -> Result<(), KernelError> {
+        let core = self.recovered_core()?;
+        core.unregister_bot_plugin_internal(bot_id, plugin_id)
+    }
+
+    /// Alias of [`Kernel::bot_plugin_unregister`].
+    pub fn unregister_bot_plugin(
+        &self,
+        bot_id: &BotId,
+        plugin_id: &agos_domain::PluginId,
+    ) -> Result<(), KernelError> {
+        self.bot_plugin_unregister(bot_id, plugin_id)
+    }
+
+    /// Plugin diagnostics collected by the kernel (open degraded, hook isolation, ...).
+    pub fn plugin_diagnostics(&self) -> Vec<agos_plugin::PluginDiagnostic> {
+        self.core.plugin_diagnostics()
     }
 
     /// Delete a Bot: gate rejects new work, publish `bot.deleted`, then cascade.
@@ -250,6 +369,11 @@ impl Kernel {
                 if !backgrounded.contains(&call_id) {
                     backgrounded.push(call_id);
                 }
+            }
+        }
+        for call_id in core.plugin_background_thread(thread_id) {
+            if !backgrounded.contains(&call_id) {
+                backgrounded.push(call_id);
             }
         }
         core.sync_extension_work_counts();

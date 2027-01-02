@@ -4,10 +4,9 @@
 
 use agos_domain::{
     BotId, ContentBlock, Delivery, EventEnvelope, EventPayload, ForkRestore, HistoryPage,
-    HistoryQuery, HistorySnapshot, HookStateEntry, HookStateSnapshot, InboxItem, JobSnapshot,
-    JsonValue, LogicalHistory, Message, MessageId, MessageSource, Provenance, RootTurnKey,
-    SegmentId, SpecialBlockError, SpecialPayload, TaskTag, ThreadId, ThreadOrigin, Timestamp,
-    ToolCallId, TurnId, TurnSettled,
+    HistoryQuery, HistorySnapshot, InboxItem, JobSnapshot, JsonValue, LogicalHistory, Message,
+    MessageId, MessageSource, Provenance, RootTurnKey, SegmentId, SpecialBlockError,
+    SpecialPayload, TaskTag, ThreadId, ThreadOrigin, Timestamp, ToolCallId, TurnId, TurnSettled,
 };
 use agos_model::{ModelDriver, SystemSection};
 use std::collections::BTreeSet;
@@ -433,8 +432,10 @@ pub struct ForkPoint {
     pub source_base_priority: u8,
     /// Bot base priority used for detached priority resolution.
     pub bot_base_priority: u8,
-    /// Thread-scope hook state inherited from the source thread.
-    pub hook_state: HookStateSnapshot,
+    /// Core-owned Thread-scope ledger records captured for fork inheritance.
+    pub core_ledger: Vec<agos_domain::CoreHookExecution>,
+    /// Core-owned structured thread state captured for fork inheritance.
+    pub core_state: agos_domain::CoreThreadState,
 }
 
 impl fmt::Debug for ForkPoint {
@@ -448,7 +449,6 @@ impl fmt::Debug for ForkPoint {
             .field("active_jobs", &self.active_jobs.len())
             .field("source_base_priority", &self.source_base_priority)
             .field("bot_base_priority", &self.bot_base_priority)
-            .field("hook_state", &self.hook_state)
             .finish()
     }
 }
@@ -679,14 +679,14 @@ pub trait HookHost: Send + Sync {
         false
     }
     /// Publish one extension-authored durable event through the owning thread lane.
-    fn publish_extension_event(
+    fn publish_core_event(
         &self,
         thread_id: &ThreadId,
         payload: EventPayload,
     ) -> Result<(), HostError> {
         let _ = (thread_id, payload);
         Err(HostError::Invalid(
-            "extension event publication is not supported by this host".to_owned(),
+            "core event publication is not supported by this host".to_owned(),
         ))
     }
 }
@@ -1104,8 +1104,8 @@ pub struct WakeCtx {
     pub history: LogicalHistory,
     /// Inbox message identifiers delivered for this projection step.
     pub delivered_message_ids: Vec<MessageId>,
-    /// Read-only snapshot of server-owned hook execution state for this thread.
-    pub hook_state: HookStateSnapshot,
+    /// Read-only snapshot of core-owned structured state (legacy adapter read-only view).
+    pub core_state: agos_domain::CoreThreadState,
 }
 
 impl fmt::Debug for WakeCtx {
@@ -1118,7 +1118,6 @@ impl fmt::Debug for WakeCtx {
             .field("task_tag", &self.task_tag)
             .field("segments", &self.history.segments().len())
             .field("delivered_message_ids", &self.delivered_message_ids)
-            .field("hook_state", &self.hook_state)
             .finish()
     }
 }
@@ -1137,26 +1136,17 @@ pub enum SpecialBoundary {
     FirstModelRequest,
 }
 
-/// Semantic special-block or hook-state proposal produced by a read-only hook.
+/// Read-only canonical special-block proposal produced by a legacy read-only hook.
 ///
-/// The proposal carries canonical block semantics (source, provenance, payload)
-/// and/or server-owned hook-state updates (Thread/RootTurn/Message scope).
-/// Semantic duplicate suppression belongs to the extension hook, which reads
-/// its existing hook state and frozen read-only history; the Thread lane
-/// validates structure and state entries, then appends any accepted canonical
-/// block and writes state updates in one durable batch. Hooks own kind/boundary
-/// eligibility and never write Thread state, history, messages, or events.
+/// Carries block semantics only: no state updates, no plugin event envelope.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpecialBlockProposal {
     /// Canonical message source matching the special kind.
     pub source: MessageSource,
     /// Canonical block provenance matching the special kind.
     pub provenance: Provenance,
-    /// Strongly typed special payload; `None` is a pure hook-state update
-    /// proposal that appends no block.
-    pub payload: Option<SpecialPayload>,
-    /// Server-owned hook-state updates committed atomically with the proposal.
-    pub state_updates: Vec<HookStateEntry>,
+    /// Strongly typed special payload.
+    pub payload: SpecialPayload,
 }
 
 impl SpecialBlockProposal {
@@ -1165,49 +1155,20 @@ impl SpecialBlockProposal {
         Self {
             source,
             provenance,
-            payload: Some(payload),
-            state_updates: Vec::new(),
+            payload,
         }
     }
 
-    /// Construct a pure hook-state update proposal (no special block).
-    pub fn state_update() -> Self {
-        Self {
-            source: MessageSource::System,
-            provenance: Provenance::System,
-            payload: None,
-            state_updates: Vec::new(),
-        }
-    }
-
-    /// Attach one validated hook-state update committed with the proposal.
-    pub fn with_state_update(mut self, entry: HookStateEntry) -> Self {
-        self.state_updates.push(entry);
-        self
-    }
-
-    /// Validate the proposal as one canonical special block message and/or a
-    /// non-empty hook-state update set.
+    /// Validate the proposal as one canonical special block message.
     pub fn validate(
         &self,
         item_type: Option<agos_domain::ItemType>,
     ) -> Result<(), SpecialBlockError> {
-        for entry in &self.state_updates {
-            entry.validate().map_err(SpecialBlockError::new)?;
-        }
-        let Some(payload) = &self.payload else {
-            if self.state_updates.is_empty() {
-                return Err(SpecialBlockError::new(
-                    "state-only proposal must carry at least one hook-state update",
-                ));
-            }
-            return Ok(());
-        };
         agos_domain::validate_special_content(
             &self.source,
             item_type,
             &[ContentBlock::special(agos_domain::SpecialBlock::new(
-                payload.clone(),
+                self.payload.clone(),
                 self.provenance.clone(),
             )?)],
         )
@@ -1227,19 +1188,18 @@ pub trait ContextHook: Send + Sync {
     }
 
     /// Optionally contribute deterministic static system sections for all threads.
-    ///
-    /// Sections are collected in hook registration order for every thread
-    /// (including Automated forks and Fresh tasks) so static prefix bytes stay
-    /// identical across source and forks. Runs outside the state lock.
     fn system_sections(&self, ctx: &WakeCtx) -> Vec<SystemSection> {
         let _ = ctx;
         Vec::new()
     }
 
-    /// Optionally contribute initial Thread-scope hook state for a new root thread.
-    fn initial_hook_state(&self, ctx: &TaskContext) -> Vec<HookStateEntry> {
-        let _ = ctx;
-        Vec::new()
+    /// Optional legacy lifecycle observer bridge used by transitional core adapters.
+    fn on_legacy_thread_lifecycle(
+        &self,
+        event: crate::plugin_hooks::ThreadLifecycleEvent,
+        thread: &crate::plugin_hooks::ThreadInfoView,
+    ) {
+        let _ = (event, thread);
     }
 }
 
@@ -1362,7 +1322,7 @@ pub enum ThreadCommand {
         serial: Option<u64>,
     },
     /// Publish one extension-authored durable event in this thread's own segment.
-    ExtensionEvent {
+    CoreEvent {
         /// Durable event payload to persist and broadcast in FIFO order.
         payload: EventPayload,
     },

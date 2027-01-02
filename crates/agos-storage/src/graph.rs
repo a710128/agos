@@ -372,10 +372,11 @@ pub(crate) fn validate_history_graph_conn(conn: &Connection) -> Result<(), Stora
             }
         }
     }
-    // thread_hook_state validation (schema + HookState entry rules).
+    // Core execution ledger validation.
     {
         let mut stmt = conn.prepare(
-            "SELECT thread_id, scope_kind, scope_id, key, value_json FROM thread_hook_state",
+            "SELECT thread_id, scope_kind, scope_id, owner_kind, owner_id, stage, occurrence, outcome, block_ids_json
+             FROM thread_hook_ledger",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok((
@@ -384,43 +385,57 @@ pub(crate) fn validate_history_graph_conn(conn: &Connection) -> Result<(), Stora
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
                 row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, String>(8)?,
             ))
         })?;
         for row in rows {
-            let (thread_id, scope_kind, scope_id, key, value_json) = row?;
+            let (
+                thread_id,
+                scope_kind,
+                scope_id,
+                owner_kind,
+                owner_id,
+                stage,
+                occurrence,
+                outcome,
+                block_ids_json,
+            ) = row?;
             let parsed = ThreadId::parse(&thread_id).map_err(|error| {
                 StorageError::corrupt(
                     None,
                     None,
-                    format!("invalid thread_hook_state thread id: {error}"),
+                    format!("invalid thread_hook_ledger thread id: {error}"),
                 )
             })?;
             if !threads.contains_key(&thread_id) {
                 return Err(StorageError::corrupt(
                     Some(&parsed),
                     None,
-                    "thread_hook_state row belongs to a missing thread",
+                    "thread_hook_ledger row belongs to a missing thread",
                 ));
             }
             let scope = match scope_kind.as_str() {
-                "thread" if scope_id.is_empty() => agos_domain::HookStateScope::Thread,
-                "root_turn" => agos_domain::HookStateScope::RootTurn {
+                "thread" if scope_id.is_empty() => agos_domain::CoreHookScope::Thread,
+                "root_turn" => agos_domain::CoreHookScope::RootTurn {
                     trigger_message_id: agos_domain::MessageId::parse(&scope_id).map_err(
                         |error| {
                             StorageError::corrupt(
                                 Some(&parsed),
                                 None,
-                                format!("invalid thread_hook_state root trigger id: {error}"),
+                                format!("invalid ledger root_turn trigger id: {error}"),
                             )
                         },
                     )?,
                 },
-                "message" => agos_domain::HookStateScope::Message {
+                "message" => agos_domain::CoreHookScope::Message {
                     message_id: agos_domain::MessageId::parse(&scope_id).map_err(|error| {
                         StorageError::corrupt(
                             Some(&parsed),
                             None,
-                            format!("invalid thread_hook_state message id: {error}"),
+                            format!("invalid ledger message id: {error}"),
                         )
                     })?,
                 },
@@ -428,50 +443,431 @@ pub(crate) fn validate_history_graph_conn(conn: &Connection) -> Result<(), Stora
                     return Err(StorageError::corrupt(
                         Some(&parsed),
                         None,
-                        format!("invalid thread_hook_state scope kind {other:?}"),
+                        format!("invalid thread_hook_ledger scope kind {other:?}"),
                     ));
                 }
             };
-            let target = match &scope {
-                agos_domain::HookStateScope::Thread => None,
-                agos_domain::HookStateScope::RootTurn { trigger_message_id } => {
-                    Some(trigger_message_id)
-                }
-                agos_domain::HookStateScope::Message { message_id } => Some(message_id),
+            let decode_stage = |raw: &str| match raw {
+                "thread_init" => Ok(agos_domain::CoreHookStage::ThreadInit),
+                "fork_init" => Ok(agos_domain::CoreHookStage::ForkInit),
+                "first_model_request" => Ok(agos_domain::CoreHookStage::FirstModelRequest),
+                "restart_recovery" => Ok(agos_domain::CoreHookStage::RestartRecovery),
+                "turn_settled" => Ok(agos_domain::CoreHookStage::TurnSettled),
+                "thread_closed" => Ok(agos_domain::CoreHookStage::ThreadClosed),
+                "inbox_delivered" => Ok(agos_domain::CoreHookStage::InboxDelivered),
+                other => Err(StorageError::corrupt(
+                    Some(&parsed),
+                    None,
+                    format!("invalid thread_hook_ledger stage {other:?}"),
+                )),
             };
-            if let Some(target) = target {
-                let exists = crate::projection::logical_message_exists(conn, &parsed, target)
-                    .map_err(|error| {
+            let stage_parsed = decode_stage(&stage)?;
+            let owner = match owner_kind.as_str() {
+                "core" => agos_domain::CoreHookOwner::Core {
+                    stage: decode_stage(&owner_id)?,
+                },
+                "plugin" => {
+                    agos_domain::PluginId::new(owner_id.clone()).map_err(|error| {
                         StorageError::corrupt(
                             Some(&parsed),
                             None,
-                            format!("failed to resolve thread_hook_state scope target: {error}"),
+                            format!("invalid thread_hook_ledger plugin id: {error}"),
                         )
                     })?;
-                if !exists {
+                    agos_domain::CoreHookOwner::Plugin {
+                        plugin_id: owner_id.clone(),
+                    }
+                }
+                other => {
+                    return Err(StorageError::corrupt(
+                        Some(&parsed),
+                        None,
+                        format!("invalid thread_hook_ledger owner kind {other:?}"),
+                    ));
+                }
+            };
+            let occurrence = u32::try_from(occurrence).map_err(|_| {
+                StorageError::corrupt(
+                    Some(&parsed),
+                    None,
+                    "invalid thread_hook_ledger occurrence".to_owned(),
+                )
+            })?;
+            let outcome = match outcome.as_str() {
+                "empty" => agos_domain::CoreHookOutcome::Empty,
+                "appended" => agos_domain::CoreHookOutcome::Appended,
+                "gate_proceed" => agos_domain::CoreHookOutcome::GateProceed,
+                "gate_pending" => agos_domain::CoreHookOutcome::GatePending,
+                "observed" => agos_domain::CoreHookOutcome::Observed,
+                "failed" => agos_domain::CoreHookOutcome::Failed,
+                other => {
+                    return Err(StorageError::corrupt(
+                        Some(&parsed),
+                        None,
+                        format!("invalid thread_hook_ledger outcome {other:?}"),
+                    ));
+                }
+            };
+            let block_value = json::parse(&block_ids_json).map_err(|error| {
+                StorageError::corrupt(
+                    Some(&parsed),
+                    None,
+                    format!("invalid thread_hook_ledger block_ids json: {error}"),
+                )
+            })?;
+            let agos_domain::JsonValue::Array(items) = block_value else {
+                return Err(StorageError::corrupt(
+                    Some(&parsed),
+                    None,
+                    "thread_hook_ledger block_ids must be an array".to_owned(),
+                ));
+            };
+            let mut block_ids = Vec::new();
+            for item in items {
+                let agos_domain::JsonValue::String(id) = item else {
+                    return Err(StorageError::corrupt(
+                        Some(&parsed),
+                        None,
+                        "thread_hook_ledger block_ids items must be strings".to_owned(),
+                    ));
+                };
+                let block_id = agos_domain::MessageId::parse(&id).map_err(|error| {
+                    StorageError::corrupt(
+                        Some(&parsed),
+                        None,
+                        format!("invalid thread_hook_ledger block id: {error}"),
+                    )
+                })?;
+                if !crate::projection::logical_message_exists(conn, &parsed, &block_id).map_err(
+                    |error| {
+                        StorageError::corrupt(
+                            Some(&parsed),
+                            None,
+                            format!("failed to resolve ledger block reference: {error}"),
+                        )
+                    },
+                )? {
+                    return Err(StorageError::corrupt(
+                        Some(&parsed),
+                        None,
+                        format!("thread_hook_ledger block reference {block_id} is missing"),
+                    ));
+                }
+                block_ids.push(block_id);
+            }
+            let target = match &scope {
+                agos_domain::CoreHookScope::Thread => None,
+                agos_domain::CoreHookScope::RootTurn { trigger_message_id } => {
+                    Some(trigger_message_id)
+                }
+                agos_domain::CoreHookScope::Message { message_id } => Some(message_id),
+            };
+            if let Some(target) = target
+                && !crate::projection::logical_message_exists(conn, &parsed, target).map_err(
+                    |error| {
+                        StorageError::corrupt(
+                            Some(&parsed),
+                            None,
+                            format!("failed to resolve ledger scope target: {error}"),
+                        )
+                    },
+                )?
+            {
+                return Err(StorageError::corrupt(
+                    Some(&parsed),
+                    None,
+                    format!(
+                        "thread_hook_ledger scope target {target} is not in thread logical history"
+                    ),
+                ));
+            }
+            agos_domain::CoreHookExecution::new(
+                scope,
+                owner,
+                stage_parsed,
+                occurrence,
+                outcome,
+                block_ids,
+            )
+            .map_err(|error| {
+                StorageError::corrupt(
+                    Some(&parsed),
+                    None,
+                    format!("invalid thread_hook_ledger record: {error}"),
+                )
+            })?;
+        }
+    }
+    // Core-owned structured state validation.
+    {
+        let mut stmt = conn.prepare("SELECT thread_id, core_state_json FROM thread_core_state")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (thread_id, state_json) = row?;
+            let parsed = ThreadId::parse(&thread_id).map_err(|error| {
+                StorageError::corrupt(
+                    None,
+                    None,
+                    format!("invalid thread_core_state thread id: {error}"),
+                )
+            })?;
+            if !threads.contains_key(&thread_id) {
+                return Err(StorageError::corrupt(
+                    Some(&parsed),
+                    None,
+                    "thread_core_state row belongs to a missing thread",
+                ));
+            }
+            let value = json::parse(&state_json).map_err(|error| {
+                StorageError::corrupt(
+                    Some(&parsed),
+                    None,
+                    format!("invalid thread_core_state json: {error}"),
+                )
+            })?;
+            let state = codec::decode_core_thread_state_value(&value).map_err(|error| {
+                StorageError::corrupt(
+                    Some(&parsed),
+                    None,
+                    format!("invalid thread_core_state record: {error}"),
+                )
+            })?;
+            for (user_message, context_message) in &state.error_context_attached {
+                for target in [user_message, context_message] {
+                    if !crate::projection::logical_message_exists(conn, &parsed, target).map_err(
+                        |error| {
+                            StorageError::corrupt(
+                                Some(&parsed),
+                                None,
+                                format!("failed to resolve core state target: {error}"),
+                            )
+                        },
+                    )? {
+                        return Err(StorageError::corrupt(
+                            Some(&parsed),
+                            None,
+                            format!(
+                                "thread_core_state target {target} is not in thread logical history"
+                            ),
+                        ));
+                    }
+                }
+            }
+            for trigger in state.restart_recovery.keys() {
+                if !crate::projection::logical_message_exists(conn, &parsed, trigger).map_err(
+                    |error| {
+                        StorageError::corrupt(
+                            Some(&parsed),
+                            None,
+                            format!("failed to resolve core recovery trigger: {error}"),
+                        )
+                    },
+                )? {
                     return Err(StorageError::corrupt(
                         Some(&parsed),
                         None,
                         format!(
-                            "thread_hook_state scope target {target} is not in thread logical history"
+                            "thread_core_state recovery trigger {trigger} is not in thread logical history"
                         ),
                     ));
                 }
             }
-            let value = json::parse(&value_json).map_err(|error| {
-                StorageError::corrupt(
-                    Some(&parsed),
+        }
+    }
+    // Bot plugin registration projection validation.
+    {
+        let mut stmt = conn.prepare(
+            "SELECT bot_id, plugin_id, version_major, version_minor, version_patch, config_json, order_seq
+             FROM bot_plugins",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, i64>(6)?,
+            ))
+        })?;
+        for row in rows {
+            let (bot_id, plugin_id, major, minor, patch, config_json, order_seq) = row?;
+            let parsed_bot = BotId::parse(&bot_id).map_err(|error| {
+                StorageError::corrupt(None, None, format!("invalid bot_plugins bot id: {error}"))
+            })?;
+            let bot_exists: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM bots WHERE id = ?1",
+                    params![bot_id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if bot_exists.is_none() {
+                return Err(StorageError::corrupt(
                     None,
-                    format!("invalid thread_hook_state value json: {error}"),
+                    None,
+                    format!("bot_plugins row belongs to a missing bot {bot_id}"),
+                ));
+            }
+            let plugin_id = agos_domain::PluginId::new(plugin_id).map_err(|error| {
+                StorageError::corrupt(
+                    None,
+                    None,
+                    format!("invalid bot_plugins plugin id for {parsed_bot}: {error}"),
                 )
             })?;
-            agos_domain::HookStateEntry::new(scope, key, value).map_err(|error| {
+            let to_u16 = |value: i64, name: &str| -> Result<u16, StorageError> {
+                u16::try_from(value).map_err(|_| {
+                    StorageError::corrupt(None, None, format!("invalid bot_plugins {name}"))
+                })
+            };
+            let version = agos_domain::PluginVersion::new(
+                to_u16(major, "version_major")?,
+                to_u16(minor, "version_minor")?,
+                to_u16(patch, "version_patch")?,
+            );
+            let config = json::parse(&config_json).map_err(|error| {
                 StorageError::corrupt(
-                    Some(&parsed),
                     None,
-                    format!("invalid thread_hook_state record: {error}"),
+                    None,
+                    format!("invalid bot_plugins config json: {error}"),
                 )
             })?;
+            let order_seq = u64::try_from(order_seq).map_err(|_| {
+                StorageError::corrupt(None, None, "invalid bot_plugins order_seq".to_owned())
+            })?;
+            let _ = order_seq;
+            agos_domain::BotPluginRegistration::new(plugin_id, version, config)
+                .validate()
+                .map_err(|error| {
+                    StorageError::corrupt(
+                        None,
+                        None,
+                        format!("invalid bot_plugins record: {error}"),
+                    )
+                })?;
+        }
+    }
+    // Bot plugin registration projection must match replayed bot events.
+    {
+        let mut expected: BTreeMap<
+            (String, String),
+            (agos_domain::PluginVersion, agos_domain::JsonValue, i64),
+        > = BTreeMap::new();
+        let mut stmt = conn.prepare(
+            "SELECT kind, bot_id, payload FROM event_log
+             WHERE thread_id IS NULL AND kind IN
+               ('bot.created', 'bot.plugin_registered', 'bot.plugin_unregistered')
+             ORDER BY seq ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (kind_raw, bot_id_raw, payload_raw) = row?;
+            let kind = EventKind::parse(&kind_raw).map_err(|error| {
+                StorageError::corrupt(None, None, format!("invalid bot event kind: {error}"))
+            })?;
+            let bot_id = agos_domain::BotId::parse(&bot_id_raw).map_err(|error| {
+                StorageError::corrupt(None, None, format!("invalid bot event bot id: {error}"))
+            })?;
+            let payload = codec::decode_payload_text(kind, &payload_raw).map_err(|error| {
+                StorageError::corrupt(None, None, format!("invalid bot event payload: {error}"))
+            })?;
+            match payload {
+                EventPayload::BotCreated(payload) => {
+                    for (index, plugin) in payload.plugins.iter().enumerate() {
+                        let key = (bot_id.to_string(), plugin.plugin_id.as_str().to_owned());
+                        if expected
+                            .insert(key, (plugin.version, plugin.config.clone(), index as i64))
+                            .is_some()
+                        {
+                            return Err(StorageError::corrupt(
+                                None,
+                                None,
+                                format!(
+                                    "duplicate plugin {} in bot.created for {bot_id}",
+                                    plugin.plugin_id
+                                ),
+                            ));
+                        }
+                    }
+                }
+                EventPayload::BotPluginRegistered(payload) => {
+                    let key = (bot_id.to_string(), payload.plugin_id.as_str().to_owned());
+                    if expected.contains_key(&key) {
+                        return Err(StorageError::corrupt(
+                            None,
+                            None,
+                            format!("plugin {} registered twice for {bot_id}", payload.plugin_id),
+                        ));
+                    }
+                    let next_order = expected
+                        .iter()
+                        .filter(|((expected_bot, _), _)| expected_bot == bot_id.as_str())
+                        .map(|(_, (_, _, order))| *order)
+                        .max()
+                        .map(|order| order.saturating_add(1))
+                        .unwrap_or(0);
+                    expected.insert(key, (payload.version, payload.config, next_order));
+                }
+                EventPayload::BotPluginUnregistered(payload) => {
+                    let key = (bot_id.to_string(), payload.plugin_id.as_str().to_owned());
+                    expected.remove(&key);
+                }
+                _ => {}
+            }
+        }
+        let mut actual: BTreeMap<
+            (String, String),
+            (agos_domain::PluginVersion, agos_domain::JsonValue, i64),
+        > = BTreeMap::new();
+        let mut stmt = conn.prepare(
+            "SELECT bot_id, plugin_id, version_major, version_minor, version_patch, config_json, order_seq
+             FROM bot_plugins",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, i64>(6)?,
+            ))
+        })?;
+        for row in rows {
+            let (bot_id, plugin_id, major, minor, patch, config_json, order_seq) = row?;
+            let version = agos_domain::PluginVersion::new(
+                u16::try_from(major).map_err(|_| {
+                    StorageError::corrupt(None, None, "invalid bot_plugins version")
+                })?,
+                u16::try_from(minor).map_err(|_| {
+                    StorageError::corrupt(None, None, "invalid bot_plugins version")
+                })?,
+                u16::try_from(patch).map_err(|_| {
+                    StorageError::corrupt(None, None, "invalid bot_plugins version")
+                })?,
+            );
+            let config = json::parse(&config_json).map_err(|error| {
+                StorageError::corrupt(None, None, format!("invalid bot_plugins config: {error}"))
+            })?;
+            actual.insert((bot_id, plugin_id), (version, config, order_seq));
+        }
+        if actual != expected {
+            return Err(StorageError::corrupt(
+                None,
+                None,
+                "bot_plugins projection does not match bot plugin events".to_owned(),
+            ));
         }
     }
     // Canonical stored messages: validate special block message constraints.
@@ -821,8 +1217,10 @@ pub(crate) fn rebuild_in_conn(conn: &Connection) -> Result<RebuildReport, Storag
         "DELETE FROM history_segments;
          DELETE FROM forks;
          DELETE FROM threads;
-         DELETE FROM thread_hook_state;
+         DELETE FROM thread_hook_ledger;
+         DELETE FROM thread_core_state;
          DELETE FROM bots;
+         DELETE FROM bot_plugins;
          DELETE FROM messages;
          DELETE FROM thread_history;
          DELETE FROM inbox_items;

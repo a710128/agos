@@ -118,6 +118,7 @@ fn inv_pers_4_nested_json_payloads_roundtrip_exactly_through_event_log() {
         priority: 128,
 
         origin: agos_domain::ThreadOrigin::User,
+        created_by_plugin: None,
     })];
     all.extend(payloads);
     let batch = thread_batch(&bot_id, &thread_id, seg, None, all, &mut clock);

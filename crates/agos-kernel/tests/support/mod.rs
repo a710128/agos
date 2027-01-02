@@ -251,7 +251,11 @@ pub fn enqueue_bot_event(
     ts: u64,
 ) {
     let payload = match kind {
-        "created" => EventPayload::BotCreated(BotCreatedPayload { name, priority }),
+        "created" => EventPayload::BotCreated(BotCreatedPayload {
+            name,
+            priority,
+            plugins: Vec::new(),
+        }),
         "deleted" => EventPayload::BotDeleted(BotDeletedPayload {
             reason: Some("deleted".to_owned()),
         }),
@@ -304,8 +308,8 @@ pub fn thread_created_event(
             title: Some(thread_id.as_str().to_owned()),
             parent_thread_id: parent,
             priority,
-
             origin: agos_domain::ThreadOrigin::User,
+            created_by_plugin: None,
         }),
     )
 }

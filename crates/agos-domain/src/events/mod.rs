@@ -31,12 +31,18 @@ pub enum EventKind {
     BotCreated,
     /// `bot.deleted` (durable).
     BotDeleted,
+    /// `bot.plugin_registered` (durable).
+    BotPluginRegistered,
+    /// `bot.plugin_unregistered` (durable).
+    BotPluginUnregistered,
     /// `thread.created` (durable).
     ThreadCreated,
     /// `thread.forked` (durable).
     ThreadForked,
-    /// `thread.hook_state_updated` (durable).
-    ThreadHookStateUpdated,
+    /// `thread.hook_executed` (durable core execution ledger).
+    ThreadHookExecuted,
+    /// `thread.core_state_updated` (durable core-owned structured state).
+    ThreadCoreStateUpdated,
     /// `thread.terminated` (durable).
     ThreadTerminated,
     /// `thread.deleted` (durable).
@@ -92,12 +98,15 @@ pub enum EventKind {
 }
 
 /// All durable event kinds.
-pub const DURABLE_EVENT_KINDS: [EventKind; 25] = [
+pub const DURABLE_EVENT_KINDS: [EventKind; 28] = [
     EventKind::BotCreated,
     EventKind::BotDeleted,
+    EventKind::BotPluginRegistered,
+    EventKind::BotPluginUnregistered,
     EventKind::ThreadCreated,
     EventKind::ThreadForked,
-    EventKind::ThreadHookStateUpdated,
+    EventKind::ThreadHookExecuted,
+    EventKind::ThreadCoreStateUpdated,
     EventKind::ThreadTerminated,
     EventKind::ThreadDeleted,
     EventKind::InboxEnqueued,
@@ -132,12 +141,15 @@ pub const VOLATILE_EVENT_KINDS: [EventKind; 6] = [
 
 impl EventKind {
     /// All event kinds in canonical declaration order.
-    pub const ALL: [EventKind; 31] = [
+    pub const ALL: [EventKind; 34] = [
         EventKind::BotCreated,
         EventKind::BotDeleted,
+        EventKind::BotPluginRegistered,
+        EventKind::BotPluginUnregistered,
         EventKind::ThreadCreated,
         EventKind::ThreadForked,
-        EventKind::ThreadHookStateUpdated,
+        EventKind::ThreadHookExecuted,
+        EventKind::ThreadCoreStateUpdated,
         EventKind::ThreadTerminated,
         EventKind::ThreadDeleted,
         EventKind::InboxEnqueued,
@@ -171,9 +183,12 @@ impl EventKind {
         match self {
             Self::BotCreated => "bot.created",
             Self::BotDeleted => "bot.deleted",
+            Self::BotPluginRegistered => "bot.plugin_registered",
+            Self::BotPluginUnregistered => "bot.plugin_unregistered",
             Self::ThreadCreated => "thread.created",
             Self::ThreadForked => "thread.forked",
-            Self::ThreadHookStateUpdated => "thread.hook_state_updated",
+            Self::ThreadHookExecuted => "thread.hook_executed",
+            Self::ThreadCoreStateUpdated => "thread.core_state_updated",
             Self::ThreadTerminated => "thread.terminated",
             Self::ThreadDeleted => "thread.deleted",
             Self::InboxEnqueued => "inbox.enqueued",
@@ -208,9 +223,12 @@ impl EventKind {
         match value {
             "bot.created" => Ok(Self::BotCreated),
             "bot.deleted" => Ok(Self::BotDeleted),
+            "bot.plugin_registered" => Ok(Self::BotPluginRegistered),
+            "bot.plugin_unregistered" => Ok(Self::BotPluginUnregistered),
             "thread.created" => Ok(Self::ThreadCreated),
             "thread.forked" => Ok(Self::ThreadForked),
-            "thread.hook_state_updated" => Ok(Self::ThreadHookStateUpdated),
+            "thread.hook_executed" => Ok(Self::ThreadHookExecuted),
+            "thread.core_state_updated" => Ok(Self::ThreadCoreStateUpdated),
             "thread.terminated" => Ok(Self::ThreadTerminated),
             "thread.deleted" => Ok(Self::ThreadDeleted),
             "inbox.enqueued" => Ok(Self::InboxEnqueued),
@@ -248,9 +266,12 @@ impl EventKind {
         match self {
             Self::BotCreated
             | Self::BotDeleted
+            | Self::BotPluginRegistered
+            | Self::BotPluginUnregistered
             | Self::ThreadCreated
             | Self::ThreadForked
-            | Self::ThreadHookStateUpdated
+            | Self::ThreadHookExecuted
+            | Self::ThreadCoreStateUpdated
             | Self::ThreadTerminated
             | Self::ThreadDeleted
             | Self::InboxEnqueued
@@ -292,7 +313,13 @@ impl EventKind {
 
     /// Whether this event kind is a bot-level event written via `BotEventBatch`.
     pub const fn is_bot_event(self) -> bool {
-        matches!(self, Self::BotCreated | Self::BotDeleted)
+        matches!(
+            self,
+            Self::BotCreated
+                | Self::BotDeleted
+                | Self::BotPluginRegistered
+                | Self::BotPluginUnregistered
+        )
     }
 }
 

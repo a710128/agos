@@ -641,6 +641,7 @@ fn inv_pers_3_append_validation_rejects_bad_fork_and_normal_parents_with_zero_ro
                 priority: 128,
 
                 origin: agos_domain::ThreadOrigin::User,
+                created_by_plugin: None,
             }),
             EventPayload::ThreadForked(ThreadForkedPayload {
                 source_thread_id: source_id.clone(),
@@ -673,6 +674,7 @@ fn inv_pers_3_append_validation_rejects_bad_fork_and_normal_parents_with_zero_ro
                 priority: 200,
 
                 origin: agos_domain::ThreadOrigin::User,
+                created_by_plugin: None,
             }),
             EventPayload::ThreadForked(ThreadForkedPayload {
                 source_thread_id: source_id.clone(),
@@ -705,6 +707,7 @@ fn inv_pers_3_append_validation_rejects_bad_fork_and_normal_parents_with_zero_ro
                 priority: 128,
 
                 origin: agos_domain::ThreadOrigin::User,
+                created_by_plugin: None,
             }),
             EventPayload::ThreadForked(ThreadForkedPayload {
                 source_thread_id: source_id.clone(),
@@ -775,6 +778,7 @@ fn inv_pers_3_append_validation_rejects_bad_fork_and_normal_parents_with_zero_ro
             priority: 128,
 
             origin: agos_domain::ThreadOrigin::User,
+            created_by_plugin: None,
         })],
         &mut clock,
     );
@@ -826,6 +830,7 @@ fn inv_pers_1_recovery_snapshot_own_controls_pending_inbox_steer_and_interrupt()
             priority: 128,
 
             origin: agos_domain::ThreadOrigin::User,
+            created_by_plugin: None,
         }),
         EventPayload::ThreadForked(ThreadForkedPayload {
             source_thread_id: source_id.clone(),

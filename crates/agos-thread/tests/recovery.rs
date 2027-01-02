@@ -2,11 +2,12 @@
 mod support;
 
 use agos_domain::{
-    BACKGROUND_TASK_SNAPSHOT_MARKER, ContentBlock, Delivery, DeterministicIdGenerator,
-    ERROR_CONTEXT_MARKER, EventEnvelope, EventPayload, HistorySegment, HookStateEntry,
-    HookStateScope, HookStateSnapshot, IdGenerator, ItemType, JsonValue, Message, MessageId,
-    MessageSource, Provenance, RESTART_NOTICE_MARKER, SpecialBlock, SpecialKind, SpecialPayload,
-    TerminalErrorRef, ThreadId, Timestamp,
+    BACKGROUND_TASK_SNAPSHOT_MARKER, ContentBlock, CoreHookExecution, CoreHookOutcome,
+    CoreHookOwner, CoreHookScope, CoreHookStage, CorePermissionsState, CoreThreadState, Delivery,
+    DeterministicIdGenerator, ERROR_CONTEXT_MARKER, EventEnvelope, EventPayload, HistorySegment,
+    IdGenerator, ItemType, JsonValue, Message, MessageId, MessageSource, Provenance,
+    RESTART_NOTICE_MARKER, SpecialBlock, SpecialKind, SpecialPayload, TerminalErrorRef, ThreadId,
+    Timestamp,
 };
 use agos_model::{MockOutcome, MockScript, MockStep, ModelDriver, RESTART_NOTICE_MESSAGE};
 use agos_thread::*;
@@ -105,7 +106,8 @@ fn inv_pers_8_inv_hist_3_restore_shares_prefix_arc_and_recover_cancels_open_tool
         interrupted_suspended: false,
         steer_changed_inbox_ids: vec![],
         auto_resume: false,
-        hook_state: Default::default(),
+        core_state: Default::default(),
+        core_ledger: vec![],
     };
     let config = root_config(&host, Arc::clone(&driver), thread_id.clone());
     let thread = Thread::restore(config, data).expect("restore");
@@ -203,7 +205,8 @@ fn inv_pers_8_thread_recover_resume_exhausted_stops_without_restart_input() {
         interrupted_suspended: false,
         steer_changed_inbox_ids: vec![],
         auto_resume: true,
-        hook_state: Default::default(),
+        core_state: Default::default(),
+        core_ledger: vec![],
     };
     let config = root_config(&host, Arc::clone(&driver), thread_id.clone());
     let thread = Thread::restore(config, data).expect("restore");
@@ -300,7 +303,8 @@ fn inv_thr_10_inv_pers_8_restored_error_context_is_not_duplicated() {
             interrupted_suspended: false,
             steer_changed_inbox_ids: vec![],
             auto_resume: false,
-            hook_state: Default::default(),
+            core_state: Default::default(),
+            core_ledger: vec![],
         };
         let config = root_config(&host, Arc::clone(&driver), thread_id.clone());
         let thread = Thread::restore(config, data).expect("restore");
@@ -435,7 +439,8 @@ fn inv_thr_10_restart_notice_single_fixed_block_at_limit_without_snapshot() {
         interrupted_suspended: false,
         steer_changed_inbox_ids: vec![],
         auto_resume: true,
-        hook_state: Default::default(),
+        core_state: Default::default(),
+        core_ledger: vec![],
     };
     let config = root_config(
         &host,
@@ -541,10 +546,9 @@ fn inv_thr_10_restart_notice_single_fixed_block_at_limit_without_snapshot() {
 }
 
 #[test]
-fn inv_thr_10_inv_pers_12_restore_rejects_hook_state_target_outside_history() {
-    // INV-THR-10 / INV-PERS-12: Thread::restore validates every HookState entry
-    // and rejects RootTurn/Message scope targets outside the restored logical
-    // history (including placeholders), while accepting real history targets.
+fn inv_thr_10_inv_pers_12_restore_rejects_core_ledger_target_outside_history() {
+    // INV-THR-10 / INV-PERS-12: Thread::restore validates core ledger and core
+    // state targets against restored logical history (including placeholders).
     let driver = Arc::new(agos_model::MockDriver::new(agos_model::MockScript::new(
         vec![],
     ))) as Arc<dyn ModelDriver>;
@@ -570,98 +574,155 @@ fn inv_thr_10_inv_pers_12_restore_rejects_hook_state_target_outside_history() {
         Arc::<[EventEnvelope]>::from([]),
         Arc::from([message]),
     ));
-    let make_data = |hook_state: HookStateSnapshot| ThreadRestoreData {
-        status: Some(LifecycleState::Active),
-        head: Some(Arc::clone(&head)),
-        fork: None,
-        pending_inbox: vec![],
-        tool_calls: vec![],
-        jobs: vec![],
-        turns: vec![],
-        checkpoints: vec![],
-        resume_counts: BTreeMap::new(),
-        terminal_error: None,
-        terminal_error_target: None,
-        interrupted_suspended: false,
-        steer_changed_inbox_ids: vec![],
-        auto_resume: false,
-        hook_state,
-    };
+    let make_data =
+        |core_ledger: Vec<CoreHookExecution>, core_state: CoreThreadState| -> ThreadRestoreData {
+            ThreadRestoreData {
+                status: Some(LifecycleState::Active),
+                head: Some(Arc::clone(&head)),
+                fork: None,
+                pending_inbox: vec![],
+                tool_calls: vec![],
+                jobs: vec![],
+                turns: vec![],
+                checkpoints: vec![],
+                resume_counts: BTreeMap::new(),
+                terminal_error: None,
+                terminal_error_target: None,
+                interrupted_suspended: false,
+                steer_changed_inbox_ids: vec![],
+                auto_resume: false,
+                core_state,
+                core_ledger,
+            }
+        };
     let config = || root_config(&host, Arc::clone(&driver), thread_id.clone());
 
-    let valid = HookStateSnapshot::new();
-    let mut valid = valid;
-    valid.insert_entry(
-        HookStateEntry::new(
-            HookStateScope::Thread,
-            "ext.revision",
-            JsonValue::Integer(1),
+    let valid_ledger = vec![
+        CoreHookExecution::new(
+            CoreHookScope::Thread,
+            CoreHookOwner::Plugin {
+                plugin_id: "probe".to_owned(),
+            },
+            CoreHookStage::ThreadInit,
+            0,
+            CoreHookOutcome::Empty,
+            vec![],
         )
         .unwrap(),
-    );
-    valid.insert_entry(
-        HookStateEntry::new(
-            HookStateScope::RootTurn {
+        CoreHookExecution::new(
+            CoreHookScope::RootTurn {
                 trigger_message_id: message_id.clone(),
             },
-            "ext.context",
-            JsonValue::String("appended".to_owned()),
+            CoreHookOwner::Plugin {
+                plugin_id: "probe".to_owned(),
+            },
+            CoreHookStage::FirstModelRequest,
+            0,
+            CoreHookOutcome::Empty,
+            vec![],
         )
         .unwrap(),
-    );
-    valid.insert_entry(
-        HookStateEntry::new(
-            HookStateScope::Message {
+        CoreHookExecution::new(
+            CoreHookScope::Message {
                 message_id: message_id.clone(),
             },
-            "thread.error_context",
-            JsonValue::String("attached".to_owned()),
+            CoreHookOwner::Plugin {
+                plugin_id: "probe".to_owned(),
+            },
+            CoreHookStage::InboxDelivered,
+            0,
+            CoreHookOutcome::Observed,
+            vec![],
         )
         .unwrap(),
-    );
-    Thread::restore(config(), make_data(valid)).expect("restore with real history targets");
+    ];
+    let valid_state = CoreThreadState {
+        permissions: Some(CorePermissionsState {
+            allowed: vec!["read".to_owned()],
+            forbidden: vec![],
+            applied: true,
+        }),
+        ..CoreThreadState::default()
+    };
+    Thread::restore(config(), make_data(valid_ledger, valid_state))
+        .expect("restore with real history targets");
 
     let missing = MessageId::parse("msg_018f0000-0000-7000-8000-0000000000fc").unwrap();
-    for target in [
-        (
-            HookStateScope::RootTurn {
-                trigger_message_id: missing.clone(),
-            },
-            "ext.context",
-        ),
-        (
-            HookStateScope::Message {
-                message_id: missing.clone(),
-            },
-            "thread.error_context",
-        ),
-        (
-            HookStateScope::Message {
-                message_id: agos_domain::MessageId::parse(
-                    "msg_01800000-0000-7000-8000-000000000000",
-                )
-                .unwrap(),
-            },
-            "thread.error_context",
-        ),
-    ] {
-        let mut invalid = HookStateSnapshot::new();
-        invalid
-            .insert_entry(HookStateEntry::new(target.0, target.1, JsonValue::Integer(1)).unwrap());
-        let error = Thread::restore(config(), make_data(invalid))
-            .err()
-            .expect("target outside logical history must be rejected");
+    let placeholder = MessageId::parse("msg_01800000-0000-7000-8000-000000000000").unwrap();
+    for target in [&missing, &placeholder] {
+        let invalid_ledger = vec![
+            CoreHookExecution::new(
+                CoreHookScope::RootTurn {
+                    trigger_message_id: target.clone(),
+                },
+                CoreHookOwner::Plugin {
+                    plugin_id: "probe".to_owned(),
+                },
+                CoreHookStage::FirstModelRequest,
+                0,
+                CoreHookOutcome::Empty,
+                vec![],
+            )
+            .unwrap(),
+        ];
+        let error = Thread::restore(
+            config(),
+            make_data(invalid_ledger, CoreThreadState::default()),
+        )
+        .err()
+        .expect("ledger target outside logical history must be rejected");
+        assert!(
+            error.message().contains("not in thread logical history"),
+            "unexpected error: {error}"
+        );
+        let invalid_message_ledger = vec![
+            CoreHookExecution::new(
+                CoreHookScope::Message {
+                    message_id: target.clone(),
+                },
+                CoreHookOwner::Plugin {
+                    plugin_id: "probe".to_owned(),
+                },
+                CoreHookStage::InboxDelivered,
+                0,
+                CoreHookOutcome::Observed,
+                vec![],
+            )
+            .unwrap(),
+        ];
+        let error = Thread::restore(
+            config(),
+            make_data(invalid_message_ledger, CoreThreadState::default()),
+        )
+        .err()
+        .expect("message ledger target outside logical history must be rejected");
         assert!(
             error.message().contains("not in thread logical history"),
             "unexpected error: {error}"
         );
     }
+    let error = Thread::restore(
+        config(),
+        make_data(
+            vec![],
+            CoreThreadState {
+                error_context_attached: BTreeMap::from([(missing.clone(), message_id.clone())]),
+                ..CoreThreadState::default()
+            },
+        ),
+    )
+    .err()
+    .expect("core state target outside logical history must be rejected");
+    assert!(
+        error.message().contains("not in thread logical history"),
+        "unexpected error: {error}"
+    );
 }
 
 #[test]
 fn inv_thr_10_root_turn_scope_restart_uses_effective_original_trigger() {
-    // INV-THR-10 / INV-PERS-12: a RestartNotice root resolves to the effective
-    // original trigger from turn.resumed for RootTurn HookState acceptance.
+    // INV-THR-10 / INV-PERS-12: restored core ledger/core state retain RootTurn
+    // scope keyed by the original trigger on a RestartNotice history.
     let driver = Arc::new(agos_model::MockDriver::new(agos_model::MockScript::new(
         vec![],
     ))) as Arc<dyn ModelDriver>;
@@ -707,17 +768,25 @@ fn inv_thr_10_root_turn_scope_restart_uses_effective_original_trigger() {
         Arc::<[EventEnvelope]>::from([]),
         Arc::from([orig_msg, restart_msg]),
     ));
-    let mut hook_state = HookStateSnapshot::new();
-    hook_state.insert_entry(
-        HookStateEntry::new(
-            HookStateScope::RootTurn {
+    let ledger = vec![
+        CoreHookExecution::new(
+            CoreHookScope::RootTurn {
                 trigger_message_id: orig.clone(),
             },
-            "ext.context",
-            JsonValue::String("appended".to_owned()),
+            CoreHookOwner::Plugin {
+                plugin_id: "probe".to_owned(),
+            },
+            CoreHookStage::FirstModelRequest,
+            0,
+            CoreHookOutcome::Empty,
+            vec![],
         )
         .unwrap(),
-    );
+    ];
+    let state = CoreThreadState {
+        restart_recovery: BTreeMap::from([(orig.clone(), 1)]),
+        ..CoreThreadState::default()
+    };
     let data = ThreadRestoreData {
         status: Some(LifecycleState::Active),
         head: Some(head),
@@ -733,23 +802,15 @@ fn inv_thr_10_root_turn_scope_restart_uses_effective_original_trigger() {
         interrupted_suspended: false,
         steer_changed_inbox_ids: vec![],
         auto_resume: false,
-        hook_state,
+        core_state: state,
+        core_ledger: ledger.clone(),
     };
     let config = root_config(&host, Arc::clone(&driver), thread_id.clone());
-    let thread = Thread::restore(config, data).expect("restore effective-trigger state");
-    assert_eq!(
-        thread.thread_hook_state_value("ext.context"),
-        None,
-        "RootTurn state is not exposed as thread scope"
-    );
-    assert_eq!(
-        thread.hook_state().root_value(&orig, "ext.context"),
-        Some(&JsonValue::String("appended".to_owned()))
-    );
-    assert!(
-        thread
-            .hook_state()
-            .root_value(&restart, "ext.context")
-            .is_none()
-    );
+    let thread = Thread::restore(config, data).expect("restore original-trigger state");
+    assert_eq!(thread.core_ledger(), ledger);
+    assert_eq!(thread.core_state().restart_recovery.get(&orig), Some(&1));
+    assert!(!thread.core_ledger().iter().any(|record| record.scope
+        == CoreHookScope::RootTurn {
+            trigger_message_id: restart.clone(),
+        }));
 }

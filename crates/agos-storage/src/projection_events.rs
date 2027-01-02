@@ -45,6 +45,7 @@ pub(crate) fn apply_bot_event(
                     "bot {bot_id} already exists"
                 )));
             }
+            payload.validate().map_err(StorageError::InvalidEvent)?;
             conn.execute(
                 "INSERT INTO bots (id, name, priority, status, created_at, created_seq)
                  VALUES (?1, ?2, ?3, 'active', ?4, ?5)",
@@ -56,6 +57,95 @@ pub(crate) fn apply_bot_event(
                     seq_i64
                 ],
             )?;
+            for (index, plugin) in payload.plugins.iter().enumerate() {
+                let config_json = json::to_string(&plugin.config)?;
+                conn.execute(
+                    "INSERT INTO bot_plugins
+                     (bot_id, plugin_id, version_major, version_minor, version_patch, config_json, order_seq, registered_seq)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        bot_id.as_str(),
+                        plugin.plugin_id.as_str(),
+                        i64::from(plugin.version.major),
+                        i64::from(plugin.version.minor),
+                        i64::from(plugin.version.patch),
+                        config_json,
+                        u64_to_i64(index as u64)?,
+                        seq_i64
+                    ],
+                )?;
+            }
+        }
+        EventPayload::BotPluginRegistered(payload) => {
+            payload.validate().map_err(StorageError::InvalidEvent)?;
+            let (_, status) =
+                load_bot_meta(conn, bot_id)?.ok_or_else(|| StorageError::NotFound {
+                    entity: "bot",
+                    id: bot_id.to_string(),
+                })?;
+            if status != "active" {
+                return Err(StorageError::Conflict(format!(
+                    "bot {bot_id} is deleted; plugin cannot be registered"
+                )));
+            }
+            let exists: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM bot_plugins WHERE bot_id = ?1 AND plugin_id = ?2",
+                    params![bot_id.as_str(), payload.plugin_id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if exists.is_some() {
+                return Err(StorageError::Conflict(format!(
+                    "plugin {} is already registered for bot {bot_id}",
+                    payload.plugin_id
+                )));
+            }
+            let config_json = json::to_string(&payload.config)?;
+            conn.execute(
+                "INSERT INTO bot_plugins
+                 (bot_id, plugin_id, version_major, version_minor, version_patch, config_json, order_seq, registered_seq)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    bot_id.as_str(),
+                    payload.plugin_id.as_str(),
+                    i64::from(payload.version.major),
+                    i64::from(payload.version.minor),
+                    i64::from(payload.version.patch),
+                    config_json,
+                    {
+                        let next: i64 = conn.query_row(
+                            "SELECT COALESCE(MAX(order_seq), -1) + 1 FROM bot_plugins WHERE bot_id = ?1",
+                            params![bot_id.as_str()],
+                            |row| row.get(0),
+                        )?;
+                        next
+                    },
+                    seq_i64
+                ],
+            )?;
+        }
+        EventPayload::BotPluginUnregistered(payload) => {
+            let (_, status) =
+                load_bot_meta(conn, bot_id)?.ok_or_else(|| StorageError::NotFound {
+                    entity: "bot",
+                    id: bot_id.to_string(),
+                })?;
+            if status != "active" {
+                return Err(StorageError::Conflict(format!(
+                    "bot {bot_id} is deleted; plugin cannot be unregistered"
+                )));
+            }
+            let changed = conn.execute(
+                "DELETE FROM bot_plugins WHERE bot_id = ?1 AND plugin_id = ?2",
+                params![bot_id.as_str(), payload.plugin_id.as_str()],
+            )?;
+            if changed == 0 {
+                return Err(StorageError::NotFound {
+                    entity: "bot_plugin",
+                    id: format!("{}/{}", bot_id, payload.plugin_id),
+                });
+            }
         }
         EventPayload::BotDeleted(_) => {
             let (_, status) =
@@ -100,7 +190,10 @@ pub(crate) fn apply_thread_event(
     let fork_init_segment =
         in_fork_init_batch || is_fork_init_segment(conn, thread_id, segment_id)?;
     match payload {
-        EventPayload::BotCreated(_) | EventPayload::BotDeleted(_) => {
+        EventPayload::BotCreated(_)
+        | EventPayload::BotDeleted(_)
+        | EventPayload::BotPluginRegistered(_)
+        | EventPayload::BotPluginUnregistered(_) => {
             return Err(StorageError::InvalidEvent(
                 "bot events cannot appear in a thread batch".to_owned(),
             ));
@@ -132,8 +225,8 @@ pub(crate) fn apply_thread_event(
             conn.execute(
                 "INSERT INTO threads
                  (id, bot_id, title, parent_thread_id, priority, origin, status, head_segment_id,
-                  created_at, created_seq, tombstone_reason)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', ?7, ?8, ?9, NULL)",
+                  created_at, created_seq, tombstone_reason, created_by_plugin)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', ?7, ?8, ?9, NULL, ?10)",
                 params![
                     thread_id.as_str(),
                     bot_id.as_str(),
@@ -143,7 +236,8 @@ pub(crate) fn apply_thread_event(
                     payload.origin.as_str(),
                     segment_id.map(SegmentId::as_str),
                     created_i64,
-                    seq_i64
+                    seq_i64,
+                    payload.created_by_plugin.as_ref().map(|id| id.as_str())
                 ],
             )?;
         }
@@ -151,45 +245,117 @@ pub(crate) fn apply_thread_event(
             ensure_thread_writable(conn, thread_id, bot_id, kind)?;
             validate_and_insert_fork(conn, seq_i64, thread_id, bot_id, payload, segment_id)?;
         }
-        EventPayload::ThreadHookStateUpdated(payload) => {
-            let _ = ensure_thread_writable(conn, thread_id, bot_id, kind)?;
+        EventPayload::ThreadHookExecuted(payload) => {
+            let meta =
+                load_thread_meta(conn, thread_id)?.ok_or_else(|| StorageError::NotFound {
+                    entity: "thread",
+                    id: thread_id.to_string(),
+                })?;
+            if &meta.bot_id != bot_id {
+                return Err(StorageError::InvalidEvent(format!(
+                    "event bot {bot_id} does not own thread {thread_id}"
+                )));
+            }
+            if meta.status == "deleted"
+                || (meta.status == "terminated"
+                    && payload.stage != agos_domain::CoreHookStage::ThreadClosed)
+            {
+                return Err(StorageError::Conflict(format!(
+                    "thread {thread_id} is {}; thread.hook_executed cannot be appended",
+                    meta.status
+                )));
+            }
+            let (_, bot_status) =
+                load_bot_meta(conn, bot_id)?.ok_or_else(|| StorageError::NotFound {
+                    entity: "bot",
+                    id: bot_id.to_string(),
+                })?;
+            if bot_status != "active" {
+                return Err(StorageError::Conflict(format!(
+                    "bot {bot_id} is deleted; thread.hook_executed cannot be appended"
+                )));
+            }
             payload.validate().map_err(StorageError::InvalidEvent)?;
             let target = match &payload.scope {
-                agos_domain::HookStateScope::Thread => None,
-                agos_domain::HookStateScope::RootTurn { trigger_message_id } => {
+                agos_domain::CoreHookScope::Thread => None,
+                agos_domain::CoreHookScope::RootTurn { trigger_message_id } => {
                     Some(trigger_message_id)
                 }
-                agos_domain::HookStateScope::Message { message_id } => Some(message_id),
+                agos_domain::CoreHookScope::Message { message_id } => Some(message_id),
             };
             if let Some(target) = target
                 && !logical_message_exists(conn, thread_id, target)?
             {
                 return Err(StorageError::InvalidEvent(format!(
-                    "thread.hook_state_updated scope target {target} is not in thread {thread_id} logical history"
+                    "thread.hook_executed scope target {target} is not in thread {thread_id} logical history"
                 )));
             }
+            for block_id in &payload.block_ids {
+                if !logical_message_exists(conn, thread_id, block_id)? {
+                    return Err(StorageError::InvalidEvent(format!(
+                        "thread.hook_executed block reference {block_id} is not in thread {thread_id} logical history"
+                    )));
+                }
+            }
             let (scope_kind, scope_id) = match &payload.scope {
-                agos_domain::HookStateScope::Thread => ("thread", ""),
-                agos_domain::HookStateScope::RootTurn { trigger_message_id } => {
+                agos_domain::CoreHookScope::Thread => ("thread", ""),
+                agos_domain::CoreHookScope::RootTurn { trigger_message_id } => {
                     ("root_turn", trigger_message_id.as_str())
                 }
-                agos_domain::HookStateScope::Message { message_id } => {
+                agos_domain::CoreHookScope::Message { message_id } => {
                     ("message", message_id.as_str())
                 }
             };
-            let value_json = json::to_string(&payload.value)?;
+            let (owner_kind, owner_id) = match &payload.owner {
+                agos_domain::CoreHookOwner::Core { stage } => ("core", stage.as_str()),
+                agos_domain::CoreHookOwner::Plugin { plugin_id } => ("plugin", plugin_id.as_str()),
+            };
+            let block_ids_json = json::to_string(&JsonValue::Array(
+                payload
+                    .block_ids
+                    .iter()
+                    .map(|id| JsonValue::String(id.as_str().to_owned()))
+                    .collect(),
+            ))?;
             conn.execute(
-                "INSERT INTO thread_hook_state (thread_id, scope_kind, scope_id, key, value_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(thread_id, scope_kind, scope_id, key)
-                 DO UPDATE SET value_json = excluded.value_json",
+                "INSERT INTO thread_hook_ledger
+                 (thread_id, scope_kind, scope_id, owner_kind, owner_id, stage, occurrence, outcome, block_ids_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     thread_id.as_str(),
                     scope_kind,
                     scope_id,
-                    payload.key.as_str(),
-                    value_json
+                    owner_kind,
+                    owner_id,
+                    payload.stage.as_str(),
+                    i64::from(payload.occurrence),
+                    payload.outcome.as_str(),
+                    block_ids_json
                 ],
+            )?;
+        }
+        EventPayload::ThreadCoreStateUpdated(payload) => {
+            let _ = ensure_thread_writable(conn, thread_id, bot_id, kind)?;
+            payload
+                .state
+                .validate()
+                .map_err(StorageError::InvalidEvent)?;
+            for (user_message, context_message) in &payload.state.error_context_attached {
+                for target in [user_message, context_message] {
+                    if !logical_message_exists(conn, thread_id, target)? {
+                        return Err(StorageError::InvalidEvent(format!(
+                            "thread.core_state_updated target {target} is not in thread {thread_id} logical history"
+                        )));
+                    }
+                }
+            }
+            let state_json =
+                json::to_string(&codec::encode_core_thread_state_value(&payload.state))?;
+            conn.execute(
+                "INSERT INTO thread_core_state (thread_id, core_state_json)
+                 VALUES (?1, ?2)
+                 ON CONFLICT(thread_id) DO UPDATE SET core_state_json = excluded.core_state_json",
+                params![thread_id.as_str(), state_json],
             )?;
         }
         EventPayload::ThreadTerminated(payload) => {

@@ -78,7 +78,8 @@ fn synth_point(source: ThreadId, bot: BotId, head: Option<Arc<HistorySegment>>) 
         active_jobs: Vec::new(),
         source_base_priority: 128,
         bot_base_priority: 128,
-        hook_state: Default::default(),
+        core_state: Default::default(),
+        core_ledger: Vec::new(),
     }
 }
 
@@ -128,8 +129,9 @@ fn inv_hist_4_prefix_fingerprint_and_source_append_isolation() {
     assert!(Arc::ptr_eq(fork_parent, &source_head));
     assert!(Arc::ptr_eq(&fork_parent.events, &source_head.events));
     assert!(Arc::ptr_eq(&fork_parent.messages, &source_head.messages));
-    // Init segment has created/forked plus its own ForkHint, with no prefix events/messages.
-    assert_eq!(fork_head.events.len(), 3);
+    // Init segment has created/forked, its own ForkHint delivery, and the
+    // core ForkInit ledger record, with no prefix events/messages.
+    assert_eq!(fork_head.events.len(), 4);
     assert_eq!(fork_head.messages.len(), 1);
     assert!(matches!(
         fork_head.events[0].payload,
@@ -295,7 +297,8 @@ fn inv_hist_5_inv_hist_6_fork_cleanup_hint_and_active_ledger() {
         active_jobs: vec![job.clone()],
         source_base_priority: 20,
         bot_base_priority: 128,
-        hook_state: Default::default(),
+        core_state: Default::default(),
+        core_ledger: Vec::new(),
     };
     let opts = ForkOptions {
         ownership: Ownership::SourceSubthread,
@@ -316,7 +319,7 @@ fn inv_hist_5_inv_hist_6_fork_cleanup_hint_and_active_ledger() {
     assert_eq!(head.owner_thread_id, *fork.id());
     let parent = head.parent.as_ref().unwrap();
     assert!(Arc::ptr_eq(parent, &prefix));
-    assert_eq!(head.events.len(), 10);
+    assert_eq!(head.events.len(), 11);
     assert_eq!(head.messages.len(), 4);
     // Order: created -> forked -> cleanup -> ForkHint -> UnfinishedToolCalls.
     assert!(
@@ -479,7 +482,8 @@ fn inv_hist_5_inv_hist_6_fork_cleanup_hint_and_active_ledger() {
         active_jobs: vec![job.clone()],
         source_base_priority: 20,
         bot_base_priority: 128,
-        hook_state: Default::default(),
+        core_state: Default::default(),
+        core_ledger: Vec::new(),
     };
     let detached_opts = ForkOptions {
         ownership: Ownership::BotRootDetached,
@@ -543,7 +547,7 @@ fn inv_hist_5_fork_cost_is_constant_in_prefix_and_linear_in_active() {
         );
         let fork = Thread::from_fork(point, ForkOptions::default(), env).expect("fork");
         let fork_head = fork.chain_head().unwrap();
-        assert_eq!(fork_head.events.len(), 3);
+        assert_eq!(fork_head.events.len(), 4);
         assert_eq!(fork_head.messages.len(), 1);
         assert!(Arc::ptr_eq(
             fork_head.parent.as_ref().unwrap(),
@@ -559,7 +563,7 @@ fn inv_hist_5_fork_cost_is_constant_in_prefix_and_linear_in_active() {
         );
         let fork_of_fork = Thread::from_fork(point2, ForkOptions::default(), env2).expect("fork2");
         let fork2_head = fork_of_fork.chain_head().unwrap();
-        assert_eq!(fork2_head.events.len(), 3);
+        assert_eq!(fork2_head.events.len(), 4);
         assert_eq!(fork2_head.messages.len(), 1);
         assert!(Arc::ptr_eq(fork2_head.parent.as_ref().unwrap(), &fork_head));
         assert!(Arc::ptr_eq(
@@ -599,7 +603,7 @@ fn inv_hist_5_fork_cost_is_constant_in_prefix_and_linear_in_active() {
         let fork = Thread::from_fork(point, ForkOptions::default(), env).expect("fork");
         let head = fork.chain_head().unwrap();
         let extra_init = usize::from(active > 0);
-        assert_eq!(head.events.len(), 3 + active * 2 + extra_init);
+        assert_eq!(head.events.len(), 4 + active * 2 + extra_init);
         assert_eq!(head.messages.len(), 1 + active + extra_init);
         assert_eq!(fork.active_tool_count(), 0);
         assert_eq!(fork.active_job_count(), 0);
@@ -632,7 +636,8 @@ fn inv_hist_6_hint_and_job_snapshot_do_not_leak_into_active_state() {
         active_jobs: vec![job.clone()],
         source_base_priority: 128,
         bot_base_priority: 128,
-        hook_state: Default::default(),
+        core_state: Default::default(),
+        core_ledger: Vec::new(),
     };
     let opts = ForkOptions {
         hint: Some(HintSpec::new("instruction")),
@@ -802,7 +807,8 @@ fn inv_hist_4_fork_prefix_fingerprint_with_cleanup_appends_only_tail() {
         active_jobs: Vec::new(),
         source_base_priority: 128,
         bot_base_priority: 128,
-        hook_state: Default::default(),
+        core_state: Default::default(),
+        core_ledger: Vec::new(),
     };
     let opts = ForkOptions {
         hint: Some(HintSpec::new("tail-hint")),
@@ -1056,7 +1062,8 @@ fn inv_thr_10_fork_init_fixed_order_filters_background_snapshot_and_permissions(
         ],
         source_base_priority: 128,
         bot_base_priority: 128,
-        hook_state: Default::default(),
+        core_state: Default::default(),
+        core_ledger: Vec::new(),
     };
     let hooks = ThreadHooks {
         context_hooks: vec![Arc::new(UnavailableProposal) as Arc<dyn ContextHook>],
@@ -1084,18 +1091,13 @@ fn inv_thr_10_fork_init_fixed_order_filters_background_snapshot_and_permissions(
     let fork = Thread::from_fork(point, opts, env).expect("fork");
     let head = fork.chain_head().unwrap();
     assert_eq!(head.messages.len(), 6);
-    assert_eq!(head.events.len(), 11);
+    assert_eq!(head.events.len(), 12);
     assert!(matches!(
-        &head.events[10].payload,
-        EventPayload::ThreadHookStateUpdated(payload)
-            if payload.scope == HookStateScope::Thread
-                && payload.key == "thread.permissions"
+        &head.events[11].payload,
+        EventPayload::ThreadCoreStateUpdated(payload)
+            if payload.state.permissions.is_some()
     ));
-    assert!(
-        fork.hook_state()
-            .thread_value("thread.permissions")
-            .is_some()
-    );
+    assert!(fork.core_state().permissions.is_some());
     // Cleanup cancellation result remains a normal canonical message.
     assert!(matches!(
         head.messages[0].content.as_slice(),

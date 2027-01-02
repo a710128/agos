@@ -4,6 +4,7 @@
 
 use super::*;
 use agos_domain::{
+    CoreHookExecution, CoreHookOwner, CoreHookScope, CoreHookStage, CoreThreadState,
     ExecutionInterruptedPayload, ForkRestore, InboxEnqueuedPayload, JobCompletedPayload,
     JobNotificationPayload, JobNotificationStatus, JobStatus, JobType, RestartNoticePayload,
     SpecialBlock, TerminalErrorRef, TurnResumedPayload,
@@ -118,8 +119,10 @@ pub struct ThreadRestoreData {
     pub steer_changed_inbox_ids: Vec<MessageId>,
     /// Whether this thread is eligible for top-level automatic turn resume.
     pub auto_resume: bool,
-    /// Server-owned hook execution state restored from storage.
-    pub hook_state: HookStateSnapshot,
+    /// Core-owned structured thread state restored from storage.
+    pub core_state: CoreThreadState,
+    /// Core-owned hook execution ledger restored from storage.
+    pub core_ledger: Vec<CoreHookExecution>,
 }
 
 /// Thread restore/recover error.
@@ -189,14 +192,30 @@ impl Thread {
             ));
         }
         let restored_history = LogicalHistory::from_head(data.head.clone());
-        for entry in data.hook_state.iter() {
-            entry.validate().map_err(|error| {
-                ThreadError::new(format!("invalid restored hook state: {error}"))
+        data.core_state
+            .validate()
+            .map_err(|error| ThreadError::new(format!("invalid restored core state: {error}")))?;
+        for (user_message, context_message) in &data.core_state.error_context_attached {
+            for target in [user_message, context_message] {
+                if *target == special::placeholder_id()
+                    || !restored_history
+                        .iter_messages()
+                        .any(|message| &message.id == target)
+                {
+                    return Err(ThreadError::new(format!(
+                        "restored core state target {target} is not in thread logical history"
+                    )));
+                }
+            }
+        }
+        for record in &data.core_ledger {
+            record.validate().map_err(|error| {
+                ThreadError::new(format!("invalid restored core ledger record: {error}"))
             })?;
-            let target = match &entry.scope {
-                HookStateScope::Thread => None,
-                HookStateScope::RootTurn { trigger_message_id } => Some(trigger_message_id),
-                HookStateScope::Message { message_id } => Some(message_id),
+            let target = match &record.scope {
+                CoreHookScope::Thread => None,
+                CoreHookScope::RootTurn { trigger_message_id } => Some(trigger_message_id),
+                CoreHookScope::Message { message_id } => Some(message_id),
             };
             if let Some(target) = target
                 && (*target == special::placeholder_id()
@@ -205,8 +224,18 @@ impl Thread {
                         .any(|message| &message.id == target))
             {
                 return Err(ThreadError::new(format!(
-                    "restored hook state target {target} is not in thread logical history"
+                    "restored core ledger target {target} is not in thread logical history"
                 )));
+            }
+            for block_id in &record.block_ids {
+                if !restored_history
+                    .iter_messages()
+                    .any(|message| &message.id == block_id)
+                {
+                    return Err(ThreadError::new(format!(
+                        "restored core ledger block reference {block_id} is not in thread logical history"
+                    )));
+                }
             }
         }
         let mut inbox = InboxStore::default();
@@ -228,6 +257,8 @@ impl Thread {
         }
         let now = config.env.host.now();
         let _ = now;
+        let fork_source = data.fork.as_ref().map(|fork| fork.source_thread_id.clone());
+        let fork_restore = data.fork.clone();
         let state = ThreadState {
             id: config.thread_id.clone(),
             bot_id: config.bot_id.clone(),
@@ -242,6 +273,8 @@ impl Thread {
             task_tag: config.task_tag,
             budgets: config.budgets,
             max_model_retries: config.max_model_retries,
+            created_by_plugin: config.created_by_plugin,
+            fork_source,
             lifecycle: status,
             phase: ExecutionPhase::Idle,
             chain: HistoryChain::from_head(data.head),
@@ -257,7 +290,8 @@ impl Thread {
             closed_notified: status != LifecycleState::Active,
             stop_fenced: false,
             attempt_counter: 0,
-            hook_state: data.hook_state,
+            core_state: data.core_state,
+            core_ledger: data.core_ledger,
             recovery: Some(RecoveryInput {
                 fork: data.fork,
                 tools: data.tool_calls,
@@ -286,6 +320,23 @@ impl Thread {
             driver: config.env.driver,
             initial_batch: Mutex::new(None),
         });
+        let info = thread.info_view();
+        for hook in &thread.hooks.context_hooks {
+            hook.on_legacy_thread_lifecycle(ThreadLifecycleEvent::Restoring, &info);
+        }
+        if let Some(runtime) = &thread.hooks.plugin_runtime {
+            let now = thread.host.now();
+            runtime
+                .on_thread_lifecycle(
+                    ThreadLifecycleEvent::Restoring,
+                    info,
+                    None,
+                    None,
+                    fork_restore,
+                )
+                .map_err(|error| ThreadError::new(error.to_string()))?;
+            let _ = now;
+        }
         if let Some(error) = data.terminal_error {
             let mut state = thread
                 .state
@@ -564,47 +615,48 @@ impl Thread {
                 .saturating_add(1)
         });
 
-        let mut recover_state_updates: Vec<HookStateEntry> = Vec::new();
-        // Restart recovery boundary: collect read-only ToolUnavailable proposals
-        // from context hooks against the frozen pre-cleanup logical history.
         let effective_root = base_trigger.clone();
+        let mut recovery_scope_trigger: Option<MessageId> = None;
+        let mut recovery_occurrence = 0u32;
+        let mut accepted_plugins: Vec<special::AcceptedPluginHook> = Vec::new();
+        let mut core_state_dirty = false;
+        // Restart recovery boundary: plugin RestartRecovery hooks and legacy
+        // read-only proposals against frozen pre-cleanup logical history.
         if let Some(fallback_trigger) = logical_history
             .iter_messages()
             .last()
             .map(|message| message.id.clone())
         {
             let wake_root_trigger = effective_root.clone().unwrap_or(fallback_trigger);
+            let root_key = RootTurnKey {
+                thread_id: self.id.clone(),
+                trigger_message_id: wake_root_trigger.clone(),
+            };
             let wake_ctx = WakeCtx {
                 bot_id: self.bot_id.clone(),
                 thread_id: self.id.clone(),
-                root: RootTurnKey {
-                    thread_id: self.id.clone(),
-                    trigger_message_id: wake_root_trigger.clone(),
-                },
-                trigger_message_id: wake_root_trigger,
+                root: root_key.clone(),
+                trigger_message_id: wake_root_trigger.clone(),
                 task_tag: task_context.task_tag.clone(),
-                task_context,
+                task_context: task_context.clone(),
                 history: logical_history.clone(),
                 delivered_message_ids: Vec::new(),
-                hook_state: self
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .hook_state
-                    .clone(),
+                core_state: {
+                    let state = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state.core_state.clone()
+                },
             };
             let mut proposals = Vec::new();
             for hook in &self.hooks.context_hooks {
                 proposals
                     .extend(hook.special_proposals(&wake_ctx, SpecialBoundary::RestartRecovery));
             }
-            let (accepted, state_updates) = special::filter_proposals(
-                proposals,
-                &logical_history,
-                effective_root.as_ref(),
-                &[],
-            );
-            for proposal in accepted {
+            for proposal in
+                special::filter_proposals(proposals, &logical_history, effective_root.as_ref(), &[])
+            {
                 let message = special::proposal_message(
                     &self.id,
                     self.host.ids().next_message_id(),
@@ -616,7 +668,64 @@ impl Thread {
                     .push(self.event(now, EventPayload::MessageAppended(message.clone())));
                 cleanup_messages.push(message);
             }
-            recover_state_updates = state_updates;
+            let scope = CoreHookScope::RootTurn {
+                trigger_message_id: wake_root_trigger.clone(),
+            };
+            let (occurrence, executed, info, history_snapshot) = {
+                let state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let occurrence = state
+                    .core_state
+                    .restart_recovery
+                    .get(&wake_root_trigger)
+                    .copied()
+                    .unwrap_or(0);
+                let executed = self.executed_plugin_ids(
+                    &state,
+                    &scope,
+                    CoreHookStage::RestartRecovery,
+                    occurrence,
+                );
+                (
+                    occurrence,
+                    executed,
+                    state.thread_info(),
+                    state.chain.logical_history(),
+                )
+            };
+            let _ = history_snapshot;
+            recovery_occurrence = occurrence;
+            let results = self.invoke_plugin_hooks_raw(
+                ThreadHookStage::RestartRecovery,
+                &logical_history,
+                Some(&root_key),
+                Some(&wake_root_trigger),
+                &[],
+                &task_context,
+                occurrence,
+                &executed,
+                now,
+            );
+            let previous_batch = cleanup_messages.clone();
+            let (accepted, diagnostics) = special::accept_plugin_results(
+                results,
+                ThreadHookStage::RestartRecovery,
+                &self.id,
+                now,
+                self.host.ids(),
+                &previous_batch,
+            );
+            for diagnostic in diagnostics {
+                let _ = diagnostic;
+            }
+            let _ = info;
+            if !accepted.is_empty() {
+                recovery_scope_trigger = Some(wake_root_trigger);
+                core_state_dirty = true;
+            }
+            accepted_plugins = accepted;
         }
 
         // Merge cleanup events into a single durable batch.
@@ -629,17 +738,52 @@ impl Thread {
             for item in &inbox_additions {
                 let _ = state.inbox.enqueue(item.clone());
             }
-            if !recover_state_updates.is_empty()
-                && self
-                    .apply_hook_state_updates(
+            if let Some(trigger) = &recovery_scope_trigger {
+                state
+                    .core_state
+                    .restart_recovery
+                    .insert(trigger.clone(), recovery_occurrence.saturating_add(1));
+                let scope = CoreHookScope::RootTurn {
+                    trigger_message_id: trigger.clone(),
+                };
+                let mut plugin_messages = Vec::new();
+                for hook in &accepted_plugins {
+                    plugin_messages.extend(hook.messages.iter().cloned());
+                }
+                for message in &plugin_messages {
+                    if let [ContentBlock::Special(block)] = message.content.as_slice()
+                        && let Some(patch) = special::core_tool_unavailable_patch(&block.payload)
+                        && state.core_state.tool_unavailable.as_ref() != Some(&patch)
+                    {
+                        state.core_state.tool_unavailable = Some(patch);
+                        core_state_dirty = true;
+                    }
+                }
+                for message in &plugin_messages {
+                    cleanup_events
+                        .push(self.event(now, EventPayload::MessageAppended(message.clone())));
+                    cleanup_messages.push(message.clone());
+                }
+                for hook in accepted_plugins {
+                    self.push_core_ledger(
                         &mut state,
                         &mut cleanup_events,
-                        std::mem::take(&mut recover_state_updates),
                         now,
-                    )
-                    .is_err()
-            {
-                return Err(ThreadError::new("hook state update failed"));
+                        scope.clone(),
+                        CoreHookOwner::Plugin {
+                            plugin_id: hook.plugin_id,
+                        },
+                        CoreHookStage::RestartRecovery,
+                        recovery_occurrence,
+                        hook.outcome,
+                        hook.block_ids,
+                    );
+                }
+                if core_state_dirty {
+                    self.push_core_state_event(&mut state, &mut cleanup_events, now);
+                }
+            } else if core_state_dirty {
+                self.push_core_state_event(&mut state, &mut cleanup_events, now);
             }
             if !cleanup_events.is_empty() {
                 cleanup_batch = Some(self.seal_durable(

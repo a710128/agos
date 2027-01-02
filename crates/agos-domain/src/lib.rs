@@ -4,43 +4,46 @@
 
 #![forbid(unsafe_code)]
 
+pub mod core_ledger;
 pub mod error;
 pub mod events;
 pub mod finish;
 pub mod history;
-pub mod hook_state;
 pub mod id;
 pub mod inbox;
 pub mod job;
 pub mod json;
 pub mod message;
 pub mod origin;
+pub mod plugin;
 pub mod special;
 pub mod timestamp;
 pub mod turn;
 
+pub use core_ledger::{
+    CoreHookExecution, CoreHookOutcome, CoreHookOwner, CoreHookScope, CoreHookStage,
+    CorePermissionsState, CoreThreadState, CoreToolUnavailableState, ThreadCoreStateUpdatedPayload,
+    ThreadHookExecutedPayload,
+};
 pub use error::TerminalErrorRef;
 pub use events::{
-    BatchError, BotCreatedPayload, BotDeletedPayload, BotEventBatch, DURABLE_EVENT_KINDS,
-    Durability, EventEnvelope, EventKind, EventKindParseError, EventPayload,
-    ExecutionInterruptedPayload, InboxCancelReason, InboxCancelledPayload, InboxDeliveredPayload,
-    InboxDeliveryChangedPayload, InboxEnqueuedPayload, JobBackgroundedPayload, JobCompletedPayload,
-    JobStartedPayload, JobWaitConsumedPayload, ModelFailedPayload, ModelRequestedPayload,
-    ModelRespondedPayload, SegmentMeta, StepCheckpointedPayload, ThreadCreatedPayload,
-    ThreadDeletedPayload, ThreadEventBatch, ThreadEventDelivery, ThreadForkedPayload,
-    ThreadHookStateUpdatedPayload, ThreadSubscriber, ThreadTerminatedPayload,
-    ToolCallCompletedPayload, ToolCallFailedPayload, ToolCallStartedPayload, ToolCompletedStatus,
-    ToolProgressPayload, TurnBlockStartedPayload, TurnCompletedPayload, TurnFailedPayload,
-    TurnResumedPayload, TurnStartedPayload, TurnTextDeltaPayload, VOLATILE_EVENT_KINDS,
+    BatchError, BotCreatedPayload, BotDeletedPayload, BotEventBatch, BotPluginRegisteredPayload,
+    BotPluginUnregisteredPayload, DURABLE_EVENT_KINDS, Durability, EventEnvelope, EventKind,
+    EventKindParseError, EventPayload, ExecutionInterruptedPayload, InboxCancelReason,
+    InboxCancelledPayload, InboxDeliveredPayload, InboxDeliveryChangedPayload,
+    InboxEnqueuedPayload, JobBackgroundedPayload, JobCompletedPayload, JobStartedPayload,
+    JobWaitConsumedPayload, ModelFailedPayload, ModelRequestedPayload, ModelRespondedPayload,
+    SegmentMeta, StepCheckpointedPayload, ThreadCreatedPayload, ThreadDeletedPayload,
+    ThreadEventBatch, ThreadEventDelivery, ThreadForkedPayload, ThreadSubscriber,
+    ThreadTerminatedPayload, ToolCallCompletedPayload, ToolCallFailedPayload,
+    ToolCallStartedPayload, ToolCompletedStatus, ToolProgressPayload, TurnBlockStartedPayload,
+    TurnCompletedPayload, TurnFailedPayload, TurnResumedPayload, TurnStartedPayload,
+    TurnTextDeltaPayload, VOLATILE_EVENT_KINDS,
 };
 pub use finish::{FinishReason, FinishReasonParseError};
 pub use history::{
     ForkRestore, HistoryPage, HistoryQuery, HistorySegment, HistorySegmentDto, HistorySnapshot,
     LogicalHistory, ThreadRestoreInput, filter_history,
-};
-pub use hook_state::{
-    HOOK_STATE_KEY_MAX_BYTES, HOOK_STATE_VALUE_MAX_BYTES, HookStateEntry, HookStateScope,
-    HookStateSnapshot, validate_hook_state_key, validate_hook_state_value,
 };
 pub use id::{
     BOT_ID_PREFIX, BotId, DeterministicIdGenerator, GATE_ID_PREFIX, GateId, IdError, IdGenerator,
@@ -53,6 +56,9 @@ pub use job::{JobSnapshot, JobStatus, JobType};
 pub use json::JsonValue;
 pub use message::{ContentBlock, Message, MessageSource, Provenance};
 pub use origin::ThreadOrigin;
+pub use plugin::{
+    BotPluginRegistration, PluginId, PluginIdError, PluginVersion, validate_plugin_config,
+};
 pub use special::{
     ALL_SPECIAL_MARKERS, BACKGROUND_TASK_SNAPSHOT_MARKER, BackgroundTaskJob,
     BackgroundTaskSnapshotPayload, CORRECTION_MARKER, CorrectionPayload, CorrectionTaskRef,

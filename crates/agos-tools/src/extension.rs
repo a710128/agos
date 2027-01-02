@@ -217,10 +217,8 @@ impl ContextHook for ToolRuntime {
             return Vec::new();
         }
         let available = self.available_tool_names();
-        let previous = ctx
-            .hook_state
-            .thread_value(unavailable::TOOL_UNAVAILABLE_STATE_KEY);
-        let Some((payload, state_entry)) = unavailable::tool_unavailable_proposal_for_history(
+        let previous = ctx.core_state.tool_unavailable.as_ref();
+        let Some((payload, _state)) = unavailable::tool_unavailable_proposal_for_history(
             &ctx.history,
             |name| available.contains(name),
             previous,
@@ -232,10 +230,11 @@ impl ContextHook for ToolRuntime {
                 Ok(block) => block,
                 Err(_) => return Vec::new(),
             };
-        vec![
-            SpecialBlockProposal::new(MessageSource::System, Provenance::System, block.payload)
-                .with_state_update(state_entry),
-        ]
+        vec![SpecialBlockProposal::new(
+            MessageSource::System,
+            Provenance::System,
+            block.payload,
+        )]
     }
 }
 

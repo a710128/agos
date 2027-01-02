@@ -3,10 +3,11 @@
 //! Spec: docs/architecture/threads.md
 
 use super::*;
-use crate::projection::permission_state_matches;
+use crate::projection::{permission_matches, permissions_state};
 use agos_domain::{
-    BackgroundTaskJob, BackgroundTaskSnapshotPayload, ForkHintPayload, JobStatus, SpecialBlock,
-    UnfinishedToolCall, UnfinishedToolCallsPayload,
+    BackgroundTaskJob, BackgroundTaskSnapshotPayload, CoreHookExecution, CoreHookOutcome,
+    CoreHookOwner, CoreHookScope, CoreHookStage, CoreThreadState, ForkHintPayload, JobStatus,
+    SpecialBlock, ThreadCoreStateUpdatedPayload, UnfinishedToolCall, UnfinishedToolCallsPayload,
 };
 
 fn resolve_priority(point: &ForkPoint, options: &ForkOptions) -> u8 {
@@ -42,6 +43,17 @@ impl Thread {
         env: ThreadEnv,
         title: Option<String>,
     ) -> Result<Arc<Thread>, ForkError> {
+        Self::from_fork_titled_owned(point, opts, env, title, None)
+    }
+
+    /// Construct a fork thread with title and optional owning plugin id.
+    pub fn from_fork_titled_owned(
+        point: ForkPoint,
+        opts: ForkOptions,
+        env: ThreadEnv,
+        title: Option<String>,
+        created_by_plugin: Option<PluginId>,
+    ) -> Result<Arc<Thread>, ForkError> {
         let thread_id = env.host.ids().next_thread_id();
         let created_at = env.host.now();
         let max_model_retries = env.max_model_retries;
@@ -56,6 +68,71 @@ impl Thread {
             Ownership::SourceSubthread => Some(point.source.clone()),
             Ownership::BotRootDetached => None,
         };
+        let fork_history = LogicalHistory::from_head(point.head.clone());
+        let mut inherited_ledger: Vec<CoreHookExecution> = point
+            .core_ledger
+            .iter()
+            .filter(|record| {
+                matches!(record.scope, CoreHookScope::Thread) && record.stage.inherits_on_fork()
+            })
+            .cloned()
+            .collect();
+        let mut core_state: CoreThreadState = point.core_state.clone();
+        let task_context = TaskContext {
+            bot_id: point.bot.clone(),
+            thread_id: thread_id.clone(),
+            origin,
+            base_priority: priority,
+            durability: opts.durability,
+            ownership: opts.ownership,
+            tool_policy: opts.tool_policy.clone(),
+            task_tag: opts.task_tag.clone(),
+            budgets: opts.budgets.clone(),
+        };
+        let info = ThreadInfoView {
+            bot_id: point.bot.clone(),
+            thread_id: thread_id.clone(),
+            title: title.clone(),
+            parent: parent_thread_id.clone(),
+            priority,
+            origin,
+            durability: opts.durability,
+            ownership: opts.ownership,
+            task_tag: opts.task_tag.clone(),
+            visibility: if origin == ThreadOrigin::User
+                && opts.durability == Durability::Durable
+                && opts.task_tag.is_none()
+            {
+                ThreadVisibility::Public
+            } else {
+                ThreadVisibility::Internal
+            },
+            fork_source: Some(point.source.clone()),
+            fork_restore: None,
+            created_by_plugin: created_by_plugin.clone(),
+            active: true,
+            current_root_trigger: None,
+            is_internal: !(origin == ThreadOrigin::User
+                && opts.durability == Durability::Durable
+                && opts.task_tag.is_none()),
+            is_user_thread: origin == ThreadOrigin::User
+                && opts.durability == Durability::Durable
+                && opts.task_tag.is_none(),
+        };
+        for hook in &env.hooks.context_hooks {
+            hook.on_legacy_thread_lifecycle(ThreadLifecycleEvent::Forking, &info);
+        }
+        if let Some(runtime) = &env.hooks.plugin_runtime {
+            runtime
+                .on_thread_lifecycle(
+                    ThreadLifecycleEvent::Forking,
+                    info.clone(),
+                    None,
+                    Some(ForkPointView::from_point(&point)),
+                    None,
+                )
+                .map_err(|error| ForkError::InvalidOptions(error.to_string()))?;
+        }
         let mut events = Vec::new();
         let mut messages = Vec::new();
         events.push(EventEnvelope::for_thread(
@@ -67,6 +144,7 @@ impl Thread {
                 parent_thread_id: parent_thread_id.clone(),
                 priority,
                 origin,
+                created_by_plugin: created_by_plugin.clone(),
             }),
         ));
         events.push(EventEnvelope::for_thread(
@@ -79,21 +157,23 @@ impl Thread {
                 referenced_active_jobs: point.active_jobs.clone(),
             }),
         ));
-        let mut fork_hook_state = HookStateSnapshot::new();
-        fork_hook_state.inherit_thread_scope(&point.hook_state);
-        for entry in fork_hook_state.thread_entries() {
-            if let Ok(payload) = ThreadHookStateUpdatedPayload::new(
-                entry.scope.clone(),
-                entry.key.clone(),
-                entry.value.clone(),
-            ) {
-                events.push(EventEnvelope::for_thread(
-                    point.bot.clone(),
-                    thread_id.clone(),
-                    created_at,
-                    EventPayload::ThreadHookStateUpdated(payload),
-                ));
-            }
+        for record in &inherited_ledger {
+            events.push(EventEnvelope::for_thread(
+                point.bot.clone(),
+                thread_id.clone(),
+                created_at,
+                EventPayload::ThreadHookExecuted(record.clone()),
+            ));
+        }
+        if !core_state.is_empty()
+            && let Ok(payload) = ThreadCoreStateUpdatedPayload::new(core_state.clone())
+        {
+            events.push(EventEnvelope::for_thread(
+                point.bot.clone(),
+                thread_id.clone(),
+                created_at,
+                EventPayload::ThreadCoreStateUpdated(payload),
+            ));
         }
         for tool in &point.open_tools {
             let error = agos_domain::TerminalErrorRef::non_retryable(
@@ -172,20 +252,12 @@ impl Thread {
                 }
             }
         }
-        let task_context = TaskContext {
-            bot_id: point.bot.clone(),
-            thread_id: thread_id.clone(),
-            origin,
-            base_priority: priority,
-            durability: opts.durability,
-            ownership: opts.ownership,
-            tool_policy: opts.tool_policy.clone(),
-            task_tag: opts.task_tag.clone(),
-            budgets: opts.budgets.clone(),
-        };
-        let owners = resolve_tool_sources(&env.hooks.tool_sources, &task_context);
+        let mut tool_sources = env.hooks.tool_sources.clone();
+        if let Some(runtime) = &env.hooks.plugin_runtime {
+            tool_sources.extend(runtime.tool_sources(&point.bot));
+        }
+        let owners = resolve_tool_sources(&tool_sources, &task_context);
         let visible_names: Vec<&str> = owners.keys().map(|name| name.as_str()).collect();
-        let fork_history = LogicalHistory::from_head(point.head.clone());
         let placeholder_root = RootTurnKey {
             thread_id: thread_id.clone(),
             trigger_message_id: special::placeholder_id(),
@@ -199,7 +271,7 @@ impl Thread {
             task_context: task_context.clone(),
             history: fork_history.clone(),
             delivered_message_ids: Vec::new(),
-            hook_state: fork_hook_state.clone(),
+            core_state: core_state.clone(),
         };
         let mut append_special = |payload: SpecialPayload,
                                   source: MessageSource,
@@ -327,11 +399,11 @@ impl Thread {
                 false,
             )?;
         }
-        let mut pending_state_entries: Vec<HookStateEntry> = Vec::new();
+        let mut core_state_dirty = false;
         // 4. ToolPermissions once when restricted and not already applied by
-        // inherited Thread-scope hook state.
-        if !permission_state_matches(&fork_hook_state, &opts.tool_policy, &visible_names)
-            && let Some(entry) = permission_state_entry(&opts.tool_policy, &visible_names)
+        // inherited core state.
+        if !permission_matches(&core_state, &opts.tool_policy, &visible_names)
+            && let Some(permissions) = permissions_state(&opts.tool_policy, &visible_names)
             && let Some(payload) = tool_permissions_payload(&opts.tool_policy, &visible_names)
         {
             append_special(
@@ -342,23 +414,18 @@ impl Thread {
                 None,
                 false,
             )?;
-            pending_state_entries.push(entry);
+            core_state.permissions = Some(permissions);
+            core_state_dirty = true;
         }
-        // 5. ToolUnavailable/extension proposals at init, with hook state in
-        // the same durable init batch.
+        // 5. Legacy read-only init proposals (transitional adapters/tests).
         if !fork_history.is_empty() {
             let mut proposals = Vec::new();
             for hook in &env.hooks.context_hooks {
                 proposals.extend(hook.special_proposals(&wake_ctx, SpecialBoundary::ForkInit));
             }
-            let (accepted, state_updates) =
-                special::filter_proposals(proposals, &fork_history, None, &[]);
-            for proposal in accepted {
-                let Some(payload) = proposal.payload else {
-                    continue;
-                };
+            for proposal in special::filter_proposals(proposals, &fork_history, None, &[]) {
                 append_special(
-                    payload,
+                    proposal.payload.clone(),
                     proposal.source,
                     proposal.provenance,
                     "",
@@ -366,23 +433,103 @@ impl Thread {
                     false,
                 )?;
             }
-            pending_state_entries.extend(state_updates);
         }
         drop(append_special);
-        for entry in pending_state_entries {
-            if let Ok(state_payload) = ThreadHookStateUpdatedPayload::new(
-                entry.scope.clone(),
-                entry.key.clone(),
-                entry.value.clone(),
-            ) {
-                fork_hook_state.insert_entry(entry);
-                events.push(EventEnvelope::for_thread(
-                    point.bot.clone(),
-                    thread_id.clone(),
-                    created_at,
-                    EventPayload::ThreadHookStateUpdated(state_payload),
-                ));
+        let core_fixed_block_ids: Vec<MessageId> =
+            messages.iter().map(|message| message.id.clone()).collect();
+        // 6. Plugin ForkInit hooks (registered via Forking lifecycle).
+        let mut plugin_ledger_records: Vec<CoreHookExecution> = Vec::new();
+        if let Some(runtime) = &env.hooks.plugin_runtime {
+            let executed = BTreeSet::new();
+            let call = ThreadHookCall {
+                stage: ThreadHookStage::ForkInit,
+                thread: &info,
+                root: None,
+                trigger_message_id: None,
+                history: &fork_history,
+                delivered_message_ids: &[],
+                task_context: &task_context,
+                occurrence: 0,
+                executed_plugins: &executed,
+                now: created_at,
+                turn_settled: None,
+                trigger_messages: &[],
+            };
+            let results = runtime.invoke_hook(ThreadHookStage::ForkInit, &call);
+            let previous_batch = messages.clone();
+            let (accepted, diagnostics) = special::accept_plugin_results(
+                results,
+                ThreadHookStage::ForkInit,
+                &thread_id,
+                created_at,
+                env.host.ids(),
+                &previous_batch,
+            );
+            for diagnostic in diagnostics {
+                let _ = diagnostic;
             }
+            for hook in accepted {
+                for message in hook.messages {
+                    messages.push(message.clone());
+                    events.push(EventEnvelope::for_thread(
+                        point.bot.clone(),
+                        thread_id.clone(),
+                        created_at,
+                        EventPayload::MessageAppended(message),
+                    ));
+                }
+                if let Ok(record) = CoreHookExecution::new(
+                    CoreHookScope::Thread,
+                    CoreHookOwner::Plugin {
+                        plugin_id: hook.plugin_id,
+                    },
+                    CoreHookStage::ForkInit,
+                    0,
+                    hook.outcome,
+                    hook.block_ids,
+                ) {
+                    plugin_ledger_records.push(record);
+                }
+            }
+        }
+        if !core_fixed_block_ids.is_empty()
+            && let Ok(record) = CoreHookExecution::new(
+                CoreHookScope::Thread,
+                CoreHookOwner::Core {
+                    stage: CoreHookStage::ForkInit,
+                },
+                CoreHookStage::ForkInit,
+                0,
+                CoreHookOutcome::Appended,
+                core_fixed_block_ids,
+            )
+        {
+            events.push(EventEnvelope::for_thread(
+                point.bot.clone(),
+                thread_id.clone(),
+                created_at,
+                EventPayload::ThreadHookExecuted(record.clone()),
+            ));
+            inherited_ledger.push(record);
+        }
+        for record in plugin_ledger_records {
+            events.push(EventEnvelope::for_thread(
+                point.bot.clone(),
+                thread_id.clone(),
+                created_at,
+                EventPayload::ThreadHookExecuted(record.clone()),
+            ));
+            inherited_ledger.push(record);
+        }
+        if core_state_dirty
+            && let Ok(payload) = ThreadCoreStateUpdatedPayload::new(core_state.clone())
+        {
+            events.push(EventEnvelope::for_thread(
+                point.bot.clone(),
+                thread_id.clone(),
+                created_at,
+                EventPayload::ThreadCoreStateUpdated(payload),
+            ));
         }
         let segment_id = env.host.ids().next_segment_id();
         let parent_segment = point.head.clone();
@@ -426,6 +573,8 @@ impl Thread {
             task_tag: opts.task_tag,
             budgets: opts.budgets,
             max_model_retries,
+            created_by_plugin: created_by_plugin.clone(),
+            fork_source: Some(point.source.clone()),
             lifecycle: LifecycleState::Active,
             phase: ExecutionPhase::Idle,
             chain: HistoryChain::from_head(Some(segment)),
@@ -441,7 +590,8 @@ impl Thread {
             closed_notified: false,
             stop_fenced: false,
             attempt_counter: 0,
-            hook_state: fork_hook_state,
+            core_state,
+            core_ledger: inherited_ledger,
             recovery: None,
         };
         let hooks = env.hooks;
@@ -525,11 +675,8 @@ impl Thread {
             active_jobs: state.active_jobs.clone(),
             source_base_priority: state.base_priority,
             bot_base_priority: state.bot_base_priority,
-            hook_state: {
-                let mut snapshot = HookStateSnapshot::new();
-                snapshot.inherit_thread_scope(&state.hook_state);
-                snapshot
-            },
+            core_ledger: state.core_ledger.clone(),
+            core_state: state.core_state.clone(),
         }
     }
 

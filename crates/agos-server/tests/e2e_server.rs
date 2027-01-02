@@ -207,7 +207,7 @@ fn e2e_thread_send_client_metadata_is_attached_not_control() {
                         JsonValue::String("client-noise".to_owned()),
                     ),
                     (
-                        "context_root".to_owned(),
+                        "root_hint".to_owned(),
                         JsonValue::String("client-noise".to_owned()),
                     ),
                     ("trace_id".to_owned(), JsonValue::String("abc".to_owned())),

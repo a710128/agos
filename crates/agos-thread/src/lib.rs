@@ -9,9 +9,16 @@ mod projection;
 mod thread;
 
 pub mod history;
+pub mod plugin_hooks;
 pub mod types;
 
 pub use history::{HistoryChain, OwnHistory, SegmentDraft};
+pub use plugin_hooks::{
+    BotPluginHealth, CoreBlockProposal, ForkInitResult, ForkPointView, HookOutcome,
+    PluginBlockDraft, PluginError, PluginErrorKind, PluginGateDecision, PluginHookResult,
+    ProposalSet, ThreadHookCall, ThreadHookMask, ThreadHookQuery, ThreadHookStage, ThreadInfoView,
+    ThreadLifecycleEvent, ThreadPluginRuntime,
+};
 pub use projection::{TOOL_PERMISSION_MARKER, permission_denied_message, tool_permission_note};
 pub use thread::{
     ExecutionPhase, LifecycleState, RestoredCheckpoint, RestoredJob, RestoredToolCall,

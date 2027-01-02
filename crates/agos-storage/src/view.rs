@@ -52,7 +52,7 @@ pub enum ThreadStatus {
 }
 
 /// Persisted Bot projection row.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BotRecord {
     /// Bot identifier.
     pub bot_id: BotId,
@@ -66,6 +66,8 @@ pub struct BotRecord {
     pub created_at: Timestamp,
     /// Internal write order of `bot.created`.
     pub created_seq: u64,
+    /// Ordered active plugin registrations for this Bot.
+    pub plugins: Vec<agos_domain::BotPluginRegistration>,
 }
 
 /// Persisted Thread projection row.
@@ -93,8 +95,12 @@ pub struct ThreadRecord {
     pub created_seq: u64,
     /// Optional tombstone reason.
     pub tombstone_reason: Option<String>,
-    /// Server-owned hook execution state keyed by scope/key.
-    pub hook_state: agos_domain::HookStateSnapshot,
+    /// Plugin that created this thread as an owned task, if any.
+    pub created_by_plugin: Option<agos_domain::PluginId>,
+    /// Core-owned structured thread state.
+    pub core_state: agos_domain::CoreThreadState,
+    /// Core-owned hook execution ledger projection.
+    pub core_ledger: Vec<agos_domain::CoreHookExecution>,
 }
 
 /// Stored fork record.
@@ -470,8 +476,12 @@ pub struct ThreadRecoverySnapshot {
     pub interrupted_suspended: bool,
     /// Pending own inbox identifiers force-steered by `inbox.delivery.changed`.
     pub steer_changed_inbox_ids: Vec<MessageId>,
-    /// Server-owned hook execution state keyed by scope/key.
-    pub hook_state: agos_domain::HookStateSnapshot,
+    /// Plugin that created this thread as an owned task, if any.
+    pub created_by_plugin: Option<agos_domain::PluginId>,
+    /// Core-owned structured thread state.
+    pub core_state: agos_domain::CoreThreadState,
+    /// Core-owned hook execution ledger records.
+    pub core_ledger: Vec<agos_domain::CoreHookExecution>,
 }
 
 /// Result of a projection rebuild.

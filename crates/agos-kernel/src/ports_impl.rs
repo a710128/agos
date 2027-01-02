@@ -51,6 +51,7 @@ impl Core {
             for runtime in self.extension_runtimes() {
                 let _ = runtime.cancel_thread_work(&target, cancel_reason, false);
             }
+            let _ = self.plugin_cancel_thread_work(&target, cancel_reason, false);
             self.scheduler_submit_lossy(SchedulerCommand::Interrupt {
                 thread_id: target.clone(),
             });
@@ -185,6 +186,7 @@ impl ThreadHost for Core {
             Arc::clone(&core.main_driver) as Arc<dyn ModelDriver>,
             false,
             false,
+            None,
         ) {
             Ok(thread_id) => Ok(thread_id),
             Err(KernelError::Fork(error)) => Err(error),
@@ -492,7 +494,7 @@ impl HookHost for Core {
         }
     }
 
-    fn publish_extension_event(
+    fn publish_core_event(
         &self,
         thread_id: &ThreadId,
         payload: agos_domain::EventPayload,
@@ -511,10 +513,10 @@ impl HookHost for Core {
         };
         if thread.lifecycle_state() != agos_thread::LifecycleState::Active {
             return Err(HostError::Conflict(
-                "thread is not active for extension events".to_owned(),
+                "thread is not active for core events".to_owned(),
             ));
         }
-        thread.submit_command(ThreadCommand::ExtensionEvent { payload });
+        thread.submit_command(ThreadCommand::CoreEvent { payload });
         Ok(())
     }
 }

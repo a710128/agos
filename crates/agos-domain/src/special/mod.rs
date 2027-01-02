@@ -381,7 +381,7 @@ pub struct ToolPermissionsPayload {
 }
 
 /// `ToolUnavailable` status.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolUnavailableStatus {
     /// One or more referenced tools are missing.

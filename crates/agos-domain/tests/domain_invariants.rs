@@ -85,6 +85,7 @@ fn sample_payloads(g: &DeterministicIdGenerator) -> Vec<(EventKind, EventPayload
             EventPayload::BotCreated(BotCreatedPayload {
                 name: Some("bot".to_owned()),
                 priority: 128,
+                plugins: Vec::new(),
             }),
         ),
         (
@@ -101,6 +102,7 @@ fn sample_payloads(g: &DeterministicIdGenerator) -> Vec<(EventKind, EventPayload
                 priority: 128,
 
                 origin: agos_domain::ThreadOrigin::User,
+                created_by_plugin: None,
             }),
         ),
         (
@@ -112,14 +114,39 @@ fn sample_payloads(g: &DeterministicIdGenerator) -> Vec<(EventKind, EventPayload
             }),
         ),
         (
-            EventKind::ThreadHookStateUpdated,
-            EventPayload::ThreadHookStateUpdated(
-                ThreadHookStateUpdatedPayload::new(
-                    agos_domain::HookStateScope::Thread,
-                    "memory.last_memory_revision",
-                    agos_domain::JsonValue::Integer(2),
+            EventKind::BotPluginRegistered,
+            EventPayload::BotPluginRegistered(BotPluginRegisteredPayload {
+                plugin_id: PluginId::new("memory").unwrap(),
+                version: PluginVersion::new(1, 0, 0),
+                config: JsonValue::Object(Default::default()),
+            }),
+        ),
+        (
+            EventKind::BotPluginUnregistered,
+            EventPayload::BotPluginUnregistered(BotPluginUnregisteredPayload {
+                plugin_id: PluginId::new("memory").unwrap(),
+            }),
+        ),
+        (
+            EventKind::ThreadHookExecuted,
+            EventPayload::ThreadHookExecuted(
+                CoreHookExecution::new(
+                    CoreHookScope::Thread,
+                    CoreHookOwner::Plugin {
+                        plugin_id: "memory".to_owned(),
+                    },
+                    CoreHookStage::ThreadInit,
+                    0,
+                    CoreHookOutcome::Empty,
+                    Vec::new(),
                 )
-                .expect("thread state"),
+                .expect("ledger record"),
+            ),
+        ),
+        (
+            EventKind::ThreadCoreStateUpdated,
+            EventPayload::ThreadCoreStateUpdated(
+                ThreadCoreStateUpdatedPayload::new(CoreThreadState::default()).expect("core state"),
             ),
         ),
         (
@@ -368,9 +395,10 @@ fn envelope_for_payload(
     let created_at = Timestamp::from_unix_millis(11);
     let bot_id = g.next_bot_id();
     match kind {
-        EventKind::BotCreated | EventKind::BotDeleted => {
-            EventEnvelope::for_bot(bot_id, created_at, payload)
-        }
+        EventKind::BotCreated
+        | EventKind::BotDeleted
+        | EventKind::BotPluginRegistered
+        | EventKind::BotPluginUnregistered => EventEnvelope::for_bot(bot_id, created_at, payload),
         _ => EventEnvelope::for_thread(bot_id, g.next_thread_id(), created_at, payload),
     }
 }
@@ -460,6 +488,7 @@ fn inv_dom_2_segment_meta_only_on_durable_batches() {
             priority: 128,
 
             origin: agos_domain::ThreadOrigin::User,
+            created_by_plugin: None,
         }),
     );
     let volatile_event = EventEnvelope::for_thread(
@@ -563,11 +592,14 @@ fn inv_dom_3_durable_and_volatile_partition_all_event_kinds() {
     let durable_expected = [
         "thread.created",
         "thread.forked",
-        "thread.hook_state_updated",
+        "thread.hook_executed",
+        "thread.core_state_updated",
         "thread.terminated",
         "thread.deleted",
         "bot.created",
         "bot.deleted",
+        "bot.plugin_registered",
+        "bot.plugin_unregistered",
         "inbox.enqueued",
         "inbox.delivered",
         "inbox.cancelled",
@@ -637,6 +669,7 @@ fn inv_dom_5_bot_events_use_threadless_bot_event_batches() {
         EventPayload::BotCreated(BotCreatedPayload {
             name: Some("bot".to_owned()),
             priority: 128,
+            plugins: Vec::new(),
         }),
     );
     let deleted = EventEnvelope::for_bot(
@@ -661,6 +694,7 @@ fn inv_dom_5_bot_events_use_threadless_bot_event_batches() {
         EventPayload::BotCreated(BotCreatedPayload {
             name: None,
             priority: 1,
+            plugins: Vec::new(),
         }),
     );
     assert_eq!(

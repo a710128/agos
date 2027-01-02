@@ -13,19 +13,26 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use agos_bot::MemorySubsystem;
 use agos_bot::memory::config::MemoryConfig;
 use agos_bot::memory::render::{ContextMetrics, ContextMetricsSnapshot};
+use agos_domain::RootTurnKey;
 use agos_domain::{
     BotId, ContentBlock, Delivery, DeterministicIdGenerator, EventEnvelope, EventPayload,
     HistoryQuery, IdGenerator, InboxItem, ItemType, Message, MessageSource, Provenance,
     ThreadEventBatch, ThreadEventDelivery, ThreadId, ThreadSubscriber, Timestamp, TurnOutcome,
     TurnSettled,
 };
+use agos_domain::{BotPluginRegistration, JsonValue, PluginId, PluginVersion};
 use agos_kernel::{Kernel, KernelHooks, KernelPorts, RuntimeHostConfig};
 use agos_model::{CancellationToken, ModelDriver, ModelError, ModelInput, ModelStream};
+use agos_plugin::{
+    BotDeleteCtx, BotPlugin, BotStartupCtx, Capability, CoreBlockProposal, HookOutcome,
+    PluginBlockDraft, PluginError, PluginFactory, PluginManifest, PluginOpenCtx, PluginOpenError,
+    PluginRegistry, ProposalSet, ShutdownCtx, ThreadHookCtx, ThreadHookMask, ThreadHookRegistrar,
+    ThreadHookStage, ThreadLifecycleCtx,
+};
 use agos_runtime_host::{HostClock, SystemClock};
 use agos_storage::Storage;
 use agos_thread::{
-    ContextHook, ExtensionRuntime, HistorySource, IdleStatus, LifecycleObserver, PreResponseGate,
-    ToolSource,
+    ContextHook, HistorySource, IdleStatus, LifecycleObserver, SpecialBoundary, ToolSource, WakeCtx,
 };
 
 use crate::case::{Case, Trace, TraceRole};
@@ -436,6 +443,216 @@ fn input_is_internal_memory_task(input: &ModelInput) -> bool {
     crate::memory::input_internal_task_kind(input).is_some()
 }
 
+struct BenchToolsFactory {
+    tools: Arc<dyn ToolSource>,
+    baseline: Option<Arc<dyn ContextHook>>,
+}
+
+impl BenchToolsFactory {
+    fn shared(
+        tools: Arc<dyn ToolSource>,
+        baseline: Option<Arc<dyn ContextHook>>,
+    ) -> Arc<dyn PluginFactory> {
+        Arc::new(Self { tools, baseline })
+    }
+    fn manifest() -> PluginManifest {
+        PluginManifest::new(
+            PluginId::new("bench_tools").expect("valid bench plugin id"),
+            PluginVersion::new(1, 0, 0),
+            std::collections::BTreeSet::from([
+                Capability::ToolProvider,
+                Capability::SpecialBlocks,
+                Capability::ThreadHooks,
+            ]),
+            std::collections::BTreeSet::from([agos_domain::SpecialKind::MemoryContext]),
+        )
+    }
+}
+
+impl PluginFactory for BenchToolsFactory {
+    fn manifest(&self) -> PluginManifest {
+        Self::manifest()
+    }
+    fn validate_config(&self, config: &JsonValue) -> Result<(), PluginError> {
+        agos_domain::validate_plugin_config(config).map_err(PluginError::invalid_config)
+    }
+    fn open(&self, _ctx: PluginOpenCtx) -> Result<Arc<dyn BotPlugin>, PluginOpenError> {
+        Ok(Arc::new(BenchToolsPlugin {
+            manifest: Self::manifest(),
+            tools: Arc::clone(&self.tools),
+            baseline: self.baseline.clone(),
+        }))
+    }
+}
+
+struct BenchToolsPlugin {
+    manifest: PluginManifest,
+    tools: Arc<dyn ToolSource>,
+    baseline: Option<Arc<dyn ContextHook>>,
+}
+
+impl BotPlugin for BenchToolsPlugin {
+    fn manifest(&self) -> &PluginManifest {
+        &self.manifest
+    }
+    fn tool_source(&self) -> Option<Arc<dyn ToolSource>> {
+        Some(Arc::clone(&self.tools))
+    }
+    fn on_thread_lifecycle(
+        &self,
+        _ctx: &ThreadLifecycleCtx,
+        reg: &mut dyn ThreadHookRegistrar,
+    ) -> Result<(), PluginError> {
+        if self.baseline.is_some() {
+            reg.register(ThreadHookMask::from_stage(
+                ThreadHookStage::FirstModelRequest,
+            ))?;
+        }
+        Ok(())
+    }
+    fn on_thread_hook(&self, ctx: &ThreadHookCtx<'_>) -> HookOutcome {
+        if ctx.stage != ThreadHookStage::FirstModelRequest {
+            return HookOutcome::Empty;
+        }
+        let Some(baseline) = &self.baseline else {
+            return HookOutcome::Empty;
+        };
+        let wake = WakeCtx {
+            bot_id: ctx.thread.bot_id.clone(),
+            thread_id: ctx.thread.thread_id.clone(),
+            root: ctx.root.cloned().unwrap_or_else(|| RootTurnKey {
+                thread_id: ctx.thread.thread_id.clone(),
+                trigger_message_id: ctx.trigger_message_id.cloned().unwrap_or_else(|| {
+                    agos_domain::MessageId::parse("msg_01800000-0000-7000-8000-000000000000")
+                        .expect("placeholder")
+                }),
+            }),
+            trigger_message_id: ctx.trigger_message_id.cloned().unwrap_or_else(|| {
+                agos_domain::MessageId::parse("msg_01800000-0000-7000-8000-000000000000")
+                    .expect("placeholder")
+            }),
+            task_tag: ctx.thread.task_tag.clone(),
+            task_context: (*ctx.task_context).clone(),
+            history: ctx.history.clone(),
+            delivered_message_ids: ctx.delivered_message_ids.to_vec(),
+            core_state: Default::default(),
+        };
+        let proposals = baseline.special_proposals(&wake, SpecialBoundary::FirstModelRequest);
+        let core_blocks: Vec<CoreBlockProposal> = proposals
+            .into_iter()
+            .map(|proposal| CoreBlockProposal {
+                source: proposal.source,
+                provenance: proposal.provenance,
+                payload: proposal.payload,
+            })
+            .collect();
+        if core_blocks.is_empty() {
+            HookOutcome::Empty
+        } else {
+            HookOutcome::Propose(ProposalSet {
+                blocks: Vec::<PluginBlockDraft>::new(),
+                core_blocks,
+            })
+        }
+    }
+    fn startup(&self, _ctx: &BotStartupCtx) -> Result<(), PluginError> {
+        Ok(())
+    }
+    fn on_bot_deleted(&self, _ctx: &BotDeleteCtx) {}
+    fn shutdown(&self, _ctx: &ShutdownCtx) -> Result<(), PluginError> {
+        Ok(())
+    }
+}
+
+struct CountingPluginFactory {
+    inner: Arc<dyn PluginFactory>,
+    counter: Arc<AtomicU64>,
+}
+
+impl PluginFactory for CountingPluginFactory {
+    fn manifest(&self) -> PluginManifest {
+        self.inner.manifest()
+    }
+    fn validate_config(&self, config: &JsonValue) -> Result<(), PluginError> {
+        self.inner.validate_config(config)
+    }
+    fn open(&self, ctx: PluginOpenCtx) -> Result<Arc<dyn BotPlugin>, PluginOpenError> {
+        let plugin = self.inner.open(ctx)?;
+        Ok(Arc::new(CountingPlugin {
+            inner: plugin,
+            counter: Arc::clone(&self.counter),
+        }))
+    }
+}
+
+struct CountingPlugin {
+    inner: Arc<dyn BotPlugin>,
+    counter: Arc<AtomicU64>,
+}
+
+impl BotPlugin for CountingPlugin {
+    fn manifest(&self) -> &PluginManifest {
+        self.inner.manifest()
+    }
+    fn system_sections(&self) -> Vec<agos_model::SystemSection> {
+        self.inner.system_sections()
+    }
+    fn system_sections_for_history(
+        &self,
+        history: &agos_domain::LogicalHistory,
+    ) -> Vec<agos_model::SystemSection> {
+        self.inner.system_sections_for_history(history)
+    }
+    fn tool_source(&self) -> Option<Arc<dyn ToolSource>> {
+        self.inner.tool_source().map(|source| {
+            Arc::new(CountingToolSource::new(source, Arc::clone(&self.counter)))
+                as Arc<dyn ToolSource>
+        })
+    }
+    fn on_thread_lifecycle(
+        &self,
+        ctx: &ThreadLifecycleCtx,
+        reg: &mut dyn ThreadHookRegistrar,
+    ) -> Result<(), PluginError> {
+        self.inner.on_thread_lifecycle(ctx, reg)
+    }
+    fn on_thread_hook(&self, ctx: &ThreadHookCtx<'_>) -> HookOutcome {
+        self.inner.on_thread_hook(ctx)
+    }
+    fn startup(&self, ctx: &BotStartupCtx) -> Result<(), PluginError> {
+        self.inner.startup(ctx)
+    }
+    fn on_bot_deleted(&self, ctx: &BotDeleteCtx) {
+        self.inner.on_bot_deleted(ctx)
+    }
+    fn shutdown(&self, ctx: &ShutdownCtx) -> Result<(), PluginError> {
+        self.inner.shutdown(ctx)
+    }
+    fn busy_snapshot(&self) -> agos_thread::BusySnapshot {
+        self.inner.busy_snapshot()
+    }
+    fn wait_idle(&self, timeout: Duration) -> IdleStatus {
+        self.inner.wait_idle(timeout)
+    }
+    fn work_counts(&self) -> agos_thread::WorkCounts {
+        self.inner.work_counts()
+    }
+    fn background_thread(&self, thread_id: &ThreadId) -> Vec<agos_domain::ToolCallId> {
+        self.inner.background_thread(thread_id)
+    }
+    fn cancel_thread_work(
+        &self,
+        thread_id: &ThreadId,
+        reason: &str,
+        wake: bool,
+    ) -> Vec<agos_domain::ToolCallId> {
+        self.inner.cancel_thread_work(thread_id, reason, wake)
+    }
+    fn converge_closed_threads(&self, closed: &[ThreadId]) -> Result<(), PluginError> {
+        self.inner.converge_closed_threads(closed)
+    }
+}
+
 struct RunState {
     kernel: Option<Kernel>,
     _memory: Option<MemorySubsystem>,
@@ -568,13 +785,14 @@ impl RunState {
         } else {
             ports
         };
-        let mut context_hooks: Vec<Arc<dyn ContextHook>> = Vec::new();
-        let mut tool_hooks: Vec<Arc<dyn ToolSource>> =
-            vec![Arc::clone(&self.world_tools) as Arc<dyn ToolSource>];
-        let mut lifecycle_hooks: Vec<Arc<dyn LifecycleObserver>> = Vec::new();
-        let mut pre_response_gates: Vec<Arc<dyn PreResponseGate>> = Vec::new();
-        let mut extension_runtimes: Vec<Arc<dyn ExtensionRuntime>> = Vec::new();
-        let mut memory = None;
+        let mut factories: Vec<Arc<dyn PluginFactory>> = Vec::new();
+        let baseline_hook = self.baseline.as_ref().map(|backend| {
+            Arc::new(BaselineContextHook::new(Arc::clone(backend))) as Arc<dyn ContextHook>
+        });
+        factories.push(BenchToolsFactory::shared(
+            Arc::clone(&self.world_tools) as Arc<dyn ToolSource>,
+            baseline_hook,
+        ));
         if self.mode == MemoryMode::Real {
             let hook_host = ports.hook_host();
             let history: Arc<dyn HistorySource> = Arc::new(ports.history_port());
@@ -588,41 +806,46 @@ impl RunState {
                 RunFailure::failed(format!("memory subsystem setup failed: {error}"))
             })?;
             self.memory_metrics = Some(subsystem.context_metrics());
-            for hook in subsystem.context_hooks() {
-                context_hooks.push(hook);
-            }
-            for hook in subsystem.tool_hooks() {
-                // Visible tools stay identical to the source thread registry;
-                // internal memory tasks are restricted at dispatch only.
-                tool_hooks.push(Arc::new(CountingToolSource::new(
-                    hook,
-                    Arc::clone(&self.internal_tool_calls),
-                )) as Arc<dyn ToolSource>);
-            }
-            for hook in subsystem.lifecycle_hooks() {
-                lifecycle_hooks.push(hook);
-            }
-            pre_response_gates.extend(subsystem.pre_response_gate());
-            extension_runtimes.push(subsystem.runtime());
-            memory = Some(subsystem);
-        } else if let Some(baseline) = &self.baseline {
-            context_hooks
-                .push(Arc::new(BaselineContextHook::new(Arc::clone(baseline)))
-                    as Arc<dyn ContextHook>);
+            let subsystem = Arc::new(subsystem);
+            let memory_factory = agos_bot::MemoryPluginFactory::shared(Arc::clone(&subsystem));
+            factories.push(Arc::new(CountingPluginFactory {
+                inner: memory_factory,
+                counter: Arc::clone(&self.internal_tool_calls),
+            }));
+            let _ = subsystem;
         }
         let settled = SettledObserver::new();
-        lifecycle_hooks.push(settled.clone());
+        let mut defaults = Vec::new();
+        for factory in &factories {
+            let manifest = factory.manifest();
+            let config = JsonValue::Object(Default::default());
+            factory
+                .validate_config(&config)
+                .map_err(|error| RunFailure::failed(format!("bench plugin config: {error}")))?;
+            defaults.push(BotPluginRegistration::new(
+                manifest.id.clone(),
+                manifest.version,
+                config,
+            ));
+        }
+        let ports = ports
+            .with_plugin_data_root(self.home_path.clone())
+            .with_default_plugins(defaults);
         let hooks = KernelHooks {
-            context_hooks,
-            tool_hooks,
-            lifecycle_hooks,
-            pre_response_gates,
-            extension_runtimes,
+            lifecycle_hooks: vec![Arc::clone(&settled) as Arc<dyn LifecycleObserver>],
+            ..KernelHooks::default()
         };
-        let kernel = Kernel::assemble(ports, hooks)
-            .map_err(|error| RunFailure::failed(format!("kernel assemble failed: {error}")))?;
+        let kernel = Kernel::assemble(
+            ports,
+            (
+                hooks,
+                PluginRegistry::try_from_factories(factories)
+                    .map_err(|error| RunFailure::failed(format!("plugin registry: {error}")))?,
+            ),
+        )
+        .map_err(|error| RunFailure::failed(format!("kernel assemble failed: {error}")))?;
         self.kernel = Some(kernel);
-        self._memory = memory;
+        self._memory = None;
         self.settled = settled;
         let existing: Vec<ThreadId> = self.thread_ids.values().cloned().collect();
         self.collectors.clear();

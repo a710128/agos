@@ -12,7 +12,7 @@ pub mod server;
 
 pub use composition::{Composition, ServerBuilder, ServerError};
 pub use config::{
-    ConfigError, MemorySettings, ModelEndpointConfig, ModelKind, ModelsConfig, PoolConfig,
-    RuntimeSettings, SchedulerSettings, ServerConfig, SocketConfig, ToolsSettings,
+    ConfigError, MemorySettings, ModelEndpointConfig, ModelKind, ModelsConfig, PluginsSettings,
+    PoolConfig, RuntimeSettings, SchedulerSettings, ServerConfig, SocketConfig, ToolsSettings,
 };
 pub use server::Server;

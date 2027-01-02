@@ -37,6 +37,14 @@ fn seed_pending_notification_job(home: &TestHome) -> (BotId, ThreadId, MessageId
             EventPayload::BotCreated(BotCreatedPayload {
                 name: Some("seed".to_owned()),
                 priority: 128,
+                plugins: vec![
+                    BotPluginRegistration::new(
+                        PluginId::new("tools").unwrap(),
+                        PluginVersion::new(1, 0, 0),
+                        JsonValue::Object(Default::default()),
+                    ),
+                    agos_bot::default_memory_registration(),
+                ],
             }),
         )],
     )
@@ -58,6 +66,7 @@ fn seed_pending_notification_job(home: &TestHome) -> (BotId, ThreadId, MessageId
                 priority: 128,
 
                 origin: agos_domain::ThreadOrigin::User,
+                created_by_plugin: None,
             }),
         )],
     )
