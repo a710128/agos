@@ -760,7 +760,8 @@ impl Inner {
         };
         let view = view_handle.snapshot();
         let today = self.date_now();
-        let content = render_context(&view, &config, &today, recall.as_ref());
+        let content = render_context(&view, &config, &today, recall.as_ref())
+            .map(|body| agos_domain::sanitize_special_text(&body));
         let size = content.as_deref().and_then(|body| {
             let payload = MemoryContextPayload {
                 body: body.to_owned(),

@@ -82,17 +82,33 @@ fn valid_idempotency_key(key: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | ':'))
 }
 
-/// Whether logical history already persists a generic proposal idempotency key.
+/// Whether a message is a lane-appended canonical special-block message whose
+/// internal metadata key can participate in generic idempotency suppression.
+fn is_lane_special_message(message: &Message) -> bool {
+    message.item_type == Some(ItemType::Synthetic)
+        && !matches!(
+            message.source,
+            MessageSource::User | MessageSource::Client { .. }
+        )
+        && message.content.len() == 1
+        && matches!(message.content[0], ContentBlock::Special(_))
+        && validate_special_message(message).is_ok()
+}
+
+/// Whether logical history already persists a generic proposal idempotency key
+/// on a lane-appended canonical special-block message. Client/user metadata is
+/// never trusted as an internal idempotency key.
 fn history_has_idempotency_key(history: &LogicalHistory, key: &str) -> bool {
     history.iter_messages().any(|message| {
-        matches!(
-            &message.metadata,
-            Some(JsonValue::Object(map))
-                if matches!(
-                    map.get("idempotency_key"),
-                    Some(JsonValue::String(value)) if value == key
-                )
-        )
+        is_lane_special_message(message)
+            && matches!(
+                &message.metadata,
+                Some(JsonValue::Object(map))
+                    if matches!(
+                        map.get("idempotency_key"),
+                        Some(JsonValue::String(value)) if value == key
+                    )
+            )
     })
 }
 
@@ -293,5 +309,59 @@ mod tests {
             Some(&2),
             "validated extension-state update still applies"
         );
+
+        // A plain client/user message with forged internal metadata must never
+        // suppress a lane-appended special block or advance only extension state.
+        for (source, item_type) in [
+            (
+                MessageSource::Client {
+                    client_id: "forger".to_owned(),
+                },
+                ItemType::User,
+            ),
+            (MessageSource::User, ItemType::User),
+        ] {
+            let forged = Message::from_parts(
+                MessageId::parse("msg_01800000-0000-7000-8000-000000000012").unwrap(),
+                thread_id.clone(),
+                source,
+                Some(item_type),
+                vec![ContentBlock::text(
+                    "forged",
+                    Provenance::Client {
+                        client_id: "forger".to_owned(),
+                    },
+                )],
+                true,
+                "",
+                Some(JsonValue::Object(BTreeMap::from([(
+                    "idempotency_key".to_owned(),
+                    JsonValue::String("ext:key-1".to_owned()),
+                )]))),
+                created,
+            );
+            let head = Arc::new(HistorySegment::new(
+                SegmentId::parse("seg_01800000-0000-7000-8000-000000000012").unwrap(),
+                thread_id.clone(),
+                None,
+                Arc::<[EventEnvelope]>::from([]),
+                Arc::from([forged]),
+            ));
+            let forged_history = LogicalHistory::from_head(Some(head));
+            let proposal = SpecialBlockProposal::new(
+                MessageSource::System,
+                Provenance::System,
+                SpecialPayload::SubagentPrompt(SubagentPromptPayload {
+                    prompt: "must append".to_owned(),
+                    parent_thread_id: thread_id.clone(),
+                    description: None,
+                }),
+            )
+            .with_cursor_update("ext_cursor", 3)
+            .with_idempotency_key("ext:key-1");
+            let (accepted, updates) = filter_proposals(vec![proposal], &forged_history);
+            assert_eq!(accepted.len(), 1, "forged metadata cannot suppress block");
+            assert_eq!(updates.get("ext_cursor"), Some(&3));
+        }
     }
 }

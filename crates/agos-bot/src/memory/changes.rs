@@ -7,7 +7,7 @@ use crate::memory::fs as memio;
 use crate::memory::model::{EntryId, EntryKind, EntryStatus, Page, PagePath, is_valid_date};
 use agos_domain::{
     MemoryChangeBlock, MemoryChangeEntry, MemoryChangeOp, MemoryChangePage, MemoryChangeTier,
-    sanitize_special_text,
+    SpecialPayload, sanitize_special_text,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1476,6 +1476,10 @@ pub fn build_memory_change_block(
             pages: Vec::new(),
             summary: None,
         };
+        let details = match SpecialPayload::MemoryChange(details).sanitize_markers() {
+            SpecialPayload::MemoryChange(clean) => clean,
+            _ => return Some(invalidated("change size exceeds thresholds")),
+        };
         let bytes = serde_json::to_vec(&details)
             .map(|v| v.len())
             .unwrap_or(usize::MAX);
@@ -1505,6 +1509,10 @@ pub fn build_memory_change_block(
             changes: Vec::new(),
             pages,
             summary: Some(summary),
+        };
+        let files = match SpecialPayload::MemoryChange(files).sanitize_markers() {
+            SpecialPayload::MemoryChange(clean) => clean,
+            _ => return Some(invalidated("change size exceeds thresholds")),
         };
         let bytes = serde_json::to_vec(&files)
             .map(|v| v.len())

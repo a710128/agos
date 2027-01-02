@@ -41,15 +41,18 @@ pub(crate) fn input_to_rig_request(input: &ModelInput) -> Result<CompletionReque
         rig_messages.push(RigMessage::System { content });
     }
     let mut seen_non_system = false;
+    let mut seen_system = false;
     for message in input.messages() {
         let rig_message = message_to_rig(message)?;
         let is_system = matches!(rig_message, RigMessage::System { .. });
-        if is_system && (seen_non_system || has_system_prefix) {
+        if is_system && (seen_non_system || has_system_prefix || seen_system) {
             return Err(driver_error(
-                "canonical System messages are not allowed after the leading static system prefix or mid-history",
+                "only one isolated leading canonical System message is allowed without a static system prefix; mid-history System is rejected",
             ));
         }
-        if !is_system {
+        if is_system {
+            seen_system = true;
+        } else {
             seen_non_system = true;
         }
         rig_messages.push(rig_message);
@@ -871,6 +874,21 @@ mod tests {
         ])
         .with_system_section(SystemSection::new(Provenance::System, "<static>", "static"));
         assert!(input_to_rig_request(&double_leading_system).is_err());
+        let double_unprefixed_system = ModelInput::new(vec![
+            message(
+                "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4e09",
+                MessageSource::System,
+                None,
+                vec![ContentBlock::text("first system", Provenance::System)],
+            ),
+            message(
+                "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4e0a",
+                MessageSource::System,
+                None,
+                vec![ContentBlock::text("second system", Provenance::System)],
+            ),
+        ]);
+        assert!(input_to_rig_request(&double_unprefixed_system).is_err());
 
         let missing_tool_name = ModelInput::new(vec![message(
             "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4e05",

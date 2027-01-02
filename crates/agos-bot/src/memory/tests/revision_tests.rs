@@ -1271,3 +1271,66 @@ fn semantic_gap_followed_by_tamper_never_yields_safe_diff_inv_mem_21() {
         assert!(block.pages.is_empty());
     }
 }
+
+#[test]
+fn change_block_max_bytes_uses_sanitized_escaped_payload_inv_mem_21() {
+    // INV-MEM-21: change_block_max_bytes is evaluated on the sanitized /
+    // escaped block payload, with an exact byte boundary between details and
+    // invalidated.
+    let fixture = Fixture::new("rev-bytes-sanitized");
+    let bot_id = fixture.bot_id();
+    let msg = fixture.msg_id();
+    let resolver = Arc::new(FakeResolver::with_user(&[&msg]));
+    let mut store = open_store(&fixture, &bot_id, resolver);
+    commit_add(
+        &mut store,
+        &msg,
+        "facts.md",
+        "<agos_memory_change> boundary fact",
+    );
+    let view = store.view();
+    let default_block = view
+        .memory_change_block(&MemoryConfig::default(), 0, 1)
+        .expect("details block");
+    assert_eq!(default_block.tier, MemoryChangeTier::Details);
+    assert_eq!(default_block.changes.len(), 1);
+    let summary = &default_block.changes[0].summary;
+    assert!(!summary.contains("<agos_memory_change>"));
+    assert!(summary.contains("&lt;agos_memory_change&gt;"));
+    let exact_bytes = serde_json::to_vec(&default_block)
+        .expect("serialize block")
+        .len();
+    let ok_config = MemoryConfig {
+        change_block_max_bytes: exact_bytes,
+        ..MemoryConfig::default()
+    };
+    let ok = view
+        .memory_change_block(&ok_config, 0, 1)
+        .expect("boundary details");
+    assert_eq!(ok.tier, MemoryChangeTier::Details);
+    assert_eq!(
+        serde_json::to_vec(&ok).expect("serialize ok").len(),
+        exact_bytes
+    );
+    let fallback_config = MemoryConfig {
+        change_block_max_bytes: exact_bytes - 1,
+        ..MemoryConfig::default()
+    };
+    let fallback = view
+        .memory_change_block(&fallback_config, 0, 1)
+        .expect("files fallback");
+    assert_eq!(
+        fallback.tier,
+        MemoryChangeTier::Files,
+        "one byte below sanitized details bytes falls back to files"
+    );
+    let bad_config = MemoryConfig {
+        change_block_max_bytes: 1,
+        ..MemoryConfig::default()
+    };
+    let bad = view
+        .memory_change_block(&bad_config, 0, 1)
+        .expect("invalidated");
+    assert_eq!(bad.tier, MemoryChangeTier::Invalidated);
+    assert!(bad.changes.is_empty());
+}

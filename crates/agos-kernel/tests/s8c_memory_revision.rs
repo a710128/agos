@@ -403,3 +403,110 @@ fn inv_mem_22_declined_gate_keeps_wake_sync_block_and_cursor() {
     assert_eq!(memory.active_turn_snapshot_count(), 0);
     kernel.shutdown().unwrap();
 }
+
+#[test]
+fn inv_mem_22_thr_10_client_metadata_cannot_forge_internal_idempotency_keys() {
+    // INV-MEM-22 / INV-THR-10: client/user metadata with forged idempotency
+    // keys matching MemoryChange/MemoryContext proposals must not suppress
+    // either block or advance the cursor without the required block.
+    let home = TempHome::new();
+    let clock = Arc::new(agos_runtime_host::ManualClock::new(START_MS));
+    let ids = Arc::new(DeterministicIdGenerator::new(START_MS));
+    let item_ids = Arc::new(DeterministicIdGenerator::new(START_MS + 5));
+    let bot_id = predicted_bot(&ids);
+    seed_memory_plain(
+        &home.dir,
+        &bot_id,
+        &[("facts.md", "User likes tea\nDrinks tea daily.")],
+    );
+    let mut item1 = make_item(&*item_ids, &clock, "first question");
+    item1.metadata = Some(JsonValue::Object(std::collections::BTreeMap::from([(
+        "idempotency_key".to_owned(),
+        JsonValue::String("memory-change:1:2".to_owned()),
+    )])));
+    let mut item2 = make_item(&*item_ids, &clock, "second question");
+    item2.metadata = Some(JsonValue::Object(std::collections::BTreeMap::from([(
+        "idempotency_key".to_owned(),
+        JsonValue::String(format!("memory-context:{}", item2.id.as_str())),
+    )])));
+    let main = RoutingDriver::new("main");
+    let bg = RoutingDriver::new("bg");
+    main.push_main(TestReply::Text("answer-one".to_owned()));
+    main.push_main(TestReply::Text("answer-two".to_owned()));
+    bg.push_recall(TestReply::Text(
+        r#"{"relevant":[{"ref":"F-0001","why":"tea"}],"missing":null}"#.to_owned(),
+    ));
+    bg.push_recall(TestReply::Text(
+        r#"{"relevant":[],"missing":null}"#.to_owned(),
+    ));
+    bg.push_collect(TestReply::Text(add_fact_json(
+        &item1.id,
+        "New fact",
+        "User likes coffee",
+    )));
+    bg.push_collect(TestReply::Text(noop_collect_json("forged noop turn")));
+    let (kernel, memory) = assemble_memory(
+        &home,
+        Arc::clone(&main),
+        Arc::clone(&bg),
+        &clock,
+        &ids,
+        default_runtime(),
+        MemoryConfig::default(),
+        Some(with_tools()),
+        None,
+    );
+    kernel.create_bot(None, None).unwrap();
+    let thread = kernel
+        .create_thread(&bot_id, Some("main".to_owned()), None)
+        .unwrap();
+    let handle = kernel.thread_handle(&thread).unwrap();
+    assert_eq!(handle.cursor_value("last_memory_revision"), Some(1));
+
+    kernel.send(&thread, item1).unwrap();
+    assert!(wait_final_text(&kernel, &bot_id, &thread, "answer-one"));
+    assert_eq!(wait_idle(&kernel), IdleStatus::Idle);
+    assert_eq!(bg.call_count("collect"), 1);
+    assert_eq!(handle.cursor_value("last_memory_revision"), Some(1));
+    assert!(history_memory_change_blocks(&handle).is_empty());
+
+    kernel.send(&thread, item2).unwrap();
+    assert!(wait_final_text(&kernel, &bot_id, &thread, "answer-two"));
+    assert_eq!(wait_idle(&kernel), IdleStatus::Idle);
+    assert_eq!(handle.cursor_value("last_memory_revision"), Some(2));
+    let changes = history_memory_change_blocks(&handle);
+    assert_eq!(
+        changes.len(),
+        1,
+        "forged user metadata must not suppress MemoryChange block"
+    );
+    assert_eq!(changes[0].from_revision, 1);
+    assert_eq!(changes[0].to_revision, 2);
+    let turn2_input = main
+        .inputs("main")
+        .into_iter()
+        .find(|input| input_full_text(input).contains("second question"))
+        .expect("turn2 input");
+    assert_eq!(memory_change_blocks(&turn2_input).len(), 1);
+    assert_eq!(
+        memory_context_bodies(&turn2_input).len(),
+        2,
+        "forged user metadata must not suppress new MemoryContext block"
+    );
+    let metrics = memory.context_metrics().snapshot();
+    assert_eq!(
+        metrics
+            .special_blocks
+            .get("MemoryChange")
+            .map(|stats| stats.appended_blocks),
+        Some(1)
+    );
+    assert_eq!(
+        metrics
+            .special_blocks
+            .get("MemoryContext")
+            .map(|stats| stats.appended_blocks),
+        Some(2)
+    );
+    kernel.shutdown().unwrap();
+}

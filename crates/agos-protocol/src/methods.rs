@@ -140,6 +140,11 @@ impl Method {
                         "v0.thread.send content must not contain special blocks",
                     ));
                 }
+                if let Some(key) = thread_send.reserved_metadata_key() {
+                    return Err(RpcError::invalid_params(format!(
+                        "v0.thread.send metadata must not set reserved internal key {key}"
+                    )));
+                }
                 MethodParams::ThreadSend(thread_send)
             }
             Self::ThreadTerminate => {

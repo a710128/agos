@@ -297,3 +297,34 @@ fn inv_proto_5_thread_inbox_tolerates_unknown_special_items() {
         );
     }
 }
+
+#[test]
+fn inv_proto_5_thread_send_rejects_reserved_internal_metadata_keys() {
+    // INV-PROTO-5 / INV-THR-10: clients cannot forge internal lane metadata
+    // controls via v0.thread.send metadata.
+    let thread_id = thread_id();
+    for key in RESERVED_CLIENT_METADATA_KEYS {
+        let mut metadata = serde_json::Map::new();
+        metadata.insert(key.to_owned(), json!("forged"));
+        let params = json!({
+            "thread_id": thread_id,
+            "content": [ContentBlock::text("hello", Provenance::User)],
+            "metadata": Value::Object(metadata)
+        });
+        let error = Method::parse_call("v0.thread.send", Some(&params))
+            .expect_err("reserved metadata key rejected");
+        assert_eq!(error.error_code(), Some(ErrorCode::InvalidParams));
+        assert!(
+            error.message.contains(key),
+            "error should name rejected key {key}: {}",
+            error.message
+        );
+    }
+    // Non-reserved client metadata stays allowed.
+    let ok = json!({
+        "thread_id": thread_id,
+        "content": [ContentBlock::text("hello", Provenance::User)],
+        "metadata": {"trace_id": "abc"}
+    });
+    assert!(Method::parse_call("v0.thread.send", Some(&ok)).is_ok());
+}

@@ -179,3 +179,62 @@ fn e2e_server_lock_socket_permissions_stale_socket_cleanup() {
     let restarted = agos_server::Server::start(config).expect("lock released after shutdown");
     restarted.shutdown().unwrap();
 }
+
+#[test]
+fn e2e_thread_send_rejects_reserved_internal_metadata_keys() {
+    use agos_domain::JsonValue;
+    use std::collections::BTreeMap;
+    let main = mock_driver(vec![response_text(&["custom metadata ok"])]);
+    let ts = TestServer::start_with(main, |_| {});
+    let bot = create_bot(&ts.client, None, None);
+    let thread = create_thread(&ts.client, &bot.bot_id, None);
+    let content = vec![agos_domain::ContentBlock::text(
+        "hello",
+        agos_domain::Provenance::User,
+    )];
+    for key in RESERVED_CLIENT_METADATA_KEYS {
+        let error = ts
+            .client
+            .thread_send(
+                &ThreadSendParams {
+                    thread_id: thread.thread_id.clone(),
+                    content: content.clone(),
+                    delivery: None,
+                    wake: None,
+                    dedup_key: None,
+                    metadata: Some(JsonValue::Object(BTreeMap::from([(
+                        key.to_owned(),
+                        JsonValue::String("forged".to_owned()),
+                    )]))),
+                },
+                Some(TIMEOUT),
+            )
+            .expect_err("reserved metadata rejected");
+        let rpc = error.rpc_error().expect("rpc error");
+        assert_eq!(rpc.error_code(), Some(ErrorCode::InvalidParams));
+        assert!(rpc.message.contains(key));
+    }
+    let ok = ts
+        .client
+        .thread_send(
+            &ThreadSendParams {
+                thread_id: thread.thread_id.clone(),
+                content,
+                delivery: None,
+                wake: None,
+                dedup_key: None,
+                metadata: Some(JsonValue::Object(BTreeMap::from([(
+                    "trace_id".to_owned(),
+                    JsonValue::String("abc".to_owned()),
+                )]))),
+            },
+            Some(TIMEOUT),
+        )
+        .expect("custom metadata allowed");
+    assert!(!ok.message_id.as_str().is_empty());
+    assert!(wait_thread_text(
+        &ts.client,
+        &thread.thread_id,
+        "custom metadata ok"
+    ));
+}

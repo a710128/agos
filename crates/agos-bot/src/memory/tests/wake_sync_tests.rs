@@ -444,3 +444,207 @@ fn inv_thr_10_inv_mem_22_memory_change_summary_with_marker_does_not_stall_wake_s
     let rendered = agos_model::render_special(&block).expect("renders");
     assert_eq!(rendered.matches("<agos_memory_change>").count(), 1);
 }
+
+#[test]
+fn inv_mem_18_inv_mem_20_inv_thr_10_memory_context_marker_body_reused_across_roots_and_restart() {
+    // INV-MEM-18 / INV-MEM-20 / INV-THR-10: memory content containing canonical
+    // special markers is cleaned once before snapshot/compare/render; the
+    // cleaned body is reused across root turns and across same-root restart.
+    let home = memio::TempHome::new("wake-context-marker-reuse");
+    let ids = DeterministicIdGenerator::new(1_700_000_000_000);
+    let bot_id = ids.next_bot_id();
+    let msg = ids.next_message_id().to_string();
+    let mut marker_body = String::from("Fact with markers:");
+    for marker in agos_domain::ALL_SPECIAL_MARKERS {
+        let inner = &marker[1..marker.len() - 1];
+        marker_body.push(' ');
+        marker_body.push_str(marker);
+        marker_body.push_str(&format!("</{inner}>"));
+    }
+    let mut store = BotStore::open_with_config(
+        home.path(),
+        &bot_id,
+        Arc::new(AcceptAllResolver),
+        MemoryConfig::default(),
+    )
+    .expect("seed store");
+    store
+        .commit(
+            Batch::new(BatchActor::Collector).with_ops(vec![MemoryOp::AddEntry {
+                target: PagePath::parse("facts.md").unwrap(),
+                draft: EntryDraft::new("2027-01-01", EntryOrigin::Collect, vec![msg], marker_body),
+            }]),
+        )
+        .expect("seed commit");
+    drop(store);
+    let host = Arc::new(StubHost::new());
+    let memory = MemorySubsystem::new(
+        MemoryConfig::default(),
+        home.path().to_path_buf(),
+        Arc::clone(&host) as Arc<dyn HookHost>,
+        Arc::new(StubHistory),
+    )
+    .expect("subsystem");
+    memory.runtime().bot_created(&bot_id).expect("open bot");
+    let setup = Setup {
+        home,
+        host,
+        memory,
+        bot_id,
+    };
+    let hook = setup.memory.context_hooks().remove(0);
+    let base = setup.wake_ctx(ThreadOrigin::User, Some(1));
+    let ctx_ids = DeterministicIdGenerator::new(1_700_000_000_100);
+    let thread_id = ctx_ids.next_thread_id();
+    let trigger1 = ctx_ids.next_message_id();
+    let trigger2 = ctx_ids.next_message_id();
+    let task_context = base.task_context;
+    let make_ctx = |trigger: MessageId, history: LogicalHistory| agos_thread::WakeCtx {
+        bot_id: setup.bot_id.clone(),
+        thread_id: thread_id.clone(),
+        root: RootTurnKey {
+            thread_id: thread_id.clone(),
+            trigger_message_id: trigger.clone(),
+        },
+        trigger_message_id: trigger,
+        task_tag: None,
+        task_context: task_context.clone(),
+        history,
+        delivered_message_ids: Vec::new(),
+        cursors: BTreeMap::from([("last_memory_revision".to_owned(), 1)]),
+    };
+    let empty_history = LogicalHistory::from_head(None);
+    let proposals1 = hook.special_proposals(
+        &make_ctx(trigger1.clone(), empty_history),
+        SpecialBoundary::FirstModelRequest,
+    );
+    assert_eq!(proposals1.len(), 1);
+    let proposal = &proposals1[0];
+    let SpecialPayload::MemoryContext(payload) = &proposal.payload else {
+        panic!("expected MemoryContext payload");
+    };
+    for marker in agos_domain::ALL_SPECIAL_MARKERS {
+        assert!(
+            !payload.body.contains(marker),
+            "raw marker {marker} leaked into MemoryContext body"
+        );
+        let inner = &marker[1..marker.len() - 1];
+        assert!(!payload.body.contains(&format!("</{inner}>")));
+    }
+    assert!(payload.body.contains("&lt;agos_memory_recall&gt;"));
+    assert_eq!(
+        proposal.idempotency_key.as_deref(),
+        Some(format!("memory-context:{}", trigger1.as_str()).as_str())
+    );
+    let block =
+        agos_domain::SpecialBlock::new(proposal.payload.clone(), proposal.provenance.clone())
+            .expect("cleaned payload validates");
+    let message = agos_domain::Message::from_parts(
+        ctx_ids.next_message_id(),
+        thread_id.clone(),
+        proposal.source.clone(),
+        Some(ItemType::Synthetic),
+        vec![agos_domain::ContentBlock::special(block)],
+        false,
+        "",
+        Some(agos_domain::JsonValue::Object(BTreeMap::from([(
+            "idempotency_key".to_owned(),
+            agos_domain::JsonValue::String(format!("memory-context:{}", trigger1.as_str())),
+        )]))),
+        Timestamp::from_unix_millis(1_700_000_000_200),
+    );
+    let head = Arc::new(agos_domain::HistorySegment::new(
+        ctx_ids.next_segment_id(),
+        thread_id.clone(),
+        None,
+        Arc::<[agos_domain::EventEnvelope]>::from([]),
+        Arc::from([message]),
+    ));
+    let history_with_context = LogicalHistory::from_head(Some(head));
+
+    // Second root turn with unchanged memory reuses the cleaned body: no append.
+    let proposals2 = hook.special_proposals(
+        &make_ctx(trigger2, history_with_context.clone()),
+        SpecialBoundary::FirstModelRequest,
+    );
+    assert!(
+        proposals2.is_empty(),
+        "same cleaned MemoryContext body must be reused on the next root turn"
+    );
+    drop(hook);
+    drop(setup.memory);
+
+    // Mutate memory after the first root appended its block, then simulate a
+    // same-root restart with a fresh extension instance: the persisted root
+    // idempotency key still suppresses a duplicate block.
+    let mut store2 = BotStore::open_with_config(
+        setup.home.path(),
+        &setup.bot_id,
+        Arc::new(AcceptAllResolver),
+        MemoryConfig::default(),
+    )
+    .expect("reopen store");
+    store2
+        .commit(
+            Batch::new(BatchActor::Collector).with_ops(vec![MemoryOp::AddEntry {
+                target: PagePath::parse("knowledge.md").unwrap(),
+                draft: EntryDraft::new(
+                    "2027-01-02",
+                    EntryOrigin::Collect,
+                    vec![ctx_ids.next_message_id().to_string()],
+                    "Added after crash",
+                ),
+            }]),
+        )
+        .expect("second commit");
+    drop(store2);
+    let memory2 = MemorySubsystem::new(
+        MemoryConfig::default(),
+        setup.home.path().to_path_buf(),
+        Arc::clone(&setup.host) as Arc<dyn HookHost>,
+        Arc::new(StubHistory),
+    )
+    .expect("restarted subsystem");
+    memory2
+        .runtime()
+        .bot_created(&setup.bot_id)
+        .expect("open bot2");
+    let hook2 = memory2.context_hooks().remove(0);
+    let proposals_restart = hook2.special_proposals(
+        &make_ctx_with_bot(
+            &setup.bot_id,
+            &thread_id,
+            trigger1.clone(),
+            history_with_context,
+            task_context,
+        ),
+        SpecialBoundary::FirstModelRequest,
+    );
+    assert!(
+        proposals_restart.is_empty(),
+        "same root restart must not append a duplicate MemoryContext block"
+    );
+}
+
+fn make_ctx_with_bot(
+    bot_id: &BotId,
+    thread_id: &ThreadId,
+    trigger: MessageId,
+    history: LogicalHistory,
+    task_context: agos_thread::TaskContext,
+) -> agos_thread::WakeCtx {
+    agos_thread::WakeCtx {
+        bot_id: bot_id.clone(),
+        thread_id: thread_id.clone(),
+        root: RootTurnKey {
+            thread_id: thread_id.clone(),
+            trigger_message_id: trigger.clone(),
+        },
+        trigger_message_id: trigger,
+        task_tag: None,
+        task_context,
+        history,
+        delivered_message_ids: Vec::new(),
+        cursors: BTreeMap::from([("last_memory_revision".to_owned(), 1)]),
+    }
+}

@@ -619,7 +619,7 @@ fn sanitize_injected_boundary_lines(text: &str) -> String {
         {
             out.push_str(&line.replace('<', "&lt;").replace('>', "&gt;"));
         } else {
-            out.push_str(line);
+            out.push_str(&agos_domain::sanitize_special_text(line));
         }
     }
     out

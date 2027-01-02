@@ -192,6 +192,12 @@ impl<'de> Deserialize<'de> for ThreadGetResult {
     }
 }
 
+/// Internal control metadata keys reserved to kernel/lane machinery.
+///
+/// `v0.thread.send` rejects client metadata containing any of these keys so
+/// clients cannot forge lane idempotency or root-binding controls.
+pub const RESERVED_CLIENT_METADATA_KEYS: [&str; 2] = ["idempotency_key", "context_root"];
+
 /// Parameters for `v0.thread.send`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ThreadSendParams {
@@ -232,6 +238,17 @@ impl ThreadSendParams {
     /// Whether client-supplied content contains any special block.
     pub fn has_special_block(&self) -> bool {
         self.content.iter().any(ContentBlock::is_special)
+    }
+
+    /// First reserved internal metadata key present on this request, if any.
+    pub fn reserved_metadata_key(&self) -> Option<&'static str> {
+        let JsonValue::Object(map) = self.metadata.as_ref()? else {
+            return None;
+        };
+        RESERVED_CLIENT_METADATA_KEYS
+            .iter()
+            .copied()
+            .find(|key| map.contains_key(*key))
     }
 }
 
