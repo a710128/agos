@@ -3,11 +3,11 @@
 //! Spec: docs/architecture/memory-retrieval.md
 
 /// Version token for the usage prompt asset.
-pub const USAGE_PROMPT_VERSION: &str = "usage@7";
+pub const USAGE_PROMPT_VERSION: &str = "usage@8";
 /// Version token for the recall prompt asset.
 pub const RECALL_PROMPT_VERSION: &str = "recall@2";
 /// Version token for the collector prompt asset.
-pub const COLLECT_PROMPT_VERSION: &str = "collect@3";
+pub const COLLECT_PROMPT_VERSION: &str = "collect@4";
 /// Version token for the tidy prompt asset.
 pub const TIDY_PROMPT_VERSION: &str = "tidy@3";
 
@@ -73,6 +73,8 @@ mod tests {
         assert!(USAGE_PROMPT.contains("neutral option"));
         assert!(USAGE_PROMPT.contains("Task-local plans or choices"));
         assert!(USAGE_PROMPT.contains("not standing agreements"));
+        assert!(USAGE_PROMPT.contains("unrelated old events"));
+        assert!(USAGE_PROMPT.contains("answer directly without memory tools"));
         let chars = USAGE_PROMPT.chars().count();
         assert!(
             (1000..=1300).contains(&chars),
@@ -90,6 +92,13 @@ mod tests {
         assert!(COLLECT_PROMPT.contains("task-local context"));
         assert!(COLLECT_PROMPT.contains("task-local plan or chosen option"));
         assert!(COLLECT_PROMPT.contains("task-local plans or execution choices"));
+        assert!(COLLECT_PROMPT.contains("Do not over-exclude"));
+        assert!(COLLECT_PROMPT.contains("appointment date"));
+        assert!(COLLECT_PROMPT.contains("even in a one-off request"));
+        assert!(COLLECT_PROMPT.contains("Resolve relative dates"));
+        assert!(COLLECT_PROMPT.contains("header names"));
+        assert!(COLLECT_PROMPT.contains("verbatim"));
+        assert!(COLLECT_PROMPT.contains("concrete verified steps"));
         let collect_chars = COLLECT_PROMPT.chars().count();
         assert!(
             collect_chars <= 8000,

@@ -29,7 +29,9 @@ use agos_thread::{
 };
 
 use crate::case::{Case, Trace, TraceRole};
-use crate::driver::{BenchDriver, ScriptedResponse, map_tool_call_event, provider_tool_name};
+use crate::driver::{
+    BenchDriver, ProviderAdapterDriver, ScriptedResponse, adapt_provider_input, map_tool_call_event,
+};
 use crate::grade::{EmptyGradingPolicy, Status, grade_output};
 use crate::judge::{JudgeClient, LlmJudgeResult, build_judge_prompt, run_llm_judge};
 use crate::memory::{
@@ -406,32 +408,11 @@ impl ModelDriver for ForkAwareDriver {
             && input_is_internal_memory_task(&input)
         {
             // Apply the same provider-safe tool-name adaptation as the main
-            // live boundary so provider-visible tools bytes stay identical.
-            let mut aliases = std::collections::HashMap::new();
-            let tools: Vec<agos_model::ToolDefinition> = input
-                .tools()
-                .iter()
-                .map(|tool| {
-                    let alias = provider_tool_name(tool.name());
-                    if alias != tool.name() {
-                        aliases.insert(alias.clone(), tool.name().to_owned());
-                    }
-                    let mut definition =
-                        agos_model::ToolDefinition::new(alias, tool.parameters().clone());
-                    if let Some(description) = tool.description() {
-                        definition = definition.with_description(description);
-                    }
-                    definition
-                })
-                .collect();
-            let adapted = ModelInput::new(input.messages().to_vec())
-                .with_tail_blocks(input.tail_blocks().to_vec())
-                .with_tools(tools)
-                .with_options(input.options().clone())
-                .with_cancellation(input.cancellation().clone());
+            // live boundary so provider-visible tools/system bytes stay identical.
+            let (adapted, aliases) = adapt_provider_input(&input);
             struct AliasStream {
                 inner: Box<dyn ModelStream>,
-                aliases: std::collections::HashMap<String, String>,
+                aliases: HashMap<String, String>,
             }
             impl ModelStream for AliasStream {
                 fn next_event(&mut self) -> Option<agos_model::ModelEvent> {
@@ -590,11 +571,15 @@ impl RunState {
             RuntimeHostConfig::default(),
         );
         let ports = if self.mode == MemoryMode::Real {
-            ports
-                .with_background_driver(self.real_background.clone())
-                .map_err(|error| {
-                    RunFailure::failed(format!("background driver setup failed: {error}"))
-                })?
+            // Fresh background tasks (tidy/subagent) use the kernel background
+            // driver directly instead of ForkAwareDriver, so adapt them here too.
+            let background = self
+                .real_background
+                .clone()
+                .map(|driver| Arc::new(ProviderAdapterDriver::new(driver)) as Arc<dyn ModelDriver>);
+            ports.with_background_driver(background).map_err(|error| {
+                RunFailure::failed(format!("background driver setup failed: {error}"))
+            })?
         } else {
             ports
         };

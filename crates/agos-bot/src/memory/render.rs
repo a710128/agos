@@ -670,7 +670,7 @@ mod tests {
             tool_call_ids: Vec::new(),
             summary: "summary".to_owned(),
             evidence: vec![ids.next_message_id().to_string()],
-            prompt_version: "collect@3".to_owned(),
+            prompt_version: "collect@4".to_owned(),
         }
     }
 

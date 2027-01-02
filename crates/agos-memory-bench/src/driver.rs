@@ -6,10 +6,10 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use agos_domain::FinishReason;
+use agos_domain::{ContentBlock, FinishReason, Message, MessageSource, Provenance};
 use agos_model::{
-    CancellationToken, ModelDriver, ModelError, ModelEvent, ModelInput, ModelStream, ToolCallDelta,
-    ToolDefinition,
+    CancellationToken, ModelDriver, ModelError, ModelEvent, ModelInput, ModelStream, ProjectedRole,
+    ToolCallDelta, ToolDefinition, projected_role,
 };
 use serde_json::Value;
 
@@ -393,29 +393,10 @@ impl ModelDriver for BenchDriver {
         };
         let _ = mode;
         // Providers may reject function names containing dots, while case tools
-        // use dotted names. Expose provider-safe aliases and map tool-call names
-        // back to canonical names before they reach the kernel.
-        let mut aliases = HashMap::new();
-        let tools: Vec<ToolDefinition> = input
-            .tools()
-            .iter()
-            .map(|tool| {
-                let alias = provider_tool_name(tool.name());
-                if alias != tool.name() {
-                    aliases.insert(alias.clone(), tool.name().to_owned());
-                }
-                let mut definition = ToolDefinition::new(alias, tool.parameters().clone());
-                if let Some(description) = tool.description() {
-                    definition = definition.with_description(description);
-                }
-                definition
-            })
-            .collect();
-        let adapted = ModelInput::new(input.messages().to_vec())
-            .with_tail_blocks(input.tail_blocks().to_vec())
-            .with_tools(tools)
-            .with_options(input.options().clone())
-            .with_cancellation(input.cancellation().clone());
+        // use dotted names. Expose provider-safe aliases in declarations and
+        // historical tool_call/tool_result names, and map returned tool-call
+        // names back to canonical names before they reach the kernel.
+        let (adapted, aliases) = adapt_provider_input(&input);
 
         let max_attempts = self.retry.max_retries.saturating_add(1);
         let mut attempt: u32 = 1;
@@ -541,6 +522,101 @@ pub(crate) fn provider_tool_name(name: &str) -> String {
         .collect()
 }
 
+/// Adapt a canonical `ModelInput` to the provider-visible boundary.
+///
+/// Preserves every `ModelInput` field (messages, static system sections, tail
+/// blocks, options, cancellation) while rewriting declared tool names and
+/// historical tool-call/tool-result names to the same provider-safe aliases.
+/// Returns the adapted input and an alias -> canonical map for mapping returned
+/// model tool-call events back to canonical kernel names.
+pub(crate) fn adapt_provider_input(input: &ModelInput) -> (ModelInput, HashMap<String, String>) {
+    let mut aliases = HashMap::new();
+    let mut canonical_to_alias = HashMap::new();
+    let tools: Vec<ToolDefinition> = input
+        .tools()
+        .iter()
+        .map(|tool| {
+            let alias = provider_tool_name(tool.name());
+            if alias != tool.name() {
+                aliases.insert(alias.clone(), tool.name().to_owned());
+                canonical_to_alias.insert(tool.name().to_owned(), alias.clone());
+            }
+            let mut definition = ToolDefinition::new(alias, tool.parameters().clone());
+            if let Some(description) = tool.description() {
+                definition = definition.with_description(description);
+            }
+            definition
+        })
+        .collect();
+    let messages: Vec<Message> = input
+        .messages()
+        .iter()
+        .filter(|message| !is_empty_assistant_message(message))
+        .map(|message| adapt_message_names(message, &canonical_to_alias))
+        .collect();
+    let adapted = ModelInput::new(messages)
+        .with_system_sections(input.system_sections().to_vec())
+        .with_tail_blocks(input.tail_blocks().to_vec())
+        .with_tools(tools)
+        .with_options(input.options().clone())
+        .with_cancellation(input.cancellation().clone());
+    (adapted, aliases)
+}
+
+/// Scripted trace playback can synthesize an empty assistant completion after a
+/// tool result when the trace immediately continues to the next user step.
+/// Such a message has no provider projection; omit it at the provider boundary.
+fn is_empty_assistant_message(message: &Message) -> bool {
+    if projected_role(&message.source, message.item_type) != ProjectedRole::Assistant {
+        return false;
+    }
+    !message.content.iter().any(|block| {
+        matches!(
+            block,
+            ContentBlock::Text { .. } | ContentBlock::ToolCall { .. }
+        )
+    })
+}
+
+fn adapt_message_names(message: &Message, canonical_to_alias: &HashMap<String, String>) -> Message {
+    let mut adapted = message.clone();
+    if let MessageSource::Tool { name } = &mut adapted.source
+        && let Some(alias) = canonical_to_alias.get(name.as_str())
+    {
+        *name = alias.clone();
+    }
+    for block in &mut adapted.content {
+        match block {
+            ContentBlock::Text { provenance, .. } => {
+                adapt_provenance_name(provenance, canonical_to_alias);
+            }
+            ContentBlock::ToolCall {
+                name, provenance, ..
+            } => {
+                if let Some(alias) = canonical_to_alias.get(name.as_str()) {
+                    *name = alias.clone();
+                }
+                adapt_provenance_name(provenance, canonical_to_alias);
+            }
+            ContentBlock::ToolResult { provenance, .. } => {
+                adapt_provenance_name(provenance, canonical_to_alias);
+            }
+        }
+    }
+    adapted
+}
+
+fn adapt_provenance_name(
+    provenance: &mut Provenance,
+    canonical_to_alias: &HashMap<String, String>,
+) {
+    if let Provenance::Tool { name } = provenance
+        && let Some(alias) = canonical_to_alias.get(name.as_str())
+    {
+        *name = alias.clone();
+    }
+}
+
 pub(crate) fn map_tool_call_event(
     event: ModelEvent,
     aliases: &HashMap<String, String>,
@@ -558,6 +634,51 @@ pub(crate) fn map_tool_call_event(
             ModelEvent::ToolCallDelta(mapped)
         }
         other => other,
+    }
+}
+
+struct ProviderAliasStream {
+    inner: Box<dyn ModelStream>,
+    aliases: HashMap<String, String>,
+}
+
+impl ModelStream for ProviderAliasStream {
+    fn next_event(&mut self) -> Option<ModelEvent> {
+        self.inner
+            .next_event()
+            .map(|event| map_tool_call_event(event, &self.aliases))
+    }
+}
+
+/// Provider boundary wrapper for drivers that are not already adapted by
+/// `BenchDriver` or `ForkAwareDriver` (for example Fresh background tasks).
+pub(crate) struct ProviderAdapterDriver {
+    inner: Arc<dyn ModelDriver>,
+}
+
+impl ProviderAdapterDriver {
+    pub(crate) fn new(inner: Arc<dyn ModelDriver>) -> Self {
+        Self { inner }
+    }
+}
+
+impl ModelDriver for ProviderAdapterDriver {
+    fn driver_name(&self) -> &str {
+        self.inner.driver_name()
+    }
+
+    fn model_name(&self) -> &str {
+        self.inner.model_name()
+    }
+
+    fn stream(&self, input: ModelInput) -> Result<Box<dyn ModelStream>, ModelError> {
+        let (adapted, aliases) = adapt_provider_input(&input);
+        self.inner.stream(adapted).map(|stream| {
+            Box::new(ProviderAliasStream {
+                inner: stream,
+                aliases,
+            }) as Box<dyn ModelStream>
+        })
     }
 }
 

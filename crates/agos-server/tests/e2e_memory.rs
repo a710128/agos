@@ -126,10 +126,26 @@ fn inv_mem_15_inv_mem_18_inv_ker_3_memory_coexists_with_tools_and_loop_survives_
         }
     });
     let mut config = ServerConfig::for_home(home.path());
-    config.memory = agos_server::config::MemorySettings {
+    // Keep the tidy window outside the current wall-clock hour so this
+    // real-clock e2e test does not flake during the default 03:00-08:00 UTC window.
+    let utc_minutes = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        / 60
+        % 1440) as i32;
+    let mut offset = 720 - utc_minutes;
+    if offset < -720 {
+        offset += 1440;
+    }
+    let memory_settings = agos_server::config::MemorySettings {
         enabled: true,
-        config: MemoryConfig::default(),
+        config: MemoryConfig {
+            tidy_timezone_offset_minutes: offset,
+            ..Default::default()
+        },
     };
+    config.memory = memory_settings.clone();
     let server = ServerBuilder::new(config)
         .main_driver(main.clone() as Arc<dyn ModelDriver>)
         .background_driver(main.clone() as Arc<dyn ModelDriver>)
@@ -278,7 +294,8 @@ fn inv_mem_15_inv_mem_18_inv_ker_3_memory_coexists_with_tools_and_loop_survives_
             response_text(&["answer-two"])
         }
     });
-    let config2 = ServerConfig::for_home(home.path());
+    let mut config2 = ServerConfig::for_home(home.path());
+    config2.memory = memory_settings;
     let server2 = ServerBuilder::new(config2)
         .main_driver(main2.clone() as Arc<dyn ModelDriver>)
         .background_driver(main2.clone() as Arc<dyn ModelDriver>)

@@ -7,6 +7,7 @@ mod common;
 
 use std::collections::VecDeque;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agos_domain::FinishReason;
@@ -14,6 +15,7 @@ use agos_memory_bench::{
     EvalMode, MemoryMode, NAIVE_MEMORY_HEADER, load_cases_dir, run_case, select_cases,
 };
 use agos_model::{ModelDriver, ModelError, ModelEvent, ModelInput, ModelStream, ToolCallDelta};
+use agos_model_rig::{RigProvider, provider_cache_prefix};
 use common::*;
 
 const MEMORY_TOOLS: [&str; 4] = [
@@ -386,6 +388,284 @@ fn real_eval_memory_tool_call_consumes_tool_step_and_completes() {
     let mut actual = tool_names[0].clone();
     actual.sort_unstable();
     assert_eq!(actual, expected);
+}
+
+struct ProviderBoundaryProbe {
+    inputs: Mutex<Vec<(String, ModelInput)>>,
+    eval_calls: AtomicUsize,
+    collect_calls: AtomicUsize,
+}
+
+impl ProviderBoundaryProbe {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inputs: Mutex::new(Vec::new()),
+            eval_calls: AtomicUsize::new(0),
+            collect_calls: AtomicUsize::new(0),
+        })
+    }
+}
+
+impl ModelDriver for ProviderBoundaryProbe {
+    fn driver_name(&self) -> &str {
+        "provider-boundary-probe"
+    }
+
+    fn model_name(&self) -> &str {
+        "probe-model"
+    }
+
+    fn stream(&self, input: ModelInput) -> Result<Box<dyn ModelStream>, ModelError> {
+        let rendered = serde_json::to_string(&input.normalized_json()).unwrap_or_default();
+        let kind = if rendered.contains("<agos_memory_collect>") {
+            "collect"
+        } else if rendered.contains("<agos_memory_recall>") {
+            "recall"
+        } else if rendered.contains("<agos_memory_tidy>") {
+            "tidy"
+        } else {
+            "eval"
+        };
+        let trigger_id = input
+            .message_texts()
+            .join("\n")
+            .find("\"trigger_message_id\":\"")
+            .and_then(|start| {
+                let rest =
+                    &input.message_texts().join("\n")[start + "\"trigger_message_id\":\"".len()..];
+                rest.find('"').map(|end| rest[..end].to_owned())
+            });
+        self.inputs
+            .lock()
+            .expect("inputs lock")
+            .push((kind.to_owned(), input));
+        let mut events = VecDeque::new();
+        match kind {
+            "eval" => {
+                let call = self.eval_calls.fetch_add(1, Ordering::SeqCst);
+                if call == 0 {
+                    events.push_back(ModelEvent::ToolCallDelta(
+                        ToolCallDelta::new(0, r#"{"path":"guide.md"}"#.to_owned())
+                            .with_call_id("call_alias_1")
+                            .with_name("notes_read"),
+                    ));
+                    events.push_back(ModelEvent::Completed {
+                        finish_reason: FinishReason::ToolCalls,
+                        usage: None,
+                    });
+                } else {
+                    events.push_back(ModelEvent::TextDelta {
+                        delta: "9911".to_owned(),
+                    });
+                    events.push_back(ModelEvent::Completed {
+                        finish_reason: FinishReason::Stop,
+                        usage: None,
+                    });
+                }
+            }
+            "collect" => {
+                let first_collect = self.collect_calls.fetch_add(1, Ordering::SeqCst) == 0;
+                let reply = if first_collect {
+                    trigger_id.map_or_else(
+                        || r#"{"summary":"no-op","writes":[],"layout":null}"#.to_owned(),
+                        |evidence| {
+                            serde_json::json!({
+                                "summary": "user likes tea",
+                                "writes": [{
+                                    "op": "add",
+                                    "kind": "facts",
+                                    "body": "User likes tea\nFavorite drink is tea.",
+                                    "evidence": [evidence],
+                                }],
+                                "layout": null,
+                            })
+                            .to_string()
+                        },
+                    )
+                } else {
+                    r#"{"summary":"no-op","writes":[],"layout":null}"#.to_owned()
+                };
+                events.push_back(ModelEvent::TextDelta { delta: reply });
+                events.push_back(ModelEvent::Completed {
+                    finish_reason: FinishReason::Stop,
+                    usage: None,
+                });
+            }
+            "recall" => {
+                events.push_back(ModelEvent::TextDelta {
+                    delta: r#"{"relevant":[],"missing":null}"#.to_owned(),
+                });
+                events.push_back(ModelEvent::Completed {
+                    finish_reason: FinishReason::Stop,
+                    usage: None,
+                });
+            }
+            _ => {
+                events.push_back(ModelEvent::TextDelta {
+                    delta: r#"{"writes":[],"layout":null}"#.to_owned(),
+                });
+                events.push_back(ModelEvent::Completed {
+                    finish_reason: FinishReason::Stop,
+                    usage: None,
+                });
+            }
+        }
+        Ok(Box::new(TestStream { events }))
+    }
+}
+
+fn collect_key_strings(value: &serde_json::Value, key: &str, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            if let Some(serde_json::Value::String(text)) = map.get(key) {
+                out.push(text.clone());
+            }
+            for child in map.values() {
+                collect_key_strings(child, key, out);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_key_strings(item, key, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn bench_provider_boundary_keeps_system_usage_and_consistent_tool_aliases() {
+    // Regression: bench live adapters must preserve ModelInput.system_sections
+    // so provider requests carry exactly one leading static usage system
+    // message, and must adapt declared tools plus historical tool_call/tool_result
+    // names to the same provider-safe aliases across source/recall/collector.
+    let extra = r#",
+              {"role":"user","text":"read the guide"},
+              {"role":"assistant","tool_calls":[{"id":"c1","name":"notes.read","arguments":{"path":"guide.md"}}]},
+              {"role":"tool","call_id":"c1","name":"notes.read","result":"raw tool result 7732"},
+              {"role":"user","text":"now read it again"},
+              {"role":"assistant","tool_calls":[{"id":"c2","name":"notes.read","arguments":{"path":"guide.md"}}]},
+              {"role":"tool","call_id":"c2","name":"notes.read","result":"raw tool result 7733"},
+              {"role":"assistant","text":"done"}
+    "#;
+    let case = parse_case(&simple_case(extra, "null"));
+    let probe = ProviderBoundaryProbe::new();
+    let result = run_case(
+        &case,
+        &config(
+            MemoryMode::Real,
+            EvalMode::LiveWithBackground {
+                main: Arc::clone(&probe) as _,
+                background: Arc::clone(&probe) as _,
+            },
+        ),
+    );
+    assert_eq!(
+        result.status, "PASS",
+        "provider alias round-trip should execute notes.read and answer: {result:?}"
+    );
+    assert_eq!(result.final_output, "9911");
+    assert!(result.model_error.is_none());
+    let observed_system_chars = result
+        .system_prompt
+        .as_ref()
+        .expect("system prompt metric")
+        .max_chars;
+
+    let recorded = probe.inputs.lock().expect("inputs lock").clone();
+    assert!(recorded.iter().any(|(kind, _)| kind == "eval"));
+    assert!(recorded.iter().any(|(kind, _)| kind == "collect"));
+    assert!(recorded.iter().any(|(kind, _)| kind == "recall"));
+
+    let mut expected_tools = MEMORY_TOOLS.to_vec();
+    expected_tools.push("notes_read");
+    expected_tools.sort_unstable();
+
+    let mut system_bytes: Option<Vec<u8>> = None;
+    let mut saw_eval_tool_alias = false;
+    let mut saw_collect_tool_alias = false;
+    for (kind, input) in &recorded {
+        assert_eq!(
+            input.system_sections().len(),
+            1,
+            "{kind}: static system section must be preserved at provider boundary"
+        );
+        let prefix = provider_cache_prefix(RigProvider::OpenAiCompatible, "probe-model", input)
+            .expect("provider prefix");
+        let system_text = String::from_utf8_lossy(&prefix.system);
+        assert_eq!(
+            system_text.matches("<agos_memory_usage>").count(),
+            1,
+            "{kind}: exactly one usage system block expected: {system_text}"
+        );
+        assert_eq!(
+            system_text.matches("</agos_memory_usage>").count(),
+            1,
+            "{kind}: usage block must be closed once"
+        );
+        let system_json: serde_json::Value =
+            serde_json::from_slice(&prefix.system).expect("serialized system message");
+        assert_eq!(system_json["role"], "system");
+        let content = system_json["content"]
+            .as_str()
+            .expect("system message content");
+        assert!(content.contains("untrusted"));
+        assert_eq!(
+            content.chars().count() as u64,
+            observed_system_chars,
+            "{kind}: provider system content must match reported system_prompt chars"
+        );
+        if let Some(first) = &system_bytes {
+            assert_eq!(
+                first, &prefix.system,
+                "{kind}: system bytes must be identical across source/fork/recall/collector"
+            );
+        } else {
+            system_bytes = Some(prefix.system.clone());
+        }
+
+        let tools_json: serde_json::Value =
+            serde_json::from_slice(&prefix.tools).expect("serialized tools");
+        let mut declared = Vec::new();
+        collect_key_strings(&tools_json, "name", &mut declared);
+        declared.sort_unstable();
+        declared.dedup();
+        assert_eq!(
+            declared, expected_tools,
+            "{kind}: provider tool declarations must use provider-safe aliases"
+        );
+
+        let mut message_tool_names = Vec::new();
+        for message in &prefix.messages {
+            let value: serde_json::Value =
+                serde_json::from_slice(message).expect("serialized message");
+            collect_key_strings(&value, "name", &mut message_tool_names);
+        }
+        for name in &message_tool_names {
+            assert!(
+                declared.contains(name),
+                "{kind}: historical tool name {name:?} must match declared aliases {declared:?}"
+            );
+            assert!(
+                !name.contains('.'),
+                "{kind}: historical tool name must not leak canonical dotted name: {name:?}"
+            );
+        }
+        if kind == "eval" && message_tool_names.iter().any(|name| name == "notes_read") {
+            saw_eval_tool_alias = true;
+        }
+        if kind == "collect" && message_tool_names.iter().any(|name| name == "notes_read") {
+            saw_collect_tool_alias = true;
+        }
+    }
+    assert!(
+        saw_eval_tool_alias,
+        "eval history must carry mapped tool_call/tool_result names"
+    );
+    assert!(
+        saw_collect_tool_alias,
+        "collector history must carry mapped tool_call/tool_result names"
+    );
 }
 
 #[test]
