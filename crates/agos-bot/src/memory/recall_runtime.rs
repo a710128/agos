@@ -2,13 +2,14 @@
 //!
 //! Spec: docs/architecture/memory-retrieval.md
 
+use crate::memory::prompts::RECALL_PROMPT_VERSION;
 use crate::memory::queue::{BusySlot, RecallAttempt, RecallStage};
 use crate::memory::recall::{RECALL_MARKER, RECALL_TASK_TAG};
-use crate::memory::subsystem::Inner;
+use crate::memory::subsystem::{Inner, task_instruction_item};
 use crate::memory::tools::MemoryTools;
 use agos_domain::{
-    BotId, ContentBlock, Delivery, GateId, InboxItem, ItemType, MessageSource, Provenance,
-    RootTurnKey, TaskTag, ThreadId, ThreadOrigin, Timestamp, TurnOutcome, TurnSettled,
+    BotId, GateId, ItemType, RootTurnKey, SpecialKind, TaskInstructionKind, TaskTag, ThreadId,
+    ThreadOrigin, Timestamp, TurnOutcome, TurnSettled,
 };
 use agos_thread::{
     Durability, ForkOptions, GateDecision, GateOutcome, Ownership, PreResponseCtx, PriorityPolicy,
@@ -231,20 +232,17 @@ impl Inner {
             return;
         }
         let now = self.host.now();
-        let item = InboxItem::from_parts(
+        let item = task_instruction_item(
             self.host.ids().next_message_id(),
-            ItemType::Synthetic,
-            Delivery::Steer,
-            true,
-            MessageSource::System,
-            vec![ContentBlock::text(instruction, Provenance::System)],
+            TaskInstructionKind::Recall,
+            RECALL_PROMPT_VERSION,
+            instruction,
             format!(
                 "retrieval:{}:{}:{}",
                 RECALL_MARKER,
                 root.trigger_message_id.as_str(),
                 now.as_unix_millis()
             ),
-            None,
             now,
         );
         if let Err(error) = self
@@ -491,10 +489,13 @@ impl Inner {
 
 fn is_restart_trigger(messages: &[agos_domain::Message]) -> bool {
     messages.iter().any(|message| {
-        message.item_type == Some(agos_domain::ItemType::Synthetic)
-            && message.metadata.as_ref().is_some_and(|value| {
-                matches!(value, agos_domain::JsonValue::Object(map)
-                    if matches!(map.get("notice"), Some(agos_domain::JsonValue::String(text)) if text == "restart"))
+        message.item_type == Some(ItemType::Synthetic)
+            && message.content.iter().any(|block| {
+                matches!(
+                    block,
+                    agos_domain::ContentBlock::Special(special)
+                        if special.kind == SpecialKind::RestartNotice
+                )
             })
     })
 }

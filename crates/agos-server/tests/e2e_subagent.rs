@@ -1,7 +1,7 @@
 #![allow(missing_docs)]
 mod common;
 
-use agos_domain::{ContentBlock, ItemType, MessageSource};
+use agos_domain::{ContentBlock, ItemType, MessageSource, SpecialKind, SpecialPayload};
 use agos_model::{MockOutcome, MockStep, ModelDriver, ModelInput};
 use agos_protocol::ThreadGetParams;
 use agos_testkit::wait_until;
@@ -11,11 +11,34 @@ use std::time::Duration;
 
 fn input_has_child_prompt(input: &ModelInput, prompt: &str) -> bool {
     input.messages().iter().any(|message| {
-        message.content.iter().any(|block| {
-            block
-                .text_content()
-                .is_some_and(|text| text.contains(prompt))
+        message.content.iter().any(|block| match block {
+            ContentBlock::Text { text, .. } => text.contains(prompt),
+            ContentBlock::Special(special) if special.kind == SpecialKind::SubagentPrompt => {
+                matches!(
+                    &special.payload,
+                    SpecialPayload::SubagentPrompt(payload) if payload.prompt.contains(prompt)
+                )
+            }
+            _ => false,
         })
+    })
+}
+
+fn input_has_completion_notice(input: &ModelInput) -> bool {
+    input.messages().iter().any(|message| {
+        message.item_type == Some(ItemType::Synthetic)
+            && message.content.iter().any(|block| {
+                matches!(
+                    block,
+                    ContentBlock::Special(special)
+                        if special.kind == SpecialKind::SubagentNotification
+                            && matches!(
+                                &special.payload,
+                                SpecialPayload::SubagentNotification(payload)
+                                    if payload.state == agos_domain::SubagentNotificationState::Completed
+                            )
+                )
+            })
     })
 }
 
@@ -160,15 +183,7 @@ fn e2e_real_subagent_background_completion_notifies_parent_thread() {
         if input_has_child_prompt(input, "background child task") {
             return response_text(&["bg-child-done"]);
         }
-        let has_completion_notice = input.messages().iter().any(|message| {
-            message.item_type == Some(ItemType::Synthetic)
-                && message.content.iter().any(|block| {
-                    block
-                        .text_content()
-                        .is_some_and(|text| text.contains("completed"))
-                })
-        });
-        if has_completion_notice {
+        if input_has_completion_notice(input) {
             return response_text(&["notified"]);
         }
         let results = tool_result_contents(input);
@@ -203,9 +218,17 @@ fn e2e_real_subagent_background_completion_notifies_parent_thread() {
         message.item_type == Some(ItemType::Synthetic)
             && message.source == MessageSource::System
             && message.content.iter().any(|block| {
-                block
-                    .text_content()
-                    .is_some_and(|text| text.contains("completed"))
+                matches!(
+                    block,
+                    ContentBlock::Special(special)
+                        if special.kind == SpecialKind::SubagentNotification
+                            && matches!(
+                                &special.payload,
+                                SpecialPayload::SubagentNotification(payload)
+                                    if payload.state == agos_domain::SubagentNotificationState::Completed
+                                        && payload.body.contains("bg-child-done")
+                            )
+                )
             })
     }));
     ts.server.kernel().flush_storage().unwrap();

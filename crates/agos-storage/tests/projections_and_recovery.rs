@@ -468,11 +468,12 @@ fn inv_hist_6_fork_init_closure_creates_orphan_terminal_rows_without_touching_ac
         &mut fork_head,
         payloads,
     );
-    let error = storage
-        .error_context_for_message(&fork_id, &uf)
+    let terminal = storage
+        .thread_terminal_error(&fork_id)
         .unwrap()
         .expect("closure cancelled error targets next fork user message");
-    assert_eq!(error.message, "cancelled");
+    assert_eq!(terminal.error.message, "cancelled");
+    assert_eq!(terminal.target_message_id, Some(uf));
 
     // Rebuild applies the same orphan terminal rules.
     let before_rebuild = storage.counts().unwrap();

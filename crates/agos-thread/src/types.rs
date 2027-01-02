@@ -5,10 +5,10 @@
 use agos_domain::{
     BotId, ContentBlock, Delivery, EventEnvelope, EventPayload, ForkRestore, HistoryPage,
     HistoryQuery, HistorySnapshot, InboxItem, JobSnapshot, JsonValue, LogicalHistory, Message,
-    MessageId, RootTurnKey, SegmentId, TaskTag, ThreadId, ThreadOrigin, Timestamp, ToolCallId,
-    TurnId, TurnSettled,
+    MessageId, MessageSource, Provenance, RootTurnKey, SegmentId, SpecialBlockError,
+    SpecialPayload, TaskTag, ThreadId, ThreadOrigin, Timestamp, ToolCallId, TurnId, TurnSettled,
 };
-use agos_model::{ModelDriver, SystemSection, TailBlock};
+use agos_model::{ModelDriver, SystemSection};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
@@ -283,17 +283,19 @@ pub struct TaskBudgets {
     pub deadline_ms: Option<u64>,
 }
 
-/// Synthetic task instruction hint injected by a fork.
+/// Optional fork hint title merged into the automatically generated `ForkHint`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HintSpec {
-    /// Instruction text delivered as a synthetic message.
-    pub text: String,
+    /// Optional title text merged into `ForkHint.payload.title`.
+    pub title: String,
 }
 
 impl HintSpec {
-    /// Construct a hint from text.
-    pub fn new(text: impl Into<String>) -> Self {
-        Self { text: text.into() }
+    /// Construct a fork hint title.
+    pub fn new(title: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+        }
     }
 }
 
@@ -1114,17 +1116,85 @@ impl fmt::Debug for WakeCtx {
     }
 }
 
-/// Context hook returning tail blocks and optional static system sections.
-pub trait ContextHook: Send + Sync {
-    /// Produce tail blocks from a read-only snapshot; runs outside the state lock.
-    fn on_wake(&self, ctx: &WakeCtx) -> Vec<TailBlock>;
+/// Fixed Thread boundary at which read-only special-block proposals are collected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SpecialBoundary {
+    /// Fork initialization after cancellation cleanup and before own init blocks.
+    ForkInit,
+    /// Restart recovery after cleanup and before resuming an open root turn.
+    RestartRecovery,
+    /// Gate Ready trigger delivery before the first model request of a root turn.
+    FirstModelRequest,
+}
 
-    /// Optionally contribute deterministic static system sections.
+/// Semantic special-block proposal produced by a read-only hook.
+///
+/// The proposal carries only the canonical block semantics (source, provenance,
+/// validated payload, optional non-projected metadata). The Thread lane builds
+/// IDs, validates, deduplicates, and appends the canonical message in a durable
+/// batch; hooks never write Thread state, history, messages, or events.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpecialBlockProposal {
+    /// Canonical message source matching the special kind.
+    pub source: MessageSource,
+    /// Canonical block provenance matching the special kind.
+    pub provenance: Provenance,
+    /// Strongly typed special payload.
+    pub payload: SpecialPayload,
+    /// Optional non-projected message metadata.
+    pub metadata: Option<JsonValue>,
+}
+
+impl SpecialBlockProposal {
+    /// Construct a proposal from source, provenance, and typed payload.
+    pub fn new(source: MessageSource, provenance: Provenance, payload: SpecialPayload) -> Self {
+        Self {
+            source,
+            provenance,
+            payload,
+            metadata: None,
+        }
+    }
+
+    /// Attach optional non-projected message metadata.
+    pub fn with_metadata(mut self, metadata: JsonValue) -> Self {
+        self.metadata = Some(metadata);
+        self
+    }
+
+    /// Validate the proposal as one canonical special block message.
+    pub fn validate(
+        &self,
+        item_type: Option<agos_domain::ItemType>,
+    ) -> Result<(), SpecialBlockError> {
+        agos_domain::validate_special_content(
+            &self.source,
+            item_type,
+            &[ContentBlock::special(agos_domain::SpecialBlock::new(
+                self.payload.clone(),
+                self.provenance.clone(),
+            )?)],
+        )
+    }
+}
+
+/// Context hook returning read-only special-block proposals and static system sections.
+pub trait ContextHook: Send + Sync {
+    /// Produce special-block proposals from a frozen read-only snapshot at a fixed boundary.
+    fn special_proposals(
+        &self,
+        ctx: &WakeCtx,
+        boundary: SpecialBoundary,
+    ) -> Vec<SpecialBlockProposal> {
+        let _ = (ctx, boundary);
+        Vec::new()
+    }
+
+    /// Optionally contribute deterministic static system sections for all threads.
     ///
-    /// Sections are collected in hook registration order only for main
-    /// (non-internal, non-task-tagged) threads; internal/task threads receive
-    /// none. Extensions must still short-circuit internal contexts defensively.
-    /// Runs outside the state lock.
+    /// Sections are collected in hook registration order for every thread
+    /// (including Automated forks and Fresh tasks) so static prefix bytes stay
+    /// identical across source and forks. Runs outside the state lock.
     fn system_sections(&self, ctx: &WakeCtx) -> Vec<SystemSection> {
         let _ = ctx;
         Vec::new()

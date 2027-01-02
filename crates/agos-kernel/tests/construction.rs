@@ -3,9 +3,7 @@ mod support;
 
 use agos_domain::{BotId, Delivery, HistoryQuery, ThreadId};
 use agos_kernel::*;
-use agos_model::{
-    ModelDriver, ModelError, ModelEvent, ModelInput, ModelStream, SystemSection, TailBlock,
-};
+use agos_model::{ModelDriver, ModelError, ModelEvent, ModelInput, ModelStream, SystemSection};
 use agos_thread::*;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -207,11 +205,15 @@ fn static_section_hook(
         log: Arc<Mutex<Vec<String>>>,
     }
     impl ContextHook for Hook {
-        fn on_wake(&self, _ctx: &WakeCtx) -> Vec<TailBlock> {
+        fn special_proposals(
+            &self,
+            _ctx: &WakeCtx,
+            _boundary: SpecialBoundary,
+        ) -> Vec<SpecialBlockProposal> {
             self.log
                 .lock()
                 .unwrap()
-                .push(format!("wake:{}", self.marker));
+                .push(format!("proposals:{}", self.marker));
             Vec::new()
         }
         fn system_sections(&self, _ctx: &WakeCtx) -> Vec<SystemSection> {
@@ -302,9 +304,9 @@ fn inv_ker_3_inv_mod_1_kernel_forwards_static_system_hooks_in_registration_order
     assert_eq!(
         log,
         vec![
-            "wake:<first>".to_owned(),
+            "proposals:<first>".to_owned(),
+            "proposals:<second>".to_owned(),
             "sections:<first>".to_owned(),
-            "wake:<second>".to_owned(),
             "sections:<second>".to_owned(),
         ]
     );

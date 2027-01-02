@@ -16,9 +16,8 @@ use agos_model_rig::{CacheDiffLayer, RigProvider, match_cache_prefix, provider_c
 use agos_runtime_host::{HostClock, ManualClock};
 use agos_storage::{Storage, StorageOptions};
 use agos_thread::{
-    ContextHook, ForkOptions, HintSpec, HistorySource, IdleStatus, LifecycleObserver,
-    TOOL_PERMISSION_MARKER, TaskContext, ToolCallRequest, ToolError, ToolExecution, ToolSource,
-    ToolSpec, WakeCtx,
+    ContextHook, ForkOptions, HintSpec, HistorySource, IdleStatus, LifecycleObserver, TaskContext,
+    ToolCallRequest, ToolError, ToolExecution, ToolSource, ToolSpec, WakeCtx,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
@@ -286,13 +285,56 @@ fn add_fact_json(event_id: &MessageId, summary: &str, body: &str) -> String {
 }
 
 fn text_of(input: &ModelInput) -> String {
+    let mut out = Vec::new();
+    for message in input.messages() {
+        for block in &message.content {
+            if let Some(text) = block.text_content() {
+                out.push(text.to_owned());
+            }
+            if let ContentBlock::Special(special) = block
+                && let Ok(rendered) = render_special(special)
+            {
+                out.push(rendered);
+            }
+        }
+    }
+    out.join("\n")
+}
+
+fn special_blocks_of(input: &ModelInput) -> Vec<&SpecialBlock> {
     input
         .messages()
         .iter()
         .flat_map(|message| message.content.iter())
-        .filter_map(|block| block.text_content())
-        .collect::<Vec<_>>()
-        .join("\n")
+        .filter_map(|block| match block {
+            ContentBlock::Special(special) => Some(special),
+            _ => None,
+        })
+        .collect()
+}
+
+fn memory_context_bodies_of(input: &ModelInput) -> Vec<String> {
+    special_blocks_of(input)
+        .into_iter()
+        .filter_map(|special| match &special.payload {
+            SpecialPayload::MemoryContext(payload) => Some(payload.body.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn latest_memory_context_of(input: &ModelInput) -> Option<String> {
+    memory_context_bodies_of(input).into_iter().last()
+}
+
+fn tool_permission_notes(input: &ModelInput) -> Vec<String> {
+    special_blocks_of(input)
+        .into_iter()
+        .filter_map(|special| match &special.payload {
+            SpecialPayload::ToolPermissions(payload) => Some(payload.message.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 fn provider_prefix(input: &ModelInput) -> agos_model_rig::ProviderCachePrefix {
@@ -371,10 +413,6 @@ fn assert_full_shared_prefix_invariant(
 struct GenericStaticHook;
 
 impl ContextHook for GenericStaticHook {
-    fn on_wake(&self, _ctx: &WakeCtx) -> Vec<TailBlock> {
-        Vec::new()
-    }
-
     fn system_sections(&self, _ctx: &WakeCtx) -> Vec<SystemSection> {
         vec![SystemSection::new(
             Provenance::System,
@@ -577,7 +615,7 @@ fn generic_user_fork_inherits_static_system_tools_and_history_prefix_inv_mod_5()
     }
 
     // Tool continuation keeps system/tools and the shared message prefix;
-    // dynamic tail block is appended after canonical messages.
+    // canonical special blocks live in history at their append positions.
     let first = provider_prefix(&inputs[0]);
     let continuation = provider_prefix(&inputs[1]);
     assert_eq!(first.system, continuation.system);
@@ -597,10 +635,16 @@ fn generic_user_fork_inherits_static_system_tools_and_history_prefix_inv_mod_5()
         source_follow.system_sections(),
         fork_first.system_sections()
     );
-    assert_eq!(
-        fork_first.messages()[4].content[0].text_content(),
-        Some("fork hint text")
-    );
+    assert!(matches!(
+        fork_first.messages()[4].content.as_slice(),
+        [ContentBlock::Special(special)]
+            if special.kind == SpecialKind::ForkHint
+                && matches!(
+                    &special.payload,
+                    SpecialPayload::ForkHint(payload)
+                        if payload.title.as_deref() == Some("fork hint text")
+                )
+    ));
     let shared4 =
         assert_full_shared_prefix_invariant(source_follow, fork_first, 4, "<generic_static>");
 
@@ -734,7 +778,7 @@ fn default_user_fork_inherits_restricted_source_tool_policy_with_full_prefix_hit
     let inputs = driver.inputs("main");
     assert_eq!(inputs.len(), 3);
     // Visible tools are identical across source and restricted forks; policy
-    // only contributes a tail permission note and dispatch authorization.
+    // is carried by one canonical ToolPermissions block and dispatch authorization.
     for input in &inputs {
         assert_eq!(
             input.tool_names(),
@@ -743,26 +787,20 @@ fn default_user_fork_inherits_restricted_source_tool_policy_with_full_prefix_hit
     }
     assert_eq!(inputs[0].system_sections(), inputs[1].system_sections());
     assert_eq!(inputs[0].system_sections(), inputs[2].system_sections());
-    assert!(
-        inputs[0]
-            .tail_blocks()
-            .iter()
-            .all(|block| block.marker.as_str() != TOOL_PERMISSION_MARKER)
-    );
+    assert!(tool_permission_notes(&inputs[0]).is_empty());
     for restricted_input in &inputs[1..] {
-        let note = restricted_input
-            .tail_blocks()
-            .iter()
-            .find(|block| block.marker.as_str() == TOOL_PERMISSION_MARKER)
-            .expect("restricted fork tail permission note");
-        assert!(note.content.contains("allowed tools: generic_alpha"));
-        assert!(note.content.contains("forbidden tools: generic_beta"));
+        let notes = tool_permission_notes(restricted_input);
+        assert!(!notes.is_empty());
+        assert!(notes.iter().any(|note| {
+            note.contains("allowed tools: generic_alpha")
+                && note.contains("forbidden tools: generic_beta")
+        }));
     }
-    let shared2 =
-        assert_full_shared_prefix_invariant(&inputs[1], &inputs[2], 2, "<generic_static>");
-    assert!(shared2.total_bytes() > 0);
+    let shared4 =
+        assert_full_shared_prefix_invariant(&inputs[1], &inputs[2], 4, "<generic_static>");
+    assert!(shared4.total_bytes() > 0);
     // Source and restricted fork also share system/tools and the first
-    // canonical message; permission note only diverges after shared history.
+    // canonical message; permission blocks only diverge after shared history.
     let source_prefix = provider_prefix(&inputs[0]);
     let restricted_prefix = provider_prefix(&inputs[1]);
     assert_eq!(source_prefix.system, restricted_prefix.system);
@@ -772,7 +810,7 @@ fn default_user_fork_inherits_restricted_source_tool_policy_with_full_prefix_hit
 }
 
 #[test]
-fn recall_and_collector_forks_share_source_prefix_with_tail_only_permission_inv_mod_5() {
+fn recall_and_collector_forks_share_source_prefix_with_canonical_permission_inv_mod_5() {
     // INV-MOD-5 / INV-HIST-4: recall and collector are normal Full ForkFrom
     // forks. They inherit the source static system prompt/usage, identical
     // visible tools, and the complete shared history prefix from their capture
@@ -872,56 +910,44 @@ fn recall_and_collector_forks_share_source_prefix_with_tail_only_permission_inv_
         0,
         "<agos_memory_usage>",
     );
-    // Recall turn 2 forks after source turn 1 settled: shared history 2 messages.
+    // Recall turn 2 forks after source turn 1 settled: shared history 3
+    // canonical messages (user, MemoryContext block, assistant answer).
     assert_full_shared_prefix_invariant(
         &main_inputs[1],
         &recall_inputs[1],
-        2,
+        3,
         "<agos_memory_usage>",
     );
-    // Collector turn 1 forks at source root-turn end: full shared history 2.
+    // Collector turn 1 forks at source root-turn end: full shared history 3.
     assert_full_shared_prefix_invariant(
         &main_inputs[1],
         &collect_inputs[0],
-        2,
+        3,
         "<agos_memory_usage>",
     );
 
     for fork_input in recall_inputs.iter().chain(collect_inputs.iter()) {
         assert_eq!(fork_input.tool_names().len(), 4);
-        let note = fork_input
-            .tail_blocks()
-            .iter()
-            .find(|block| block.marker.as_str() == TOOL_PERMISSION_MARKER)
-            .expect("fork tail permission note");
-        assert!(note.content.contains("allowed tools: memory_list"));
-        assert!(note.content.contains("forbidden tools: none"));
-        // Permission note and instruction are never in canonical history text
-        // of the source's static prefix or system/tools layers.
-        assert!(
-            fork_input
-                .messages()
-                .iter()
-                .all(|message| message.content.iter().all(|block| {
-                    block
-                        .text_content()
-                        .is_none_or(|text| !text.contains(TOOL_PERMISSION_MARKER))
-                }))
-        );
-        assert!(
-            fork_input
-                .tail_blocks()
-                .iter()
-                .all(|block| block.marker.as_str() != MEMORY_CONTEXT_MARKER)
-        );
+        let notes = tool_permission_notes(fork_input);
+        assert!(!notes.is_empty());
+        assert!(notes.iter().any(|note| {
+            note.contains("allowed tools: memory_list") && note.contains("forbidden tools: none")
+        }));
+        // Special blocks are canonical single-block messages, never mixed text.
+        for message in fork_input.messages() {
+            for block in &message.content {
+                if matches!(block, ContentBlock::Special(_)) {
+                    assert_eq!(message.content.len(), 1);
+                }
+            }
+        }
     }
+    assert!(memory_context_bodies_of(&recall_inputs[0]).is_empty());
+    assert_eq!(memory_context_bodies_of(&recall_inputs[1]).len(), 1);
+    assert_eq!(memory_context_bodies_of(&collect_inputs[0]).len(), 1);
+    assert_eq!(memory_context_bodies_of(&collect_inputs[1]).len(), 1);
     for source_input in &main_inputs {
-        assert!(
-            source_input
-                .tail_blocks()
-                .iter()
-                .all(|block| block.marker.as_str() != TOOL_PERMISSION_MARKER)
-        );
+        assert!(tool_permission_notes(source_input).is_empty());
     }
     kernel.shutdown().unwrap();
 }
@@ -930,7 +956,7 @@ fn recall_and_collector_forks_share_source_prefix_with_tail_only_permission_inv_
 fn user_fork_cache_prefix_system_tools_shared_history_invariant_inv_mod_5() {
     // INV-MOD-5 / INV-HIST-4: User source and user fork (including fork-of-fork)
     // keep byte-identical provider prefix system -> tools -> shared history;
-    // dynamic memory TailBlock and fork/new messages stay after shared history;
+    // dynamic canonical MemoryContext blocks and fork/new messages stay after shared history;
     // tool continuation/retry do not alter the shared prefix.
     let home = TempHome::new();
     let clock = Arc::new(ManualClock::new(START_MS));
@@ -1113,31 +1139,42 @@ fn user_fork_cache_prefix_system_tools_shared_history_invariant_inv_mod_5() {
         retry_match.total_prefix_bytes
     );
 
-    // Tool continuation keeps system/tools/shared message prefix and frozen tail bytes.
+    // Tool continuation keeps system/tools and the frozen canonical MemoryContext prefix.
     let source_first = provider_prefix(&inputs[0]);
     let source_tool = provider_prefix(&inputs[2]);
     assert_eq!(source_first.system, source_tool.system);
     assert_eq!(source_first.tools, source_tool.tools);
     assert_eq!(source_first.messages[0], source_tool.messages[0]);
-    assert_eq!(inputs[0].tail_blocks(), inputs[2].tail_blocks());
+    assert_eq!(
+        memory_context_bodies_of(&inputs[0]),
+        memory_context_bodies_of(&inputs[2])
+    );
+    assert_eq!(
+        latest_memory_context_of(&inputs[0]),
+        latest_memory_context_of(&inputs[2])
+    );
     let tool_match = match_cache_prefix(&source_first, &source_tool);
     assert_eq!(tool_match.first_diff_layer, CacheDiffLayer::Messages);
-    assert_eq!(tool_match.first_diff_segment, Some(1));
-    assert_eq!(tool_match.matched_prefix_segments, 3);
+    assert_eq!(tool_match.first_diff_segment, Some(2));
+    assert_eq!(tool_match.matched_prefix_segments, 4);
     assert_eq!(
         tool_match.matched_prefix_bytes,
         source_first.system.len() as u64
             + source_first.tools.len() as u64
             + source_first.messages[0].len() as u64
+            + source_first.messages[1].len() as u64
     );
 
-    // Shared prefix between source follow-up and fork first request = 4 history messages.
+    // Shared prefix between source follow-up and fork first request = 5
+    // canonical history messages (including the source MemoryContext block).
     let source_follow = &inputs[3];
     let fork_first = &inputs[4];
+    assert_eq!(memory_context_bodies_of(source_follow).len(), 1);
+    assert_eq!(memory_context_bodies_of(fork_first).len(), 2);
     assert_ne!(
-        source_follow.tail_blocks(),
-        fork_first.tail_blocks(),
-        "fork first turn sees the newer dynamic memory snapshot"
+        latest_memory_context_of(source_follow),
+        latest_memory_context_of(fork_first),
+        "fork first turn appends a newer changed MemoryContext snapshot"
     );
     assert_eq!(
         source_follow.system_sections().len(),
@@ -1163,41 +1200,41 @@ fn user_fork_cache_prefix_system_tools_shared_history_invariant_inv_mod_5() {
             "missing tool {tool}"
         );
     }
-    let shared4 =
-        assert_full_shared_prefix_invariant(source_follow, fork_first, 4, "<agos_memory_usage>");
+    let shared5 =
+        assert_full_shared_prefix_invariant(source_follow, fork_first, 5, "<agos_memory_usage>");
     assert!(
-        shared4.total_bytes() > 0,
+        shared5.total_bytes() > 0,
         "shared system+tools+history prefix must be non-empty"
     );
 
-    // Dynamic TailBlock change also does not alter system/tools/shared history.
+    // A changed canonical MemoryContext block only appears after shared history.
     let source_follow_prefix = provider_prefix(source_follow);
     let fork_first_prefix = provider_prefix(fork_first);
     assert_eq!(source_follow_prefix.system, fork_first_prefix.system);
     assert_eq!(source_follow_prefix.tools, fork_first_prefix.tools);
     assert_eq!(
-        source_follow_prefix.messages[..4],
-        fork_first_prefix.messages[..4]
+        source_follow_prefix.messages[..5],
+        fork_first_prefix.messages[..5]
     );
     assert_ne!(
         source_follow_prefix.messages.last(),
         fork_first_prefix.messages.last(),
-        "dynamic memory TailBlock bytes differ after shared history"
+        "new canonical memory block bytes differ after shared history"
     );
 
-    // Fork follow-up and fork-of-fork share fork1's 8-message history prefix.
-    let shared8 =
-        assert_full_shared_prefix_invariant(&inputs[6], &inputs[7], 8, "<agos_memory_usage>");
-    assert!(shared8.total_bytes() > shared4.total_bytes());
+    // Fork follow-up and fork-of-fork share fork1's 11-message history prefix.
+    let shared11 =
+        assert_full_shared_prefix_invariant(&inputs[6], &inputs[7], 11, "<agos_memory_usage>");
+    assert!(shared11.total_bytes() > shared5.total_bytes());
 
-    // The fork's first/follow/third requests all keep the source 4-message shared prefix.
+    // The fork's first/follow/third requests all keep the source 5-message shared prefix.
     let fork_follow = provider_prefix(&inputs[5]);
     assert_eq!(
-        fork_follow.with_message_prefix(4).messages,
-        shared4.messages
+        fork_follow.with_message_prefix(5).messages,
+        shared5.messages
     );
-    assert_eq!(fork_follow.system, shared4.system);
-    assert_eq!(fork_follow.tools, shared4.tools);
+    assert_eq!(fork_follow.system, shared5.system);
+    assert_eq!(fork_follow.tools, shared5.tools);
 
     kernel.shutdown().unwrap();
 }

@@ -36,11 +36,7 @@ fn find_input<'a>(inputs: &'a [ModelInput], needle: &str) -> &'a ModelInput {
 }
 
 fn memory_block(input: &ModelInput) -> Option<String> {
-    input
-        .tail_blocks()
-        .iter()
-        .find(|block| block.marker.as_str() == MEMORY_CONTEXT_MARKER)
-        .map(|block| block.content.clone())
+    latest_memory_context_body(input)
 }
 
 fn has_usage_system_section(input: &ModelInput) -> bool {
@@ -369,7 +365,16 @@ fn inv_mem_20_automated_forks_skip_main_memory_while_user_forks_keep_it() {
     // Automated forks skip dynamic memory hooks but inherit the exact same
     // static system prompt and visible tools registry as the User source.
     let auto_fork_input = find_input(&inputs, "auto-fork-question");
-    assert!(memory_block(auto_fork_input).is_none());
+    // Automated forks never append a new dynamic MemoryContext proposal, but
+    // they inherit the immutable shared-prefix block from their source.
+    assert_eq!(
+        memory_block(auto_fork_input),
+        memory_block(root_input),
+        "automated fork inherits the source shared-prefix MemoryContext without adding a new one"
+    );
+    let auto_context_count = memory_context_bodies(auto_fork_input).len();
+    let root_context_count = memory_context_bodies(root_input).len();
+    assert_eq!(auto_context_count, root_context_count);
     assert_eq!(
         auto_fork_input.system_sections(),
         root_input.system_sections()
@@ -457,7 +462,15 @@ fn inv_mem_20_automated_forks_skip_main_memory_while_user_forks_keep_it() {
     assert_eq!(journal_lines(&home, &bot_id).len(), 3);
     let inputs = main.inputs("main");
     let factory_input = find_input(&inputs, "factory-question");
-    assert!(memory_block(factory_input).is_none());
+    assert_eq!(
+        memory_block(factory_input),
+        memory_block(root_input),
+        "automated ForkFactory fork inherits shared-prefix MemoryContext without a new proposal"
+    );
+    assert_eq!(
+        memory_context_bodies(factory_input).len(),
+        memory_context_bodies(root_input).len()
+    );
     assert_eq!(
         factory_input.system_sections(),
         root_input.system_sections()
@@ -507,7 +520,15 @@ fn inv_mem_20_automated_forks_skip_main_memory_while_user_forks_keep_it() {
     assert_eq!(journal_lines(&home, &bot_id).len(), 3);
     let restored_inputs = main2.inputs("main");
     let restored_input = find_input(&restored_inputs, "restored-auto-question");
-    assert!(memory_block(restored_input).is_none());
+    assert_eq!(
+        memory_block(restored_input),
+        memory_block(root_input),
+        "restored Automated fork keeps inherited shared-prefix MemoryContext and adds none"
+    );
+    assert_eq!(
+        memory_context_bodies(restored_input).len(),
+        memory_context_bodies(root_input).len()
+    );
     assert_eq!(
         restored_input.system_sections(),
         root_input.system_sections()

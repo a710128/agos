@@ -8,8 +8,10 @@ use agos_bot::memory::config::MemoryConfig;
 use agos_bot::memory::model::{EntryOrigin, PagePath};
 use agos_bot::memory::store::BotStore;
 use agos_cli::Client;
-use agos_domain::{BotId, DeterministicIdGenerator, IdGenerator};
-use agos_model::{MEMORY_CONTEXT_MARKER, ModelDriver};
+use agos_domain::{
+    BotId, ContentBlock, DeterministicIdGenerator, IdGenerator, SpecialKind, SpecialPayload,
+};
+use agos_model::{MEMORY_CONTEXT_MARKER, ModelDriver, render_special};
 use agos_protocol::ThreadGetParams;
 use agos_server::ServerBuilder;
 use agos_server::config::ServerConfig;
@@ -69,17 +71,36 @@ fn journal_lines(home: &TestHome, bot_id: &BotId) -> usize {
 
 fn input_text(input: &agos_model::ModelInput) -> String {
     let mut text = String::new();
-    for block in input.tail_blocks() {
-        text.push_str(&block.content);
-        text.push('\n');
-    }
     for message in input.messages() {
         for block in &message.content {
-            text.push_str(block.text_content().unwrap_or(""));
-            text.push('\n');
+            match block {
+                ContentBlock::Text { text: content, .. } => {
+                    text.push_str(content);
+                    text.push('\n');
+                }
+                ContentBlock::Special(special) => {
+                    if let Ok(rendered) = render_special(special) {
+                        text.push_str(&rendered);
+                        text.push('\n');
+                    }
+                }
+                _ => {}
+            }
         }
     }
     text
+}
+
+fn special_blocks(input: &agos_model::ModelInput) -> Vec<&agos_domain::SpecialBlock> {
+    input
+        .messages()
+        .iter()
+        .flat_map(|message| message.content.iter())
+        .filter_map(|block| match block {
+            ContentBlock::Special(special) => Some(special),
+            _ => None,
+        })
+        .collect()
 }
 
 #[test]
@@ -197,12 +218,21 @@ fn inv_mem_15_inv_mem_18_inv_ker_3_memory_coexists_with_tools_and_loop_survives_
         .cloned()
         .collect();
     assert_eq!(main_inputs.len(), 1);
-    // Main input got the memory context as the last TailBlock and can see both tools and memory tools.
-    let blocks = main_inputs[0].tail_blocks();
-    let last = blocks.last().expect("memory context tail block");
-    assert_eq!(last.marker.as_str(), MEMORY_CONTEXT_MARKER);
-    assert!(last.content.contains("F-0001"));
-    assert!(last.content.contains("User prefers teal"));
+    // Main input carries the canonical MemoryContext special block and can
+    // see both world tools and memory tools.
+    let blocks = special_blocks(&main_inputs[0]);
+    let context = blocks
+        .iter()
+        .find(|block| block.kind == SpecialKind::MemoryContext)
+        .expect("memory context special block");
+    assert_eq!(context.marker, MEMORY_CONTEXT_MARKER);
+    let SpecialPayload::MemoryContext(payload) = &context.payload else {
+        panic!("expected MemoryContext payload");
+    };
+    let main_memory_body = payload.body.clone();
+    assert!(main_memory_body.contains("F-0001"));
+    assert!(main_memory_body.contains("User prefers teal"));
+    assert!(!main_memory_body.contains(MEMORY_CONTEXT_MARKER));
     let main_tools: Vec<String> = main_inputs[0].tool_names();
     assert!(main_tools.iter().any(|name| name == "fake_echo"));
     for name in [
@@ -218,7 +248,7 @@ fn inv_mem_15_inv_mem_18_inv_ker_3_memory_coexists_with_tools_and_loop_survives_
     }
 
     // Internal recall/collector forks inherit the exact same visible tool list
-    // as the source Thread; restriction is expressed in a tail note.
+    // as the source Thread; restriction is carried by one canonical ToolPermissions block.
     let bg_inputs: Vec<_> = all_inputs
         .iter()
         .filter(|input| {
@@ -242,24 +272,40 @@ fn inv_mem_15_inv_mem_18_inv_ker_3_memory_coexists_with_tools_and_loop_survives_
             tools, main_tools_sorted,
             "internal forks inherit the source visible tool list"
         );
-        let note = input
-            .tail_blocks()
+        let blocks = special_blocks(input);
+        let permissions = blocks
             .iter()
-            .find(|block| block.marker.as_str() == agos_thread::TOOL_PERMISSION_MARKER)
-            .expect("internal fork tail permission note");
-        assert!(note.content.contains(
+            .find(|block| block.kind == SpecialKind::ToolPermissions)
+            .expect("internal fork ToolPermissions special block");
+        let SpecialPayload::ToolPermissions(payload) = &permissions.payload else {
+            panic!("expected ToolPermissions payload");
+        };
+        assert!(payload.message.contains(
             "allowed tools: memory_list, memory_read, memory_read_history, memory_search"
         ));
-        assert!(note.content.contains("forbidden tools: fake_echo"));
+        assert!(payload.message.contains("forbidden tools: fake_echo"));
+        let inherited_contexts: Vec<_> = blocks
+            .iter()
+            .filter_map(|block| match &block.payload {
+                SpecialPayload::MemoryContext(payload)
+                    if block.kind == SpecialKind::MemoryContext =>
+                {
+                    Some(payload.body.clone())
+                }
+                _ => None,
+            })
+            .collect();
         assert!(
-            input
-                .tail_blocks()
-                .iter()
-                .all(|block| block.marker.as_str() != MEMORY_CONTEXT_MARKER)
+            inherited_contexts.len() <= 1
+                && inherited_contexts
+                    .iter()
+                    .all(|body| body == &main_memory_body),
+            "internal fork may only inherit the source shared-prefix MemoryContext, never a new proposal"
         );
     }
     assert!(saw_recall && saw_collect);
-    // Memory context marker is never written to canonical history.
+    // MemoryContext is a single canonical special block with a bare body and
+    // no outer marker in canonical payload; it is never plain user text.
     let snapshot = client
         .thread_get(
             &ThreadGetParams {
@@ -270,6 +316,23 @@ fn inv_mem_15_inv_mem_18_inv_ker_3_memory_coexists_with_tools_and_loop_survives_
             Some(TIMEOUT),
         )
         .unwrap();
+    let canonical_context: Vec<_> = snapshot
+        .messages
+        .iter()
+        .flat_map(|message| message.content.iter())
+        .filter_map(|block| match block {
+            ContentBlock::Special(special) if special.kind == SpecialKind::MemoryContext => {
+                Some(special)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(canonical_context.len(), 1);
+    let SpecialPayload::MemoryContext(payload) = &canonical_context[0].payload else {
+        panic!("expected canonical MemoryContext payload");
+    };
+    assert!(payload.body.contains("F-0001"));
+    assert!(!payload.body.contains(MEMORY_CONTEXT_MARKER));
     assert!(snapshot.messages.iter().all(|message| {
         message.content.iter().all(|block| {
             block
@@ -317,17 +380,20 @@ fn inv_mem_15_inv_mem_18_inv_ker_3_memory_coexists_with_tools_and_loop_survives_
         })
         .collect();
     assert_eq!(inputs2.len(), 1);
-    let context2 = inputs2[0]
-        .tail_blocks()
+    let blocks2 = special_blocks(&inputs2[0]);
+    let context2 = blocks2
         .iter()
-        .find(|block| block.marker.as_str() == MEMORY_CONTEXT_MARKER)
+        .find(|block| block.kind == SpecialKind::MemoryContext)
         .expect("restarted memory context");
+    let SpecialPayload::MemoryContext(payload2) = &context2.payload else {
+        panic!("expected MemoryContext payload");
+    };
     assert!(
-        context2.content.contains("User likes green"),
+        payload2.body.contains("User likes green"),
         "context: {}",
-        context2.content
+        payload2.body
     );
-    assert!(context2.content.contains("F-0002"));
+    assert!(payload2.body.contains("F-0002"));
     let idle = agos_testkit::wait_until(Duration::from_secs(5), || {
         matches!(
             server2

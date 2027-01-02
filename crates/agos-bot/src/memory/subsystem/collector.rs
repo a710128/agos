@@ -3,15 +3,16 @@
 //!
 //! Spec: docs/architecture/memory-retrieval.md
 
-use super::{CoreState, Inner};
+use super::{CoreState, Inner, correction_item, task_instruction_item};
 use crate::memory::batch::{Batch, BatchActor, StatePatch};
 use crate::memory::collect::{self, COLLECT_TASK_TAG};
+use crate::memory::prompts::COLLECT_PROMPT_VERSION;
 use crate::memory::queue::{BusySlot, CollectorJob, JobStage, ParkedJob};
 use crate::memory::store::{BotStore, MemoryViewHandle, StoreError};
 use crate::memory::tools::MemoryTools;
 use agos_domain::{
-    BotId, ContentBlock, Delivery, InboxItem, ItemType, MessageSource, Provenance, TaskTag,
-    ThreadId, ThreadOrigin, Timestamp, TurnOutcome, TurnSettled,
+    BotId, CorrectionTaskRef, TaskInstructionKind, TaskTag, ThreadId, ThreadOrigin, Timestamp,
+    TurnOutcome, TurnSettled,
 };
 use agos_thread::{
     Durability, ForkOptions, Ownership, PriorityPolicy, TaskBudgets, TaskOrigin, TaskSpec,
@@ -341,15 +342,12 @@ impl Inner {
             return;
         }
         let now = self.host.now();
-        let item = InboxItem::from_parts(
+        let item = task_instruction_item(
             self.host.ids().next_message_id(),
-            ItemType::Synthetic,
-            Delivery::Steer,
-            true,
-            MessageSource::System,
-            vec![ContentBlock::text(instruction, Provenance::System)],
+            TaskInstructionKind::Collect,
+            COLLECT_PROMPT_VERSION,
+            instruction,
             format!("collect:{}:{}", manifest.root_turn_id, now.as_unix_millis()),
-            None,
             now,
         );
         if let Err(error) = self
@@ -507,7 +505,6 @@ impl Inner {
             }
             if let Some(task_id) = &task {
                 state.collect_by_task.remove(task_id);
-                state.corrections.remove(task_id);
             }
         }
         // Trigger idle tidy scheduling before dropping the busy count so an
@@ -573,7 +570,6 @@ impl Inner {
             );
             return;
         }
-        let correction = collect::correction_instruction(&error, &manifest);
         {
             let mut state = self.lock_state();
             let Some(slot) = state.bots.get_mut(bot_id) else {
@@ -589,24 +585,19 @@ impl Inner {
             job.stage = JobStage::AwaitingTask {
                 task_thread: task_thread.clone(),
             };
-            state
-                .corrections
-                .insert(task_thread.clone(), correction.clone());
             self.cv.notify_all();
         }
         let now = self.host.now();
-        let item = InboxItem::from_parts(
+        let item = correction_item(
             self.host.ids().next_message_id(),
-            ItemType::Synthetic,
-            Delivery::Steer,
-            true,
-            MessageSource::System,
-            vec![ContentBlock::text(
-                "Correction requested; apply the correction context block above.",
-                Provenance::System,
-            )],
+            &error,
+            CorrectionTaskRef {
+                root_turn_id: manifest.root_turn_id.clone(),
+                thread_id: manifest.thread_id.clone(),
+                task_tag: Some(TaskTag::new(COLLECT_TASK_TAG)),
+            },
+            corrections + 1,
             format!("collect:correction:{}:{}", job_id, corrections + 1),
-            None,
             now,
         );
         if let Err(error) = self
@@ -632,7 +623,6 @@ impl Inner {
         {
             let mut state = self.lock_state();
             state.collect_by_task.remove(task_thread);
-            state.corrections.remove(task_thread);
             let Some(slot) = state.bots.get_mut(bot_id) else {
                 return;
             };
@@ -811,7 +801,6 @@ impl Inner {
             state.parked += 1;
             if let Some(task_id) = &task {
                 state.collect_by_task.remove(task_id);
-                state.corrections.remove(task_id);
             }
             self.cv.notify_all();
         }
@@ -929,7 +918,6 @@ impl Inner {
             let Some((bot_id, job_id)) = state.collect_by_task.get(&task_thread).cloned() else {
                 return;
             };
-            state.corrections.remove(&task_thread);
             if state.shutting_down {
                 return;
             }
@@ -967,7 +955,5 @@ pub(in crate::memory) fn clear_bot_collect_tracking(
         .collect();
     task_ids.extend(extra_tasks.iter().cloned());
     state.collect_by_task.retain(|_, (bot, _)| bot != bot_id);
-    for task_id in task_ids {
-        state.corrections.remove(&task_id);
-    }
+    let _ = task_ids;
 }

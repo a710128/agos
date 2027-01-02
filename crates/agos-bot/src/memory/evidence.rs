@@ -5,7 +5,9 @@
 use crate::memory::batch::{EvidenceResolver, EvidenceSource};
 use crate::memory::model::is_valid_evidence_ref;
 use crate::memory::tools::{HistoryPort, HistoryPortError};
-use agos_domain::{BotId, EventPayload, MessageSource, ThreadId, TurnSettled};
+use agos_domain::{
+    BotId, ContentBlock, EventPayload, Message, MessageSource, ThreadId, TurnSettled,
+};
 use agos_thread::{HistorySource, HistorySourceError};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -49,8 +51,15 @@ struct EvidenceIndex {
     unavailable: bool,
 }
 
-fn classify_message(source: &MessageSource) -> EvidenceSource {
-    match source {
+fn classify_message(message: &Message) -> EvidenceSource {
+    if message
+        .content
+        .iter()
+        .any(|block| matches!(block, ContentBlock::Special(_)))
+    {
+        return EvidenceSource::AssistantOnly;
+    }
+    match &message.source {
         MessageSource::User | MessageSource::Client { .. } => EvidenceSource::UserOrClient,
         _ => EvidenceSource::AssistantOnly,
     }
@@ -83,7 +92,7 @@ impl HistoryEvidenceResolver {
             };
             let mut local_sources: BTreeMap<String, EvidenceSource> = BTreeMap::new();
             for message in history.iter_messages() {
-                let classification = classify_message(&message.source);
+                let classification = classify_message(message);
                 let key = message.id.as_str().to_owned();
                 local_sources.entry(key.clone()).or_insert(classification);
                 index.messages.entry(key).or_insert(classification);

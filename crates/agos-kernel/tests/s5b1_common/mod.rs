@@ -195,26 +195,16 @@ impl RoutingDriver {
     }
 
     fn classify(input: &ModelInput) -> String {
-        let mut all = String::new();
-        for block in input.tail_blocks() {
-            all.push_str(&block.content);
-        }
-        for message in input.messages() {
-            for block in &message.content {
-                if let ContentBlock::Text { text, .. } = block {
-                    all.push_str(text);
-                }
+        for special in special_blocks(input) {
+            if let SpecialPayload::TaskInstruction(payload) = &special.payload {
+                return match payload.task_kind {
+                    TaskInstructionKind::Collect => "collect".to_owned(),
+                    TaskInstructionKind::Tidy => "tidy".to_owned(),
+                    TaskInstructionKind::Recall => "recall".to_owned(),
+                };
             }
         }
-        if all.contains("<agos_memory_collect>") || all.contains("internal/collect") {
-            "collect".to_owned()
-        } else if all.contains("<agos_memory_tidy>") || all.contains("internal/tidy") {
-            "tidy".to_owned()
-        } else if all.contains("<agos_memory_recall>") || all.contains("internal/retrieval") {
-            "recall".to_owned()
-        } else {
-            "main".to_owned()
-        }
+        "main".to_owned()
     }
 }
 
@@ -659,13 +649,59 @@ pub fn input_full_text(input: &ModelInput) -> String {
                 out.push_str(content);
                 out.push('\n');
             }
+            if let ContentBlock::Special(special) = block
+                && let Ok(rendered) = render_special(special)
+            {
+                out.push_str(&rendered);
+                out.push('\n');
+            }
         }
     }
-    for block in input.tail_blocks() {
-        out.push_str(&block.content);
-        out.push('\n');
-    }
     out
+}
+
+pub fn special_blocks(input: &ModelInput) -> Vec<&SpecialBlock> {
+    input
+        .messages()
+        .iter()
+        .flat_map(|message| message.content.iter())
+        .filter_map(|block| match block {
+            ContentBlock::Special(special) => Some(special),
+            _ => None,
+        })
+        .collect()
+}
+
+pub fn special_rendered(input: &ModelInput, kind: SpecialKind) -> Vec<String> {
+    special_blocks(input)
+        .into_iter()
+        .filter(|special| special.kind == kind)
+        .filter_map(|special| render_special(special).ok())
+        .collect()
+}
+
+pub fn latest_memory_context_body(input: &ModelInput) -> Option<String> {
+    memory_context_bodies(input).into_iter().last()
+}
+
+pub fn memory_context_bodies(input: &ModelInput) -> Vec<String> {
+    special_blocks(input)
+        .into_iter()
+        .filter_map(|special| match &special.payload {
+            SpecialPayload::MemoryContext(payload) => Some(payload.body.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+pub fn tool_permissions_messages(input: &ModelInput) -> Vec<String> {
+    special_blocks(input)
+        .into_iter()
+        .filter_map(|special| match &special.payload {
+            SpecialPayload::ToolPermissions(payload) => Some(payload.message.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 pub fn marker_count(input: &ModelInput, marker: &str) -> usize {

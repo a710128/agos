@@ -331,7 +331,7 @@ fn scenario_05_fork_persisted_then_source_tail_not_persisted_keeps_prefix_frozen
 }
 
 #[test]
-fn scenario_06_reversed_global_seq_still_uses_segment_chain_order_and_error_context() {
+fn scenario_06_reversed_global_seq_still_uses_segment_chain_order() {
     // INV-PERS-5, INV-DOM-1, INV-HIST-6: raw global seq order is reordered so
     // fork init precedes a source prefix segment; rebuild/query/error-context
     // still follow segment chain order and never compare global seq.
@@ -448,24 +448,12 @@ fn scenario_06_reversed_global_seq_still_uses_segment_chain_order_and_error_cont
 
     // The closure error lies after U2 and before Uf in chain order. If global
     // seq (S1,F1,S2,F2) were used, U2 would be wrongly chosen as next user.
-    let error = storage
-        .error_context_for_message(&fork_id, &uf)
-        .unwrap()
-        .expect("Uf is next user after closure error in chain order");
-    assert_eq!(error.message, "model cancelled at fork");
-    assert_eq!(
-        storage.error_context_for_message(&fork_id, &u2).unwrap(),
-        None
-    );
     let terminal = storage.thread_terminal_error(&fork_id).unwrap().unwrap();
     assert_eq!(terminal.error.message, "model cancelled at fork");
     assert_eq!(terminal.target_message_id, Some(uf.clone()));
     let projections = storage.message_projections(&fork_id).unwrap();
-    let uf_proj = projections.iter().find(|p| p.message.id == uf).unwrap();
-    assert_eq!(
-        uf_proj.error_context.as_ref().unwrap().message,
-        "model cancelled at fork"
-    );
+    assert_eq!(projections.len(), 4);
+    assert_eq!(projections.last().unwrap().message.id, uf);
 }
 
 #[test]

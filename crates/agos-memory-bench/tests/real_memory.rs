@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use agos_domain::FinishReason;
+use agos_domain::{ContentBlock, FinishReason, SpecialKind, SpecialPayload};
 use agos_memory_bench::{
     EvalMode, MemoryMode, NAIVE_MEMORY_HEADER, load_cases_dir, run_case, select_cases,
 };
@@ -123,16 +123,23 @@ impl ModelDriver for RecordingBackgroundDriver {
             .lock()
             .expect("tool names lock")
             .push(input.tool_names());
+        let permission = input
+            .messages()
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .find_map(|block| match block {
+                ContentBlock::Special(special) if special.kind == SpecialKind::ToolPermissions => {
+                    match &special.payload {
+                        SpecialPayload::ToolPermissions(payload) => Some(payload.message.clone()),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            });
         self.permission_notes
             .lock()
             .expect("permission notes lock")
-            .push(
-                input
-                    .tail_blocks()
-                    .iter()
-                    .find(|block| block.marker.as_str() == agos_thread::TOOL_PERMISSION_MARKER)
-                    .map(|block| block.content.clone()),
-            );
+            .push(permission);
         let rendered = serde_json::to_string(&input.normalized_json()).unwrap_or_default();
         let reply = if rendered.contains("<agos_memory_recall>") {
             r#"{"relevant":[],"missing":null}"#
@@ -268,8 +275,8 @@ fn real_no_live_dry_run_rules_case_keeps_scripted_replay_and_memory() {
 
 #[test]
 fn real_memory_never_reads_oracle_memory() {
-    // INV-MEM-18 / INV-KER-3: real memory injects a single memory context tail
-    // block through the public hook chain and never reads oracle_memory.
+    // INV-MEM-18 / INV-KER-3: real memory injects a single canonical MemoryContext
+    // special block through the public hook chain and never reads oracle_memory.
     let case = parse_case(&simple_case("", r#"{"bot_a": ["oracle secret 9911"]}"#));
     let probe = ProbeDriver::new(true);
     let result = run_case(
@@ -427,13 +434,19 @@ impl ModelDriver for ProviderBoundaryProbe {
             "eval"
         };
         let trigger_id = input
-            .message_texts()
-            .join("\n")
-            .find("\"trigger_message_id\":\"")
-            .and_then(|start| {
-                let rest =
-                    &input.message_texts().join("\n")[start + "\"trigger_message_id\":\"".len()..];
-                rest.find('"').map(|end| rest[..end].to_owned())
+            .messages()
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .find_map(|block| match block {
+                ContentBlock::Special(special) if special.kind == SpecialKind::TaskInstruction => {
+                    let SpecialPayload::TaskInstruction(payload) = &special.payload else {
+                        return None;
+                    };
+                    let start = payload.body.find("\"trigger_message_id\":\"")?;
+                    let rest = &payload.body[start + "\"trigger_message_id\":\"".len()..];
+                    rest.find('"').map(|end| rest[..end].to_owned())
+                }
+                _ => None,
             });
         self.inputs
             .lock()
@@ -669,10 +682,10 @@ fn bench_provider_boundary_keeps_system_usage_and_consistent_tool_aliases() {
 }
 
 #[test]
-fn real_internal_memory_tasks_inherit_visible_tools_with_tail_permission_note() {
+fn real_internal_memory_tasks_inherit_visible_tools_with_canonical_permission_block() {
     // INV-KER-4 / INV-MEM-19 / INV-MOD-5: recall/collector forks inherit the
     // same visible tool list as the source Thread; dispatch restriction is
-    // expressed only by a tail permission note listing allowed and forbidden
+    // expressed only by a canonical ToolPermissions block listing allowed and forbidden
     // tool names.
     let case = parse_case(&simple_case("", "null"));
     let probe = ProbeDriver::new(false);
@@ -704,7 +717,7 @@ fn real_internal_memory_tasks_inherit_visible_tools_with_tail_permission_note() 
     let notes = background.permission_notes();
     assert_eq!(notes.len(), inputs.len());
     for note in notes {
-        let note = note.expect("internal task tail permission note");
+        let note = note.expect("internal task ToolPermissions block");
         assert!(note.contains(
             "allowed tools: memory_list, memory_read, memory_read_history, memory_search"
         ));

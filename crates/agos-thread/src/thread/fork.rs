@@ -3,6 +3,10 @@
 //! Spec: docs/architecture/threads.md
 
 use super::*;
+use agos_domain::{
+    BackgroundTaskJob, BackgroundTaskSnapshotPayload, ForkHintPayload, JobStatus, SpecialBlock,
+    UnfinishedToolCall, UnfinishedToolCallsPayload,
+};
 
 fn resolve_priority(point: &ForkPoint, options: &ForkOptions) -> u8 {
     let origin_base = match options.ownership {
@@ -151,38 +155,190 @@ impl Thread {
                 }
             }
         }
-        if let Some(hint) = &opts.hint {
-            let message_id = env.host.ids().next_message_id();
-            let metadata = JsonValue::Object(
+        let task_context = TaskContext {
+            bot_id: point.bot.clone(),
+            thread_id: thread_id.clone(),
+            origin,
+            base_priority: priority,
+            durability: opts.durability,
+            ownership: opts.ownership,
+            tool_policy: opts.tool_policy.clone(),
+            task_tag: opts.task_tag.clone(),
+            budgets: opts.budgets.clone(),
+        };
+        let owners = resolve_tool_sources(&env.hooks.tool_sources, &task_context);
+        let visible_names: Vec<&str> = owners.keys().map(|name| name.as_str()).collect();
+        let fork_history = LogicalHistory::from_head(point.head.clone());
+        let placeholder_root = RootTurnKey {
+            thread_id: thread_id.clone(),
+            trigger_message_id: special::placeholder_id(),
+        };
+        let wake_ctx = WakeCtx {
+            bot_id: point.bot.clone(),
+            thread_id: thread_id.clone(),
+            root: placeholder_root.clone(),
+            trigger_message_id: placeholder_root.trigger_message_id.clone(),
+            task_tag: opts.task_tag.clone(),
+            task_context: task_context.clone(),
+            history: fork_history.clone(),
+            delivered_message_ids: Vec::new(),
+        };
+        let mut append_special = |payload: SpecialPayload,
+                                  source: MessageSource,
+                                  provenance: Provenance,
+                                  dedup_key: &str,
+                                  metadata: Option<JsonValue>,
+                                  delivered: bool| {
+            let block = SpecialBlock::new(payload, provenance.clone())
+                .expect("fork init special block is valid");
+            let message = Message::from_parts(
+                env.host.ids().next_message_id(),
+                thread_id.clone(),
+                source,
+                Some(ItemType::Synthetic),
+                vec![ContentBlock::special(block)],
+                false,
+                dedup_key,
+                metadata,
+                created_at,
+            );
+            agos_domain::validate_special_message(&message)
+                .expect("fork init special message is valid");
+            messages.push(message.clone());
+            if delivered {
+                events.push(EventEnvelope::for_thread(
+                    point.bot.clone(),
+                    thread_id.clone(),
+                    created_at,
+                    EventPayload::InboxDelivered(InboxDeliveredPayload {
+                        inbox_id: message.id.clone(),
+                        item_type: ItemType::Synthetic,
+                        message,
+                    }),
+                ));
+            } else {
+                events.push(EventEnvelope::for_thread(
+                    point.bot.clone(),
+                    thread_id.clone(),
+                    created_at,
+                    EventPayload::MessageAppended(message),
+                ));
+            }
+        };
+        // 1. ForkHint is always generated for every fork.
+        append_special(
+            SpecialPayload::ForkHint(ForkHintPayload {
+                source_thread_id: point.source.clone(),
+                title: opts
+                    .hint
+                    .as_ref()
+                    .map(|hint| hint.title.clone())
+                    .filter(|title| !title.is_empty()),
+                message: agos_model::FORK_HINT_MESSAGE.to_owned(),
+            }),
+            MessageSource::System,
+            Provenance::System,
+            "fork_hint",
+            Some(JsonValue::Object(
                 [(
                     "notice".to_owned(),
                     JsonValue::String("fork_hint".to_owned()),
                 )]
                 .into_iter()
                 .collect(),
-            );
-            let message = Message::from_parts(
-                message_id,
-                thread_id.clone(),
-                MessageSource::System,
-                Some(agos_domain::ItemType::Synthetic),
-                vec![ContentBlock::text(hint.text.clone(), Provenance::System)],
-                false,
-                "fork_hint",
-                Some(metadata),
-                created_at,
-            );
-            messages.push(message.clone());
-            events.push(EventEnvelope::for_thread(
-                point.bot.clone(),
-                thread_id.clone(),
-                created_at,
-                EventPayload::InboxDelivered(InboxDeliveredPayload {
-                    inbox_id: message.id.clone(),
-                    item_type: agos_domain::ItemType::Synthetic,
-                    message,
+            )),
+            true,
+        );
+        // 2. BackgroundTaskSnapshot: active referenced Waitable jobs from the
+        // current registry, missing/NonWaitable tools excluded, no output.
+        let mut snapshot_jobs: Vec<BackgroundTaskJob> = Vec::new();
+        for job in &point.active_jobs {
+            if job.status != JobStatus::Running {
+                continue;
+            }
+            let name = ToolName::new(job.tool_name.clone());
+            let Some((_, spec)) = owners.get(&name) else {
+                continue;
+            };
+            if spec.waitability != Waitability::Waitable {
+                continue;
+            }
+            snapshot_jobs.push(BackgroundTaskJob {
+                job_id: job.job_id.clone(),
+                call_id: job.call_id.clone(),
+                tool_name: job.tool_name.clone(),
+                job_type: Some(job.job_type),
+                status: job.status,
+                child_thread_id: job.child_thread_id.clone(),
+                description: None,
+            });
+        }
+        if !snapshot_jobs.is_empty() {
+            append_special(
+                SpecialPayload::BackgroundTaskSnapshot(BackgroundTaskSnapshotPayload {
+                    source_thread_id: point.source.clone(),
+                    jobs: snapshot_jobs,
                 }),
-            ));
+                MessageSource::System,
+                Provenance::System,
+                "",
+                None,
+                false,
+            );
+        }
+        // 3. UnfinishedToolCalls summary (canonical cancellation ToolResults stay).
+        if !point.open_tools.is_empty() {
+            let mut calls: Vec<UnfinishedToolCall> = point
+                .open_tools
+                .iter()
+                .map(|tool| UnfinishedToolCall {
+                    call_id: tool.call_id.clone(),
+                    tool_name: tool.tool_name.clone(),
+                    reason: agos_model::UNFINISHED_TOOL_CALL_REASON.to_owned(),
+                })
+                .collect();
+            calls.sort_by(|left, right| left.call_id.as_str().cmp(right.call_id.as_str()));
+            append_special(
+                SpecialPayload::UnfinishedToolCalls(UnfinishedToolCallsPayload { calls }),
+                MessageSource::System,
+                Provenance::System,
+                "",
+                None,
+                false,
+            );
+        }
+        // 4. ToolPermissions once when restricted.
+        if let Some(payload) = tool_permissions_payload(&opts.tool_policy, &visible_names) {
+            append_special(
+                SpecialPayload::ToolPermissions(payload),
+                MessageSource::System,
+                Provenance::System,
+                "",
+                None,
+                false,
+            );
+        }
+        // 5. ToolUnavailable when missing-tool signature changed at init.
+        if !fork_history.is_empty() {
+            let mut proposals = Vec::new();
+            for hook in &env.hooks.context_hooks {
+                proposals.extend(hook.special_proposals(&wake_ctx, SpecialBoundary::ForkInit));
+            }
+            for proposal in special::filter_proposals(
+                proposals,
+                SpecialBoundary::ForkInit,
+                &fork_history,
+                &placeholder_root.trigger_message_id,
+            ) {
+                append_special(
+                    proposal.payload,
+                    proposal.source,
+                    proposal.provenance,
+                    "",
+                    proposal.metadata,
+                    false,
+                );
+            }
         }
         let segment_id = env.host.ids().next_segment_id();
         let parent_segment = point.head.clone();
@@ -238,7 +394,6 @@ impl Thread {
             history_only_turns,
             terminal_error: None,
             pending_error_for_user: None,
-            error_context: None,
             closed_notified: false,
             stop_fenced: false,
             attempt_counter: 0,

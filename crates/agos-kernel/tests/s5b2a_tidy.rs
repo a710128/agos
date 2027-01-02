@@ -9,7 +9,6 @@ use agos_bot::memory::render::render_context;
 use agos_bot::memory::state::{MEMORY_SCHEMA_VERSION, TidyState};
 use agos_bot::memory::store::BotStore;
 use agos_domain::*;
-use agos_model::*;
 use agos_runtime_host::ManualClock;
 use agos_thread::*;
 use s5b1_common::*;
@@ -167,12 +166,7 @@ fn inv_mem_17_2_tidy_full_run_units_commit_layout_and_watermark() {
                 "memory_search"
             ]
         );
-        assert!(
-            input
-                .tail_blocks()
-                .iter()
-                .all(|block| block.marker.as_str() != MEMORY_CONTEXT_MARKER)
-        );
+        assert!(memory_context_bodies(input).is_empty());
         assert_eq!(input.system_sections().len(), 1);
     }
     // Unit 1 is rules.md only; it must not include unrelated fact entry bodies.
@@ -418,29 +412,28 @@ fn inv_mem_14_17_tidy_invalid_output_retries_same_thread_then_parks_without_curs
             1,
             "tidy instruction must appear exactly once on call {index}"
         );
-        assert!(
-            input
-                .tail_blocks()
-                .iter()
-                .all(|block| !block.content.contains("<agos_memory_tidy>")),
-            "tidy marker must not be duplicated by tail blocks"
-        );
+        let instructions: Vec<_> = special_blocks(input)
+            .into_iter()
+            .filter(|special| special.kind == SpecialKind::TaskInstruction)
+            .collect();
+        assert_eq!(instructions.len(), 1);
+        assert!(matches!(
+            &instructions[0].payload,
+            SpecialPayload::TaskInstruction(payload)
+                if payload.task_kind == TaskInstructionKind::Tidy
+        ));
     }
     for input in &inputs[1..] {
         assert_eq!(input.messages()[0].thread_id, failed_thread);
     }
-    let correction = inputs[2]
-        .tail_blocks()
-        .iter()
-        .find(|block| block.marker.as_str() == "<agos_collect_correction>")
-        .expect("correction tail block");
-    assert!(correction.content.contains("invalid JSON"));
-    let correction2 = inputs[3]
-        .tail_blocks()
-        .iter()
-        .find(|block| block.marker.as_str() == "<agos_collect_correction>")
-        .expect("second correction tail block");
-    assert!(correction2.content.contains("outside this unit scope"));
+    let correction = special_rendered(&inputs[2], SpecialKind::Correction);
+    assert_eq!(correction.len(), 1);
+    assert!(correction[0].contains("invalid JSON"));
+    // Old correction blocks are retained; the third call carries both.
+    let correction2 = special_rendered(&inputs[3], SpecialKind::Correction);
+    assert_eq!(correction2.len(), 2);
+    assert!(correction2[0].contains("invalid JSON"));
+    assert!(correction2[1].contains("outside this unit scope"));
     assert!(
         memory
             .diagnostics()
@@ -852,20 +845,9 @@ fn inv_mem_17_tidy_fresh_task_uses_readonly_tool_and_own_tail() {
     assert_eq!(inputs.len(), 2);
     let task_thread = inputs[0].messages()[0].thread_id.clone();
     assert_eq!(inputs[1].messages()[0].thread_id, task_thread);
-    assert!(
-        inputs[1]
-            .tail_blocks()
-            .iter()
-            .all(|block| block.marker.as_str() != MEMORY_CONTEXT_MARKER)
-    );
+    assert!(memory_context_bodies(&inputs[1]).is_empty());
     assert_eq!(inputs[1].system_sections().len(), 1);
-    let tail_text: String = inputs[1]
-        .messages()
-        .iter()
-        .flat_map(|message| message.content.iter())
-        .filter_map(|block| block.text_content())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let tail_text = input_full_text(&inputs[1]);
     assert!(tail_text.contains("R-0001"), "{tail_text}");
     assert_eq!(kernel.scheduler_metrics().unwrap().threads.ephemeral, 0);
     assert!(

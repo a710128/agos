@@ -71,12 +71,22 @@ fn summarize_message(message: &Message) -> String {
     format!("[{}] {}", message_role(&message.source), text)
 }
 
+fn is_special_message(message: &Message) -> bool {
+    message
+        .content
+        .iter()
+        .any(|block| matches!(block, ContentBlock::Special(_)))
+}
+
 /// Render the bounded recent-message window ending at the source history tail.
 pub fn recent_window_text(history: &LogicalHistory, recent: usize, max_chars: usize) -> String {
     if recent == 0 || max_chars == 0 {
         return String::new();
     }
-    let messages: Vec<&Message> = history.iter_messages().collect();
+    let messages: Vec<&Message> = history
+        .iter_messages()
+        .filter(|message| !is_special_message(message))
+        .collect();
     let mut selected: Vec<String> = Vec::new();
     let mut used = 0_usize;
     for message in messages.iter().rev().take(recent) {
@@ -99,6 +109,9 @@ pub fn recent_window_text(history: &LogicalHistory, recent: usize, max_chars: us
 pub fn trigger_batch_text(messages: &[Message]) -> String {
     let mut lines = Vec::new();
     for message in messages {
+        if is_special_message(message) {
+            continue;
+        }
         lines.push(summarize_message(message));
     }
     lines.join("\n")
@@ -113,8 +126,6 @@ pub fn build_instruction(
     today: &str,
 ) -> String {
     let mut out = String::new();
-    out.push_str(RECALL_MARKER);
-    out.push('\n');
     out.push_str(&format!("task_version: {RECALL_PROMPT_VERSION}\n"));
     out.push_str(&format!("current_date: {today}\n"));
     out.push_str(&format!("max_items: {}\n", config.recall_max_items));

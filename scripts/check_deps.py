@@ -96,6 +96,9 @@ OBSOLETE_TERMS = [
     "background_threads", "owned_threads",
     "prepare-commit", "failure_reload", "SchedulerApi", "with_memory_config", "maintainer Thread", r"\bcursor\b", r"\breplay\b",
     "memory_search_journal",
+    r"\bTailBlock\b", r"\bTailBlockKind\b", r"\btail_blocks\b", r"\bcompose_tail_blocks\b",
+    r"\brender_tail_block\b", r"\bappend_tail_blocks\b", r"\brender_memory_tail_block\b",
+    r"\bContextBlock\b", "尾部 overlay",
 ]
 
 def _text_files(base: Path, suffixes: set[str] | None = None) -> list[Path]:
@@ -315,6 +318,7 @@ def self_test() -> int:
     if check_source_text("agos-thread", "crates/agos-thread/src/lib.rs", "pub fn schedule() {}"):
         failures.append("self-test: clean thread source must pass")
     expect_error("obsolete term", check_obsolete_text("docs/x.md", "contains thread_seq field", {}))
+    expect_error("obsolete tail block", check_obsolete_text("docs/x.md", "uses TailBlock overlay", {}))
     if check_obsolete_text("docs/x.md", "MemoryRevision last_memory_revision MemoryChangeBlock", {}):
         failures.append("self-test: restored memory revision terms must be allowed")
     if check_file_line_limit("crates/x/src/ok.rs", MAX_FILE_LINES):

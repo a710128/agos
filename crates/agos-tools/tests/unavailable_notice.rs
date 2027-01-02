@@ -1,18 +1,18 @@
 #![allow(missing_docs)]
 
 use agos_domain::{
-    BotId, ContentBlock, EventEnvelope, EventPayload, HistorySegment, JobStartedPayload, JobType,
-    JsonValue, LogicalHistory, Message, MessageId, MessageSource, Provenance, SegmentId, TaskTag,
-    ThreadId, ToolCallId, ToolCallStartedPayload, TurnId,
+    BotId, ContentBlock, EventEnvelope, EventPayload, HistorySegment, ItemType, JobStartedPayload,
+    JobType, JsonValue, LogicalHistory, Message, MessageId, MessageSource, Provenance, SegmentId,
+    SpecialBlock, SpecialKind, SpecialPayload, TaskTag, ThreadId, Timestamp, ToolCallId,
+    ToolCallStartedPayload, ToolUnavailableStatus, TurnId,
 };
-use agos_model::{TOOL_UNAVAILABLE_MARKER, TailBlockKind};
 use agos_thread::{
-    ContextHook, Durability, Ownership, TaskBudgets, TaskContext, ToolError, ToolExecution,
-    ToolName, ToolPolicy, ToolSpec, WakeCtx,
+    ContextHook, Durability, Ownership, SpecialBoundary, TaskBudgets, TaskContext, ToolError,
+    ToolExecution, ToolName, ToolPolicy, ToolSpec, WakeCtx,
 };
 use agos_tools::{
     ToolCallContext, ToolInvoker, ToolReference, ToolRuntime, collect_tool_references,
-    tool_unavailable_notice_for_history, tool_unavailable_notice_with_extra,
+    missing_tool_names, tool_unavailable_payload_for_history,
 };
 use std::sync::Arc;
 
@@ -79,7 +79,7 @@ fn history() -> LogicalHistory {
         vec![call_block],
         false,
         "reply",
-        agos_domain::Timestamp::from_unix_millis(1),
+        Timestamp::from_unix_millis(1),
     );
     let result = Message::new(
         tool_result_id,
@@ -90,13 +90,13 @@ fn history() -> LogicalHistory {
         vec![result_block],
         false,
         "result",
-        agos_domain::Timestamp::from_unix_millis(2),
+        Timestamp::from_unix_millis(2),
     );
     let events = vec![
         EventEnvelope::for_thread(
             bot_id.clone(),
             thread_id.clone(),
-            agos_domain::Timestamp::from_unix_millis(1),
+            Timestamp::from_unix_millis(1),
             EventPayload::ToolCallStarted(ToolCallStartedPayload {
                 call_id: call_old,
                 turn_id: TurnId::parse("turn_018f0000-0000-7000-8000-000000000001").unwrap(),
@@ -111,7 +111,7 @@ fn history() -> LogicalHistory {
         EventEnvelope::for_thread(
             bot_id.clone(),
             thread_id.clone(),
-            agos_domain::Timestamp::from_unix_millis(2),
+            Timestamp::from_unix_millis(2),
             EventPayload::JobStarted(JobStartedPayload {
                 job_id: call_job.clone(),
                 call_id: call_job,
@@ -140,7 +140,7 @@ fn history() -> LogicalHistory {
         vec![EventEnvelope::for_thread(
             bot_id,
             thread_id,
-            agos_domain::Timestamp::from_unix_millis(3),
+            Timestamp::from_unix_millis(3),
             EventPayload::ToolCallStarted(ToolCallStartedPayload {
                 call_id: call_id(3),
                 turn_id: TurnId::parse("turn_018f0000-0000-7000-8000-000000000002").unwrap(),
@@ -157,89 +157,149 @@ fn history() -> LogicalHistory {
     LogicalHistory::from_segment(child)
 }
 
+fn append_tool_unavailable(
+    history: &LogicalHistory,
+    n: u128,
+    payload: agos_domain::ToolUnavailablePayload,
+) -> LogicalHistory {
+    let block = SpecialBlock::new(SpecialPayload::ToolUnavailable(payload), Provenance::System)
+        .expect("valid tool unavailable block");
+    let message = Message::from_parts(
+        message_id(n),
+        thread(),
+        MessageSource::System,
+        Some(ItemType::Synthetic),
+        vec![ContentBlock::special(block)],
+        false,
+        "",
+        None,
+        Timestamp::from_unix_millis(10),
+    );
+    let head = history.segments().last().cloned().expect("head");
+    let seg = HistorySegment::append_child(
+        &head,
+        segment_id(n),
+        thread(),
+        vec![Envelope_for_message(message.clone())],
+        vec![message],
+    );
+    LogicalHistory::from_segment(seg)
+}
+
+#[allow(non_snake_case)]
+fn Envelope_for_message(message: Message) -> EventEnvelope {
+    EventEnvelope::for_thread(
+        bot(),
+        thread(),
+        Timestamp::from_unix_millis(10),
+        EventPayload::MessageAppended(message),
+    )
+}
+
+fn append_tool_call(history: &LogicalHistory, n: u128) -> LogicalHistory {
+    let call = call_id(n);
+    let message = Message::new(
+        message_id(n),
+        thread(),
+        MessageSource::Model,
+        vec![ContentBlock::tool_call(
+            call.clone(),
+            "old_tool",
+            JsonValue::Null,
+            Provenance::Model {
+                driver: "mock".to_owned(),
+                model: "mock".to_owned(),
+            },
+        )],
+        false,
+        "",
+        Timestamp::from_unix_millis(20),
+    );
+    let head = history.segments().last().cloned().expect("head");
+    let seg = HistorySegment::append_child(
+        &head,
+        segment_id(n),
+        thread(),
+        vec![Envelope_for_message(message.clone())],
+        vec![message],
+    );
+    LogicalHistory::from_segment(seg)
+}
+
 #[test]
-fn unavailable_notice_sorts_dedups_renders_sources_and_is_idempotent() {
+fn unavailable_payload_sorts_dedups_and_is_idempotent_until_signature_changes() {
     let history = history();
     let references = collect_tool_references(&history);
     assert!(references.iter().any(|r| r.tool_name == "old_tool"));
     assert!(references.iter().any(|r| r.tool_name == "gone_shell"));
     let available = |name: &str| name == "present_tool";
-    let first = tool_unavailable_notice_for_history(&history, available).expect("notice");
-    let second = tool_unavailable_notice_for_history(&history, available).expect("idempotent");
-    assert_eq!(first, second);
-    assert_eq!(first.kind, TailBlockKind::Notice);
-    assert_eq!(first.provenance, Provenance::System);
-    assert_eq!(first.marker.as_str(), TOOL_UNAVAILABLE_MARKER);
-    assert!(first.content.contains("<agos_tool_unavailable>"));
-    // Missing names are sorted and listed once even though old_tool appears twice.
-    let missing_line = first
-        .content
-        .lines()
-        .find(|line| line.starts_with("Tools referenced"))
-        .unwrap();
-    assert!(missing_line.contains("gone_shell, old_tool"));
-    assert!(first.content.contains("gone_shell"));
-    assert!(first.content.contains("tool.call.started"));
-    assert!(first.content.contains("job.started"));
-    assert!(first.content.contains("tool_call"));
-    assert!(first.content.contains("tool_result"));
-    assert!(first.content.contains("message="));
-    assert!(first.content.contains("call="));
-    // The notice is computed without rewriting history.
-    let messages_before: Vec<Message> = history.iter_messages().cloned().collect();
-    let events_before: Vec<EventEnvelope> = history.iter_events().cloned().collect();
-    let _ = tool_unavailable_notice_for_history(&history, available);
+    let first = tool_unavailable_payload_for_history(&history, available).expect("payload");
+    assert_eq!(first.status, ToolUnavailableStatus::Unavailable);
     assert_eq!(
-        messages_before,
-        history.iter_messages().cloned().collect::<Vec<_>>()
+        first.tools,
+        vec!["gone_shell".to_owned(), "old_tool".to_owned()]
     );
     assert_eq!(
-        events_before,
-        history.iter_events().cloned().collect::<Vec<_>>()
+        first.message,
+        agos_domain::special::TOOL_UNAVAILABLE_MESSAGE
+    );
+
+    // Persisting the block makes the same signature a no-op.
+    let with_block = append_tool_unavailable(&history, 100, first.clone());
+    assert!(tool_unavailable_payload_for_history(&with_block, available).is_none());
+
+    // A new reference to a missing tool after the block changes the signature.
+    let with_new_ref = append_tool_call(&with_block, 101);
+    let repeated = tool_unavailable_payload_for_history(&with_new_ref, available).unwrap();
+    assert_eq!(repeated, first);
+
+    // When all previously unavailable tools recover, one available block is emitted.
+    let recovered = tool_unavailable_payload_for_history(&with_block, |_| true)
+        .expect("recovery available payload");
+    assert_eq!(recovered.status, ToolUnavailableStatus::Available);
+    assert_eq!(recovered.tools, first.tools);
+    assert_eq!(
+        recovered.message,
+        agos_domain::special::TOOL_AVAILABLE_MESSAGE
     );
 }
 
 #[test]
 fn unavailable_notice_is_absent_when_nothing_missing() {
     let history = history();
-    assert!(tool_unavailable_notice_for_history(&history, |_| true).is_none());
+    assert!(tool_unavailable_payload_for_history(&history, |_| true).is_none());
     let references = collect_tool_references(&history);
-    let notice = agos_tools::tool_unavailable_notice(&references, |name| {
-        name == "old_tool" || name == "gone_shell"
-    });
-    assert!(notice.is_none());
+    assert!(
+        !missing_tool_names(&references, |name| name == "old_tool"
+            || name == "gone_shell")
+        .iter()
+        .any(|name| name == "old_tool" || name == "gone_shell")
+    );
     let empty = LogicalHistory::default();
-    assert!(tool_unavailable_notice_for_history(&empty, |_| false).is_none());
+    assert!(tool_unavailable_payload_for_history(&empty, |_| false).is_none());
 }
 
 #[test]
-fn unavailable_notice_includes_extra_snapshot_and_fork_prefix_references() {
+fn unavailable_missing_names_include_explicit_snapshot_and_fork_references() {
     let history = history();
     let extra = vec![
         ToolReference::snapshot("snapshot_tool", "restore-snapshot"),
         ToolReference::fork_prefix("fork_tool", "seg_018f0000-0000-7000-8000-000000000001"),
         ToolReference::snapshot("snapshot_tool", "restore-snapshot"),
     ];
-    let notice = tool_unavailable_notice_with_extra(&history, &extra, |name| {
-        name == "old_tool" || name == "gone_shell"
-    })
-    .expect("notice");
-    assert!(notice.content.contains("snapshot_tool"));
-    assert!(notice.content.contains("source=restore-snapshot"));
-    assert!(notice.content.contains("fork_tool"));
-    assert!(
-        notice
-            .content
-            .contains("source=seg_018f0000-0000-7000-8000-000000000001")
+    let mut refs = collect_tool_references(&history);
+    refs.extend(extra);
+    let missing = missing_tool_names(&refs, |name| name == "old_tool" || name == "gone_shell");
+    assert_eq!(
+        missing,
+        vec!["fork_tool".to_owned(), "snapshot_tool".to_owned()]
     );
-    // Deduplicated source entry: snapshot_tool appears once in source lines.
-    assert_eq!(notice.content.matches("snapshot_tool (").count(), 1);
 }
 
 #[test]
-fn inv_dom_4_context_hook_recomputes_notice_from_current_registry_only() {
-    // INV-DOM-4 / INV-KER-4: notice scan uses the current registry membership;
-    // changing waitability of a registered tool does not produce a notice.
+fn inv_dom_4_context_hook_proposes_special_block_from_current_registry_only() {
+    // INV-DOM-4 / INV-KER-4: detection scan uses current registry membership;
+    // changing waitability of a registered tool does not produce a proposal.
     let history = history();
     let mut runtime = ToolRuntime::new();
     let mut spec = ToolSpec::new("old_tool", JsonValue::Null);
@@ -267,25 +327,41 @@ fn inv_dom_4_context_hook_recomputes_notice_from_current_registry_only() {
             tool_policy: ToolPolicy::All,
             task_tag: None,
             budgets: TaskBudgets::default(),
-
             origin: agos_domain::ThreadOrigin::User,
         },
         history: history.clone(),
         delivered_message_ids: Vec::new(),
     };
-    assert!(runtime.on_wake(&ctx).is_empty());
+    assert!(
+        runtime
+            .special_proposals(&ctx, SpecialBoundary::FirstModelRequest)
+            .is_empty()
+    );
 
-    // Change classification only: same name remains registered, no notice.
+    // Change classification only: same name remains registered, no proposal.
     let name = ToolName::new("old_tool");
     assert!(runtime.update_waitability(&name, agos_thread::Waitability::NonWaitable));
-    assert!(runtime.on_wake(&ctx).is_empty());
+    assert!(
+        runtime
+            .special_proposals(&ctx, SpecialBoundary::FirstModelRequest)
+            .is_empty()
+    );
 
-    // A different registry missing names produces exactly one notice block.
+    // A different registry missing names produces exactly one canonical proposal.
     let empty_runtime = ToolRuntime::new();
-    let blocks = empty_runtime.on_wake(&ctx);
-    assert_eq!(blocks.len(), 1);
-    assert_eq!(blocks[0].marker.as_str(), TOOL_UNAVAILABLE_MARKER);
-    assert_eq!(blocks[0].kind, TailBlockKind::Notice);
-    let payload_has_marker = blocks[0].content.starts_with("<agos_tool_unavailable>");
-    assert!(payload_has_marker);
+    let proposals = empty_runtime.special_proposals(&ctx, SpecialBoundary::FirstModelRequest);
+    assert_eq!(proposals.len(), 1);
+    assert_eq!(proposals[0].source, MessageSource::System);
+    assert_eq!(proposals[0].provenance, Provenance::System);
+    assert_eq!(proposals[0].payload.kind(), SpecialKind::ToolUnavailable);
+    match &proposals[0].payload {
+        SpecialPayload::ToolUnavailable(payload) => {
+            assert_eq!(payload.status, ToolUnavailableStatus::Unavailable);
+            assert_eq!(
+                payload.tools,
+                vec!["gone_shell".to_owned(), "old_tool".to_owned()]
+            );
+        }
+        other => panic!("unexpected payload {other:?}"),
+    }
 }

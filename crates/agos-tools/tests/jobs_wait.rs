@@ -8,8 +8,8 @@ use agos_domain::{
     SegmentId, ThreadId, Timestamp, ToolCallId, TurnId,
 };
 use agos_thread::{
-    ContextHook, Durability, HookHost, Ownership, TaskBudgets, TaskContext, ThreadHost,
-    ToolCallRequest, ToolName, ToolPolicy, ToolSource, Waitability, WakeCtx,
+    ContextHook, Durability, HookHost, Ownership, SpecialBoundary, TaskBudgets, TaskContext,
+    ThreadHost, ToolCallRequest, ToolName, ToolPolicy, ToolSource, Waitability, WakeCtx,
 };
 use agos_tools::fakes::{FakeHost, register_fake_shell, register_fake_subagent};
 use agos_tools::{
@@ -197,7 +197,11 @@ fn background_job_notification_only_owner_and_wait_consumption_is_single_shot() 
     assert!(item.wake);
     assert!(item.content.iter().any(|block| matches!(
         block,
-        ContentBlock::Text { text, .. } if text.contains("hello-out")
+        ContentBlock::Special(special)
+            if special.kind == agos_domain::SpecialKind::JobNotification
+                && serde_json::to_string(&special.to_json_value())
+                    .unwrap_or_default()
+                    .contains("hello-out")
     )));
     assert!(engine.notifications_for_thread(&other).is_empty());
     assert_eq!(engine.notifications_for_thread(&owner).len(), 1);
@@ -1065,7 +1069,11 @@ fn waitability_change_does_not_migrate_or_cancel_existing_job_and_no_notice() {
         history,
         delivered_message_ids: Vec::new(),
     };
-    assert!(runtime.on_wake(&ctx).is_empty());
+    assert!(
+        runtime
+            .special_proposals(&ctx, SpecialBoundary::FirstModelRequest)
+            .is_empty()
+    );
 }
 
 #[test]

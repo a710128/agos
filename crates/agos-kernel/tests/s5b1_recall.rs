@@ -70,19 +70,25 @@ fn inv_mem_15_recall_success_injects_authoritative_context_and_internal_tasks_st
     let main_inputs = main.inputs("main");
     assert_eq!(main_inputs.len(), 1);
     let input = &main_inputs[0];
-    let blocks = input.tail_blocks();
-    assert_eq!(blocks.len(), 1);
-    assert_eq!(blocks[0].marker.as_str(), MEMORY_CONTEXT_MARKER);
-    assert!(matches!(blocks[0].provenance, Provenance::Memory));
-    let content = &blocks[0].content;
+    let memory_blocks: Vec<_> = special_blocks(input)
+        .into_iter()
+        .filter(|special| special.kind == SpecialKind::MemoryContext)
+        .collect();
+    assert_eq!(memory_blocks.len(), 1);
+    assert_eq!(memory_blocks[0].marker, MEMORY_CONTEXT_MARKER);
+    assert_eq!(memory_blocks[0].provenance, Provenance::Memory);
+    let content = &memory_context_bodies(input)[0];
     assert!(content.contains("<agos_recalled_memories>"));
     assert!(content.contains("- [F-0001] relevant color preference"));
     assert!(content.contains("## F-0001"));
     assert!(content.contains("User prefers teal"));
     assert!(content.contains("Favorite color is teal."));
+    assert!(!content.contains(MEMORY_CONTEXT_MARKER));
     let observed = memory.context_metrics().snapshot();
     assert_eq!(observed.overall.calls, 1);
-    let block_size = agos_bot::memory::render::measure_context_size(content);
+    let rendered = special_rendered(input, SpecialKind::MemoryContext);
+    assert_eq!(rendered.len(), 1);
+    let block_size = agos_bot::memory::render::measure_context_size(&rendered[0]);
     assert_eq!(observed.overall.total_lines, block_size.lines);
     assert_eq!(observed.overall.total_chars, block_size.chars);
     assert_eq!(
@@ -99,8 +105,7 @@ fn inv_mem_15_recall_success_injects_authoritative_context_and_internal_tasks_st
     let rules_pos = content.find("<memory_rules>").unwrap();
     let recalled_pos = content.find("<agos_recalled_memories>").unwrap();
     let index_pos = content.find("<memory_index>").unwrap();
-    let close_pos = content.find("</agos_memory_context>").unwrap();
-    assert!(rules_pos < recalled_pos && recalled_pos < index_pos && index_pos < close_pos);
+    assert!(rules_pos < recalled_pos && recalled_pos < index_pos);
     // Static usage is contributed through the system section channel.
     assert_eq!(input.system_sections().len(), 1);
     assert_eq!(
@@ -139,17 +144,14 @@ fn inv_mem_15_recall_success_injects_authoritative_context_and_internal_tasks_st
         recall.system_sections()[0].marker.as_str(),
         agos_bot::memory::render::USAGE_SYSTEM_MARKER
     );
-    let recall_perm = recall
-        .tail_blocks()
-        .iter()
-        .find(|block| block.marker.as_str() == TOOL_PERMISSION_MARKER)
-        .expect("recall tail permission note");
+    let recall_perms = tool_permissions_messages(recall);
+    assert_eq!(recall_perms.len(), 1);
     assert!(
-        recall_perm.content.contains(
+        recall_perms[0].contains(
             "allowed tools: memory_list, memory_read, memory_read_history, memory_search"
         )
     );
-    assert!(recall_perm.content.contains("forbidden tools: fake_echo"));
+    assert!(recall_perms[0].contains("forbidden tools: fake_echo"));
     let mut tools = recall.tool_names();
     tools.sort();
     assert_eq!(
@@ -167,11 +169,10 @@ fn inv_mem_15_recall_success_injects_authoritative_context_and_internal_tasks_st
     // and policy hides world/fake tools.
     let collect_inputs = bg.inputs("collect");
     let collect = &collect_inputs[0];
+    let collect_contexts = memory_context_bodies(collect);
     assert!(
-        collect
-            .tail_blocks()
-            .iter()
-            .all(|block| block.marker.as_str() != MEMORY_CONTEXT_MARKER)
+        collect_contexts.len() <= 1 && collect_contexts.iter().all(|body| body == content),
+        "collector fork may only inherit the source shared-prefix MemoryContext, never a new proposal"
     );
     assert_eq!(collect.system_sections().len(), 1);
     let collect_text = input_full_text(collect);
@@ -182,12 +183,9 @@ fn inv_mem_15_recall_success_injects_authoritative_context_and_internal_tasks_st
     );
     assert!(collect_text.contains("collect@4"));
     assert!(!collect_text.contains("<agos_memory_recall>"));
-    let collect_perm = collect
-        .tail_blocks()
-        .iter()
-        .find(|block| block.marker.as_str() == TOOL_PERMISSION_MARKER)
-        .expect("collector tail permission note");
-    assert!(collect_perm.content.contains("forbidden tools: fake_echo"));
+    let collect_perms = tool_permissions_messages(collect);
+    assert_eq!(collect_perms.len(), 1);
+    assert!(collect_perms[0].contains("forbidden tools: fake_echo"));
     let mut tools = collect.tool_names();
     tools.sort();
     assert_eq!(
@@ -200,11 +198,25 @@ fn inv_mem_15_recall_success_injects_authoritative_context_and_internal_tasks_st
             "memory_search",
         ]
     );
-    // Injection happens only in the trailing context block, never canonical history.
+    // MemoryContext is one canonical special block in history (user, special, assistant).
     let snapshot = kernel
         .thread_history(&bot_id, &thread, HistoryQuery::default())
         .unwrap();
-    assert_eq!(snapshot.page.messages.len(), 2);
+    assert_eq!(snapshot.page.messages.len(), 3);
+    let canonical_memory_blocks: Vec<_> = snapshot
+        .page
+        .messages
+        .iter()
+        .flat_map(|message| message.content.iter())
+        .filter_map(|block| match block {
+            ContentBlock::Special(special) if special.kind == SpecialKind::MemoryContext => {
+                Some(special)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(canonical_memory_blocks.len(), 1);
+    assert_eq!(canonical_memory_blocks[0].marker, MEMORY_CONTEXT_MARKER);
     assert!(snapshot.page.messages.iter().all(|message| {
         message.content.iter().all(|block| {
             block
@@ -254,12 +266,7 @@ fn inv_mem_15_empty_memory_short_circuits_without_recall_thread() {
     assert_eq!(bg.call_count("recall"), 0);
     let main_inputs = main.inputs("main");
     assert_eq!(main_inputs.len(), 1);
-    assert!(
-        main_inputs[0]
-            .tail_blocks()
-            .iter()
-            .all(|block| block.marker.as_str() != MEMORY_CONTEXT_MARKER)
-    );
+    assert!(memory_context_bodies(&main_inputs[0]).is_empty());
     assert_eq!(main_inputs[0].system_sections().len(), 1);
     assert_eq!(
         main_inputs[0].system_sections()[0].marker.as_str(),
@@ -349,11 +356,9 @@ fn inv_mem_15_recall_timeout_static_degrades_once_gate_ready_no_retry_and_gate_u
     assert_eq!(handle.pending_gate_id(), None);
     assert_eq!(bg.call_count("recall"), 1);
     let main_inputs = main.inputs("main");
-    let content = main_inputs[0]
-        .tail_blocks()
-        .iter()
-        .find(|block| block.marker.as_str() == MEMORY_CONTEXT_MARKER)
-        .map(|block| block.content.clone())
+    let content = memory_context_bodies(&main_inputs[0])
+        .into_iter()
+        .next()
         .expect("static memory context still injected");
     assert!(content.contains("## F-0001 [facts.md active 2027-01-01 collect pinned=false]"));
     assert!(content.contains("User timezone is UTC+8"));
@@ -404,11 +409,9 @@ fn inv_mem_15_invalid_recall_output_static_degrades_without_retry() {
     assert_eq!(wait_idle(&kernel), IdleStatus::Idle);
     assert_eq!(bg.call_count("recall"), 1);
     let input = &main.inputs("main")[0];
-    let content = input
-        .tail_blocks()
-        .iter()
-        .find(|block| block.marker.as_str() == MEMORY_CONTEXT_MARKER)
-        .map(|block| block.content.clone())
+    let content = memory_context_bodies(input)
+        .into_iter()
+        .next()
         .expect("static context");
     assert!(!content.contains("<agos_recalled_memories>"));
     assert!(content.contains("## F-0001"));
@@ -659,11 +662,9 @@ fn inv_mem_15_tool_continuation_reuses_same_recall_result_per_root_turn() {
     let recalled: Vec<String> = inputs
         .iter()
         .map(|input| {
-            input
-                .tail_blocks()
-                .iter()
-                .find(|block| block.marker.as_str() == MEMORY_CONTEXT_MARKER)
-                .map(|block| block.content.clone())
+            memory_context_bodies(input)
+                .into_iter()
+                .next()
                 .expect("memory block")
         })
         .collect();
@@ -726,12 +727,7 @@ fn inv_mem_15_recall_validates_journal_ref_date_and_turn_hit_and_renders_summary
     assert!(wait_final_text(&kernel, &bot_id, &thread, "second answer"));
     assert_eq!(wait_idle(&kernel), IdleStatus::Idle);
     let main_inputs = main.inputs("main");
-    let content = main_inputs[1]
-        .tail_blocks()
-        .iter()
-        .find(|block| block.marker.as_str() == MEMORY_CONTEXT_MARKER)
-        .map(|block| block.content.clone())
-        .expect("memory context");
+    let content = latest_memory_context_body(&main_inputs[1]).expect("memory context");
     assert!(content.contains(&format!(
         "[{}] first turn summary — prior conclusion",
         journal_ref

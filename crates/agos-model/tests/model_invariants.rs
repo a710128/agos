@@ -32,6 +32,63 @@ fn message(
     )
 }
 
+fn special_message(
+    g: &DeterministicIdGenerator,
+    source: MessageSource,
+    provenance: Provenance,
+    payload: SpecialPayload,
+) -> Message {
+    let block = SpecialBlock::new(payload, provenance).expect("valid special block");
+    Message::from_parts(
+        g.next_message_id(),
+        g.next_thread_id(),
+        source,
+        Some(ItemType::Synthetic),
+        vec![ContentBlock::special(block)],
+        false,
+        "special",
+        None,
+        Timestamp::from_unix_millis(7),
+    )
+}
+
+fn tool_unavailable_message(g: &DeterministicIdGenerator) -> Message {
+    special_message(
+        g,
+        MessageSource::System,
+        Provenance::System,
+        SpecialPayload::ToolUnavailable(ToolUnavailablePayload {
+            status: ToolUnavailableStatus::Unavailable,
+            message: TOOL_UNAVAILABLE_MESSAGE.to_owned(),
+            tools: vec!["missing_tool".to_owned()],
+        }),
+    )
+}
+
+fn memory_context_message(g: &DeterministicIdGenerator, body: &str) -> Message {
+    special_message(
+        g,
+        MessageSource::Memory,
+        Provenance::Memory,
+        SpecialPayload::MemoryContext(MemoryContextPayload {
+            body: body.to_owned(),
+        }),
+    )
+}
+
+fn error_context_message(g: &DeterministicIdGenerator) -> Message {
+    special_message(
+        g,
+        MessageSource::System,
+        Provenance::System,
+        SpecialPayload::ErrorContext(ErrorContextPayload {
+            agos_code: None,
+            message: "boom".to_owned(),
+            retryable: false,
+        }),
+    )
+}
+
 fn assert_no_identity_keys(value: &Value) {
     match value {
         Value::Object(map) => {
@@ -126,34 +183,26 @@ fn inv_mod_1_projection_is_deterministic_and_roles_are_explicit() {
     );
     assert_eq!(ProjectedRole::Assistant.as_str(), "assistant");
 
-    let messages = vec![user, model, synthetic, system_note, tool];
+    let unavailable = tool_unavailable_message(&g);
+    let memory = memory_context_message(&g, "ctx");
+    let messages = vec![
+        user,
+        model,
+        synthetic,
+        system_note,
+        tool,
+        unavailable,
+        memory,
+    ];
     let tools = vec![
         ToolDefinition::new("lookup", json!({"type": "object"}))
             .with_description("Look up a value"),
         ToolDefinition::new("echo", json!({"type": "object"})),
     ];
     let options = ModelOptions::new().with("temperature", 0);
-    let tail = vec![
-        TailBlock::notice(
-            Provenance::System,
-            TOOL_UNAVAILABLE_MARKER,
-            "<agos_tool_unavailable>{}</agos_tool_unavailable>",
-        ),
-        TailBlock::context(
-            Provenance::Memory,
-            MEMORY_CONTEXT_MARKER,
-            "<agos_memory_context>ctx</agos_memory_context>",
-        ),
-    ];
-    let first = assemble_full_input(
-        messages.clone(),
-        tools.clone(),
-        options.clone(),
-        tail.clone(),
-    );
-    let second = assemble_full_input(messages, tools, options, tail);
+    let first = assemble_full_input(messages.clone(), tools.clone(), options.clone());
+    let second = assemble_full_input(messages, tools, options);
     assert_eq!(first.messages(), second.messages());
-    assert_eq!(first.tail_blocks(), second.tail_blocks());
     assert_eq!(first.normalized_json(), second.normalized_json());
     assert_eq!(
         serde_json::to_string(&first.normalized_json()).expect("serialize"),
@@ -175,6 +224,8 @@ fn inv_mod_1_projection_is_deterministic_and_roles_are_explicit() {
             "notice".to_owned(),
             "system".to_owned(),
             "tool result".to_owned(),
+            String::new(),
+            String::new(),
         ]
     );
 
@@ -185,11 +236,26 @@ fn inv_mod_1_projection_is_deterministic_and_roles_are_explicit() {
     assert_eq!(normalized["messages"][2]["role"], json!("user"));
     assert_eq!(normalized["messages"][3]["role"], json!("system"));
     assert_eq!(normalized["messages"][0]["item_type"], json!("user"));
-    assert_eq!(normalized["tail_blocks"][0]["kind"], json!("notice"));
-    assert_eq!(normalized["tail_blocks"][1]["kind"], json!("context"));
+    assert_eq!(normalized["messages"][5]["role"], json!("user"));
     assert_eq!(
-        normalized["tail_blocks"][1]["marker"],
+        normalized["messages"][5]["content"][0]["type"],
+        json!("special")
+    );
+    assert_eq!(
+        normalized["messages"][5]["content"][0]["kind"],
+        json!("ToolUnavailable")
+    );
+    assert_eq!(
+        normalized["messages"][6]["content"][0]["kind"],
+        json!("MemoryContext")
+    );
+    assert_eq!(
+        normalized["messages"][6]["content"][0]["marker"],
         json!("<agos_memory_context>")
+    );
+    assert_eq!(
+        normalized["messages"][6]["content"][0]["payload"],
+        json!({"body": "ctx"})
     );
     assert_eq!(normalized["options"], json!({"temperature": 0}));
     let provenance_preserved = first.messages()[0].content[0].provenance();
@@ -308,7 +374,6 @@ fn inv_mod_3_normalization_ignores_ids_threads_and_timestamps() {
         )],
         vec![],
         ModelOptions::new(),
-        vec![],
     );
     let base = assemble_full_input(
         vec![message(
@@ -320,7 +385,6 @@ fn inv_mod_3_normalization_ignores_ids_threads_and_timestamps() {
         )],
         vec![],
         ModelOptions::new(),
-        vec![],
     );
     assert_ne!(base.fingerprint(), changed.fingerprint());
 
@@ -332,12 +396,10 @@ fn inv_mod_3_normalization_ignores_ids_threads_and_timestamps() {
         .clone()
         .with_options(ModelOptions::new().with("temperature", 1));
     assert_ne!(base.fingerprint(), with_options.fingerprint());
-    let with_tail = base.clone().with_tail_block(TailBlock::notice(
-        Provenance::System,
-        ERROR_CONTEXT_MARKER,
-        "err",
-    ));
-    assert_ne!(base.fingerprint(), with_tail.fingerprint());
+    let mut with_special_messages = base.messages().to_vec();
+    with_special_messages.push(error_context_message(&g));
+    let with_special = base.clone().with_messages(with_special_messages);
+    assert_ne!(base.fingerprint(), with_special.fingerprint());
     let with_system = base.clone().with_system_section(SystemSection::new(
         Provenance::Memory,
         "<agos_memory_usage>",
@@ -378,20 +440,8 @@ fn inv_mod_1_inv_mod_3_system_sections_are_deterministic_ordered_and_id_independ
         SystemSection::new(Provenance::Memory, "<agos_memory_usage>", "usage rules"),
         SystemSection::new(Provenance::System, "second", "second rules"),
     ];
-    let first = ModelInput::new(vec![user_a])
-        .with_system_sections(sections.clone())
-        .with_tail_block(TailBlock::context(
-            Provenance::Memory,
-            MEMORY_CONTEXT_MARKER,
-            "<agos_memory_context>x</agos_memory_context>",
-        ));
-    let second = ModelInput::new(vec![user_b])
-        .with_system_sections(sections.clone())
-        .with_tail_block(TailBlock::context(
-            Provenance::Memory,
-            MEMORY_CONTEXT_MARKER,
-            "<agos_memory_context>x</agos_memory_context>",
-        ));
+    let first = ModelInput::new(vec![user_a]).with_system_sections(sections.clone());
+    let second = ModelInput::new(vec![user_b]).with_system_sections(sections.clone());
     assert_eq!(first.normalized_json(), second.normalized_json());
     assert_eq!(first.fingerprint(), second.fingerprint());
     let normalized = first.normalized_json();
@@ -410,24 +460,13 @@ fn inv_mod_1_inv_mod_3_system_sections_are_deterministic_ordered_and_id_independ
     assert_no_identity_keys(&normalized);
 
     let reversed = ModelInput::new(second.messages().to_vec())
-        .with_system_sections(vec![sections[1].clone(), sections[0].clone()])
-        .with_tail_block(TailBlock::context(
-            Provenance::Memory,
-            MEMORY_CONTEXT_MARKER,
-            "<agos_memory_context>x</agos_memory_context>",
-        ));
+        .with_system_sections(vec![sections[1].clone(), sections[0].clone()]);
     assert_ne!(first.fingerprint(), reversed.fingerprint());
 
-    let changed = ModelInput::new(first.messages().to_vec())
-        .with_system_sections(vec![
-            SystemSection::new(Provenance::Memory, "<agos_memory_usage>", "changed"),
-            sections[1].clone(),
-        ])
-        .with_tail_block(TailBlock::context(
-            Provenance::Memory,
-            MEMORY_CONTEXT_MARKER,
-            "<agos_memory_context>x</agos_memory_context>",
-        ));
+    let changed = ModelInput::new(first.messages().to_vec()).with_system_sections(vec![
+        SystemSection::new(Provenance::Memory, "<agos_memory_usage>", "changed"),
+        sections[1].clone(),
+    ]);
     assert_ne!(first.fingerprint(), changed.fingerprint());
 
     // Marked block rendering is deterministic and uses exact marker wrapping.

@@ -4,7 +4,6 @@ mod support;
 
 use agos_bot::memory::config::MemoryConfig;
 use agos_domain::*;
-use agos_model::*;
 use agos_storage::Storage;
 use agos_thread::*;
 use s5b1_common::{self as common, RoutingDriver, TestReply, noop_collect_json};
@@ -118,11 +117,7 @@ fn inv_mem_15_restart_open_root_static_degrades_and_next_user_turn_runs_gate() {
         "restart continuation must not run recall"
     );
     let recovered_input = &main.inputs("main")[0];
-    let recovered_content = recovered_input
-        .tail_blocks()
-        .iter()
-        .find(|block| block.marker.as_str() == MEMORY_CONTEXT_MARKER)
-        .map(|block| block.content.clone())
+    let recovered_content = common::latest_memory_context_body(recovered_input)
         .expect("static memory context on recovered turn");
     assert!(recovered_content.contains("## F-0001"));
     assert!(recovered_content.contains("User favorite editor is vim"));
@@ -146,12 +141,8 @@ fn inv_mem_15_restart_open_root_static_degrades_and_next_user_turn_runs_gate() {
     assert_eq!(common::wait_idle(&kernel), IdleStatus::Idle);
     assert_eq!(bg.call_count("recall"), 1);
     let new_input = &main.inputs("main")[1];
-    let new_content = new_input
-        .tail_blocks()
-        .iter()
-        .find(|block| block.marker.as_str() == MEMORY_CONTEXT_MARKER)
-        .map(|block| block.content.clone())
-        .expect("memory context on new turn");
+    let new_content =
+        common::latest_memory_context_body(new_input).expect("memory context on new turn");
     assert!(new_content.contains("<agos_recalled_memories>"));
     assert!(new_content.contains("- [F-0001] editor preference"));
     assert!(new_content.contains("## F-0001"));

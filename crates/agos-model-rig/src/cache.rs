@@ -41,8 +41,8 @@ impl CacheDiffLayer {
 /// Provider-order serialized request prefix for cache analysis.
 ///
 /// Layers follow the user-visible prefix order `system -> tools -> messages`.
-/// Each message is its own segment; the trailing TailBlock overlay is the last
-/// message segment. `identity` captures provider/model/options and is a cache
+/// Each canonical projected message is its own segment. `identity` captures
+/// provider/model/options and is a cache
 /// gate, not part of prompt bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderCachePrefix {
@@ -268,8 +268,8 @@ pub fn match_cache_prefix(
 mod tests {
     use super::*;
     use agos_model::{
-        ContentBlock, ItemType, MEMORY_CONTEXT_MARKER, Message, MessageId, MessageSource,
-        ModelOptions, Provenance, StableMarker, SystemSection, TailBlock, ThreadId, Timestamp,
+        ContentBlock, ItemType, MemoryContextPayload, Message, MessageId, MessageSource,
+        ModelOptions, Provenance, SpecialBlock, SpecialPayload, SystemSection, ThreadId, Timestamp,
         ToolDefinition,
     };
     use serde_json::json;
@@ -293,6 +293,27 @@ mod tests {
         )
     }
 
+    fn memory_context_message(id: &str, body: &str) -> Message {
+        let block = SpecialBlock::new(
+            SpecialPayload::MemoryContext(MemoryContextPayload {
+                body: body.to_owned(),
+            }),
+            Provenance::Memory,
+        )
+        .expect("valid memory context");
+        Message::from_parts(
+            MessageId::parse(format!("msg_{id}")).expect("id"),
+            ThreadId::parse("thr_0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b").expect("thread"),
+            MessageSource::Memory,
+            Some(ItemType::Synthetic),
+            vec![ContentBlock::special(block)],
+            false,
+            "",
+            None,
+            Timestamp::from_unix_millis(1),
+        )
+    }
+
     fn sample_input() -> ModelInput {
         ModelInput::new(vec![
             message(
@@ -307,6 +328,7 @@ mod tests {
                 None,
                 "hi",
             ),
+            memory_context_message("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a03", "ctx"),
         ])
         .with_system_sections(vec![SystemSection::new(
             Provenance::Memory,
@@ -323,11 +345,6 @@ mod tests {
                 .with_description("Echo a value"),
         ])
         .with_options(ModelOptions::new().with("temperature", 0.25))
-        .with_tail_blocks(vec![TailBlock::context(
-            Provenance::Memory,
-            StableMarker::new(MEMORY_CONTEXT_MARKER),
-            "<agos_memory_context>ctx</agos_memory_context>",
-        )])
     }
 
     fn prefix(input: &ModelInput) -> ProviderCachePrefix {
@@ -358,7 +375,7 @@ mod tests {
     }
 
     #[test]
-    fn cache_prefix_diff_layers_system_tools_messages_options_model_and_tail() {
+    fn cache_prefix_diff_layers_system_tools_messages_options_model_and_special() {
         // INV-MOD-5: first differing layer stops the prefix; later tokens never hit.
         let base = sample_input();
         let base_prefix = prefix(&base);
@@ -425,6 +442,7 @@ mod tests {
                 None,
                 "hi",
             ),
+            memory_context_message("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a03", "ctx"),
         ]);
         let changed = match_cache_prefix(&base_prefix, &prefix(&history_changed));
         assert_eq!(changed.first_diff_layer, CacheDiffLayer::Messages);
@@ -451,17 +469,28 @@ mod tests {
         assert_eq!(changed.first_diff_layer, CacheDiffLayer::ModelOptions);
         assert_eq!(changed.matched_prefix_bytes, 0);
 
-        // Dynamic tail block change is after canonical messages and does not change system/tools.
-        let mut tail_changed = base.clone();
-        tail_changed = tail_changed.with_tail_blocks(vec![TailBlock::context(
-            Provenance::Memory,
-            StableMarker::new(MEMORY_CONTEXT_MARKER),
-            "<agos_memory_context>different</agos_memory_context>",
-        )]);
-        let tail_prefix = prefix(&tail_changed);
-        assert_eq!(tail_prefix.system, base_prefix.system);
-        assert_eq!(tail_prefix.tools, base_prefix.tools);
-        let changed = match_cache_prefix(&base_prefix, &tail_prefix);
+        // A later canonical MemoryContext special block changes only the
+        // Messages layer after the earlier prefix segments.
+        let mut special_changed = base.clone();
+        special_changed = special_changed.with_messages(vec![
+            message(
+                "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a01",
+                MessageSource::User,
+                Some(ItemType::User),
+                "hello",
+            ),
+            message(
+                "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a02",
+                MessageSource::Model,
+                None,
+                "hi",
+            ),
+            memory_context_message("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a03", "different"),
+        ]);
+        let special_prefix = prefix(&special_changed);
+        assert_eq!(special_prefix.system, base_prefix.system);
+        assert_eq!(special_prefix.tools, base_prefix.tools);
+        let changed = match_cache_prefix(&base_prefix, &special_prefix);
         assert_eq!(changed.first_diff_layer, CacheDiffLayer::Messages);
         assert_eq!(changed.first_diff_segment, Some(2));
         assert_eq!(changed.matched_prefix_segments, 2 + 2);

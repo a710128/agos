@@ -3,7 +3,7 @@
 //! Spec: docs/architecture/models.md
 
 use crate::cancel::CancellationToken;
-use crate::projection::{SystemSection, TailBlock};
+use crate::projection::SystemSection;
 use agos_domain::Message;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -110,28 +110,26 @@ impl ModelOptions {
 /// Provider-neutral model input assembled from canonical Agos messages.
 ///
 /// Input carries canonical messages in chain order, neutral tool definitions,
-/// request options, ordered static system sections, ordered tail blocks, and a
-/// cancellation token. Static system sections and tail blocks are request-only
-/// overlays; they are never canonical messages or thread history. IDs, thread
-/// ownership, timestamps, and other transport metadata remain on the canonical
-/// messages but are excluded from normalized JSON and fingerprints.
+/// request options, ordered static system sections, and a cancellation token.
+/// Static system sections are request-only overlays; they are never canonical
+/// messages or thread history. IDs, thread ownership, timestamps, and other
+/// transport metadata remain on the canonical messages but are excluded from
+/// normalized JSON and fingerprints.
 #[derive(Debug, Clone)]
 pub struct ModelInput {
     messages: Vec<Message>,
     system_sections: Vec<SystemSection>,
-    tail_blocks: Vec<TailBlock>,
     tools: Vec<ToolDefinition>,
     options: ModelOptions,
     cancellation: CancellationToken,
 }
 
 impl ModelInput {
-    /// Construct input from canonical messages with no tools, tail blocks, or options.
+    /// Construct input from canonical messages with no tools or options.
     pub fn new(messages: Vec<Message>) -> Self {
         Self {
             messages,
             system_sections: Vec::new(),
-            tail_blocks: Vec::new(),
             tools: Vec::new(),
             options: ModelOptions::new(),
             cancellation: CancellationToken::new(),
@@ -153,18 +151,6 @@ impl ModelInput {
     /// Append one static system section after existing sections.
     pub fn with_system_section(mut self, system_section: SystemSection) -> Self {
         self.system_sections.push(system_section);
-        self
-    }
-
-    /// Replace the tail blocks.
-    pub fn with_tail_blocks(mut self, tail_blocks: Vec<TailBlock>) -> Self {
-        self.tail_blocks = tail_blocks;
-        self
-    }
-
-    /// Append one tail block after existing tail blocks.
-    pub fn with_tail_block(mut self, tail_block: TailBlock) -> Self {
-        self.tail_blocks.push(tail_block);
         self
     }
 
@@ -194,11 +180,6 @@ impl ModelInput {
     /// Static system sections in provider order.
     pub fn system_sections(&self) -> &[SystemSection] {
         &self.system_sections
-    }
-
-    /// Tail blocks in composer order.
-    pub fn tail_blocks(&self) -> &[TailBlock] {
-        &self.tail_blocks
     }
 
     /// Tool definitions supplied for this input.

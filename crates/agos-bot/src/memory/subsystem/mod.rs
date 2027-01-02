@@ -3,7 +3,7 @@
 //!
 //! Spec: docs/architecture/memory-retrieval.md, docs/architecture/memory-store.md
 
-use crate::memory::collect::{COLLECT_CORRECTION_MARKER, COLLECT_TASK_TAG};
+use crate::memory::collect::COLLECT_TASK_TAG;
 use crate::memory::config::MemoryConfig;
 use crate::memory::evidence::HistorySourceAdapter;
 use crate::memory::queue::{
@@ -12,17 +12,21 @@ use crate::memory::queue::{
 };
 use crate::memory::recall::RECALL_TASK_TAG;
 use crate::memory::render::{
-    ContextMetrics, ContextSize, USAGE_SYSTEM_MARKER, measure_context_size,
-    render_memory_tail_block, usage_system_content,
+    ContextMetrics, ContextSize, USAGE_SYSTEM_MARKER, measure_context_size, render_context,
+    usage_system_content,
 };
 use crate::memory::store::{BotStore, MemoryViewHandle};
 use crate::memory::tools::{HistoryPort, MemoryTools};
-use agos_domain::{BotId, Provenance, RootTurnKey, ThreadId, ThreadOrigin, TurnSettled};
-use agos_model::{StableMarker, SystemSection, TailBlock, render_marked_block};
+use agos_domain::{
+    BotId, ContentBlock, JsonValue, MemoryContextPayload, MessageSource, Provenance, RootTurnKey,
+    SpecialKind, SpecialPayload, ThreadId, ThreadOrigin, TurnSettled,
+};
+use agos_model::{SystemSection, render_marked_block, render_special, render_special_block};
 use agos_thread::{
     BusySnapshot, ContextHook, ExtError, ExtensionRuntime, GateDecision, HistorySource, HookHost,
-    IdleStatus, LifecycleObserver, PreResponseCtx, PreResponseGate, RestoreCtx, TaskContext,
-    ThreadHost, ToolCallRequest, ToolError, ToolExecution, ToolSource, ToolSpec, WorkCounts,
+    IdleStatus, LifecycleObserver, PreResponseCtx, PreResponseGate, RestoreCtx,
+    SpecialBlockProposal, SpecialBoundary, TaskContext, ThreadHost, ToolCallRequest, ToolError,
+    ToolExecution, ToolSource, ToolSpec, WorkCounts,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -99,7 +103,6 @@ pub(super) struct CoreState {
     pub(super) turn_snapshots: BTreeMap<RootTurnKey, TurnMemorySnapshot>,
     pub(super) collect_by_task: BTreeMap<ThreadId, (BotId, u64)>,
     pub(super) tidy_by_task: BTreeMap<ThreadId, (BotId, u64)>,
-    pub(super) corrections: BTreeMap<ThreadId, String>,
     pub(super) busy_pending: usize,
     pub(super) busy_active: usize,
     pub(super) busy_retiring: usize,
@@ -122,7 +125,6 @@ impl CoreState {
             turn_snapshots: BTreeMap::new(),
             collect_by_task: BTreeMap::new(),
             tidy_by_task: BTreeMap::new(),
-            corrections: BTreeMap::new(),
             busy_pending: 0,
             busy_active: 0,
             busy_retiring: 0,
@@ -151,6 +153,92 @@ impl CoreState {
         self.next_job_id = self.next_job_id.saturating_add(1);
         self.next_order = self.next_order.saturating_add(1);
         (id, order)
+    }
+}
+
+/// Build one wake=true synthetic inbox item carrying a single `TaskInstruction`.
+pub(crate) fn task_instruction_item(
+    id: agos_domain::MessageId,
+    task_kind: agos_domain::TaskInstructionKind,
+    task_version: &str,
+    body: String,
+    dedup_key: String,
+    now: agos_domain::Timestamp,
+) -> agos_domain::InboxItem {
+    let block = agos_domain::SpecialBlock::new(
+        SpecialPayload::TaskInstruction(agos_domain::TaskInstructionPayload {
+            task_kind,
+            task_version: task_version.to_owned(),
+            body,
+        }),
+        Provenance::System,
+    )
+    .expect("task instruction special block is valid");
+    let item = agos_domain::InboxItem::from_parts(
+        id,
+        agos_domain::ItemType::Synthetic,
+        agos_domain::Delivery::Steer,
+        true,
+        MessageSource::System,
+        vec![ContentBlock::special(block)],
+        dedup_key,
+        None,
+        now,
+    );
+    agos_domain::validate_special_inbox_item(&item).expect("task instruction inbox item is valid");
+    item
+}
+
+/// Build one wake=true synthetic inbox item carrying a single `Correction`.
+pub(crate) fn correction_item(
+    id: agos_domain::MessageId,
+    previous_error: &str,
+    task_ref: agos_domain::CorrectionTaskRef,
+    correction_attempt: u32,
+    dedup_key: String,
+    now: agos_domain::Timestamp,
+) -> agos_domain::InboxItem {
+    let block = agos_domain::SpecialBlock::new(
+        SpecialPayload::Correction(agos_domain::CorrectionPayload {
+            previous_error: clean_correction_error(previous_error),
+            task_ref,
+            correction_attempt,
+        }),
+        Provenance::System,
+    )
+    .expect("correction special block is valid");
+    let item = agos_domain::InboxItem::from_parts(
+        id,
+        agos_domain::ItemType::Synthetic,
+        agos_domain::Delivery::Steer,
+        true,
+        MessageSource::System,
+        vec![ContentBlock::special(block)],
+        dedup_key,
+        None,
+        now,
+    );
+    agos_domain::validate_special_inbox_item(&item).expect("correction inbox item is valid");
+    item
+}
+
+fn clean_correction_error(error: &str) -> String {
+    let cleaned = error
+        .chars()
+        .map(|ch| match ch {
+            '\n' | '\r' | '\t' => ' ',
+            other if other.is_control() => ' ',
+            other => other,
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let trimmed: String = cleaned.chars().take(360).collect();
+    if trimmed.is_empty() {
+        "validation failed".to_owned()
+    } else {
+        trimmed
     }
 }
 
@@ -240,28 +328,6 @@ struct MemoryContextHook {
 }
 
 impl MemoryContextHook {
-    fn internal_correction(&self, ctx: &agos_thread::WakeCtx) -> Vec<TailBlock> {
-        if !(ctx.task_context.is_internal() || ctx.task_tag.is_some()) {
-            return Vec::new();
-        }
-        let correction = {
-            let state = self
-                .inner
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.corrections.get(&ctx.thread_id).cloned()
-        };
-        match correction {
-            Some(text) => vec![TailBlock::context(
-                Provenance::System,
-                StableMarker::new(COLLECT_CORRECTION_MARKER),
-                text,
-            )],
-            None => Vec::new(),
-        }
-    }
-
     fn is_user_chat(ctx: &agos_thread::WakeCtx) -> bool {
         ctx.task_context.origin == ThreadOrigin::User
             && !ctx.task_context.is_internal()
@@ -270,26 +336,32 @@ impl MemoryContextHook {
 }
 
 impl ContextHook for MemoryContextHook {
-    fn on_wake(&self, ctx: &agos_thread::WakeCtx) -> Vec<TailBlock> {
-        if !Self::is_user_chat(ctx) {
-            // Internal memory tasks keep only their task-local correction
-            // block; every other automated thread gets no main memory context.
-            return self.internal_correction(ctx);
+    fn special_proposals(
+        &self,
+        ctx: &agos_thread::WakeCtx,
+        boundary: SpecialBoundary,
+    ) -> Vec<SpecialBlockProposal> {
+        if boundary != SpecialBoundary::FirstModelRequest || !Self::is_user_chat(ctx) {
+            return Vec::new();
         }
         let Some(snapshot) = self.inner.ensure_turn_snapshot(&ctx.bot_id, &ctx.root) else {
             return Vec::new();
         };
-        let Some(content) = snapshot.content else {
+        let Some(body) = snapshot.content else {
             return Vec::new();
         };
-        if let Some(size) = snapshot.size {
-            self.inner.context_metrics.record(&ctx.bot_id, size);
-        }
-        vec![TailBlock::context(
-            Provenance::Memory,
-            StableMarker::new(agos_model::MEMORY_CONTEXT_MARKER),
-            content,
-        )]
+        let metadata = JsonValue::Object(BTreeMap::from([(
+            "context_root".to_owned(),
+            JsonValue::String(ctx.root.trigger_message_id.as_str().to_owned()),
+        )]));
+        vec![
+            SpecialBlockProposal::new(
+                MessageSource::Memory,
+                Provenance::Memory,
+                SpecialPayload::MemoryContext(MemoryContextPayload { body }),
+            )
+            .with_metadata(metadata),
+        ]
     }
 
     fn system_sections(&self, ctx: &agos_thread::WakeCtx) -> Vec<SystemSection> {
@@ -308,6 +380,33 @@ impl ContextHook for MemoryContextHook {
             match state.bots.get(&ctx.bot_id) {
                 Some(slot) if !slot.deleted => {}
                 _ => return Vec::new(),
+            }
+        }
+        // Overall observation: one record per User-origin main chat model
+        // request carrying one or more historical canonical MemoryContext blocks.
+        if Self::is_user_chat(ctx) {
+            let mut carried: Option<ContextSize> = None;
+            for message in ctx.history.iter_messages() {
+                for block in &message.content {
+                    if let ContentBlock::Special(special) = block
+                        && special.kind == SpecialKind::MemoryContext
+                        && let Ok(rendered) = render_special(special)
+                    {
+                        let size = measure_context_size(&rendered);
+                        match &mut carried {
+                            Some(total) => {
+                                total.lines = total.lines.saturating_add(size.lines);
+                                total.chars = total.chars.saturating_add(size.chars);
+                                total.estimated_tokens =
+                                    total.estimated_tokens.saturating_add(size.estimated_tokens);
+                            }
+                            None => carried = Some(size),
+                        }
+                    }
+                }
+            }
+            if let Some(size) = carried {
+                self.inner.context_metrics.record(&ctx.bot_id, size);
             }
         }
         // Static usage is identical for every Thread whenever memory is
@@ -504,9 +603,18 @@ impl Inner {
         };
         let view = view_handle.snapshot();
         let today = self.date_now();
-        let content =
-            render_memory_tail_block(&view, &config, &today, recall.as_ref()).map(|b| b.content);
-        let size = content.as_deref().map(measure_context_size);
+        let content = render_context(&view, &config, &today, recall.as_ref());
+        let size = content.as_deref().and_then(|body| {
+            let payload = MemoryContextPayload {
+                body: body.to_owned(),
+            };
+            render_special_block(
+                SpecialKind::MemoryContext,
+                &SpecialPayload::MemoryContext(payload),
+            )
+            .ok()
+            .map(|rendered| measure_context_size(&rendered))
+        });
         let snapshot = TurnMemorySnapshot {
             bot_id: bot_id.clone(),
             content,

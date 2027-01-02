@@ -5,8 +5,8 @@
 use crate::error::driver_error;
 use agos_model::{
     ContentBlock, FinishReason, Message, MessageSource, ModelError, ModelInput, ModelOptions,
-    ProjectedRole, Provenance, SystemSection, TailBlock, ToolDefinition, projected_role,
-    render_marked_block, render_special_block, validate_special_message,
+    ProjectedRole, Provenance, SystemSection, ToolDefinition, projected_role, render_marked_block,
+    render_special_block, validate_special_message,
 };
 use rig_core::completion::{
     CachePoint, CompletionRequest, FinishReason as RigFinishReason, Message as RigMessage,
@@ -22,10 +22,10 @@ use serde_json::{Map, Value};
 ///
 /// Canonical messages map one-to-one via [`projected_role`]. Static system
 /// sections are rendered in order, joined with a blank line, and prepended as
-/// one leading system message before all canonical messages. Tail blocks are
-/// rendered after all canonical messages as one trailing user-role overlay in
-/// composer order. The input is never mutated. Validation failures are hard
-/// non-retryable driver errors.
+/// one leading system message before all canonical messages; special blocks
+/// are canonical messages projected at their history position as user content.
+/// The input is never mutated. Validation failures are hard non-retryable
+/// driver errors.
 pub(crate) fn input_to_rig_request(input: &ModelInput) -> Result<CompletionRequest, ModelError> {
     if input.messages().is_empty() {
         return Err(driver_error(
@@ -43,7 +43,6 @@ pub(crate) fn input_to_rig_request(input: &ModelInput) -> Result<CompletionReque
     for message in input.messages() {
         rig_messages.push(message_to_rig(message)?);
     }
-    append_tail_blocks(&mut rig_messages, input.tail_blocks());
 
     let Some(prompt) = rig_messages.pop() else {
         return Err(driver_error(
@@ -85,44 +84,6 @@ fn render_system_sections(sections: &[SystemSection]) -> Option<String> {
         }
     }
     (!parts.is_empty()).then(|| parts.join("\n\n"))
-}
-
-fn append_tail_blocks(messages: &mut Vec<RigMessage>, blocks: &[TailBlock]) {
-    let mut content = Vec::new();
-    for block in blocks {
-        let rendered = render_tail_block(block);
-        if !rendered.is_empty() {
-            content.push(UserContent::text(rendered));
-        }
-    }
-    if !content.is_empty() {
-        messages.push(RigMessage::User { content });
-    }
-}
-
-/// Render one tail block deterministically, preserving its marker and content.
-///
-/// Content that already contains its marker is used unchanged. A marker of the
-/// form `<name>` wraps content that does not yet carry it with a matching
-/// closing tag; any other non-empty marker is prefixed on its own line. Empty
-/// content still emits the marker wrapper as before.
-fn render_tail_block(block: &TailBlock) -> String {
-    let marker = block.marker.as_str();
-    let content = block.content.as_str();
-    if marker.is_empty() {
-        return content.to_owned();
-    }
-    if content.is_empty() {
-        if let Some(inner) = marker
-            .strip_prefix('<')
-            .and_then(|rest| rest.strip_suffix('>'))
-            .filter(|inner| !inner.is_empty() && !inner.chars().any(char::is_whitespace))
-        {
-            return format!("{marker}\n</{inner}>");
-        }
-        return marker.to_owned();
-    }
-    render_marked_block(marker, content)
 }
 
 fn message_to_rig(message: &Message) -> Result<RigMessage, ModelError> {
@@ -383,8 +344,7 @@ pub(crate) fn usage_to_json(usage: &Usage) -> Option<Value> {
 mod tests {
     use super::*;
     use agos_model::{
-        ERROR_CONTEXT_MARKER, ItemType, MEMORY_CONTEXT_MARKER, MessageId, ModelOptions, ThreadId,
-        Timestamp, ToolCallId, fingerprint,
+        ItemType, MessageId, ModelOptions, ThreadId, Timestamp, ToolCallId, fingerprint,
     };
     use rig_core::completion::FinishReason as RigFinishReason;
     use serde_json::json;
@@ -414,6 +374,26 @@ mod tests {
             item_type,
             content,
             true,
+            format!("dedup-{id}"),
+            None,
+            Timestamp::from_unix_millis(1),
+        )
+    }
+
+    fn special_message(
+        id: &str,
+        source: MessageSource,
+        provenance: Provenance,
+        payload: agos_model::SpecialPayload,
+    ) -> Message {
+        let block = agos_model::SpecialBlock::new(payload, provenance).expect("valid special");
+        Message::from_parts(
+            message_id(id),
+            thread_id(),
+            source,
+            Some(ItemType::Synthetic),
+            vec![ContentBlock::special(block)],
+            false,
             format!("dedup-{id}"),
             None,
             Timestamp::from_unix_millis(1),
@@ -501,6 +481,34 @@ mod tests {
                     Provenance::User,
                 )],
             ),
+            special_message(
+                "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a07",
+                MessageSource::System,
+                Provenance::System,
+                agos_model::SpecialPayload::ErrorContext(agos_model::ErrorContextPayload {
+                    agos_code: None,
+                    message: "boom".to_owned(),
+                    retryable: false,
+                }),
+            ),
+            special_message(
+                "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a08",
+                MessageSource::Memory,
+                Provenance::Memory,
+                agos_model::SpecialPayload::MemoryContext(agos_model::MemoryContextPayload {
+                    body: "ctx".to_owned(),
+                }),
+            ),
+            special_message(
+                "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a09",
+                MessageSource::System,
+                Provenance::System,
+                agos_model::SpecialPayload::TaskInstruction(agos_model::TaskInstructionPayload {
+                    task_kind: agos_model::TaskInstructionKind::Recall,
+                    task_version: "recall@2".to_owned(),
+                    body: "do the task".to_owned(),
+                }),
+            ),
         ])
         .with_tools(vec![
             ToolDefinition::new("lookup", json!({"type": "object"}))
@@ -513,19 +521,10 @@ mod tests {
                 .with("max_tokens", 128)
                 .with("top_p", 0.9),
         )
-        .with_tail_blocks(vec![
-            TailBlock::notice(Provenance::System, ERROR_CONTEXT_MARKER, "boom"),
-            TailBlock::context(
-                Provenance::Memory,
-                MEMORY_CONTEXT_MARKER,
-                "<agos_memory_context>ctx</agos_memory_context>",
-            ),
-            TailBlock::context(Provenance::System, "task-instruction", "do the task"),
-        ])
     }
 
     #[test]
-    fn inv_mod_1_inv_mod_3_input_conversion_maps_roles_blocks_tools_options_and_tail_blocks() {
+    fn inv_mod_1_inv_mod_3_input_conversion_maps_roles_blocks_tools_options_and_special_blocks() {
         // INV-MOD-1, INV-MOD-3: conversion is deterministic, keyed only on
         // model-visible fields, and never mutates the canonical input.
         let input = sample_input();
@@ -533,7 +532,7 @@ mod tests {
         let fingerprint_before = fingerprint(&input);
 
         let request = input_to_rig_request(&input).expect("conversion succeeds");
-        assert_eq!(request.chat_history.len(), 7);
+        assert_eq!(request.chat_history.len(), 9);
 
         match &*request.chat_history[0] {
             RigMessage::System { content } => assert_eq!(content, "sys-asys-b"),
@@ -599,18 +598,35 @@ mod tests {
         }
         match &*request.chat_history[6] {
             RigMessage::User { content } => {
-                assert_eq!(content.len(), 3);
+                assert_eq!(content.len(), 1);
                 assert_eq!(
                     content[0].as_text(),
-                    Some("<agos_error_context>\nboom\n</agos_error_context>")
+                    Some(
+                        "<agos_error_context>\n{\"agos_code\":null,\"message\":\"boom\",\"retryable\":false}\n</agos_error_context>"
+                    )
                 );
-                assert_eq!(
-                    content[1].as_text(),
-                    Some("<agos_memory_context>ctx</agos_memory_context>")
-                );
-                assert_eq!(content[2].as_text(), Some("task-instruction\ndo the task"));
             }
-            other => panic!("expected trailing tail-block message, got {other:?}"),
+            other => panic!("expected error-context user message, got {other:?}"),
+        }
+        match &*request.chat_history[7] {
+            RigMessage::User { content } => {
+                assert_eq!(content.len(), 1);
+                assert_eq!(
+                    content[0].as_text(),
+                    Some("<agos_memory_context>\nctx\n</agos_memory_context>")
+                );
+            }
+            other => panic!("expected memory-context user message, got {other:?}"),
+        }
+        match &*request.chat_history[8] {
+            RigMessage::User { content } => {
+                assert_eq!(content.len(), 1);
+                assert_eq!(
+                    content[0].as_text(),
+                    Some("<agos_memory_recall>\ndo the task\n</agos_memory_recall>")
+                );
+            }
+            other => panic!("expected task-instruction user message, got {other:?}"),
         }
 
         assert_eq!(request.temperature, Some(0.25));
@@ -638,10 +654,9 @@ mod tests {
     }
 
     #[test]
-    fn inv_mod_1_system_sections_render_as_ordered_merged_system_prefix_and_keep_tail_overlay() {
+    fn inv_mod_1_system_sections_render_as_ordered_merged_system_prefix() {
         // INV-MOD-1: static system sections render deterministically before
-        // canonical messages in order, merged into one system message, while
-        // tail blocks remain the trailing user overlay.
+        // canonical messages in order, merged into one leading system message.
         use agos_model::SystemSection;
         let input = ModelInput::new(vec![message(
             "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a11",
@@ -653,14 +668,9 @@ mod tests {
             SystemSection::new(Provenance::Memory, "<agos_memory_usage>", "usage rules"),
             SystemSection::new(Provenance::System, "", "plain section"),
             SystemSection::new(Provenance::System, "<empty>", ""),
-        ])
-        .with_tail_blocks(vec![TailBlock::context(
-            Provenance::Memory,
-            MEMORY_CONTEXT_MARKER,
-            "<agos_memory_context>ctx</agos_memory_context>",
-        )]);
+        ]);
         let request = input_to_rig_request(&input).expect("conversion");
-        assert_eq!(request.chat_history.len(), 3);
+        assert_eq!(request.chat_history.len(), 2);
         match &*request.chat_history[0] {
             RigMessage::System { content } => assert_eq!(
                 content,
@@ -671,13 +681,6 @@ mod tests {
         match &*request.chat_history[1] {
             RigMessage::User { content } => assert_eq!(content[0].as_text(), Some("hello")),
             other => panic!("expected canonical user message, got {other:?}"),
-        }
-        match &*request.chat_history[2] {
-            RigMessage::User { content } => assert_eq!(
-                content[0].as_text(),
-                Some("<agos_memory_context>ctx</agos_memory_context>")
-            ),
-            other => panic!("expected trailing tail-block user message, got {other:?}"),
         }
         assert_eq!(request.cache_points, vec![CachePoint::System]);
         let again = input_to_rig_request(&input).expect("conversion repeats");

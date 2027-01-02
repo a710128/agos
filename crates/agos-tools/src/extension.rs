@@ -7,14 +7,14 @@ use crate::error;
 use crate::runtime::ToolRuntime;
 use crate::unavailable;
 use agos_domain::{
-    BotId, ContentBlock, JobStatus, JobType, JsonValue, MessageId, ThreadId, Timestamp, ToolCallId,
-    TurnId, TurnOutcome, TurnSettled,
+    BotId, ContentBlock, JobStatus, JobType, JsonValue, MessageId, MessageSource, Provenance,
+    SpecialBlock, SpecialPayload, ThreadId, Timestamp, ToolCallId, TurnId, TurnOutcome,
+    TurnSettled,
 };
-use agos_model::TailBlock;
 use agos_thread::{
     BusySnapshot, ContextHook, ExtError, ExtensionRuntime, IdleStatus, LifecycleObserver,
-    OpaqueRow, RestoreCtx, RestoredJob, RestoredToolCall, ToolError, WakeCtx, WakeInput,
-    WorkCounts,
+    OpaqueRow, RestoreCtx, RestoredJob, RestoredToolCall, SpecialBlockProposal, SpecialBoundary,
+    ToolError, WakeCtx, WakeInput, WorkCounts,
 };
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -203,14 +203,37 @@ fn rows_from_ledger(runtime: &ToolRuntime, ctx: &RestoreCtx) -> Result<Vec<Opaqu
 }
 
 impl ContextHook for ToolRuntime {
-    fn on_wake(&self, ctx: &WakeCtx) -> Vec<TailBlock> {
-        let available = self.available_tool_names();
-        match unavailable::tool_unavailable_notice_for_history(&ctx.history, |name| {
-            available.contains(name)
-        }) {
-            Some(block) => vec![block],
-            None => Vec::new(),
+    fn special_proposals(
+        &self,
+        ctx: &WakeCtx,
+        boundary: SpecialBoundary,
+    ) -> Vec<SpecialBlockProposal> {
+        if !matches!(
+            boundary,
+            SpecialBoundary::FirstModelRequest
+                | SpecialBoundary::ForkInit
+                | SpecialBoundary::RestartRecovery
+        ) {
+            return Vec::new();
         }
+        let available = self.available_tool_names();
+        let Some(payload) =
+            unavailable::tool_unavailable_payload_for_history(&ctx.history, |name| {
+                available.contains(name)
+            })
+        else {
+            return Vec::new();
+        };
+        let block =
+            match SpecialBlock::new(SpecialPayload::ToolUnavailable(payload), Provenance::System) {
+                Ok(block) => block,
+                Err(_) => return Vec::new(),
+            };
+        vec![SpecialBlockProposal::new(
+            MessageSource::System,
+            Provenance::System,
+            block.payload,
+        )]
     }
 }
 

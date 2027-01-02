@@ -370,7 +370,6 @@ impl Inner {
                 if let Some(item) = state.collect_by_task.remove(thread_id) {
                     collect_ref = Some(item);
                 }
-                state.corrections.remove(thread_id);
                 state
                     .turn_snapshots
                     .retain(|root, _| &root.thread_id != thread_id);
@@ -524,7 +523,6 @@ impl Inner {
             state.turn_snapshots.clear();
             state.collect_by_task.clear();
             state.tidy_by_task.clear();
-            state.corrections.clear();
             for (_, mut slot) in std::mem::take(&mut state.bots) {
                 slot.deleted = true;
                 if let Some(job) = slot.tidy_job.take() {

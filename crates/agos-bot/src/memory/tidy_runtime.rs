@@ -5,19 +5,19 @@
 
 use crate::memory::batch::{Batch, BatchActor, StatePatch, mechanical_shard_ops};
 use crate::memory::journal;
+use crate::memory::prompts::TIDY_PROMPT_VERSION;
 use crate::memory::queue::{BusySlot, ParkedTidy, TIDY_TASK_TAG, TidyJob, TidyStage};
 use crate::memory::recall::final_reply_text;
 use crate::memory::state::{TidyRun, TidyState, TidyUnit};
 use crate::memory::store::BotStore;
-use crate::memory::subsystem::Inner;
+use crate::memory::subsystem::{Inner, correction_item, task_instruction_item};
 use crate::memory::tidy::{
-    build_instruction, build_unit_context, correction_instruction, local_date_for,
-    next_local_day_ms, next_tidy_check_ms, next_unit, parse_output, previous_date,
-    snapshot_max_id_from_next_ids, tidy_budgets, tidy_due,
+    build_instruction, build_unit_context, local_date_for, next_local_day_ms, next_tidy_check_ms,
+    next_unit, parse_output, previous_date, snapshot_max_id_from_next_ids, tidy_budgets, tidy_due,
 };
 use agos_domain::{
-    BotId, ContentBlock, Delivery, InboxItem, ItemType, MessageSource, Provenance, TaskTag,
-    ThreadId, ThreadOrigin, Timestamp, TurnOutcome, TurnSettled,
+    BotId, CorrectionTaskRef, TaskInstructionKind, TaskTag, ThreadId, ThreadOrigin, Timestamp,
+    TurnOutcome, TurnSettled,
 };
 use agos_thread::{
     Durability, ForkOptions, Ownership, PriorityPolicy, TaskOrigin, TaskSpec, ToolPolicy, WakeInput,
@@ -252,16 +252,7 @@ impl Inner {
             if let Some(timer) = timer {
                 timers.push(timer);
             }
-            let task_ids_for_job: Vec<ThreadId> = state
-                .tidy_by_task
-                .iter()
-                .filter(|(_, (bot, _))| bot == bot_id)
-                .map(|(task, _)| task.clone())
-                .collect();
             state.tidy_by_task.retain(|_, (bot, _)| bot != bot_id);
-            for task in &task_ids_for_job {
-                state.corrections.remove(task);
-            }
             if let Some(job) = job {
                 if let Some(task) = job.task_thread {
                     tasks.push(task);
@@ -275,7 +266,6 @@ impl Inner {
             }
             for task in tasks.iter() {
                 state.tidy_by_task.remove(task);
-                state.corrections.remove(task);
             }
             if had_parked {
                 state.parked = state.parked.saturating_sub(1);
@@ -299,7 +289,6 @@ impl Inner {
             let Some((bot_id, job_id)) = state.tidy_by_task.get(&task_thread).cloned() else {
                 return;
             };
-            state.corrections.remove(&task_thread);
             if state.shutting_down {
                 return;
             }
@@ -610,7 +599,6 @@ impl Inner {
                     state
                         .tidy_by_task
                         .insert(task_thread.clone(), (bot_id.clone(), job_id));
-                    state.corrections.remove(&task_thread);
                     self.cv.notify_all();
                     true
                 } else {
@@ -626,15 +614,12 @@ impl Inner {
             return;
         }
         let now = self.host.now();
-        let item = InboxItem::from_parts(
+        let item = task_instruction_item(
             self.host.ids().next_message_id(),
-            ItemType::Synthetic,
-            Delivery::Steer,
-            true,
-            MessageSource::System,
-            vec![ContentBlock::text(instruction, Provenance::System)],
+            TaskInstructionKind::Tidy,
+            TIDY_PROMPT_VERSION,
+            instruction,
             format!("tidy:{}:{}:{}", bot_id.as_str(), job_id, run.unit_seq),
-            None,
             now,
         );
         if let Err(error) = self.host.wake_thread(&task_thread, WakeInput::new(item)) {
@@ -918,7 +903,6 @@ impl Inner {
         {
             let mut state = self.lock_state();
             state.tidy_by_task.remove(task_thread);
-            state.corrections.remove(task_thread);
             self.cv.notify_all();
         }
         let _ = self.host.retire_thread(task_thread);
@@ -937,7 +921,7 @@ impl Inner {
         context: Option<&crate::memory::tidy::TidyUnitContext>,
         error: String,
     ) {
-        let (corrections, can_correct, unit_seq) = {
+        let (corrections, can_correct, unit_seq, root_turn_id) = {
             let state = self.lock_state();
             let Some(slot) = state.bots.get(bot_id) else {
                 return;
@@ -947,7 +931,11 @@ impl Inner {
             };
             let corrections = job.corrections;
             let can_correct = corrections < self.config.collector_max_corrections;
-            (corrections, can_correct, job.active_unit_seq)
+            let root_turn_id = match &job.stage {
+                TidyStage::ResultReady { settled, .. } => settled.turn_ids.first().cloned(),
+                _ => None,
+            };
+            (corrections, can_correct, job.active_unit_seq, root_turn_id)
         };
         if !can_correct || context.is_none() {
             let reason = if can_correct {
@@ -961,8 +949,8 @@ impl Inner {
         let Some(context) = context else {
             return;
         };
-        let _ = active_unit;
-        let correction = correction_instruction(&error, context, unit_seq);
+        let _ = (active_unit, context, unit_seq);
+        let root_turn_id = root_turn_id.unwrap_or_else(|| self.host.ids().next_turn_id());
         let next_corrections = corrections.saturating_add(1);
         let updated = self.update_tidy_job(bot_id, job_id, |job| {
             job.corrections = next_corrections;
@@ -975,25 +963,21 @@ impl Inner {
             return;
         }
         {
-            let mut state = self.lock_state();
-            state
-                .corrections
-                .insert(task_thread.clone(), correction.clone());
+            let state = self.lock_state();
             self.cv.notify_all();
+            drop(state);
         }
         let now = self.host.now();
-        let item = InboxItem::from_parts(
+        let item = correction_item(
             self.host.ids().next_message_id(),
-            ItemType::Synthetic,
-            Delivery::Steer,
-            true,
-            MessageSource::System,
-            vec![ContentBlock::text(
-                "Correction requested; apply the correction context block above.",
-                Provenance::System,
-            )],
+            &error,
+            CorrectionTaskRef {
+                root_turn_id,
+                thread_id: task_thread.clone(),
+                task_tag: Some(TaskTag::new(TIDY_TASK_TAG)),
+            },
+            next_corrections,
             format!("tidy:correction:{}:{}", job_id, next_corrections),
-            None,
             now,
         );
         if let Err(error) = self.host.wake_thread(task_thread, WakeInput::new(item)) {
@@ -1016,7 +1000,6 @@ impl Inner {
         {
             let mut state = self.lock_state();
             state.tidy_by_task.remove(task_thread);
-            state.corrections.remove(task_thread);
             if let Some(slot) = state.bots.get_mut(bot_id)
                 && let Some(job) = slot.tidy_job.as_mut()
                 && job.id == job_id
@@ -1186,12 +1169,10 @@ impl Inner {
             if let Some(task_thread) = job.task_thread.clone() {
                 tasks.push(task_thread.clone());
                 state.tidy_by_task.remove(&task_thread);
-                state.corrections.remove(&task_thread);
             }
             if let Some(task) = task {
                 tasks.push(task.clone());
                 state.tidy_by_task.remove(&task);
-                state.corrections.remove(&task);
             }
             let task_ids: Vec<ThreadId> = state
                 .tidy_by_task
@@ -1201,7 +1182,6 @@ impl Inner {
                 .collect();
             for task_id in task_ids {
                 state.tidy_by_task.remove(&task_id);
-                state.corrections.remove(&task_id);
             }
             let target_date = job
                 .run
@@ -1311,7 +1291,6 @@ impl Inner {
             if let Some(tid) = job.task_thread {
                 task = Some(tid.clone());
                 state.tidy_by_task.remove(&tid);
-                state.corrections.remove(&tid);
             }
             self.cv.notify_all();
         }
@@ -1341,7 +1320,6 @@ impl Inner {
             state.dec_busy(job.busy);
             if let Some(tid) = job.task_thread {
                 state.tidy_by_task.remove(&tid);
-                state.corrections.remove(&tid);
             }
             if had_parked {
                 state.parked = state.parked.saturating_sub(1);
@@ -1370,7 +1348,6 @@ impl Inner {
             if let Some(tid) = job.task_thread {
                 task = Some(tid.clone());
                 state.tidy_by_task.remove(&tid);
-                state.corrections.remove(&tid);
             }
             self.cv.notify_all();
         }

@@ -524,8 +524,8 @@ pub(crate) fn provider_tool_name(name: &str) -> String {
 
 /// Adapt a canonical `ModelInput` to the provider-visible boundary.
 ///
-/// Preserves every `ModelInput` field (messages, static system sections, tail
-/// blocks, options, cancellation) while rewriting declared tool names and
+/// Preserves every `ModelInput` field (messages, static system sections,
+/// options, cancellation) while rewriting declared tool names and
 /// historical tool-call/tool-result names to the same provider-safe aliases.
 /// Returns the adapted input and an alias -> canonical map for mapping returned
 /// model tool-call events back to canonical kernel names.
@@ -556,7 +556,6 @@ pub(crate) fn adapt_provider_input(input: &ModelInput) -> (ModelInput, HashMap<S
         .collect();
     let adapted = ModelInput::new(messages)
         .with_system_sections(input.system_sections().to_vec())
-        .with_tail_blocks(input.tail_blocks().to_vec())
         .with_tools(tools)
         .with_options(input.options().clone())
         .with_cancellation(input.cancellation().clone());

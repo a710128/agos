@@ -11,7 +11,7 @@ use crate::memory::model::{EntryId, EntryOrigin, PagePath};
 use crate::memory::prompts::{
     COLLECT_PROMPT_VERSION, RECALL_PROMPT_VERSION, TIDY_PROMPT_VERSION, USAGE_PROMPT_VERSION,
 };
-use crate::memory::render::{RecallItem, RecallResult, render_context, render_memory_tail_block};
+use crate::memory::render::{RecallItem, RecallResult, render_context};
 use crate::memory::store::{BotStore, MemoryView, memory_root_for};
 use crate::memory::tools::{
     HistoryPort, HistoryPortError, MEMORY_TOOL_NAMES, MemoryTools, TOOL_MEMORY_LIST,
@@ -22,7 +22,7 @@ use agos_domain::{
     JsonValue, LogicalHistory, Message, MessageId, MessageSource, Provenance, RootTurnKey,
     ThreadId, Timestamp, filter_history,
 };
-use agos_model::{MEMORY_CONTEXT_MARKER, TailBlockKind};
+use agos_model::{MEMORY_CONTEXT_MARKER, render_special_block};
 use agos_thread::{
     Ownership, TaskContext, ToolCallRequest, ToolExecution, ToolName, ToolPolicy, ToolSource,
     Waitability,
@@ -1282,11 +1282,11 @@ fn render_order_budget_determinism_and_no_canonical_write_inv_mem_18() {
     assert_eq!(snapshot_tree(&root2), before_files);
     assert!(!rendered.contains(&fixture2.home.path().to_string_lossy().into_owned()));
     assert!(!rendered.contains("<memory_usage>"));
+    assert!(!rendered.contains(MEMORY_CONTEXT_MARKER));
     let positions = [
         rendered.find("<memory_rules>").unwrap(),
         rendered.find("<agos_recalled_memories>").unwrap(),
         rendered.find("<memory_index>").unwrap(),
-        rendered.find("</agos_memory_context>").unwrap(),
     ];
     assert!(
         positions.windows(2).all(|pair| pair[0] < pair[1]),
@@ -1439,13 +1439,24 @@ fn render_sharded_sections_include_full_entry_bodies_inv_mem_18() {
         1,
         "only the index memory section may appear (usage is a static system section)"
     );
-    let block =
-        render_memory_tail_block(&store.view(), &MemoryConfig::default(), "2027-01-01", None)
-            .expect("tail block");
-    assert_eq!(block.kind, TailBlockKind::Context);
-    assert_eq!(block.marker.as_str(), MEMORY_CONTEXT_MARKER);
+    let payload = agos_domain::MemoryContextPayload {
+        body: rendered.clone(),
+    };
+    let rendered_block = render_special_block(
+        agos_domain::SpecialKind::MemoryContext,
+        &agos_domain::SpecialPayload::MemoryContext(payload.clone()),
+    )
+    .expect("memory context special render");
+    let block = agos_domain::SpecialBlock::new(
+        agos_domain::SpecialPayload::MemoryContext(payload),
+        Provenance::Memory,
+    )
+    .expect("memory context special block");
+    assert_eq!(block.kind, agos_domain::SpecialKind::MemoryContext);
+    assert_eq!(block.marker, MEMORY_CONTEXT_MARKER);
     assert_eq!(block.provenance, Provenance::Memory);
-    assert!(block.content.contains(MEMORY_CONTEXT_MARKER));
+    assert_eq!(rendered_block.matches(MEMORY_CONTEXT_MARKER).count(), 1);
+    assert!(rendered_block.contains(&rendered));
 }
 
 #[test]

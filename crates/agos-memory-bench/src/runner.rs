@@ -433,22 +433,7 @@ impl ModelDriver for ForkAwareDriver {
 }
 
 fn input_is_internal_memory_task(input: &ModelInput) -> bool {
-    let mut text = String::new();
-    for block in input.tail_blocks() {
-        text.push_str(&block.content);
-        text.push('\n');
-    }
-    for message in input.messages() {
-        for block in &message.content {
-            if let agos_domain::ContentBlock::Text { text: content, .. } = block {
-                text.push_str(content);
-                text.push('\n');
-            }
-        }
-    }
-    text.contains("<agos_memory_recall>")
-        || text.contains("<agos_memory_collect>")
-        || text.contains("<agos_memory_tidy>")
+    crate::memory::input_internal_task_kind(input).is_some()
 }
 
 struct RunState {

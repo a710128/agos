@@ -9,6 +9,9 @@ impl Thread {
         self: &Arc<Self>,
         item: InboxItem,
     ) -> Result<InboxItem, InboxError> {
+        if special::validate_inbox_special(&item).is_err() {
+            return Err(InboxError::Conflict);
+        }
         let (stored, inserted, batch) = {
             let mut state = self
                 .state
@@ -230,6 +233,7 @@ impl Thread {
             let mut events = Vec::new();
             let mut messages = Vec::new();
             let mut delivered_ids = Vec::new();
+            let mut active_message_ids = Vec::new();
             let ids: Vec<MessageId> = selected.iter().map(|item| item.id.clone()).collect();
             let items = match state.inbox.take_pending(&ids) {
                 Ok(items) => items,
@@ -247,13 +251,13 @@ impl Thread {
                     item.metadata.clone(),
                     item.created_at,
                 );
-                if item.item_type == agos_domain::ItemType::User
-                    && let Some(error) = state.pending_error_for_user.take()
-                {
-                    state.error_context = Some((message.id.clone(), error));
+                if agos_domain::validate_special_message(&message).is_err() {
+                    continue;
                 }
+                let is_user = item.item_type == ItemType::User;
                 messages.push(message.clone());
                 delivered_ids.push(message.id.clone());
+                active_message_ids.push(message.id.clone());
                 events.push(self.event(
                     now,
                     EventPayload::InboxDelivered(InboxDeliveredPayload {
@@ -262,12 +266,30 @@ impl Thread {
                         message: message.clone(),
                     }),
                 ));
+                if is_user
+                    && let Some(error) = state.pending_error_for_user.take()
+                    && let Ok(context_message) = special::build_special_message(
+                        &self.id,
+                        self.host.ids().next_message_id(),
+                        MessageSource::System,
+                        Provenance::System,
+                        SpecialPayload::ErrorContext(special::error_context_payload(&error)),
+                        false,
+                        "",
+                        None,
+                        now,
+                    )
+                {
+                    active_message_ids.push(context_message.id.clone());
+                    messages.push(context_message.clone());
+                    events.push(self.event(now, EventPayload::MessageAppended(context_message)));
+                }
             }
             let batch = self.seal_durable(&mut state, events, messages);
             let active = ActiveRoot {
                 root: root.clone(),
                 turn_ids: Vec::new(),
-                message_ids: delivered_ids.clone(),
+                message_ids: active_message_ids,
                 tool_call_ids: Vec::new(),
                 final_reply_message_id: None,
                 started_at: now,

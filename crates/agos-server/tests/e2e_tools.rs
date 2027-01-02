@@ -1,7 +1,9 @@
 #![allow(missing_docs)]
 mod common;
 
-use agos_domain::{ContentBlock, MessageSource};
+use agos_domain::{
+    ContentBlock, MessageSource, SpecialKind, SpecialPayload, ToolUnavailableStatus,
+};
 use agos_model::{ModelDriver, ToolDefinition};
 use agos_protocol::ThreadGetParams;
 use agos_tools::fakes::{FakeGate, FakeShell, FakeSubagent, register_fake_echo};
@@ -162,23 +164,22 @@ fn inv_thr_4_background_conversion_notification_and_completion() {
             Some(TIMEOUT),
         )
         .unwrap();
-    assert!(
-        snapshot.messages.iter().any(|message| {
-            message.item_type == Some(agos_domain::ItemType::Synthetic)
-                && message.content.iter().any(|block| {
-                    block
-                        .text_content()
-                        .is_some_and(|text| text.contains("job_completed"))
-                })
-        }) || snapshot.messages.iter().any(|message| {
-            message.item_type == Some(agos_domain::ItemType::Synthetic)
-                && message.content.iter().any(|block| {
-                    block
-                        .text_content()
-                        .is_some_and(|text| text.contains("completed"))
-                })
-        })
-    );
+    assert!(snapshot.messages.iter().any(|message| {
+        message.item_type == Some(agos_domain::ItemType::Synthetic)
+            && message.content.iter().any(|block| {
+                matches!(
+                    block,
+                    ContentBlock::Special(special)
+                        if special.kind == SpecialKind::JobNotification
+                            && matches!(
+                                &special.payload,
+                                SpecialPayload::JobNotification(payload)
+                                    if payload.notice == "job_completed"
+                                        && payload.output.as_deref() == Some("job-output")
+                            )
+                )
+            })
+    }));
     // Storage projection accepted job events and synthetic inbox events.
     ts.server.kernel().flush_storage().unwrap();
     let counts = ts.server.kernel().storage_counts().unwrap();
@@ -289,7 +290,13 @@ fn e2e_tool_unavailable_notice_after_restart_and_fork_without_history_mutation()
             Some(TIMEOUT),
         )
         .unwrap();
-    assert_eq!(restored.messages.len(), 4);
+    assert_eq!(restored.messages.len(), 5);
+    assert_eq!(&restored.messages[..4], &before.messages[..]);
+    assert!(matches!(
+        restored.messages[4].content.as_slice(),
+        [ContentBlock::Special(special)]
+            if special.kind == SpecialKind::ToolUnavailable
+    ));
     send_user(&client2, &source.thread_id, "next");
     assert!(wait_thread_text(
         &client2,
@@ -312,15 +319,27 @@ fn e2e_tool_unavailable_notice_after_restart_and_fork_without_history_mutation()
     let inputs = recording.inputs();
     assert_eq!(inputs.len(), 2);
     for input in &inputs {
-        let notice = input
-            .tail_blocks()
+        let notices: Vec<_> = input
+            .messages()
             .iter()
-            .find(|block| block.marker.as_str() == "<agos_tool_unavailable>")
-            .expect("missing tool notice tail block");
-        assert!(notice.content.contains("fake_echo"));
-        assert!(notice.content.contains("<agos_tool_unavailable>"));
+            .flat_map(|message| message.content.iter())
+            .filter_map(|block| match block {
+                ContentBlock::Special(special) if special.kind == SpecialKind::ToolUnavailable => {
+                    Some(special)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notices.len(), 1);
+        let SpecialPayload::ToolUnavailable(payload) = &notices[0].payload else {
+            panic!("expected ToolUnavailable payload");
+        };
+        assert_eq!(payload.status, ToolUnavailableStatus::Unavailable);
+        assert!(payload.tools.iter().any(|tool| tool == "fake_echo"));
+        assert_eq!(notices[0].marker, "<agos_tool_unavailable>");
     }
-    // Notice is recomputed per request and never written into canonical history.
+    // The persistent canonical block is appended once at recovery/fork and old
+    // blocks are retained read-only; no per-request overlay exists.
     let after = client2
         .thread_get(
             &ThreadGetParams {
@@ -332,6 +351,13 @@ fn e2e_tool_unavailable_notice_after_restart_and_fork_without_history_mutation()
         )
         .unwrap();
     assert_eq!(&after.messages[..4], &before.messages[..]);
+    let notice_count = after
+        .messages
+        .iter()
+        .flat_map(|message| message.content.iter())
+        .filter(|block| matches!(block, ContentBlock::Special(special) if special.kind == SpecialKind::ToolUnavailable))
+        .count();
+    assert_eq!(notice_count, 1);
     assert!(after.messages.iter().all(|message| {
         message.content.iter().all(|block| {
             block
@@ -349,7 +375,7 @@ fn e2e_tool_unavailable_notice_after_restart_and_fork_without_history_mutation()
             Some(TIMEOUT),
         )
         .unwrap();
-    assert_eq!(fork_snapshot.messages.len(), after.messages.len() + 2);
+    assert_eq!(fork_snapshot.messages.len(), after.messages.len() + 3);
     assert_eq!(
         fork_snapshot.messages[..after.messages.len()]
             .iter()
@@ -367,13 +393,17 @@ fn e2e_tool_unavailable_notice_after_restart_and_fork_without_history_mutation()
             .iter()
             .all(|message| message.thread_id == fork.thread_id)
     );
-    assert!(fork_snapshot.messages.iter().all(|message| {
-        message.content.iter().all(|block| {
-            block
-                .text_content()
-                .is_none_or(|text| !text.contains("<agos_tool_unavailable>"))
-        })
-    }));
+    assert!(matches!(
+        fork_snapshot.messages[after.messages.len()].content.as_slice(),
+        [ContentBlock::Special(special)] if special.kind == SpecialKind::ForkHint
+    ));
+    let fork_notice_count = fork_snapshot
+        .messages
+        .iter()
+        .flat_map(|message| message.content.iter())
+        .filter(|block| matches!(block, ContentBlock::Special(special) if special.kind == SpecialKind::ToolUnavailable))
+        .count();
+    assert_eq!(fork_notice_count, 1);
     server2.shutdown().unwrap();
 }
 

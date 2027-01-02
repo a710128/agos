@@ -7,8 +7,8 @@ use crate::memory::journal;
 use crate::memory::model::{Entry, EntryId, EntryKind, EntryStatus, PagePath};
 use crate::memory::prompts::USAGE_PROMPT;
 use crate::memory::store::MemoryView;
-use agos_domain::{BotId, Provenance, RootTurnKey, TurnId};
-use agos_model::{MEMORY_CONTEXT_MARKER, StableMarker, TailBlock};
+use agos_domain::{BotId, RootTurnKey, TurnId};
+pub use agos_model::MEMORY_CONTEXT_MARKER;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -359,14 +359,15 @@ fn has_any_active_entry(view: &MemoryView) -> bool {
     })
 }
 
-/// Render the single trailing memory context block content.
+/// Render the complete memory context body without the outer marker.
 ///
 /// Returns `None` when the store is unavailable or memory is empty. Active
 /// rules, facts, and knowledge entries are injected in full from every healthy
 /// active page (root and shards, never archive/degraded pages); superseded and
-/// archived entries are excluded. The returned string is wrapped in
-/// `<agos_memory_context>` tags, keeps stable section tags, is deterministic,
-/// and never writes canonical history.
+/// archived entries are excluded. The returned body keeps stable section tags
+/// (`<memory_rules>` → `<agos_recalled_memories>` → `<memory_index>`), never
+/// includes the outer `<agos_memory_context>` wrapper, is deterministic, and
+/// never writes canonical history.
 pub fn render_context(
     view: &MemoryView,
     _config: &MemoryConfig,
@@ -399,8 +400,6 @@ pub fn render_context(
     }
 
     let mut out = String::new();
-    out.push_str(MEMORY_CONTEXT_MARKER);
-    out.push('\n');
     for (tag, lines) in sections {
         if lines.is_empty() {
             continue;
@@ -416,7 +415,6 @@ pub fn render_context(
         out.push_str(&tag);
         out.push_str(">\n");
     }
-    out.push_str("</agos_memory_context>\n");
     Some(out)
 }
 
@@ -601,38 +599,14 @@ pub fn recall_ref_is_valid(view: &MemoryView, ref_id: &str) -> bool {
     false
 }
 
-/// Render the static memory index/usage sections without the outer context marker.
+/// Render the static memory index/rules/facts body used by internal tasks.
 pub fn render_static_index(
     view: &MemoryView,
     config: &MemoryConfig,
     today: &str,
 ) -> Option<String> {
-    let text = render_context(view, config, today, None)?;
-    let mut body = text
-        .strip_prefix(MEMORY_CONTEXT_MARKER)
-        .unwrap_or(&text)
-        .trim_start_matches('\n');
-    if let Some(stripped) = body.strip_suffix("</agos_memory_context>\n") {
-        body = stripped;
-    } else if let Some(stripped) = body.strip_suffix("</agos_memory_context>") {
-        body = stripped;
-    }
+    let body = render_context(view, config, today, None)?;
     Some(body.trim_end().to_owned())
-}
-
-/// Assemble the single trailing Context tail block for one model request.
-pub fn render_memory_tail_block(
-    view: &MemoryView,
-    config: &MemoryConfig,
-    today: &str,
-    recall: Option<&RecallResult>,
-) -> Option<TailBlock> {
-    let content = render_context(view, config, today, recall)?;
-    Some(TailBlock::context(
-        Provenance::Memory,
-        StableMarker::new(MEMORY_CONTEXT_MARKER),
-        content,
-    ))
 }
 
 #[cfg(test)]
@@ -762,19 +736,14 @@ mod tests {
         let first = render_context(&view, &config, "2027-01-05", None).expect("render");
         let second = render_context(&view, &config, "2027-01-05", None).expect("render again");
         assert_eq!(first, second, "render must be deterministic");
-        assert!(first.starts_with(MEMORY_CONTEXT_MARKER));
-        assert!(first.ends_with("</agos_memory_context>\n"));
-        for tag in ["<memory_rules>", "<memory_index>", "</agos_memory_context>"] {
+        assert!(!first.contains(MEMORY_CONTEXT_MARKER));
+        assert!(!first.contains("</agos_memory_context>"));
+        for tag in ["<memory_rules>", "<memory_index>"] {
             assert!(first.contains(tag), "missing {tag}: {first}");
         }
         let top_level_tags: Vec<&str> = first
             .lines()
-            .filter(|line| {
-                line.starts_with('<')
-                    && line.ends_with('>')
-                    && !line.starts_with("</")
-                    && line != &MEMORY_CONTEXT_MARKER
-            })
+            .filter(|line| line.starts_with('<') && line.ends_with('>') && !line.starts_with("</"))
             .collect();
         assert_eq!(top_level_tags, vec!["<memory_rules>", "<memory_index>"]);
         assert!(!first.contains("<memory_usage>"));
@@ -984,7 +953,7 @@ mod tests {
         assert!(rendered.contains("&lt;memory_rules&gt;"));
         assert!(rendered.contains("&lt;memory_index&gt;"));
         assert!(rendered.contains("&lt;/memory_index&gt;"));
-        assert_eq!(rendered.matches("</agos_memory_context>").count(), 1);
+        assert_eq!(rendered.matches("</agos_memory_context>").count(), 0);
         assert_eq!(rendered.matches("<memory_rules>").count(), 0);
         assert_eq!(rendered.matches("</memory_index>").count(), 1);
         assert!(!rendered.contains("\n<memory_rules>\n"));
@@ -1016,6 +985,7 @@ mod tests {
             .expect("render");
         assert!(!rendered.contains("<memory_usage>"));
         assert!(!rendered.contains("untrusted"));
+        assert!(!rendered.contains(MEMORY_CONTEXT_MARKER));
         assert!(rendered.contains("<memory_index>"));
         assert!(rendered.contains("## F-0001 [facts.md active 2027-01-01 collect pinned=false]"));
         let usage = usage_system_content();

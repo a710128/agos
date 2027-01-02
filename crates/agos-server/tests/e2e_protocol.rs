@@ -153,8 +153,9 @@ fn inv_proto_2_fork_snapshot_reconcile_skips_prefix_and_pages_across_boundary() 
     assert_eq!(after.threads, before.threads + 1);
     assert_eq!(after.forks, before.forks + 1);
     assert_eq!(
-        after.messages, before.messages,
-        "untitled fork copies zero prefix message rows"
+        after.messages,
+        before.messages + 1,
+        "untitled fork copies zero prefix rows and adds only its own ForkHint"
     );
     assert!(after.event_log >= before.event_log + 2);
 
@@ -175,7 +176,7 @@ fn inv_proto_2_fork_snapshot_reconcile_skips_prefix_and_pages_across_boundary() 
             Some(TIMEOUT),
         )
         .unwrap();
-    assert_eq!(fork_snapshot.messages.len(), 4);
+    assert_eq!(fork_snapshot.messages.len(), 5);
     assert!(
         fork_snapshot
             .messages
@@ -194,7 +195,7 @@ fn inv_proto_2_fork_snapshot_reconcile_skips_prefix_and_pages_across_boundary() 
     let reconciled = reconcile_snapshot(&fork_snapshot, &buffered);
     assert_eq!(reconciled.messages.len(), fork_snapshot.messages.len());
     assert_eq!(reconciled.appended, 0);
-    assert_eq!(reconciled.skipped_without_event, 2);
+    assert_eq!(reconciled.skipped_without_event, 3);
     assert!(reconciled.already_present >= 2);
 
     // Cross-prefix/tail after_message_id paging remains continuous in logical order.
@@ -209,10 +210,10 @@ fn inv_proto_2_fork_snapshot_reconcile_skips_prefix_and_pages_across_boundary() 
             Some(TIMEOUT),
         )
         .unwrap();
-    assert_eq!(paged.messages.len(), 3);
+    assert_eq!(paged.messages.len(), 4);
     assert_eq!(paged.messages[0].id, source_snapshot.messages[1].id);
     assert_eq!(paged.messages[0].thread_id, fork.thread_id);
-    assert!(paged.messages[2].content.iter().any(|block| {
+    assert!(paged.messages[3].content.iter().any(|block| {
         block
             .text_content()
             .is_some_and(|text| text.contains("fork-reply"))
@@ -252,11 +253,18 @@ fn inv_proto_2_fork_snapshot_reconcile_skips_prefix_and_pages_across_boundary() 
             Some(TIMEOUT),
         )
         .unwrap();
-    assert_eq!(fork2_snapshot.messages.len(), 5);
-    assert!(fork2_snapshot.messages[4].content.iter().any(|block| {
-        block
-            .text_content()
-            .is_some_and(|text| text.contains("<agos_forked>") && text.contains("branch"))
+    assert_eq!(fork2_snapshot.messages.len(), 6);
+    assert!(fork2_snapshot.messages[5].content.iter().any(|block| {
+        matches!(
+            block,
+            agos_domain::ContentBlock::Special(special)
+                if special.kind == agos_domain::SpecialKind::ForkHint
+                    && matches!(
+                        &special.payload,
+                        agos_domain::SpecialPayload::ForkHint(payload)
+                            if payload.title.as_deref() == Some("branch")
+                    )
+        )
     }));
     send_user(&ts.client, &fork2.thread_id, "fork2-question");
     assert!(wait_thread_text(

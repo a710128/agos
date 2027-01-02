@@ -415,13 +415,11 @@ pub struct RecoveryTerminalError {
     pub target_message_id: Option<MessageId>,
 }
 
-/// Canonical message with optional error-context annotation.
+/// Canonical message projection row (viewer thread id applied).
 #[derive(Debug, Clone, PartialEq)]
 pub struct MessageProjection {
     /// Persisted canonical message (viewer thread id applied for logical reads).
     pub message: Message,
-    /// Latest terminal error to attach to this message's projection tail.
-    pub error_context: Option<TerminalErrorRef>,
 }
 
 /// Storage-owned read-only recovery snapshot for one Thread's own state.

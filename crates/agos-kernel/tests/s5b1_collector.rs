@@ -75,12 +75,7 @@ fn inv_mem_12_13_16_collector_full_lifecycle_pending_first_atomic_commit_and_ret
     assert!(collect_text.contains("\"role\":\"client\""));
     assert!(collect_text.contains("\"role\":\"assistant\""));
     assert!(collect_text.contains("<data_instruction_fence>"));
-    assert!(
-        collect_input
-            .tail_blocks()
-            .iter()
-            .all(|block| block.marker.as_str() != MEMORY_CONTEXT_MARKER)
-    );
+    assert!(memory_context_bodies(&collect_input).is_empty());
     let mut tools = collect_input.tool_names();
     tools.sort();
     assert_eq!(
@@ -247,27 +242,37 @@ fn inv_mem_14_invalid_output_corrects_twice_same_thread_then_parks_without_block
             1,
             "collector instruction must appear exactly once on call {index}"
         );
-        assert!(
-            call.tail_blocks()
-                .iter()
-                .all(|block| !block.content.contains("<agos_memory_collect>")),
-            "collector marker must not be duplicated by tail blocks"
-        );
+        let instructions: Vec<_> = special_blocks(call)
+            .into_iter()
+            .filter(|special| special.kind == SpecialKind::TaskInstruction)
+            .collect();
+        assert_eq!(instructions.len(), 1);
+        assert!(matches!(
+            &instructions[0].payload,
+            SpecialPayload::TaskInstruction(payload)
+                if payload.task_kind == TaskInstructionKind::Collect
+        ));
     }
-    let correction2 = calls[1]
-        .tail_blocks()
-        .iter()
-        .find(|block| block.marker.as_str() == "<agos_collect_correction>")
-        .expect("correction tail block on second call");
-    assert!(correction2.content.contains("invalid JSON"));
-    assert!(correction2.content.len() < 500);
-    let correction3 = calls[2]
-        .tail_blocks()
-        .iter()
-        .find(|block| block.marker.as_str() == "<agos_collect_correction>")
-        .expect("correction tail block on third call");
-    assert!(correction3.content.contains("invalid JSON"));
-    assert!(correction3.content.len() < 500);
+    let correction2 = special_rendered(&calls[1], SpecialKind::Correction);
+    assert_eq!(correction2.len(), 1);
+    assert!(correction2[0].contains("invalid JSON"));
+    assert!(correction2[0].len() < 500);
+    // The second correction call keeps the first retained block and appends a new one.
+    let correction3 = special_rendered(&calls[2], SpecialKind::Correction);
+    assert_eq!(correction3.len(), 2);
+    assert!(correction3[0].contains("invalid JSON"));
+    assert!(correction3[1].contains("invalid JSON"));
+    assert!(correction3[1].len() < 500);
+    let correction_payloads: Vec<_> = special_blocks(&calls[2])
+        .into_iter()
+        .filter_map(|special| match &special.payload {
+            SpecialPayload::Correction(payload) => Some(payload.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(correction_payloads.len(), 2);
+    assert_eq!(correction_payloads[0].correction_attempt, 1);
+    assert_eq!(correction_payloads[1].correction_attempt, 2);
     assert!(journal_lines(&home, &bot_id).is_empty());
     assert!(
         memory

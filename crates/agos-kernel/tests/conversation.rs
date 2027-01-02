@@ -305,11 +305,25 @@ fn inv_ker_4_single_owner_mapping_first_wins_and_policy_authorizes_dispatch() {
     assert_eq!(fork_tool_names, vec!["blocked", "dup"]);
     assert_eq!(extra.calls.lock().unwrap().len(), 1);
     let last_input = inputs.last().unwrap();
-    assert!(last_input.tail_blocks().iter().any(|block| {
-        block.marker.as_str() == TOOL_PERMISSION_MARKER
-            && block.content.contains("allowed tools: dup")
-            && block.content.contains("forbidden tools: blocked")
-    }));
+    assert!(
+        last_input
+            .messages()
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .any(|block| {
+                matches!(
+                    block,
+                    ContentBlock::Special(special)
+                        if special.kind == SpecialKind::ToolPermissions
+                            && matches!(
+                                &special.payload,
+                                SpecialPayload::ToolPermissions(payload)
+                                    if payload.message.contains("allowed tools: dup")
+                                        && payload.message.contains("forbidden tools: blocked")
+                            )
+                )
+            })
+    );
     let fork_history = kernel
         .thread_history(&bot_id, &fork_id, HistoryQuery::default())
         .unwrap();
@@ -342,12 +356,21 @@ fn inv_ker_3_inv_thr_6_hook_registration_order_preserved() {
         log: Arc<Mutex<Vec<String>>>,
     }
     impl ContextHook for OrderedContext {
-        fn on_wake(&self, _ctx: &WakeCtx) -> Vec<TailBlock> {
+        fn special_proposals(
+            &self,
+            _ctx: &WakeCtx,
+            boundary: SpecialBoundary,
+        ) -> Vec<SpecialBlockProposal> {
+            if boundary != SpecialBoundary::FirstModelRequest {
+                return Vec::new();
+            }
             self.log.lock().unwrap().push(format!("ctx-{}", self.name));
-            vec![TailBlock::context(
-                agos_domain::Provenance::System,
-                format!("<{}>", self.name),
-                self.name,
+            vec![SpecialBlockProposal::new(
+                MessageSource::Memory,
+                Provenance::Memory,
+                SpecialPayload::MemoryContext(MemoryContextPayload {
+                    body: self.name.to_owned(),
+                }),
             )]
         }
     }
@@ -433,12 +456,21 @@ fn inv_ker_3_inv_thr_6_hook_registration_order_preserved() {
     let life: Vec<&String> = observed.iter().filter(|e| e.starts_with("life-")).collect();
     assert_eq!(life, vec!["life-first", "life-second"]);
     let input = &driver.inputs()[0];
-    let markers: Vec<&str> = input
-        .tail_blocks()
+    let bodies: Vec<String> = input
+        .messages()
         .iter()
-        .map(|block| block.marker.as_str())
+        .flat_map(|message| message.content.iter())
+        .filter_map(|block| match block {
+            ContentBlock::Special(special) if special.kind == SpecialKind::MemoryContext => {
+                match &special.payload {
+                    SpecialPayload::MemoryContext(payload) => Some(payload.body.clone()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
         .collect();
-    assert_eq!(markers, vec!["<first>", "<second>"]);
+    assert_eq!(bodies, vec!["first".to_owned(), "second".to_owned()]);
     kernel.shutdown().unwrap();
 }
 

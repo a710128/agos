@@ -6,6 +6,7 @@ mod fork;
 mod inbox_gate;
 mod lifecycle;
 mod restore;
+mod special;
 mod turn;
 
 pub use restore::{
@@ -18,19 +19,20 @@ use crate::history::{HistoryChain, SubscriptionRegistry};
 use crate::json_parse::parse_tool_input;
 use crate::projection::{
     ProjectionSnapshot, build_projection_input, permission_denied_message, tool_definitions,
+    tool_permissions_payload,
 };
 use crate::types::*;
 use agos_domain::{
     BotId, ContentBlock, Delivery, EventEnvelope, EventPayload, ExecutionInterruptedPayload,
     FinishReason, GateId, HistorySegment, InboxDeliveredPayload, InboxDeliveryChangedPayload,
-    InboxEnqueuedPayload, InboxItem, JobSnapshot, JsonValue, LogicalHistory, Message, MessageId,
-    MessageSource, ModelFailedPayload, ModelRequestedPayload, ModelRespondedPayload, Provenance,
-    RootTurnKey, SegmentMeta, StepCheckpointedPayload, TaskTag, ThreadCreatedPayload,
-    ThreadDeletedPayload, ThreadEventBatch, ThreadForkedPayload, ThreadId, ThreadOrigin,
-    ThreadSubscriber, ThreadTerminatedPayload, Timestamp, ToolCallCompletedPayload,
-    ToolCallFailedPayload, ToolCallId, ToolCallStartedPayload, ToolCompletedStatus,
-    TurnBlockStartedPayload, TurnCompletedPayload, TurnFailedPayload, TurnId, TurnOutcome,
-    TurnSettled, TurnStartedPayload, TurnTextDeltaPayload,
+    InboxEnqueuedPayload, InboxItem, ItemType, JobSnapshot, JsonValue, LogicalHistory, Message,
+    MessageId, MessageSource, ModelFailedPayload, ModelRequestedPayload, ModelRespondedPayload,
+    Provenance, RootTurnKey, SegmentMeta, SpecialKind, SpecialPayload, StepCheckpointedPayload,
+    TaskTag, ThreadCreatedPayload, ThreadDeletedPayload, ThreadEventBatch, ThreadForkedPayload,
+    ThreadId, ThreadOrigin, ThreadSubscriber, ThreadTerminatedPayload, Timestamp,
+    ToolCallCompletedPayload, ToolCallFailedPayload, ToolCallId, ToolCallStartedPayload,
+    ToolCompletedStatus, TurnBlockStartedPayload, TurnCompletedPayload, TurnFailedPayload, TurnId,
+    TurnOutcome, TurnSettled, TurnStartedPayload, TurnTextDeltaPayload,
 };
 use agos_model::{
     CancellationToken, FinishReason as ModelFinishReason, ModelDriver, ModelError, ModelEvent,
@@ -58,7 +60,7 @@ pub fn current_lane_thread() -> Option<ThreadId> {
 /// Owner-provided hooks and tool sources registered on a thread.
 #[derive(Default)]
 pub struct ThreadHooks {
-    /// Context hooks invoked outside the state lock to produce tail blocks.
+    /// Read-only context hooks invoked outside the state lock for proposals/system sections.
     pub context_hooks: Vec<Arc<dyn ContextHook>>,
     /// Tool sources providing specs and dispatch.
     pub tool_sources: Vec<Arc<dyn ToolSource>>,
@@ -390,7 +392,6 @@ struct ThreadState {
     history_only_turns: BTreeSet<TurnId>,
     terminal_error: Option<agos_domain::TerminalErrorRef>,
     pending_error_for_user: Option<agos_domain::TerminalErrorRef>,
-    error_context: Option<(MessageId, agos_domain::TerminalErrorRef)>,
     closed_notified: bool,
     stop_fenced: bool,
     attempt_counter: u64,
@@ -535,7 +536,6 @@ impl Thread {
             history_only_turns: BTreeSet::new(),
             terminal_error: None,
             pending_error_for_user: None,
-            error_context: None,
             closed_notified: false,
             stop_fenced: false,
             attempt_counter: 0,
@@ -560,10 +560,13 @@ impl Thread {
     }
 
     /// Construct a root thread and seal its `thread.created` init segment.
+    ///
+    /// A restricted thread appends its canonical `ToolPermissions` special
+    /// block once in the init segment before any model request.
     pub fn new_root(config: ThreadConfig) -> Arc<Self> {
         let thread = Self::new(config);
         let now = thread.host.now();
-        let (title, parent, priority, origin) = {
+        let (title, parent, priority, origin, task_context, tool_policy) = {
             let state = thread
                 .state
                 .lock()
@@ -573,9 +576,11 @@ impl Thread {
                 state.parent_thread_id.clone(),
                 state.base_priority,
                 state.origin,
+                state.task_context(),
+                state.tool_policy.clone(),
             )
         };
-        let event = thread.event(
+        let mut events = vec![thread.event(
             now,
             EventPayload::ThreadCreated(ThreadCreatedPayload {
                 title,
@@ -583,13 +588,34 @@ impl Thread {
                 priority,
                 origin,
             }),
-        );
+        )];
+        let mut messages = Vec::new();
+        if !matches!(tool_policy, ToolPolicy::All) {
+            let owners = resolve_tool_sources(&thread.hooks.tool_sources, &task_context);
+            let names: Vec<&str> = owners.keys().map(|name| name.as_str()).collect();
+            if let Some(payload) = tool_permissions_payload(&tool_policy, &names)
+                && let Ok(message) = special::build_special_message(
+                    &thread.id,
+                    thread.host.ids().next_message_id(),
+                    MessageSource::System,
+                    Provenance::System,
+                    SpecialPayload::ToolPermissions(payload),
+                    false,
+                    "",
+                    None,
+                    now,
+                )
+            {
+                events.push(thread.event(now, EventPayload::MessageAppended(message.clone())));
+                messages.push(message);
+            }
+        }
         {
             let mut state = thread
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let batch = thread.seal_durable(&mut state, vec![event], Vec::new());
+            let batch = thread.seal_durable(&mut state, events, messages);
             *thread
                 .initial_batch
                 .lock()

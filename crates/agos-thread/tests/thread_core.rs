@@ -160,7 +160,7 @@ fn inv_thr_6_ordinary_conversation_settles_once_with_rich_shape() {
             assert!(batch.is_durable());
         }
     }
-    // The input recorded by the driver has no tail blocks and one canonical message.
+    // The input recorded by the driver has no request-level overlay and one canonical message.
     let inputs = driver.inputs();
     assert_eq!(inputs.len(), 1);
     assert_eq!(inputs[0].messages().len(), 1);
@@ -178,7 +178,14 @@ fn inv_thr_2_inv_mod_1_context_hook_runs_outside_state_lock_and_projection_is_st
         seen_lock_free: Arc<AtomicBool>,
     }
     impl ContextHook for ProbeHook {
-        fn on_wake(&self, ctx: &WakeCtx) -> Vec<TailBlock> {
+        fn special_proposals(
+            &self,
+            ctx: &WakeCtx,
+            boundary: SpecialBoundary,
+        ) -> Vec<SpecialBlockProposal> {
+            if boundary != SpecialBoundary::FirstModelRequest {
+                return Vec::new();
+            }
             let thread = self
                 .thread
                 .lock()
@@ -191,10 +198,14 @@ fn inv_thr_2_inv_mod_1_context_hook_runs_outside_state_lock_and_projection_is_st
             self.seen_lock_free.store(free, Ordering::SeqCst);
             // Read-only snapshot includes the delivered trigger message.
             assert!(!ctx.history.segments().is_empty());
-            vec![TailBlock::context(
+            vec![SpecialBlockProposal::new(
+                MessageSource::System,
                 Provenance::System,
-                "<test_context>",
-                "extra",
+                SpecialPayload::ToolUnavailable(ToolUnavailablePayload {
+                    status: ToolUnavailableStatus::Unavailable,
+                    message: agos_model::TOOL_UNAVAILABLE_MESSAGE.to_owned(),
+                    tools: vec!["extra_tool".to_owned()],
+                }),
             )]
         }
     }
@@ -220,18 +231,24 @@ fn inv_thr_2_inv_mod_1_context_hook_runs_outside_state_lock_and_projection_is_st
     assert!(seen_lock_free.load(Ordering::SeqCst));
     let inputs = driver.inputs();
     assert_eq!(inputs.len(), 1);
-    assert_eq!(inputs[0].tail_blocks().len(), 1);
-    assert_eq!(inputs[0].tail_blocks()[0].marker.as_str(), "<test_context>");
+    let special_blocks: Vec<_> = inputs[0]
+        .messages()
+        .iter()
+        .flat_map(|message| message.content.iter())
+        .filter_map(|block| match block {
+            ContentBlock::Special(special) if special.kind == SpecialKind::ToolUnavailable => {
+                Some(special)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(special_blocks.len(), 1);
+    assert_eq!(special_blocks[0].marker, "<agos_tool_unavailable>");
     // Deterministic projection: rebuild from same history messages.
     let rebuilt = assemble_full_input(
         inputs[0].messages().to_vec(),
         Vec::new(),
         ModelOptions::new(),
-        vec![TailBlock::context(
-            Provenance::System,
-            "<test_context>",
-            "extra",
-        )],
     );
     assert_eq!(inputs[0].fingerprint(), rebuilt.fingerprint());
 }
@@ -246,9 +263,6 @@ fn static_system_sections_follow_hook_order_and_skip_internal_threads() {
         content: &'static str,
     }
     impl ContextHook for StaticHook {
-        fn on_wake(&self, _ctx: &WakeCtx) -> Vec<TailBlock> {
-            Vec::new()
-        }
         fn system_sections(&self, ctx: &WakeCtx) -> Vec<SystemSection> {
             if ctx.task_context.is_internal() || ctx.task_tag.is_some() {
                 return Vec::new();
@@ -356,18 +370,42 @@ fn terminal_error_settles_failed_once_and_attaches_error_context_to_next_user() 
     let inputs = driver.inputs();
     assert_eq!(inputs.len(), 2);
     let second_input = &inputs[1];
-    assert!(
-        second_input
-            .tail_blocks()
-            .iter()
-            .any(|block| block.marker.as_str() == ERROR_CONTEXT_MARKER)
-    );
-    assert!(
-        second_input
-            .messages()
-            .iter()
-            .any(|message| message.item_type == Some(ItemType::User) && message.id == second.id)
-    );
+    let error_blocks: Vec<_> = second_input
+        .messages()
+        .iter()
+        .flat_map(|message| message.content.iter())
+        .filter_map(|block| match block {
+            ContentBlock::Special(special) if special.kind == SpecialKind::ErrorContext => {
+                Some(special)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(error_blocks.len(), 1);
+    match &error_blocks[0].payload {
+        SpecialPayload::ErrorContext(payload) => {
+            assert_eq!(payload.agos_code.as_deref(), Some("bad_model"));
+            assert!(payload.message.contains("boom"));
+            assert!(!payload.retryable);
+        }
+        other => panic!("unexpected payload {other:?}"),
+    }
+    let user_pos = second_input
+        .messages()
+        .iter()
+        .position(|message| message.item_type == Some(ItemType::User) && message.id == second.id)
+        .expect("second user message");
+    let error_pos = second_input
+        .messages()
+        .iter()
+        .position(|message| {
+            message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Special(special) if special.kind == SpecialKind::ErrorContext))
+        })
+        .expect("error context message");
+    assert_eq!(error_pos, user_pos + 1);
 }
 
 #[test]
@@ -957,11 +995,26 @@ fn tool_policy_authorizes_dispatch_without_hiding_visible_specs() {
     let inputs = driver.inputs();
     let tool_names: Vec<String> = inputs[0].tool_names();
     assert_eq!(tool_names, vec!["blocked".to_owned(), "echo".to_owned()]);
-    assert!(inputs[0].tail_blocks().iter().any(|block| {
-        block.marker.as_str() == TOOL_PERMISSION_MARKER
-            && block.content.contains("allowed tools: echo")
-            && block.content.contains("forbidden tools: blocked")
-    }));
+    let permission_blocks: Vec<_> = inputs[0]
+        .messages()
+        .iter()
+        .flat_map(|message| message.content.iter())
+        .filter_map(|block| match block {
+            ContentBlock::Special(special) if special.kind == SpecialKind::ToolPermissions => {
+                Some(special)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(permission_blocks.len(), 1);
+    assert_eq!(permission_blocks[0].marker, TOOL_PERMISSION_MARKER);
+    match &permission_blocks[0].payload {
+        SpecialPayload::ToolPermissions(payload) => {
+            assert!(payload.message.contains("allowed tools: echo"));
+            assert!(payload.message.contains("forbidden tools: blocked"));
+        }
+        other => panic!("unexpected payload {other:?}"),
+    }
     let result_text = thread
         .logical_messages()
         .iter()
@@ -1450,10 +1503,20 @@ fn interrupt_records_error_context_for_next_user_projection() {
     assert_eq!(settled2.trigger_message_id, second.id);
     let inputs = driver.inputs();
     assert_eq!(inputs.len(), 2);
-    assert!(inputs[1].tail_blocks().iter().any(|block| {
-        block.kind == TailBlockKind::Notice
-            && block.marker.as_str() == ERROR_CONTEXT_MARKER
-            && block.content.contains("execution interrupted")
+    assert!(inputs[1].messages().iter().any(|message| {
+        message.content.iter().any(|block| {
+            matches!(
+                block,
+                ContentBlock::Special(special)
+                    if special.kind == SpecialKind::ErrorContext
+                        && matches!(
+                            &special.payload,
+                            SpecialPayload::ErrorContext(payload)
+                                if payload.message.contains("execution interrupted")
+                                    && payload.agos_code.as_deref() == Some("interrupted")
+                        )
+            )
+        })
     }));
 }
 
@@ -1571,4 +1634,38 @@ impl HostExt for TestHost {
     fn wake_count(&self) -> usize {
         self.wakes().len()
     }
+}
+
+#[test]
+fn inv_thr_10_inbox_rejects_invalid_special_block_before_delivery() {
+    let driver = RecordingDriver::new(MockScript::new(vec![]));
+    let host = TestHost::new(Arc::clone(&driver) as Arc<dyn ModelDriver>);
+    let thread = make_root_thread(
+        &host,
+        Arc::clone(&driver) as Arc<dyn ModelDriver>,
+        ThreadHooks::default(),
+    );
+    let valid_block = agos_domain::SpecialBlock::new(
+        agos_domain::SpecialPayload::ToolUnavailable(agos_domain::ToolUnavailablePayload {
+            status: agos_domain::ToolUnavailableStatus::Unavailable,
+            message: agos_model::TOOL_UNAVAILABLE_MESSAGE.to_owned(),
+            tools: vec!["missing".to_owned()],
+        }),
+        Provenance::System,
+    )
+    .expect("valid block");
+    // A user inbox item cannot carry a special block even with valid block payload.
+    let item = InboxItem::new(
+        host.ids().next_message_id(),
+        ItemType::User,
+        Delivery::Steer,
+        true,
+        MessageSource::User,
+        vec![ContentBlock::special(valid_block)],
+        "forged",
+        Timestamp::from_unix_millis(1),
+    );
+    assert_eq!(thread.enqueue_inbox_sync(item), Err(InboxError::Conflict));
+    assert!(thread.logical_messages().is_empty());
+    assert!(thread.pending_inbox().is_empty());
 }

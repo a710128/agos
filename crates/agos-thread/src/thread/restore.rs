@@ -4,8 +4,9 @@
 
 use super::*;
 use agos_domain::{
-    ExecutionInterruptedPayload, ForkRestore, InboxEnqueuedPayload, JobCompletedPayload, JobStatus,
-    JobType, TerminalErrorRef, TurnResumedPayload,
+    ExecutionInterruptedPayload, ForkRestore, InboxEnqueuedPayload, JobCompletedPayload,
+    JobNotificationPayload, JobNotificationStatus, JobStatus, JobType, RestartNoticePayload,
+    SpecialBlock, TerminalErrorRef, TurnResumedPayload,
 };
 use std::collections::BTreeMap;
 use std::fmt;
@@ -187,6 +188,11 @@ impl Thread {
         }
         let mut inbox = InboxStore::default();
         for item in data.pending_inbox {
+            if special::validate_inbox_special(&item).is_err() {
+                return Err(ThreadError::new(
+                    "restored pending inbox contains an invalid special block",
+                ));
+            }
             inbox.enqueue(item).map_err(|error| {
                 ThreadError::new(format!("restored pending inbox conflict: {error}"))
             })?;
@@ -225,7 +231,6 @@ impl Thread {
             history_only_turns,
             terminal_error: None,
             pending_error_for_user: None,
-            error_context: None,
             closed_notified: status != LifecycleState::Active,
             stop_fenced: false,
             attempt_counter: 0,
@@ -263,9 +268,10 @@ impl Thread {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.terminal_error = Some(error.clone());
-            if let Some(target) = data.terminal_error_target {
-                state.error_context = Some((target, error));
-            } else {
+            // Canonical ErrorContext blocks are the single durable truth. Only a
+            // terminal error that has not yet been consumed by a user delivery
+            // remains pending for the next user message.
+            if data.terminal_error_target.is_none() {
                 state.pending_error_for_user = Some(error);
             }
         }
@@ -289,7 +295,15 @@ impl Thread {
     /// unfinished turn are resumed with a synthetic restart input bounded by
     /// ten attempts.
     pub fn recover(self: &Arc<Self>) -> Result<(), ThreadError> {
-        let (recovery, lifecycle, own_events, own_messages, pending_ids, own_has_message) = {
+        let (
+            recovery,
+            lifecycle,
+            own_events,
+            own_messages,
+            pending_ids,
+            logical_history,
+            task_context,
+        ) = {
             let mut state = self
                 .state
                 .lock()
@@ -307,23 +321,12 @@ impl Thread {
                 .map(|item| item.id.clone())
                 .collect::<Vec<_>>();
             let lifecycle = state.lifecycle;
-            // Error context/terminal error were installed by restore; keep
-            // them unless recovery produces new terminal cancellations.
-            if state.error_context.as_ref().is_some()
-                && !messages.iter().any(|m| {
-                    state
-                        .error_context
-                        .as_ref()
-                        .is_some_and(|(id, _)| id == &m.id)
-                })
-            {
-                let (_, error) = state.error_context.take().unwrap();
-                state.pending_error_for_user = Some(error);
-            }
-            let message_ids: BTreeSet<MessageId> = messages.iter().map(|m| m.id.clone()).collect();
-            (recovery, lifecycle, events, messages, pending, message_ids)
+            let history = state.chain.logical_history();
+            let context = state.task_context();
+            (
+                recovery, lifecycle, events, messages, pending, history, context,
+            )
         };
-        let _ = own_has_message;
         if lifecycle != LifecycleState::Active {
             return Ok(());
         }
@@ -395,16 +398,30 @@ impl Thread {
                 && !new_pending_ids.contains(notification_id)
                 && !own_message_ids.contains(notification_id)
             {
+                let payload = JobNotificationPayload {
+                    job_id: job.job_id.clone(),
+                    call_id: job.call_id.clone(),
+                    tool_name: job.tool_name.clone(),
+                    status: JobNotificationStatus::Cancelled,
+                    notice: "job_cancelled".to_owned(),
+                    output: None,
+                    error: Some("background job cancelled by recovery".to_owned()),
+                    timeout: None,
+                    truncated: None,
+                    child_thread_id: job.child_thread_id.clone(),
+                    description: None,
+                    restart_cancel: Some(true),
+                };
+                let block =
+                    SpecialBlock::new(SpecialPayload::JobNotification(payload), Provenance::System)
+                        .expect("recovery cancellation notification is valid");
                 let item = InboxItem::from_parts(
                     notification_id.clone(),
                     agos_domain::ItemType::Synthetic,
                     Delivery::Steer,
                     false,
                     MessageSource::System,
-                    vec![ContentBlock::text(
-                        "background job cancelled by recovery",
-                        Provenance::System,
-                    )],
+                    vec![ContentBlock::special(block)],
                     "",
                     Some(JsonValue::Object(
                         [(
@@ -416,6 +433,8 @@ impl Thread {
                     )),
                     now,
                 );
+                agos_domain::validate_special_inbox_item(&item)
+                    .expect("recovery cancellation notification is valid");
                 new_pending_ids.push(notification_id.clone());
                 inbox_additions.push(item.clone());
                 cleanup_events.push(self.event(
@@ -493,12 +512,8 @@ impl Thread {
         let restart_trigger_base = |trigger: &MessageId| -> MessageId {
             let is_restart_synthetic = own_messages.iter().any(|message| {
                 &message.id == trigger
-                    && message.item_type == Some(agos_domain::ItemType::Synthetic)
-                    && matches!(
-                        &message.metadata,
-                        Some(JsonValue::Object(map))
-                            if matches!(map.get("notice"), Some(JsonValue::String(value)) if value == "restart")
-                    )
+                    && message.item_type == Some(ItemType::Synthetic)
+                    && special::is_special_kind(message, SpecialKind::RestartNotice)
             });
             if !is_restart_synthetic {
                 return trigger.clone();
@@ -522,6 +537,49 @@ impl Thread {
                 .unwrap_or(0)
                 .saturating_add(1)
         });
+
+        // Restart recovery boundary: collect read-only ToolUnavailable proposals
+        // from context hooks against the frozen pre-cleanup logical history.
+        if !logical_history.is_empty() {
+            let trigger = resume_trigger
+                .clone()
+                .unwrap_or_else(special::placeholder_id);
+            let wake_ctx = WakeCtx {
+                bot_id: self.bot_id.clone(),
+                thread_id: self.id.clone(),
+                root: RootTurnKey {
+                    thread_id: self.id.clone(),
+                    trigger_message_id: trigger.clone(),
+                },
+                trigger_message_id: trigger.clone(),
+                task_tag: task_context.task_tag.clone(),
+                task_context,
+                history: logical_history.clone(),
+                delivered_message_ids: Vec::new(),
+            };
+            let mut proposals = Vec::new();
+            for hook in &self.hooks.context_hooks {
+                proposals
+                    .extend(hook.special_proposals(&wake_ctx, SpecialBoundary::RestartRecovery));
+            }
+            for proposal in special::filter_proposals(
+                proposals,
+                SpecialBoundary::RestartRecovery,
+                &logical_history,
+                &trigger,
+            ) {
+                if let Ok(message) = special::proposal_message(
+                    &self.id,
+                    self.host.ids().next_message_id(),
+                    &proposal,
+                    now,
+                ) {
+                    cleanup_events
+                        .push(self.event(now, EventPayload::MessageAppended(message.clone())));
+                    cleanup_messages.push(message);
+                }
+            }
+        }
 
         // Merge cleanup events into a single durable batch.
         let mut cleanup_batch: Option<ThreadEventBatch> = None;
@@ -595,17 +653,27 @@ impl Thread {
                         .into_iter()
                         .collect(),
                 );
+                let block = SpecialBlock::new(
+                    SpecialPayload::RestartNotice(RestartNoticePayload {
+                        attempt,
+                        message: RESTART_NOTICE_TEXT.to_owned(),
+                    }),
+                    Provenance::System,
+                )
+                .expect("restart notice is valid");
                 let item = InboxItem::from_parts(
                     item_id,
-                    agos_domain::ItemType::Synthetic,
+                    ItemType::Synthetic,
                     Delivery::Steer,
                     true,
                     MessageSource::System,
-                    vec![ContentBlock::text(RESTART_NOTICE_TEXT, Provenance::System)],
+                    vec![ContentBlock::special(block)],
                     "",
                     Some(metadata),
                     now,
                 );
+                agos_domain::validate_special_inbox_item(&item)
+                    .expect("restart notice special inbox item is valid");
                 events.push(self.event(
                     now,
                     EventPayload::InboxEnqueued(InboxEnqueuedPayload { item: item.clone() }),

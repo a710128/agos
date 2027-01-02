@@ -3,6 +3,10 @@
 //! Spec: docs/architecture/tools.md
 
 use super::*;
+use agos_domain::{
+    JobNotificationPayload, JobNotificationStatus, SpecialBlock, SpecialPayload,
+    SubagentNotificationState,
+};
 
 pub(super) fn wait_result_from_job(info: &JobInfo) -> WaitResult {
     match info.status {
@@ -96,36 +100,6 @@ pub(super) fn notification_notice(status: JobStatus) -> &'static str {
     }
 }
 
-pub(super) fn notification_text(info: &JobInfo) -> String {
-    match info.status {
-        JobStatus::Completed => {
-            let output = info.output.clone().unwrap_or_default();
-            if output.is_empty() {
-                format!("job {} completed", info.job_id)
-            } else {
-                format!("job {} completed: {output}", info.job_id)
-            }
-        }
-        JobStatus::Error => {
-            let message = info
-                .error
-                .as_ref()
-                .map(|error| error.message.clone())
-                .unwrap_or_else(|| "tool error".to_owned());
-            format!("job {} failed: {message}", info.job_id)
-        }
-        JobStatus::Cancelled => {
-            let message = info
-                .error
-                .as_ref()
-                .map(|error| error.message.clone())
-                .unwrap_or_else(|| "cancelled".to_owned());
-            format!("job {} cancelled: {message}", info.job_id)
-        }
-        JobStatus::Running => format!("job {} running", info.job_id),
-    }
-}
-
 pub(super) fn build_notification_item(
     info: &JobInfo,
     notification_id: &MessageId,
@@ -149,20 +123,89 @@ pub(super) fn build_notification_item(
         ),
         ("status".to_owned(), JsonValue::String(status.to_owned())),
     ]));
-    InboxItem::from_parts(
+    let subagent_state = info.child_thread_id.as_ref().and(match info.status {
+        JobStatus::Completed => Some(SubagentNotificationState::Completed),
+        JobStatus::Error => Some(SubagentNotificationState::Failed),
+        JobStatus::Cancelled => Some(SubagentNotificationState::Cancelled),
+        JobStatus::Running => None,
+    });
+    let block = if let (Some(child), Some(state)) = (info.child_thread_id.as_ref(), subagent_state)
+    {
+        let body = match state {
+            SubagentNotificationState::Completed => info
+                .output
+                .clone()
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "subagent completed".to_owned()),
+            SubagentNotificationState::Failed => info
+                .error
+                .as_ref()
+                .map(|error| error.message.clone())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "subagent failed".to_owned()),
+            SubagentNotificationState::Cancelled => info
+                .error
+                .as_ref()
+                .map(|error| error.message.clone())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "subagent cancelled".to_owned()),
+        };
+        let payload = agos_domain::SubagentNotificationPayload {
+            child_thread_id: child.clone(),
+            parent_thread_id: Some(info.thread_id.clone()),
+            state,
+            description: None,
+            body,
+        };
+        SpecialBlock::new(
+            SpecialPayload::SubagentNotification(payload),
+            Provenance::System,
+        )
+    } else {
+        let job_status = match info.status {
+            JobStatus::Completed => JobNotificationStatus::Completed,
+            JobStatus::Error => JobNotificationStatus::Failed,
+            JobStatus::Cancelled => JobNotificationStatus::Cancelled,
+            JobStatus::Running => JobNotificationStatus::Running,
+        };
+        let payload = JobNotificationPayload {
+            job_id: info.job_id.clone(),
+            call_id: info.call_id.clone(),
+            tool_name: info.tool_name.clone(),
+            status: job_status,
+            notice: notification_notice(info.status).to_owned(),
+            output: match info.status {
+                JobStatus::Completed => info.output.clone(),
+                _ => None,
+            },
+            error: info
+                .error
+                .as_ref()
+                .map(|error| error.message.clone())
+                .filter(|value| !value.is_empty()),
+            timeout: info.timeout,
+            truncated: None,
+            child_thread_id: info.child_thread_id.clone(),
+            description: None,
+            restart_cancel: None,
+        };
+        SpecialBlock::new(SpecialPayload::JobNotification(payload), Provenance::System)
+    }
+    .expect("job/subagent notification special block is valid");
+    let item = InboxItem::from_parts(
         notification_id.clone(),
         ItemType::Synthetic,
         Delivery::Steer,
         wake,
         MessageSource::System,
-        vec![ContentBlock::text(
-            notification_text(info),
-            Provenance::System,
-        )],
+        vec![ContentBlock::special(block)],
         notification_id.as_str().to_owned(),
         Some(metadata),
         created_at,
-    )
+    );
+    agos_domain::validate_special_inbox_item(&item)
+        .expect("notification special inbox item is valid");
+    item
 }
 
 pub(super) fn completed_payload(info: &JobInfo) -> JobCompletedPayload {

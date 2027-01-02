@@ -363,25 +363,15 @@ fn chain_actions(
 }
 
 fn projections_from_actions(actions: &[ChainAction], viewer: &ThreadId) -> Vec<MessageProjection> {
-    let mut pending_error: Option<TerminalErrorRef> = None;
-    let mut projections = Vec::new();
-    for action in actions {
-        match action {
-            ChainAction::Error(error) => pending_error = Some(error.clone()),
-            ChainAction::Message(message) => {
-                let error_context = if message.item_type == Some(ItemType::User) {
-                    pending_error.take()
-                } else {
-                    None
-                };
-                projections.push(MessageProjection {
-                    message: message.with_thread_id(viewer.clone()),
-                    error_context,
-                });
-            }
-        }
-    }
-    projections
+    actions
+        .iter()
+        .filter_map(|action| match action {
+            ChainAction::Message(message) => Some(MessageProjection {
+                message: message.with_thread_id(viewer.clone()),
+            }),
+            ChainAction::Error(_) => None,
+        })
+        .collect()
 }
 
 fn terminal_error_from_actions(actions: &[ChainAction]) -> Option<RecoveryTerminalError> {
@@ -1123,7 +1113,10 @@ impl Storage {
         Ok(page)
     }
 
-    /// Canonical history messages with deterministic error-context annotations.
+    /// Canonical history messages in segment-chain logical order.
+    ///
+    /// Error context is no longer computed by a parallel projection algorithm;
+    /// canonical `ErrorContext` special blocks in the chain are the single truth.
     pub fn message_projections(
         &self,
         thread_id: &ThreadId,
@@ -1139,20 +1132,6 @@ impl Storage {
         }
         let actions = chain_actions(&conn, &segments)?;
         Ok(projections_from_actions(&actions, thread_id))
-    }
-
-    /// Error-context annotation for one message, if it is the next user message
-    /// after a terminal error in logical chain order.
-    pub fn error_context_for_message(
-        &self,
-        thread_id: &ThreadId,
-        message_id: &MessageId,
-    ) -> Result<Option<TerminalErrorRef>, StorageError> {
-        let projections = self.message_projections(thread_id)?;
-        Ok(projections
-            .into_iter()
-            .find(|projection| &projection.message.id == message_id)
-            .and_then(|projection| projection.error_context))
     }
 
     /// Latest terminal error and next-user target in logical chain order.

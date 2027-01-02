@@ -37,7 +37,7 @@ pub use mock::{
     MOCK_DRIVER_NAME, MockDriver, MockOutcome, MockScript, MockStep, RequestExpectation,
 };
 pub use projection::{
-    ProjectedRole, StableMarker, SystemSection, TailBlock, TailBlockKind, assemble_full_input,
-    fingerprint, normalized_json, projected_role, render_marked_block, render_special,
-    render_special_block, tool_schema_from_domain,
+    ProjectedRole, StableMarker, SystemSection, assemble_full_input, fingerprint, normalized_json,
+    projected_role, render_marked_block, render_special, render_special_block,
+    tool_schema_from_domain,
 };

@@ -131,9 +131,16 @@ fn e2e_for_public_prefix_and_thread_get() {
     );
     assert!(snapshot.messages.iter().any(|message| {
         message.content.iter().any(|block| {
-            block
-                .text_content()
-                .is_some_and(|text| text.contains("<agos_forked>") && text.contains("branch"))
+            matches!(
+                block,
+                agos_domain::ContentBlock::Special(special)
+                    if special.kind == agos_domain::SpecialKind::ForkHint
+                        && matches!(
+                            &special.payload,
+                            agos_domain::SpecialPayload::ForkHint(payload)
+                                if payload.title.as_deref() == Some("branch")
+                        )
+            )
         })
     }));
 }

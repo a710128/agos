@@ -340,13 +340,18 @@ fn inv_pers_5_normal_terminal_error_context_and_tool_failed_job_backgrounded() {
         next_payloads,
     );
     let error = storage
-        .error_context_for_message(&thread_id, &u1)
+        .thread_terminal_error(&thread_id)
         .unwrap()
         .expect("normal model.failed targets next user");
-    assert_eq!(error.message, "boom");
+    assert_eq!(error.error.message, "boom");
+    assert_eq!(error.target_message_id, Some(u1.clone()));
     let projections = storage.message_projections(&thread_id).unwrap();
-    let u0_proj = projections.iter().find(|p| p.message.id == u0).unwrap();
-    assert!(u0_proj.error_context.is_none());
+    assert!(projections.iter().any(|p| p.message.id == u0));
+    assert!(
+        projections
+            .iter()
+            .all(|p| !p.message.content.iter().any(|b| b.is_special()))
+    );
 
     // thread.terminated projects status and blocks normal append.
     append_thread_payloads(
@@ -370,10 +375,11 @@ fn inv_pers_5_normal_terminal_error_context_and_tool_failed_job_backgrounded() {
     storage.rebuild_projections().unwrap();
     assert_eq!(storage.counts().unwrap(), before);
     let error_after = storage
-        .error_context_for_message(&thread_id, &u1)
+        .thread_terminal_error(&thread_id)
         .unwrap()
-        .expect("error context survives rebuild");
-    assert_eq!(error_after.message, "boom");
+        .expect("terminal error summary survives rebuild");
+    assert_eq!(error_after.error.message, "boom");
+    assert_eq!(error_after.target_message_id, Some(u1));
 }
 
 #[test]

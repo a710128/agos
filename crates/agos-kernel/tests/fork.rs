@@ -54,8 +54,9 @@ fn inv_hist_3_inv_hist_5_inv_thr_8_durable_fork_shares_prefix_and_persists_init(
     let after_fork = kernel.storage_counts().unwrap();
     assert_eq!(after_fork.threads, before.threads + 1);
     assert_eq!(after_fork.forks, before.forks + 1);
-    // INV-HIST-5: fork init adds zero prefix message rows.
-    assert_eq!(after_fork.messages, before.messages);
+    // INV-HIST-5: fork init copies zero prefix message rows; only its own
+    // ForkHint canonical special block is appended.
+    assert_eq!(after_fork.messages, before.messages + 1);
     assert!(after_fork.event_log > before.event_log);
 
     // Arc sharing: fork head parent is the exact source head Arc.
@@ -70,7 +71,7 @@ fn inv_hist_3_inv_hist_5_inv_thr_8_durable_fork_shares_prefix_and_persists_init(
     let prefix = kernel
         .thread_history(&bot_id, &fork_id, HistoryQuery::default())
         .unwrap();
-    assert_eq!(prefix.page.messages.len(), 2);
+    assert_eq!(prefix.page.messages.len(), 3);
     assert!(
         prefix
             .page
@@ -78,6 +79,11 @@ fn inv_hist_3_inv_hist_5_inv_thr_8_durable_fork_shares_prefix_and_persists_init(
             .iter()
             .all(|message| message.thread_id == fork_id)
     );
+    assert!(matches!(
+        prefix.page.messages[2].content.as_slice(),
+        [agos_domain::ContentBlock::Special(special)]
+            if special.kind == agos_domain::SpecialKind::ForkHint
+    ));
 
     // Fork runs independently and appends only own tail.
     let fork_item = make_user_item(&*ids, &clock, "hello fork", Delivery::Steer, true);
@@ -91,7 +97,7 @@ fn inv_hist_3_inv_hist_5_inv_thr_8_durable_fork_shares_prefix_and_persists_init(
     let fork_history = kernel
         .thread_history(&bot_id, &fork_id, HistoryQuery::default())
         .unwrap();
-    assert_eq!(fork_history.page.messages.len(), 4);
+    assert_eq!(fork_history.page.messages.len(), 5);
 
     // Fork-of-fork captures fork head without expanding the chain.
     let fork2_id = kernel
@@ -109,7 +115,7 @@ fn inv_hist_3_inv_hist_5_inv_thr_8_durable_fork_shares_prefix_and_persists_init(
     let fork2_history = kernel
         .thread_history(&bot_id, &fork2_id, HistoryQuery::default())
         .unwrap();
-    assert_eq!(fork2_history.page.messages.len(), 4);
+    assert_eq!(fork2_history.page.messages.len(), 6);
     let fork2_item = make_user_item(&*ids, &clock, "hello fork2", Delivery::Steer, true);
     kernel.send(&fork2_id, fork2_item).unwrap();
     assert!(observer.wait_count(3, Duration::from_secs(5)));
@@ -125,7 +131,7 @@ fn inv_hist_3_inv_hist_5_inv_thr_8_durable_fork_shares_prefix_and_persists_init(
             .page
             .messages
             .len(),
-        4
+        5
     );
     assert_eq!(
         kernel
@@ -162,7 +168,7 @@ fn inv_hist_3_inv_hist_5_inv_thr_8_durable_fork_shares_prefix_and_persists_init(
             .page
             .messages
             .len(),
-        4
+        5
     );
     assert_eq!(
         kernel2
@@ -171,7 +177,7 @@ fn inv_hist_3_inv_hist_5_inv_thr_8_durable_fork_shares_prefix_and_persists_init(
             .page
             .messages
             .len(),
-        6
+        8
     );
     kernel2
         .delete_thread(&source_id, Some("tombstone".to_owned()))
@@ -183,7 +189,7 @@ fn inv_hist_3_inv_hist_5_inv_thr_8_durable_fork_shares_prefix_and_persists_init(
             .page
             .messages
             .len(),
-        4
+        5
     );
     assert_eq!(
         kernel2.get_thread(&source_id).unwrap().lifecycle,

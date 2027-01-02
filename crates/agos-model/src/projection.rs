@@ -1,4 +1,4 @@
-//! Pure projection helpers, tail blocks, normalized JSON, and fingerprints.
+//! Pure projection helpers, normalized JSON, and fingerprints.
 //!
 //! Spec: docs/architecture/models.md
 
@@ -74,17 +74,7 @@ pub fn projected_role(source: &MessageSource, item_type: Option<ItemType>) -> Pr
     ProjectedRole::User
 }
 
-/// Kind of a model input tail block.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TailBlockKind {
-    /// Extension-provided context (for example memory context), kept at the end.
-    Context,
-    /// Deterministic system notice (for example error context or tool unavailable).
-    Notice,
-}
-
-/// Stable marker identity carried by a tail block.
+/// Stable marker identity carried by a system section or special block.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct StableMarker(String);
@@ -231,70 +221,24 @@ pub fn render_special(block: &SpecialBlock) -> Result<String, SpecialBlockError>
     render_special_block(block.kind, &block.payload)
 }
 
-/// Tail block appended after canonical messages for one model request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TailBlock {
-    /// Context or Notice classification.
-    pub kind: TailBlockKind,
-    /// Origin provenance retained in the projection.
-    pub provenance: Provenance,
-    /// Stable marker identity.
-    pub marker: StableMarker,
-    /// Stable text content of the block.
-    pub content: String,
-}
-
-impl TailBlock {
-    /// Construct a Context tail block.
-    pub fn context(
-        provenance: Provenance,
-        marker: impl Into<StableMarker>,
-        content: impl Into<String>,
-    ) -> Self {
-        Self {
-            kind: TailBlockKind::Context,
-            provenance,
-            marker: marker.into(),
-            content: content.into(),
-        }
-    }
-
-    /// Construct a Notice tail block.
-    pub fn notice(
-        provenance: Provenance,
-        marker: impl Into<StableMarker>,
-        content: impl Into<String>,
-    ) -> Self {
-        Self {
-            kind: TailBlockKind::Notice,
-            provenance,
-            marker: marker.into(),
-            content: content.into(),
-        }
-    }
-}
-
-/// Assemble a Full projection input from chain-order messages, tools, options, and tail blocks.
+/// Assemble a Full projection input from chain-order messages, tools, and options.
 ///
-/// Tail blocks are kept in the provided order; the composer keeps the final
-/// `Context` block last adjacent to the newest input. Static system sections
-/// are attached separately through [`ModelInput::with_system_sections`].
+/// Static system sections are attached separately through
+/// [`ModelInput::with_system_sections`].
 pub fn assemble_full_input(
     messages: impl IntoIterator<Item = Message>,
     tools: Vec<ToolDefinition>,
     options: ModelOptions,
-    tail_blocks: Vec<TailBlock>,
 ) -> ModelInput {
     ModelInput::new(messages.into_iter().collect())
         .with_tools(tools)
         .with_options(options)
-        .with_tail_blocks(tail_blocks)
 }
 
 impl ModelInput {
     /// Deterministic normalized JSON projection of model-relevant input.
     ///
-    /// The shape is `{messages, tail_blocks, tools, options}` where each message
+    /// The shape is `{messages, system_sections, tools, options}` where each message
     /// carries `source`, `item_type`, projected `role`, and `content`; no message
     /// IDs, thread IDs, timestamps, wake flags, dedup keys, or metadata appear.
     pub fn normalized_json(&self) -> Value {
@@ -410,18 +354,6 @@ fn system_section_to_json(section: &SystemSection) -> Value {
     })
 }
 
-fn tail_block_to_json(block: &TailBlock) -> Value {
-    json!({
-        "kind": match block.kind {
-            TailBlockKind::Context => "context",
-            TailBlockKind::Notice => "notice",
-        },
-        "provenance": provenance_to_json(&block.provenance),
-        "marker": block.marker.as_str(),
-        "content": block.content,
-    })
-}
-
 fn tool_to_json(tool: &ToolDefinition) -> Value {
     let mut object = Map::new();
     object.insert("name".to_owned(), Value::String(tool.name.clone()));
@@ -435,8 +367,7 @@ fn tool_to_json(tool: &ToolDefinition) -> Value {
 /// Deterministic normalized JSON projection of a model input.
 ///
 /// Includes only source, item type, projected role, content, system sections,
-/// tail blocks, tools, and options; excludes all IDs, thread IDs, and
-/// timestamps.
+/// tools, and options; excludes all IDs, thread IDs, and timestamps.
 pub fn normalized_json(input: &ModelInput) -> Value {
     let messages = input
         .messages()
@@ -448,16 +379,10 @@ pub fn normalized_json(input: &ModelInput) -> Value {
         .iter()
         .map(system_section_to_json)
         .collect::<Vec<_>>();
-    let tail_blocks = input
-        .tail_blocks()
-        .iter()
-        .map(tail_block_to_json)
-        .collect::<Vec<_>>();
     let tools = input.tools().iter().map(tool_to_json).collect::<Vec<_>>();
     json!({
         "messages": messages,
         "system_sections": system_sections,
-        "tail_blocks": tail_blocks,
         "tools": tools,
         "options": input.options().as_value(),
     })

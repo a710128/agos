@@ -58,7 +58,11 @@ struct InternalMarkerHook {
 }
 
 impl ContextHook for InternalMarkerHook {
-    fn on_wake(&self, ctx: &WakeCtx) -> Vec<TailBlock> {
+    fn special_proposals(
+        &self,
+        ctx: &WakeCtx,
+        _boundary: SpecialBoundary,
+    ) -> Vec<SpecialBlockProposal> {
         if ctx.task_context.is_internal() {
             self.seen.fetch_add(1, Ordering::SeqCst);
         }
@@ -91,8 +95,8 @@ fn ports_with_drivers(
 #[test]
 fn inv_ker_5_task_options_driver_policy_tag_hint_override() {
     // INV-KER-5 / INV-KER-4 / INV-THR-9: internal tasks use background or override
-    // drivers, keep visible tools unfiltered by ToolPolicy with tail permission
-    // notes and dispatch authorization, expose task tags, and unknown/forbidden
+    // drivers, keep visible tools unfiltered by ToolPolicy with canonical
+    // ToolPermissions blocks and dispatch authorization, expose task tags, and unknown/forbidden
     // tool calls return model-visible errors.
     let clock = manual_clock();
     let ids = deterministic_ids();
@@ -214,11 +218,25 @@ fn inv_ker_5_task_options_driver_policy_tag_hint_override() {
         .map(|tool| tool.name())
         .collect();
     assert_eq!(tool_names, vec!["fake_echo", "hidden"]);
-    assert!(bg_inputs[0].tail_blocks().iter().any(|block| {
-        block.marker.as_str() == TOOL_PERMISSION_MARKER
-            && block.content.contains("allowed tools: fake_echo")
-            && block.content.contains("forbidden tools: hidden")
-    }));
+    assert!(
+        bg_inputs[0]
+            .messages()
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .any(|block| {
+                matches!(
+                    block,
+                    ContentBlock::Special(special)
+                        if special.kind == SpecialKind::ToolPermissions
+                            && matches!(
+                                &special.payload,
+                                SpecialPayload::ToolPermissions(payload)
+                                    if payload.message.contains("allowed tools: fake_echo")
+                                        && payload.message.contains("forbidden tools: hidden")
+                            )
+                )
+            })
+    );
     assert_eq!(main.inputs().len(), 1);
     assert_eq!(hidden_calls.load(Ordering::SeqCst), 0);
     assert!(marker_hook.seen.load(Ordering::SeqCst) >= 1);

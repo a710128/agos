@@ -296,9 +296,14 @@ fn inv_pers_8_inv_ker_3_real_storage_ledger_restores_pending_notification() {
     let synthetic = inputs[0].messages().iter().any(|message| {
         message.item_type == Some(ItemType::Synthetic)
             && message.content.iter().any(|block| {
-                block
-                    .text_content()
-                    .is_some_and(|text| text.contains("completed"))
+                matches!(
+                    block,
+                    agos_domain::ContentBlock::Special(special)
+                        if special.kind == agos_domain::SpecialKind::JobNotification
+                            && agos_model::render_special(special)
+                                .map(|rendered| rendered.contains("completed"))
+                                .unwrap_or(false)
+                )
             })
     });
     assert!(

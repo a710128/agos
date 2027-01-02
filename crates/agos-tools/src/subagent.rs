@@ -7,6 +7,7 @@ use crate::error;
 use crate::runtime::{ToolCallContext, ToolInvoker, ToolPreparation, ToolRuntime};
 use agos_domain::{
     ContentBlock, Delivery, InboxItem, ItemType, JobType, JsonValue, MessageSource, Provenance,
+    SpecialBlock, SpecialPayload, SubagentPromptPayload,
 };
 use agos_thread::{
     ForkOptions, TaskOrigin, TaskSpec, ToolError, ToolExecution, ToolSpec, Waitability, WakeInput,
@@ -115,17 +116,31 @@ impl ToolInvoker for SubagentToolInvoker {
         } else {
             prompt
         };
+        let block = SpecialBlock::new(
+            SpecialPayload::SubagentPrompt(SubagentPromptPayload {
+                prompt: instruction,
+                parent_thread_id: ctx.task.thread_id.clone(),
+                description: None,
+            }),
+            Provenance::System,
+        )
+        .map_err(|error| {
+            ToolError::new(error.to_string()).with_code(error::SUBAGENT_SPAWN_FAILED)
+        })?;
         let item = InboxItem::from_parts(
             ctx.ids.next_message_id(),
             ItemType::Synthetic,
             Delivery::Steer,
             true,
             MessageSource::System,
-            vec![ContentBlock::text(instruction, Provenance::System)],
+            vec![ContentBlock::special(block)],
             format!("subagent:{}:{}", child.as_str(), now.as_unix_millis()),
             None,
             now,
         );
+        agos_domain::validate_special_inbox_item(&item).map_err(|error| {
+            ToolError::new(error.to_string()).with_code(error::SUBAGENT_SPAWN_FAILED)
+        })?;
         if let Err(host_error) = hook_host.wake_thread(&child, WakeInput::new(item)) {
             let _ = self.engine.complete_subagent_child(
                 &child,

@@ -805,9 +805,7 @@ impl RpcHandler {
             ForkPriority::EqualSource => PriorityPolicy::EqualSource,
             ForkPriority::Fixed(value) => PriorityPolicy::Fixed(value),
         };
-        let hint = mapping
-            .hint
-            .map(|hint| HintSpec::new(format!("{}\n{}", hint.marker, hint.title)));
+        let hint = mapping.hint.map(|hint| HintSpec::new(hint.title));
         let options = ForkOptions {
             origin: agos_domain::ThreadOrigin::User,
             priority,

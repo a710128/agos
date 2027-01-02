@@ -20,12 +20,166 @@ impl Thread {
             task_context: state.task_context(),
             history: state.chain.logical_history(),
             delivered_message_ids: delivered_ids,
-            error_context: state.error_context.clone(),
             context_hooks: hooks.context_hooks.clone(),
         }
     }
 
+    /// Collect and append canonical special blocks required before the first
+    /// model request of a root turn (ToolPermissions fallback, ToolUnavailable,
+    /// change-only MemoryContext). Hooks run outside the state lock.
+    fn prepare_first_request_specials(self: &Arc<Self>) {
+        let now = self.host.now();
+        let preparation = {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.lifecycle != LifecycleState::Active {
+                return;
+            }
+            let Some(active) = state.active.as_ref() else {
+                return;
+            };
+            if !matches!(active.current, CurrentPhase::BetweenSteps) || active.model_calls != 0 {
+                return;
+            }
+            let deadline_exceeded = state.budgets.deadline_ms.is_some_and(|deadline| {
+                now.as_unix_millis()
+                    .saturating_sub(active.started_at.as_unix_millis())
+                    >= deadline
+            });
+            let tool_budget_exceeded = state
+                .budgets
+                .max_tool_steps
+                .is_some_and(|limit| active.tool_steps >= limit);
+            let model_budget_exceeded = state
+                .budgets
+                .max_model_calls
+                .is_some_and(|limit| active.model_calls >= limit);
+            if deadline_exceeded || tool_budget_exceeded || model_budget_exceeded {
+                return;
+            }
+            (
+                active.root.clone(),
+                active.consumed_for_new_turn.clone(),
+                state.chain.logical_history(),
+                state.task_context(),
+                state.tool_policy.clone(),
+                self.hooks.context_hooks.clone(),
+                self.hooks.tool_sources.clone(),
+            )
+        };
+        let (root, delivered_ids, history, task_context, tool_policy, hooks, sources) = preparation;
+        let mut messages = Vec::new();
+        if !matches!(tool_policy, ToolPolicy::All) && !special::has_tool_permissions(&history) {
+            let owners = resolve_tool_sources(&sources, &task_context);
+            let names: Vec<&str> = owners.keys().map(|name| name.as_str()).collect();
+            if let Some(payload) = tool_permissions_payload(&tool_policy, &names)
+                && let Ok(message) = special::build_special_message(
+                    &self.id,
+                    self.host.ids().next_message_id(),
+                    MessageSource::System,
+                    Provenance::System,
+                    SpecialPayload::ToolPermissions(payload),
+                    false,
+                    "",
+                    None,
+                    now,
+                )
+            {
+                messages.push(message);
+            }
+        }
+        if !history.is_empty() {
+            let trigger_is_restart = history.iter_messages().any(|message| {
+                message.id == root.trigger_message_id
+                    && special::is_special_kind(message, SpecialKind::RestartNotice)
+            });
+            let effective_root_trigger = if trigger_is_restart {
+                history
+                    .iter_events()
+                    .filter_map(|event| match &event.payload {
+                        EventPayload::TurnResumed(payload) => {
+                            Some(payload.trigger_message_id.clone())
+                        }
+                        _ => None,
+                    })
+                    .last()
+                    .unwrap_or_else(|| root.trigger_message_id.clone())
+            } else {
+                root.trigger_message_id.clone()
+            };
+            let wake_ctx = WakeCtx {
+                bot_id: self.bot_id.clone(),
+                thread_id: self.id.clone(),
+                root: root.clone(),
+                trigger_message_id: root.trigger_message_id.clone(),
+                task_tag: task_context.task_tag.clone(),
+                task_context,
+                history: history.clone(),
+                delivered_message_ids: delivered_ids,
+            };
+            let allow_context = task_context_is_user_chat(&wake_ctx.task_context);
+            let mut proposals = Vec::new();
+            for hook in &hooks {
+                proposals
+                    .extend(hook.special_proposals(&wake_ctx, SpecialBoundary::FirstModelRequest));
+            }
+            if !allow_context {
+                proposals.retain(|proposal| proposal.payload.kind() != SpecialKind::MemoryContext);
+            }
+            for proposal in special::filter_proposals(
+                proposals,
+                SpecialBoundary::FirstModelRequest,
+                &history,
+                &effective_root_trigger,
+            ) {
+                if let Ok(message) = special::proposal_message(
+                    &self.id,
+                    self.host.ids().next_message_id(),
+                    &proposal,
+                    now,
+                ) {
+                    messages.push(message);
+                }
+            }
+        }
+        if messages.is_empty() {
+            return;
+        }
+        let batch = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.lifecycle != LifecycleState::Active {
+                return;
+            }
+            let valid = state.active.as_ref().is_some_and(|active| {
+                matches!(active.current, CurrentPhase::BetweenSteps)
+                    && active.model_calls == 0
+                    && active.root == root
+            });
+            if !valid {
+                return;
+            }
+            let events = messages
+                .iter()
+                .map(|message| self.event(now, EventPayload::MessageAppended(message.clone())))
+                .collect();
+            let batch = self.seal_durable(&mut state, events, messages.clone());
+            if let Some(active) = state.active.as_mut() {
+                active
+                    .message_ids
+                    .extend(messages.iter().map(|message| message.id.clone()));
+            }
+            batch
+        };
+        self.publish(vec![batch]);
+    }
+
     pub(super) fn begin_model_turn(self: &Arc<Self>) {
+        self.prepare_first_request_specials();
         enum BeginOutcome {
             Settled {
                 batches: Vec<ThreadEventBatch>,
@@ -277,23 +431,16 @@ impl Thread {
             let mut slot_guard = Some(slot_guard);
             let result = catch_unwind(AssertUnwindSafe(|| {
                 let wake_ctx = snapshot.wake_ctx();
-                let mut hook_blocks = Vec::new();
                 let mut system_sections = Vec::new();
                 for hook in &snapshot.context_hooks {
-                    hook_blocks.extend(hook.on_wake(&wake_ctx));
                     system_sections.extend(hook.system_sections(&wake_ctx));
                 }
                 let owners = resolve_tool_sources(&sources, &snapshot.task_context);
                 let specs = tool_specs_list(&owners);
                 let tools = tool_definitions(&specs);
-                let input: ModelInput = build_projection_input(
-                    &snapshot,
-                    hook_blocks,
-                    system_sections,
-                    tools,
-                    ModelOptions::new(),
-                )
-                .with_cancellation(cancel.clone());
+                let input: ModelInput =
+                    build_projection_input(&snapshot, system_sections, tools, ModelOptions::new())
+                        .with_cancellation(cancel.clone());
                 match driver.stream(input) {
                     Ok(mut stream) => loop {
                         if cancel.is_cancelled() {
@@ -1255,6 +1402,7 @@ impl Thread {
             let mut events = Vec::new();
             let mut messages = Vec::new();
             let mut delivered_ids = Vec::new();
+            let mut extra_ids = Vec::new();
             for item in items {
                 let message = Message::from_parts(
                     item.id.clone(),
@@ -1267,11 +1415,10 @@ impl Thread {
                     item.metadata.clone(),
                     item.created_at,
                 );
-                if item.item_type == agos_domain::ItemType::User
-                    && let Some(error) = state.pending_error_for_user.take()
-                {
-                    state.error_context = Some((message.id.clone(), error));
+                if agos_domain::validate_special_message(&message).is_err() {
+                    continue;
                 }
+                let is_user = item.item_type == ItemType::User;
                 messages.push(message.clone());
                 delivered_ids.push(message.id.clone());
                 events.push(self.event(
@@ -1282,10 +1429,29 @@ impl Thread {
                         message,
                     }),
                 ));
+                if is_user
+                    && let Some(error) = state.pending_error_for_user.take()
+                    && let Ok(context_message) = special::build_special_message(
+                        &self.id,
+                        self.host.ids().next_message_id(),
+                        MessageSource::System,
+                        Provenance::System,
+                        SpecialPayload::ErrorContext(special::error_context_payload(&error)),
+                        false,
+                        "",
+                        None,
+                        now,
+                    )
+                {
+                    extra_ids.push(context_message.id.clone());
+                    messages.push(context_message.clone());
+                    events.push(self.event(now, EventPayload::MessageAppended(context_message)));
+                }
             }
             let batch = self.seal_durable(&mut state, events, messages);
             if let Some(active) = state.active.as_mut() {
                 active.message_ids.extend(delivered_ids.clone());
+                active.message_ids.extend(extra_ids);
                 active.consumed_for_new_turn.extend(delivered_ids.clone());
             }
             (batch, delivered_ids)
@@ -1294,6 +1460,10 @@ impl Thread {
         self.publish(vec![batch]);
         self.notify_inbox_delivered(&delivered_ids);
     }
+}
+
+fn task_context_is_user_chat(context: &TaskContext) -> bool {
+    context.origin == ThreadOrigin::User && !context.is_internal() && context.task_tag.is_none()
 }
 
 fn map_finish_reason(reason: ModelFinishReason) -> FinishReason {

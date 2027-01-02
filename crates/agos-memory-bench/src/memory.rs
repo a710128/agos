@@ -8,12 +8,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use agos_domain::{BotId, ContentBlock, Message, Provenance};
-use agos_model::{
-    CancellationToken, FinishReason, MEMORY_CONTEXT_MARKER, ModelDriver, ModelError, ModelEvent,
-    ModelInput, ModelStream, StableMarker, TailBlock,
+use agos_domain::{
+    BotId, ContentBlock, MemoryContextPayload, Message, MessageSource, Provenance, SpecialKind,
+    SpecialPayload, TaskInstructionKind,
 };
-use agos_thread::{ContextHook, WakeCtx};
+use agos_model::{
+    CancellationToken, FinishReason, ModelDriver, ModelError, ModelEvent, ModelInput, ModelStream,
+    render_special,
+};
+use agos_thread::{ContextHook, SpecialBlockProposal, SpecialBoundary, WakeCtx};
 
 use crate::driver::attempt_buffered;
 use crate::retry::{RetryPolicy, is_retryable_error};
@@ -178,8 +181,8 @@ impl MemoryBackend {
     }
 }
 
-/// Context hook that appends one `memory_context` special block at the model
-/// projection tail using only the public hook boundary.
+/// Context hook that proposes one canonical `MemoryContext` special block at
+/// the first-model-request boundary using only the public read-only hook API.
 pub struct BaselineContextHook {
     backend: Arc<MemoryBackend>,
 }
@@ -192,18 +195,24 @@ impl BaselineContextHook {
 }
 
 impl ContextHook for BaselineContextHook {
-    fn on_wake(&self, ctx: &WakeCtx) -> Vec<TailBlock> {
-        if !ctx.task_context.is_user_thread() || ctx.task_tag.is_some() {
+    fn special_proposals(
+        &self,
+        ctx: &WakeCtx,
+        boundary: SpecialBoundary,
+    ) -> Vec<SpecialBlockProposal> {
+        if boundary != SpecialBoundary::FirstModelRequest
+            || !ctx.task_context.is_user_thread()
+            || ctx.task_tag.is_some()
+        {
             return Vec::new();
         }
         let Some(body) = self.backend.context_body(&ctx.bot_id) else {
             return Vec::new();
         };
-        let content = format!("{MEMORY_CONTEXT_MARKER}\n{body}\n</agos_memory_context>\n");
-        vec![TailBlock::context(
+        vec![SpecialBlockProposal::new(
+            MessageSource::Memory,
             Provenance::Memory,
-            StableMarker::new(MEMORY_CONTEXT_MARKER),
-            content,
+            SpecialPayload::MemoryContext(MemoryContextPayload { body }),
         )]
     }
 }
@@ -286,17 +295,39 @@ impl InternalDriver {
     }
 }
 
-fn input_text(input: &ModelInput) -> String {
-    let mut all = String::new();
-    for block in input.tail_blocks() {
-        all.push_str(&block.content);
-        all.push('\n');
-    }
+/// Detect an internal memory task from canonical `TaskInstruction` special
+/// blocks by kind/provenance (never by user-controlled text substrings).
+pub(crate) fn input_internal_task_kind(input: &ModelInput) -> Option<TaskInstructionKind> {
     for message in input.messages() {
         for block in &message.content {
-            if let ContentBlock::Text { text, .. } = block {
-                all.push_str(text);
-                all.push('\n');
+            if let ContentBlock::Special(special) = block
+                && special.kind == SpecialKind::TaskInstruction
+                && matches!(special.provenance, Provenance::System)
+                && let SpecialPayload::TaskInstruction(payload) = &special.payload
+            {
+                return Some(payload.task_kind);
+            }
+        }
+    }
+    None
+}
+
+fn input_text(input: &ModelInput) -> String {
+    let mut all = String::new();
+    for message in input.messages() {
+        for block in &message.content {
+            match block {
+                ContentBlock::Text { text, .. } => {
+                    all.push_str(text);
+                    all.push('\n');
+                }
+                ContentBlock::Special(special) => {
+                    if let Ok(rendered) = render_special(special) {
+                        all.push_str(&rendered);
+                        all.push('\n');
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -308,36 +339,39 @@ fn between<'a>(text: &'a str, start: &str, end: &str) -> Option<&'a str> {
     Some(after.split_once(end)?.0)
 }
 
-fn stub_response(text: &str) -> String {
-    if text.contains("<agos_memory_recall>") {
-        return r#"{"relevant":[],"missing":null}"#.to_owned();
-    }
-    if text.contains("<agos_memory_tidy>") {
-        return r#"{"writes":[],"layout":null}"#.to_owned();
-    }
-    if text.contains("<agos_memory_collect>") {
-        let manifest = between(text, "<collector_manifest>", "</collector_manifest>")
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw.trim()).ok());
-        let trigger = manifest
-            .as_ref()
-            .and_then(|value| value.get("trigger_message_id"))
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned);
-        if let Some(trigger) = trigger {
-            return serde_json::json!({
-                "summary": "stub collector recorded a completed turn",
-                "writes": [{
-                    "op": "add",
-                    "kind": "facts",
-                    "body": "Stub memory entry\nDeterministic no-live collector stub entry for a completed turn.",
-                    "evidence": [trigger]
-                }],
-                "layout": null
-            })
-            .to_string();
+fn stub_response(kind: Option<TaskInstructionKind>, text: &str) -> String {
+    match kind {
+        Some(TaskInstructionKind::Recall) => {
+            return r#"{"relevant":[],"missing":null}"#.to_owned();
         }
-        return r#"{"summary":"stub collector found nothing to store","writes":[],"layout":null}"#
-            .to_owned();
+        Some(TaskInstructionKind::Tidy) => {
+            return r#"{"writes":[],"layout":null}"#.to_owned();
+        }
+        Some(TaskInstructionKind::Collect) => {
+            let manifest = between(text, "<collector_manifest>", "</collector_manifest>")
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw.trim()).ok());
+            let trigger = manifest
+                .as_ref()
+                .and_then(|value| value.get("trigger_message_id"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            if let Some(trigger) = trigger {
+                return serde_json::json!({
+                    "summary": "stub collector recorded a completed turn",
+                    "writes": [{
+                        "op": "add",
+                        "kind": "facts",
+                        "body": "Stub memory entry\nDeterministic no-live collector stub entry for a completed turn.",
+                        "evidence": [trigger]
+                    }],
+                    "layout": null
+                })
+                .to_string();
+            }
+            return r#"{"summary":"stub collector found nothing to store","writes":[],"layout":null}"#
+                .to_owned();
+        }
+        None => {}
     }
     r#"{"relevant":[],"missing":null}"#.to_owned()
 }
@@ -355,7 +389,8 @@ impl ModelDriver for InternalDriver {
         self.stats.model_calls.fetch_add(1, Ordering::SeqCst);
         match &self.backend {
             InternalBackend::Stub => {
-                let text = stub_response(&input_text(&input));
+                let kind = input_internal_task_kind(&input);
+                let text = stub_response(kind, &input_text(&input));
                 let events = VecDeque::from([
                     ModelEvent::TextDelta { delta: text },
                     ModelEvent::Completed {

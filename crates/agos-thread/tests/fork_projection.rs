@@ -25,7 +25,7 @@ fn make_root_with_hooks(
 }
 
 fn full_fingerprint(messages: Vec<Message>) -> String {
-    assemble_full_input(messages, Vec::new(), ModelOptions::new(), Vec::new()).fingerprint()
+    assemble_full_input(messages, Vec::new(), ModelOptions::new()).fingerprint()
 }
 
 fn synth_message(
@@ -127,9 +127,9 @@ fn inv_hist_4_prefix_fingerprint_and_source_append_isolation() {
     assert!(Arc::ptr_eq(fork_parent, &source_head));
     assert!(Arc::ptr_eq(&fork_parent.events, &source_head.events));
     assert!(Arc::ptr_eq(&fork_parent.messages, &source_head.messages));
-    // Init segment has only thread.created and thread.forked, no prefix events/messages.
-    assert_eq!(fork_head.events.len(), 2);
-    assert!(fork_head.messages.is_empty());
+    // Init segment has created/forked plus its own ForkHint, with no prefix events/messages.
+    assert_eq!(fork_head.events.len(), 3);
+    assert_eq!(fork_head.messages.len(), 1);
     assert!(matches!(
         fork_head.events[0].payload,
         EventPayload::ThreadCreated(_)
@@ -138,10 +138,20 @@ fn inv_hist_4_prefix_fingerprint_and_source_append_isolation() {
         fork_head.events[1].payload,
         EventPayload::ThreadForked(_)
     ));
+    assert!(matches!(
+        &fork_head.events[2].payload,
+        EventPayload::InboxDelivered(p) if p.message.content.iter().any(|block| matches!(
+            block,
+            ContentBlock::Special(special) if special.kind == SpecialKind::ForkHint
+        ))
+    ));
     // Prefix fingerprint is byte-identical and thread_id view does not alter it.
     let fork_messages = fork.logical_messages();
-    assert_eq!(fork_messages.len(), source_messages.len());
-    assert_eq!(full_fingerprint(fork_messages.clone()), source_fingerprint);
+    assert_eq!(fork_messages.len(), source_messages.len() + 1);
+    assert_eq!(
+        full_fingerprint(fork_messages[..source_messages.len()].to_vec()),
+        source_fingerprint
+    );
     // Prefix identity: fork view thread ids are remapped lazily as view, stored remains source.
     assert_eq!(
         fork_parent
@@ -184,7 +194,7 @@ fn inv_hist_4_prefix_fingerprint_and_source_append_isolation() {
     assert!(source_events.len() < all_events(&source).len());
     assert_eq!(fork.logical_messages(), fork_messages);
     assert_eq!(
-        full_fingerprint(fork.logical_messages()),
+        full_fingerprint(fork_messages[..source_messages.len()].to_vec()),
         source_fingerprint
     );
     assert!(Arc::ptr_eq(
@@ -197,7 +207,7 @@ fn inv_hist_4_prefix_fingerprint_and_source_append_isolation() {
     assert_eq!(source.lifecycle_state(), LifecycleState::Deleted);
     assert_eq!(fork.logical_messages(), fork_messages);
     assert_eq!(
-        full_fingerprint(fork.logical_messages()),
+        full_fingerprint(fork_messages[..source_messages.len()].to_vec()),
         source_fingerprint
     );
 }
@@ -304,9 +314,9 @@ fn inv_hist_5_inv_hist_6_fork_cleanup_hint_and_active_ledger() {
     assert_eq!(head.owner_thread_id, *fork.id());
     let parent = head.parent.as_ref().unwrap();
     assert!(Arc::ptr_eq(parent, &prefix));
-    assert_eq!(head.events.len(), 9);
-    assert_eq!(head.messages.len(), 3);
-    // Order: thread.created -> thread.forked -> tool cleanups -> turn cleanups -> hint.
+    assert_eq!(head.events.len(), 10);
+    assert_eq!(head.messages.len(), 4);
+    // Order: created -> forked -> cleanup -> ForkHint -> UnfinishedToolCalls.
     assert!(
         matches!(head.events[0].payload, EventPayload::ThreadCreated(ref p)
         if p.parent_thread_id.as_ref() == Some(&source) && p.priority == 20)
@@ -343,11 +353,22 @@ fn inv_hist_5_inv_hist_6_fork_cleanup_hint_and_active_ledger() {
     );
     assert!(
         matches!(&head.events[8].payload, EventPayload::InboxDelivered(p)
-        if p.message.item_type == Some(ItemType::Synthetic) && !p.message.wake)
+        if p.message.item_type == Some(ItemType::Synthetic) && !p.message.wake
+            && p.message.content.iter().any(|block| matches!(
+                block,
+                ContentBlock::Special(special) if special.kind == SpecialKind::ForkHint
+            )))
+    );
+    assert!(
+        matches!(&head.events[9].payload, EventPayload::MessageAppended(message)
+        if message.content.iter().any(|block| matches!(
+            block,
+            ContentBlock::Special(special) if special.kind == SpecialKind::UnfinishedToolCalls
+        )))
     );
 
     let own_messages = &head.messages;
-    assert_eq!(own_messages.len(), 3);
+    assert_eq!(own_messages.len(), 4);
     for (message, call_id) in [
         (&own_messages[0], &call_id_a),
         (&own_messages[1], &call_id_b),
@@ -373,14 +394,40 @@ fn inv_hist_5_inv_hist_6_fork_cleanup_hint_and_active_ledger() {
     assert_eq!(hint_message.item_type, Some(ItemType::Synthetic));
     assert_eq!(hint_message.source, MessageSource::System);
     assert!(!hint_message.wake);
-    assert_eq!(
-        hint_message
-            .content
-            .iter()
-            .filter_map(|b| b.text_content())
-            .collect::<String>(),
-        "do task"
-    );
+    assert_eq!(hint_message.dedup_key, "fork_hint");
+    match hint_message.content.as_slice() {
+        [ContentBlock::Special(special)] => {
+            assert_eq!(special.kind, SpecialKind::ForkHint);
+            assert_eq!(special.marker, "<agos_forked>");
+            match &special.payload {
+                SpecialPayload::ForkHint(payload) => {
+                    assert_eq!(payload.source_thread_id, source);
+                    assert_eq!(payload.title.as_deref(), Some("do task"));
+                    assert_eq!(payload.message, agos_model::FORK_HINT_MESSAGE);
+                }
+                other => panic!("unexpected ForkHint payload {other:?}"),
+            }
+        }
+        other => panic!("expected ForkHint special block, got {other:?}"),
+    }
+    match own_messages[3].content.as_slice() {
+        [ContentBlock::Special(special)] => {
+            assert_eq!(special.kind, SpecialKind::UnfinishedToolCalls);
+            match &special.payload {
+                SpecialPayload::UnfinishedToolCalls(payload) => {
+                    assert_eq!(payload.calls.len(), 2);
+                    assert!(
+                        payload
+                            .calls
+                            .iter()
+                            .all(|call| call.reason == agos_model::UNFINISHED_TOOL_CALL_REASON)
+                    );
+                }
+                other => panic!("unexpected UnfinishedToolCalls payload {other:?}"),
+            }
+        }
+        other => panic!("expected UnfinishedToolCalls special block, got {other:?}"),
+    }
 
     // INV-HIST-6: cleanup events do not populate active ledger; history-only turns tracked.
     assert_eq!(fork.active_tool_count(), 0);
@@ -409,9 +456,9 @@ fn inv_hist_5_inv_hist_6_fork_cleanup_hint_and_active_ledger() {
             .iter()
             .any(|event| matches!(event.payload, EventPayload::ToolCallStarted(_)))
     );
-    // Logical history contains prefix + hint/cleanup appended after; prefix unchanged.
+    // Logical history contains prefix + cleanup + fork init blocks after; prefix unchanged.
     let logical = fork.logical_messages();
-    assert_eq!(logical.len(), 5);
+    assert_eq!(logical.len(), 6);
     assert_eq!(logical[0].id, prefix_messages[0].id);
     assert_eq!(logical[1].id, prefix_messages[1].id);
     assert_eq!(logical[2].id, own_messages[0].id);
@@ -493,8 +540,8 @@ fn inv_hist_5_fork_cost_is_constant_in_prefix_and_linear_in_active() {
         );
         let fork = Thread::from_fork(point, ForkOptions::default(), env).expect("fork");
         let fork_head = fork.chain_head().unwrap();
-        assert_eq!(fork_head.events.len(), 2);
-        assert_eq!(fork_head.messages.len(), 0);
+        assert_eq!(fork_head.events.len(), 3);
+        assert_eq!(fork_head.messages.len(), 1);
         assert!(Arc::ptr_eq(
             fork_head.parent.as_ref().unwrap(),
             &prefix_head
@@ -509,8 +556,8 @@ fn inv_hist_5_fork_cost_is_constant_in_prefix_and_linear_in_active() {
         );
         let fork_of_fork = Thread::from_fork(point2, ForkOptions::default(), env2).expect("fork2");
         let fork2_head = fork_of_fork.chain_head().unwrap();
-        assert_eq!(fork2_head.events.len(), 2);
-        assert_eq!(fork2_head.messages.len(), 0);
+        assert_eq!(fork2_head.events.len(), 3);
+        assert_eq!(fork2_head.messages.len(), 1);
         assert!(Arc::ptr_eq(fork2_head.parent.as_ref().unwrap(), &fork_head));
         assert!(Arc::ptr_eq(
             fork_head.parent.as_ref().unwrap(),
@@ -548,8 +595,9 @@ fn inv_hist_5_fork_cost_is_constant_in_prefix_and_linear_in_active() {
         );
         let fork = Thread::from_fork(point, ForkOptions::default(), env).expect("fork");
         let head = fork.chain_head().unwrap();
-        assert_eq!(head.events.len(), 2 + active * 2);
-        assert_eq!(head.messages.len(), active);
+        let extra_init = usize::from(active > 0);
+        assert_eq!(head.events.len(), 3 + active * 2 + extra_init);
+        assert_eq!(head.messages.len(), 1 + active + extra_init);
         assert_eq!(fork.active_tool_count(), 0);
         assert_eq!(fork.active_job_count(), 0);
         assert_eq!(fork.pending_inbox().len(), 0);
@@ -761,7 +809,7 @@ fn inv_hist_4_fork_prefix_fingerprint_with_cleanup_appends_only_tail() {
     );
     let fork = Thread::from_fork(point, opts, env).expect("fork");
     let fork_messages = fork.logical_messages();
-    assert_eq!(fork_messages.len(), 4);
+    assert_eq!(fork_messages.len(), 5);
     assert_eq!(full_fingerprint(fork_messages[..2].to_vec()), prefix_fp);
     // Cleanup/hint appended after prefix never modify prefix fingerprint.
     assert_eq!(full_fingerprint(prefix.messages.to_vec()), prefix_fp);
@@ -899,4 +947,255 @@ fn init_batches_publish_exactly_once_for_s3_attach() {
         fork_segments_before
     );
     let _ = &host;
+}
+
+#[test]
+fn inv_thr_10_fork_init_fixed_order_filters_background_snapshot_and_permissions() {
+    // Fork init keeps cancellation cleanup, then ForkHint -> BackgroundTaskSnapshot
+    // -> UnfinishedToolCalls -> ToolPermissions -> ToolUnavailable special blocks.
+    struct SourceTools;
+    impl ToolSource for SourceTools {
+        fn specs(&self, _ctx: &TaskContext) -> Vec<ToolSpec> {
+            vec![
+                ToolSpec::new("waitable_tool", json_object(""))
+                    .with_waitability(Waitability::Waitable),
+                ToolSpec::new("plain_tool", json_object(""))
+                    .with_waitability(Waitability::NonWaitable),
+            ]
+        }
+        fn start(
+            &self,
+            _call: ToolCallRequest,
+            _ctx: &TaskContext,
+        ) -> Result<ToolExecution, ToolError> {
+            Ok(ToolExecution::ok("x"))
+        }
+    }
+    struct UnavailableProposal;
+    impl ContextHook for UnavailableProposal {
+        fn special_proposals(
+            &self,
+            _ctx: &WakeCtx,
+            boundary: SpecialBoundary,
+        ) -> Vec<SpecialBlockProposal> {
+            if boundary != SpecialBoundary::ForkInit {
+                return Vec::new();
+            }
+            vec![SpecialBlockProposal::new(
+                MessageSource::System,
+                Provenance::System,
+                SpecialPayload::ToolUnavailable(ToolUnavailablePayload {
+                    status: ToolUnavailableStatus::Unavailable,
+                    message: agos_domain::special::TOOL_UNAVAILABLE_MESSAGE.to_owned(),
+                    tools: vec!["missing_tool".to_owned()],
+                }),
+            )]
+        }
+    }
+    let ids = DeterministicIdGenerator::new(1_700_000_000_000);
+    let host =
+        TestHost::new(Arc::new(MockDriver::new(MockScript::new(vec![]))) as Arc<dyn ModelDriver>);
+    let bot = ids.next_bot_id();
+    let source = ids.next_thread_id();
+    let now = Timestamp::from_unix_millis(1_700_000_000_000);
+    let prefix = append_segment(None, &ids, &source, Vec::new(), Vec::new());
+    let call = ids.next_tool_call_id();
+    let job_wait = ids.next_tool_call_id();
+    let job_plain = ids.next_tool_call_id();
+    let job_missing = ids.next_tool_call_id();
+    let point = ForkPoint {
+        source: source.clone(),
+        bot,
+        head: Some(prefix),
+        open_tools: vec![OpenToolSnapshot {
+            call_id: call.clone(),
+            turn_id: ids.next_turn_id(),
+            reply_message_id: ids.next_message_id(),
+            provider_call_id: None,
+            tool_name: "waitable_tool".to_owned(),
+            input: json_object("x"),
+            idempotency_key: call.as_str().to_owned(),
+            attempt: 1,
+        }],
+        open_turns: vec![OpenTurnSnapshot {
+            turn_id: ids.next_turn_id(),
+            trigger_message_id: ids.next_message_id(),
+            reply_message_id: ids.next_message_id(),
+            state: OpenTurnState::Requested,
+        }],
+        active_jobs: vec![
+            JobSnapshot {
+                job_id: job_wait.clone(),
+                call_id: job_wait.clone(),
+                tool_name: "waitable_tool".to_owned(),
+                job_type: JobType::Shell,
+                status: JobStatus::Running,
+                child_thread_id: None,
+            },
+            JobSnapshot {
+                job_id: job_plain.clone(),
+                call_id: job_plain.clone(),
+                tool_name: "plain_tool".to_owned(),
+                job_type: JobType::Shell,
+                status: JobStatus::Running,
+                child_thread_id: None,
+            },
+            JobSnapshot {
+                job_id: job_missing.clone(),
+                call_id: job_missing.clone(),
+                tool_name: "missing_tool".to_owned(),
+                job_type: JobType::Shell,
+                status: JobStatus::Running,
+                child_thread_id: None,
+            },
+        ],
+        source_base_priority: 128,
+        bot_base_priority: 128,
+    };
+    let hooks = ThreadHooks {
+        context_hooks: vec![Arc::new(UnavailableProposal) as Arc<dyn ContextHook>],
+        tool_sources: vec![Arc::new(SourceTools) as Arc<dyn ToolSource>],
+        ..ThreadHooks::default()
+    };
+    let env = ThreadEnv {
+        host,
+        hook_host: None,
+        hooks,
+        driver: Arc::new(MockDriver::new(MockScript::new(vec![]))),
+        max_model_retries: 3,
+    };
+    let opts = ForkOptions {
+        origin: ThreadOrigin::Automated,
+        durability: agos_thread::Durability::Ephemeral,
+        ownership: Ownership::BotRootDetached,
+        priority: PriorityPolicy::LowFloor(200),
+        driver: None,
+        tool_policy: ToolPolicy::Allow(["waitable_tool".into()].into_iter().collect()),
+        task_tag: Some(TaskTag::new("task")),
+        budgets: TaskBudgets::default(),
+        hint: Some(HintSpec::new("branch title")),
+    };
+    let fork = Thread::from_fork(point, opts, env).expect("fork");
+    let head = fork.chain_head().unwrap();
+    assert_eq!(head.messages.len(), 6);
+    assert_eq!(head.events.len(), 10);
+    // Cleanup cancellation result remains a normal canonical message.
+    assert!(matches!(
+        head.messages[0].content.as_slice(),
+        [ContentBlock::ToolResult {
+            call_id,
+            is_error: true,
+            ..
+        }] if call_id == &call
+    ));
+    assert!(matches!(
+        &head.events[2].payload,
+        EventPayload::ToolCallFailed(_)
+    ));
+    assert!(matches!(
+        &head.events[3].payload,
+        EventPayload::MessageAppended(_)
+    ));
+    assert!(matches!(
+        &head.events[4].payload,
+        EventPayload::ModelFailed(_)
+    ));
+    assert!(matches!(
+        &head.events[5].payload,
+        EventPayload::InboxDelivered(payload) if payload.message.id == head.messages[1].id
+    ));
+    assert!(matches!(
+        &head.events[6].payload,
+        EventPayload::MessageAppended(message) if message.id == head.messages[2].id
+    ));
+    assert!(matches!(
+        &head.events[7].payload,
+        EventPayload::MessageAppended(message) if message.id == head.messages[3].id
+    ));
+    assert!(matches!(
+        &head.events[8].payload,
+        EventPayload::MessageAppended(message) if message.id == head.messages[4].id
+    ));
+    assert!(matches!(
+        &head.events[9].payload,
+        EventPayload::MessageAppended(message) if message.id == head.messages[5].id
+    ));
+    let kinds: Vec<SpecialKind> = head
+        .messages
+        .iter()
+        .skip(1)
+        .map(|message| match message.content.as_slice() {
+            [ContentBlock::Special(special)] => special.kind,
+            other => panic!("expected single special block, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            SpecialKind::ForkHint,
+            SpecialKind::BackgroundTaskSnapshot,
+            SpecialKind::UnfinishedToolCalls,
+            SpecialKind::ToolPermissions,
+            SpecialKind::ToolUnavailable,
+        ]
+    );
+    match &head.messages[1].content[0] {
+        ContentBlock::Special(special) => match &special.payload {
+            SpecialPayload::ForkHint(payload) => {
+                assert_eq!(payload.title.as_deref(), Some("branch title"));
+                assert_eq!(payload.source_thread_id, source);
+            }
+            other => panic!("unexpected ForkHint {other:?}"),
+        },
+        _ => unreachable!(),
+    }
+    match &head.messages[2].content[0] {
+        ContentBlock::Special(special) => match &special.payload {
+            SpecialPayload::BackgroundTaskSnapshot(payload) => {
+                assert_eq!(payload.jobs.len(), 1);
+                assert_eq!(payload.jobs[0].job_id, job_wait);
+                assert_eq!(payload.jobs[0].tool_name, "waitable_tool");
+                assert!(payload.jobs[0].description.is_none());
+            }
+            other => panic!("unexpected BackgroundTaskSnapshot {other:?}"),
+        },
+        _ => unreachable!(),
+    }
+    match &head.messages[3].content[0] {
+        ContentBlock::Special(special) => match &special.payload {
+            SpecialPayload::UnfinishedToolCalls(payload) => {
+                assert_eq!(payload.calls.len(), 1);
+                assert_eq!(payload.calls[0].call_id, call);
+                assert_eq!(
+                    payload.calls[0].reason,
+                    agos_model::UNFINISHED_TOOL_CALL_REASON
+                );
+            }
+            other => panic!("unexpected UnfinishedToolCalls {other:?}"),
+        },
+        _ => unreachable!(),
+    }
+    match &head.messages[4].content[0] {
+        ContentBlock::Special(special) => match &special.payload {
+            SpecialPayload::ToolPermissions(payload) => {
+                assert_eq!(payload.allowed, vec!["waitable_tool".to_owned()]);
+                assert_eq!(payload.forbidden, vec!["plain_tool".to_owned()]);
+                assert!(payload.message.contains("allowed tools: waitable_tool"));
+                assert!(payload.message.contains("forbidden tools: plain_tool"));
+            }
+            other => panic!("unexpected ToolPermissions {other:?}"),
+        },
+        _ => unreachable!(),
+    }
+    match &head.messages[5].content[0] {
+        ContentBlock::Special(special) => match &special.payload {
+            SpecialPayload::ToolUnavailable(payload) => {
+                assert_eq!(payload.tools, vec!["missing_tool".to_owned()]);
+                assert_eq!(payload.status, ToolUnavailableStatus::Unavailable);
+            }
+            other => panic!("unexpected ToolUnavailable {other:?}"),
+        },
+        _ => unreachable!(),
+    }
+    let _ = now;
 }

@@ -942,10 +942,13 @@ fn map_non_current_history_error(error: HistoryPortError) -> ToolFailure {
 }
 
 fn history_links_evidence(history: &LogicalHistory, evidence: &BTreeSet<String>) -> bool {
-    if history
-        .iter_messages()
-        .any(|message| evidence.contains(message.id.as_str()))
-    {
+    if history.iter_messages().any(|message| {
+        evidence.contains(message.id.as_str())
+            && !message
+                .content
+                .iter()
+                .any(|block| matches!(block, agos_domain::ContentBlock::Special(_)))
+    }) {
         return true;
     }
     history.iter_events().any(|event| {
