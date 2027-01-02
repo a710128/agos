@@ -75,7 +75,7 @@
 - `queues`（ready/queued_for_slot/retry_wait/waiting_child/by_priority 非零项升序）；
 - `slots`（global 与全部 pools 的 used/limit，limit=0 表示不限，pools 按配置声明序）；
 - `threads`（running_model/running_tools/waiting_child/blocked 互斥相位计数）；
-- `jobs`（running/backgrounded，经 `ExtensionRuntime::work_counts` 回报）；
+- `jobs`（running/backgrounded，经 Bot 插件实例 `BotPlugin::work_counts` 回报）；
 - `wait_ms`（注入时钟：total/max/current_max）；`cancel_count`、`interrupt_count`、`retry_count`、`admission_rejected`。
 - 指标包含 internal/ephemeral 线程计数并标注 internal，只给计数、不暴露身份。
 - 字段口径：`queues.waiting_child` 为活动等待边数；`queues.by_priority` 统计 `Ready`+`QueuedForSlot` 项；`threads.blocked` 为其余已注册线程数（四个互斥相位计数覆盖全部已注册线程）；`threads.internal`/`ephemeral` 为已注册标志计数；`slots.pools` 按配置声明序给出 `driver`/`model`/`used`/`limit`；`jobs` 由 `UpdateJobCounts` 外部回报；`wait_ms.total`/`max` 为已获槽请求的排队时长累计/最大值，`current_max` 为当前 `QueuedForSlot` 相对最近注入 `now_ms` 的最大等待时长；`retry_count` 为 `ScheduleRetry` 次数；`cancel_count`/`interrupt_count` 为对已注册线程的 `Cancel`/`Interrupt` 次数；重试到期提升不触发 `max_queued_turns` 拒绝。

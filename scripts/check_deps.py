@@ -80,6 +80,14 @@ ALLOWLIST = {
         {r"\bcursor\b"},
         "memory architecture docs specify the current tidy run cursor field",
     ),
+    "docs/roadmap.md": (
+        {
+            r"\bTailBlock\b", r"\bTailBlockKind\b", r"\btail_blocks\b", r"\bContextBlock\b",
+            "尾部 overlay", "thread.cursor_updated", "thread_cursors", "initial_cursors",
+            "context_bound_to_root", "metadata.idempotency_key",
+        },
+        "S9 migration section is the canonical P1-P3 deletion list naming old concepts to remove; no product source uses them",
+    ),
 }
 MAX_FILE_LINES = 2000
 # Path glob -> reason. Empty by default: no file may exceed the hard line limit.
