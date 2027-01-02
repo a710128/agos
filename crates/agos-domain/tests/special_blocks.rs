@@ -635,6 +635,39 @@ fn inv_pers_12_hook_state_event_wire_is_strict_and_roundtrips() {
         }))
         .is_err()
     );
+    // Nested scope objects strictly reject unknown or mismatched fields.
+    assert!(
+        serde_json::from_value::<ThreadHookStateUpdatedPayload>(json!({
+            "scope": {"kind": "thread", "extra": 1},
+            "key": "ext.value",
+            "value": 1
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<ThreadHookStateUpdatedPayload>(json!({
+            "scope": {"kind": "root_turn", "trigger_message_id": message_id, "extra": 1},
+            "key": "memory.context",
+            "value": 1
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<ThreadHookStateUpdatedPayload>(json!({
+            "scope": {"kind": "root_turn", "trigger_message_id": message_id, "message_id": message_id},
+            "key": "memory.context",
+            "value": 1
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<ThreadHookStateUpdatedPayload>(json!({
+            "scope": {"kind": "message", "message_id": message_id, "trigger_message_id": message_id},
+            "key": "thread.error_context",
+            "value": 1
+        }))
+        .is_err()
+    );
 }
 
 #[test]

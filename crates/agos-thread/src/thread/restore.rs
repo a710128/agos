@@ -188,6 +188,27 @@ impl Thread {
                 "active restored thread requires a head segment",
             ));
         }
+        let restored_history = LogicalHistory::from_head(data.head.clone());
+        for entry in data.hook_state.iter() {
+            entry.validate().map_err(|error| {
+                ThreadError::new(format!("invalid restored hook state: {error}"))
+            })?;
+            let target = match &entry.scope {
+                HookStateScope::Thread => None,
+                HookStateScope::RootTurn { trigger_message_id } => Some(trigger_message_id),
+                HookStateScope::Message { message_id } => Some(message_id),
+            };
+            if let Some(target) = target
+                && (*target == special::placeholder_id()
+                    || !restored_history
+                        .iter_messages()
+                        .any(|message| &message.id == target))
+            {
+                return Err(ThreadError::new(format!(
+                    "restored hook state target {target} is not in thread logical history"
+                )));
+            }
+        }
         let mut inbox = InboxStore::default();
         for item in data.pending_inbox {
             if special::validate_inbox_special(&item).is_err() {
@@ -546,18 +567,21 @@ impl Thread {
         let mut recover_state_updates: Vec<HookStateEntry> = Vec::new();
         // Restart recovery boundary: collect read-only ToolUnavailable proposals
         // from context hooks against the frozen pre-cleanup logical history.
-        if !logical_history.is_empty() {
-            let trigger = resume_trigger
-                .clone()
-                .unwrap_or_else(special::placeholder_id);
+        let effective_root = base_trigger.clone();
+        if let Some(fallback_trigger) = logical_history
+            .iter_messages()
+            .last()
+            .map(|message| message.id.clone())
+        {
+            let wake_root_trigger = effective_root.clone().unwrap_or(fallback_trigger);
             let wake_ctx = WakeCtx {
                 bot_id: self.bot_id.clone(),
                 thread_id: self.id.clone(),
                 root: RootTurnKey {
                     thread_id: self.id.clone(),
-                    trigger_message_id: trigger.clone(),
+                    trigger_message_id: wake_root_trigger.clone(),
                 },
-                trigger_message_id: trigger.clone(),
+                trigger_message_id: wake_root_trigger,
                 task_tag: task_context.task_tag.clone(),
                 task_context,
                 history: logical_history.clone(),
@@ -577,7 +601,8 @@ impl Thread {
             let (accepted, state_updates) = special::filter_proposals(
                 proposals,
                 &logical_history,
-                Some(&wake_ctx.root.trigger_message_id),
+                effective_root.as_ref(),
+                &[],
             );
             for proposal in accepted {
                 let message = special::proposal_message(

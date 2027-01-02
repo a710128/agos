@@ -120,20 +120,36 @@ impl Thread {
             if selected.first().map(|item| &item.id) != Some(&root.trigger_message_id) {
                 return;
             }
+            let root_is_restart = selected.first().is_some_and(|item| {
+                item.content.iter().any(|block| {
+                    matches!(
+                        block,
+                        ContentBlock::Special(special)
+                            if special.kind == SpecialKind::RestartNotice
+                    )
+                })
+            });
             (
                 state.task_context(),
                 state.task_tag.clone(),
                 state.chain.logical_history(),
                 state.hook_state.clone(),
                 self.hooks.context_hooks.clone(),
+                root_is_restart,
             )
         };
-        let (task_context, task_tag, history, hook_state, hooks) = snapshot;
+        let (task_context, task_tag, history, hook_state, hooks, root_is_restart) = snapshot;
+        let effective_root =
+            special::effective_root_trigger(&history, &root.trigger_message_id, root_is_restart);
+        let wake_root = RootTurnKey {
+            thread_id: self.id.clone(),
+            trigger_message_id: effective_root.clone(),
+        };
         let wake_ctx = WakeCtx {
             bot_id: self.bot_id.clone(),
             thread_id: self.id.clone(),
-            root: root.clone(),
-            trigger_message_id: root.trigger_message_id.clone(),
+            root: wake_root,
+            trigger_message_id: effective_root.clone(),
             task_tag,
             task_context,
             history: history.clone(),
@@ -148,7 +164,7 @@ impl Thread {
             return;
         }
         let (mut accepted, state_updates) =
-            special::filter_proposals(proposals, &history, Some(&root.trigger_message_id));
+            special::filter_proposals(proposals, &history, Some(&effective_root), &[]);
         if accepted.len() > 1 {
             accepted.truncate(1);
         }

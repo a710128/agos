@@ -4,8 +4,8 @@
 
 use super::*;
 use agos_domain::{
-    HookStateEntry, HookStateScope, ItemType, SpecialBlock, SpecialBlockError, SpecialKind,
-    SpecialPayload, validate_special_message,
+    EventPayload, HookStateEntry, HookStateScope, ItemType, SpecialBlock, SpecialBlockError,
+    SpecialKind, SpecialPayload, validate_special_message,
 };
 use std::collections::BTreeMap;
 
@@ -71,6 +71,40 @@ pub(crate) fn is_special_kind(message: &Message, kind: SpecialKind) -> bool {
         .any(|block| matches!(block, ContentBlock::Special(special) if special.kind == kind))
 }
 
+/// Resolve the effective root trigger used by RootTurn-scope state.
+///
+/// A normal root keeps its trigger message id. When the root trigger is a
+/// synthetic `RestartNotice`, the most recent `turn.resumed` event identifies
+/// the effective original trigger of the resumed root turn.
+pub(crate) fn effective_root_trigger(
+    history: &LogicalHistory,
+    root_trigger: &MessageId,
+    root_is_restart: bool,
+) -> MessageId {
+    let is_restart = root_is_restart
+        || history.iter_messages().any(|message| {
+            &message.id == root_trigger
+                && message.content.iter().any(|block| {
+                    matches!(
+                        block,
+                        ContentBlock::Special(special)
+                            if special.kind == SpecialKind::RestartNotice
+                    )
+                })
+        });
+    if !is_restart {
+        return root_trigger.clone();
+    }
+    history
+        .iter_events()
+        .filter_map(|event| match &event.payload {
+            EventPayload::TurnResumed(payload) => Some(payload.trigger_message_id.clone()),
+            _ => None,
+        })
+        .last()
+        .unwrap_or_else(|| root_trigger.clone())
+}
+
 /// Filter, validate, and collect hook proposals at a boundary.
 ///
 /// Hooks own kind/boundary eligibility and all semantic duplicate suppression
@@ -80,35 +114,48 @@ pub(crate) fn is_special_kind(message: &Message, kind: SpecialKind) -> bool {
 /// scope/key/value entries, and collects state updates for the same durable
 /// batch. A state-only proposal carries no block and only contributes state.
 ///
+/// Scope target rules are strict: `Thread` is always allowed; `RootTurn` is
+/// allowed only for the current/effective root trigger (never a placeholder or
+/// an arbitrary historical id); `Message` is allowed only for a message already
+/// in the frozen logical history or delivered in this batch; ThreadInit/ForkInit
+/// pass `root_trigger = None` and therefore allow Thread scope only. Any invalid
+/// entry rejects the whole proposal.
+///
 /// Returns accepted block proposals plus validated hook-state updates that must
 /// be committed in the same durable batch as accepted blocks.
 pub(crate) fn filter_proposals(
     proposals: Vec<SpecialBlockProposal>,
     history: &LogicalHistory,
     root_trigger: Option<&MessageId>,
+    delivered_message_ids: &[MessageId],
 ) -> (Vec<SpecialBlockProposal>, Vec<HookStateEntry>) {
     let mut accepted: Vec<SpecialBlockProposal> = Vec::new();
     let mut state_updates: BTreeMap<(HookStateScope, String), JsonValue> = BTreeMap::new();
+    let placeholder = placeholder_id();
     for proposal in proposals {
         let state_scope_valid = proposal.state_updates.iter().all(|entry| {
-            entry.validate().is_ok()
-                && match &entry.scope {
-                    HookStateScope::Thread => true,
-                    HookStateScope::RootTurn { trigger_message_id } => {
-                        root_trigger.is_some_and(|root| {
-                            trigger_message_id == root
-                                || history
-                                    .iter_messages()
-                                    .any(|message| &message.id == trigger_message_id)
-                        })
-                    }
-                    HookStateScope::Message { message_id } => {
-                        root_trigger.is_some()
-                            && history
+            if entry.validate().is_err() {
+                return false;
+            }
+            match &entry.scope {
+                HookStateScope::Thread => true,
+                HookStateScope::RootTurn { trigger_message_id } => {
+                    root_trigger.is_some_and(|root| trigger_message_id == root)
+                        && trigger_message_id != &placeholder
+                        && (delivered_message_ids.contains(trigger_message_id)
+                            || history
                                 .iter_messages()
-                                .any(|message| &message.id == message_id)
-                    }
+                                .any(|message| &message.id == trigger_message_id))
                 }
+                HookStateScope::Message { message_id } => {
+                    root_trigger.is_some()
+                        && message_id != &placeholder
+                        && (delivered_message_ids.contains(message_id)
+                            || history
+                                .iter_messages()
+                                .any(|message| &message.id == message_id))
+                }
+            }
         });
         if !state_scope_valid {
             continue;
@@ -274,18 +321,24 @@ mod tests {
         )
         .expect("state entry");
         let proposal = SpecialBlockProposal::state_update().with_state_update(entry);
+        let delivered = [root.clone()];
         let (accepted, updates) = filter_proposals(
             vec![proposal],
             &LogicalHistory::from_head(None),
             Some(&root),
+            &delivered,
         );
         assert!(accepted.is_empty());
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].key, "ext.state");
         let empty = SpecialBlockProposal::state_update();
         assert!(empty.validate(None).is_err());
-        let (accepted, updates) =
-            filter_proposals(vec![empty], &LogicalHistory::from_head(None), Some(&root));
+        let (accepted, updates) = filter_proposals(
+            vec![empty],
+            &LogicalHistory::from_head(None),
+            Some(&root),
+            &delivered,
+        );
         assert!(accepted.is_empty());
         assert!(updates.is_empty());
     }
@@ -338,7 +391,7 @@ mod tests {
                 prompt_payload("fork", &thread_id),
             )
             .with_state_update(entry);
-            let (accepted, updates) = filter_proposals(vec![proposal], &history, None);
+            let (accepted, updates) = filter_proposals(vec![proposal], &history, None, &[]);
             assert!(accepted.is_empty());
             assert!(updates.is_empty());
         }
@@ -395,7 +448,9 @@ mod tests {
         let proposal =
             SpecialBlockProposal::new(MessageSource::System, Provenance::System, payload.clone())
                 .with_state_update(state_entry(1));
-        let (accepted, updates) = filter_proposals(vec![proposal.clone()], &history, Some(&root));
+        let delivered = [root.clone()];
+        let (accepted, updates) =
+            filter_proposals(vec![proposal.clone()], &history, Some(&root), &delivered);
         assert_eq!(accepted.len(), 1);
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].value, agos_domain::JsonValue::Unsigned(1));
@@ -410,9 +465,246 @@ mod tests {
             SpecialBlockProposal::new(MessageSource::System, Provenance::System, payload)
                 .with_state_update(state_entry(2));
         let (accepted, updates) =
-            filter_proposals(vec![proposal, duplicate], &history, Some(&root));
+            filter_proposals(vec![proposal, duplicate], &history, Some(&root), &delivered);
         assert_eq!(accepted.len(), 1);
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].value, agos_domain::JsonValue::Unsigned(2));
+    }
+
+    fn lane_test_message(
+        id: &str,
+        thread_id: &ThreadId,
+        text: &str,
+        special: Option<SpecialPayload>,
+    ) -> Message {
+        let content = match special {
+            Some(payload) => vec![ContentBlock::Special(
+                SpecialBlock::new(payload, Provenance::System).expect("special"),
+            )],
+            None => vec![ContentBlock::text(text, Provenance::User)],
+        };
+        Message::from_parts(
+            MessageId::parse(id).unwrap(),
+            thread_id.clone(),
+            if content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Special(_)))
+            {
+                MessageSource::System
+            } else {
+                MessageSource::User
+            },
+            Some(ItemType::User),
+            content,
+            true,
+            "",
+            None,
+            Timestamp::from_unix_millis(1),
+        )
+    }
+
+    fn lane_test_history(
+        thread_id: &ThreadId,
+        messages: Vec<Message>,
+        events: Vec<EventEnvelope>,
+    ) -> LogicalHistory {
+        LogicalHistory::from_head(Some(Arc::new(HistorySegment::new(
+            SegmentId::parse("seg_01800000-0000-7000-8000-000000000099").unwrap(),
+            thread_id.clone(),
+            None,
+            Arc::<[EventEnvelope]>::from(events),
+            Arc::from(messages),
+        ))))
+    }
+
+    fn root_proposal(thread_id: &ThreadId, target: &MessageId) -> SpecialBlockProposal {
+        let entry = HookStateEntry::new(
+            HookStateScope::RootTurn {
+                trigger_message_id: target.clone(),
+            },
+            "ext.root",
+            agos_domain::JsonValue::Integer(1),
+        )
+        .expect("root state");
+        SpecialBlockProposal::new(
+            MessageSource::System,
+            Provenance::System,
+            prompt_payload("root", thread_id),
+        )
+        .with_state_update(entry)
+    }
+
+    fn message_proposal(thread_id: &ThreadId, target: &MessageId) -> SpecialBlockProposal {
+        let entry = HookStateEntry::new(
+            HookStateScope::Message {
+                message_id: target.clone(),
+            },
+            "ext.message",
+            agos_domain::JsonValue::Integer(1),
+        )
+        .expect("message state");
+        SpecialBlockProposal::new(
+            MessageSource::System,
+            Provenance::System,
+            prompt_payload("message", thread_id),
+        )
+        .with_state_update(entry)
+    }
+
+    #[test]
+    fn inv_thr_10_root_turn_scope_only_accepts_current_or_effective_trigger() {
+        // INV-THR-10 / INV-PERS-12: RootTurn state targets only the current
+        // or effective original root trigger; arbitrary historical ids and the
+        // placeholder sentinel are rejected.
+        let thread_id = ThreadId::parse("thr_01800000-0000-7000-8000-000000000021").unwrap();
+        let orig = MessageId::parse("msg_01800000-0000-7000-8000-000000000021").unwrap();
+        let other = MessageId::parse("msg_01800000-0000-7000-8000-000000000022").unwrap();
+        let restart = MessageId::parse("msg_01800000-0000-7000-8000-000000000023").unwrap();
+        let events = vec![EventEnvelope::for_thread(
+            BotId::parse("bot_01800000-0000-7000-8000-000000000021").unwrap(),
+            thread_id.clone(),
+            Timestamp::from_unix_millis(2),
+            EventPayload::TurnResumed(agos_domain::TurnResumedPayload {
+                trigger_message_id: orig.clone(),
+                attempt: 1,
+            }),
+        )];
+        let history = lane_test_history(
+            &thread_id,
+            vec![
+                lane_test_message(orig.as_str(), &thread_id, "original", None),
+                lane_test_message(other.as_str(), &thread_id, "other", None),
+                lane_test_message(
+                    restart.as_str(),
+                    &thread_id,
+                    "",
+                    Some(SpecialPayload::RestartNotice(
+                        agos_domain::RestartNoticePayload {
+                            attempt: 1,
+                            message: agos_domain::special::RESTART_NOTICE_MESSAGE.to_owned(),
+                        },
+                    )),
+                ),
+            ],
+            events,
+        );
+        assert_eq!(
+            effective_root_trigger(&history, &restart, false),
+            orig,
+            "RestartNotice trigger resolves to effective original trigger"
+        );
+        let (accepted, updates) = filter_proposals(
+            vec![root_proposal(&thread_id, &orig)],
+            &history,
+            Some(&orig),
+            &[],
+        );
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(updates.len(), 1);
+        // Effective original trigger is accepted when the caller passes it for
+        // a RestartNotice root.
+        let effective = effective_root_trigger(&history, &restart, false);
+        let (accepted, updates) = filter_proposals(
+            vec![root_proposal(&thread_id, &effective)],
+            &history,
+            Some(&effective),
+            &[],
+        );
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(updates.len(), 1);
+        // Arbitrary historical message id is not a root trigger.
+        let (accepted, updates) = filter_proposals(
+            vec![root_proposal(&thread_id, &other)],
+            &history,
+            Some(&orig),
+            &[],
+        );
+        assert!(accepted.is_empty());
+        assert!(updates.is_empty());
+        // A synthetic restart trigger id is not the effective original trigger.
+        let (accepted, updates) = filter_proposals(
+            vec![root_proposal(&thread_id, &restart)],
+            &history,
+            Some(&orig),
+            &[],
+        );
+        assert!(accepted.is_empty());
+        assert!(updates.is_empty());
+        // Placeholder is never a valid RootTurn target even if passed as root
+        // or marked delivered.
+        let placeholder = placeholder_id();
+        let delivered = [placeholder.clone()];
+        let (accepted, updates) = filter_proposals(
+            vec![root_proposal(&thread_id, &placeholder)],
+            &history,
+            Some(&placeholder),
+            &delivered,
+        );
+        assert!(accepted.is_empty());
+        assert!(updates.is_empty());
+    }
+
+    #[test]
+    fn inv_thr_10_message_scope_only_accepts_history_or_delivered_targets() {
+        // INV-THR-10 / INV-PERS-12: Message-scope state targets only messages
+        // in the frozen logical history or delivered in this batch; init
+        // boundaries allow Thread scope only.
+        let thread_id = ThreadId::parse("thr_01800000-0000-7000-8000-000000000031").unwrap();
+        let root = MessageId::parse("msg_01800000-0000-7000-8000-000000000031").unwrap();
+        let historical = MessageId::parse("msg_01800000-0000-7000-8000-000000000032").unwrap();
+        let delivered = MessageId::parse("msg_01800000-0000-7000-8000-000000000033").unwrap();
+        let missing = MessageId::parse("msg_01800000-0000-7000-8000-000000000034").unwrap();
+        let history = lane_test_history(
+            &thread_id,
+            vec![
+                lane_test_message(root.as_str(), &thread_id, "root", None),
+                lane_test_message(historical.as_str(), &thread_id, "hist", None),
+            ],
+            Vec::new(),
+        );
+        let (accepted, updates) = filter_proposals(
+            vec![message_proposal(&thread_id, &historical)],
+            &history,
+            Some(&root),
+            &[],
+        );
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(updates.len(), 1);
+        let (accepted, updates) = filter_proposals(
+            vec![message_proposal(&thread_id, &delivered)],
+            &history,
+            Some(&root),
+            std::slice::from_ref(&delivered),
+        );
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(updates.len(), 1);
+        // Missing target is rejected even if it is a valid message id shape.
+        let (accepted, updates) = filter_proposals(
+            vec![message_proposal(&thread_id, &missing)],
+            &history,
+            Some(&root),
+            &[],
+        );
+        assert!(accepted.is_empty());
+        assert!(updates.is_empty());
+        // Placeholder is rejected even if listed as delivered.
+        let placeholder = placeholder_id();
+        let (accepted, updates) = filter_proposals(
+            vec![message_proposal(&thread_id, &placeholder)],
+            &history,
+            Some(&root),
+            std::slice::from_ref(&placeholder),
+        );
+        assert!(accepted.is_empty());
+        assert!(updates.is_empty());
+        // ThreadInit/ForkInit (root_trigger None) reject Message scope.
+        let (accepted, updates) = filter_proposals(
+            vec![message_proposal(&thread_id, &historical)],
+            &history,
+            None,
+            std::slice::from_ref(&historical),
+        );
+        assert!(accepted.is_empty());
+        assert!(updates.is_empty());
     }
 }

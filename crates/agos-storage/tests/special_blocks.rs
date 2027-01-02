@@ -214,6 +214,10 @@ fn inv_pers_12_hook_state_atomic_batch_projection_rebuild_and_fork_inheritance()
         "memory-special",
     );
     let special_id = special.id.clone();
+    let (root_trigger, root_events) =
+        user_message_payloads(&ids, &mut clock, &thread_id, "root trigger", true);
+    let (msg_id, msg_events) =
+        user_message_payloads(&ids, &mut clock, &thread_id, "second message", false);
     let thread_state = |value: i64| {
         EventPayload::ThreadHookStateUpdated(
             ThreadHookStateUpdatedPayload::new(
@@ -224,6 +228,10 @@ fn inv_pers_12_hook_state_atomic_batch_projection_rebuild_and_fork_inheritance()
             .unwrap(),
         )
     };
+    let mut initial_payloads = vec![EventPayload::MessageAppended(special)];
+    initial_payloads.extend(root_events);
+    initial_payloads.extend(msg_events);
+    initial_payloads.push(thread_state(3));
     append_thread_payloads(
         &storage,
         &ids,
@@ -231,7 +239,7 @@ fn inv_pers_12_hook_state_atomic_batch_projection_rebuild_and_fork_inheritance()
         &bot_id,
         &thread_id,
         &mut head,
-        vec![EventPayload::MessageAppended(special), thread_state(3)],
+        initial_payloads,
     );
     let record = storage.get_thread(&thread_id).unwrap().unwrap();
     assert_eq!(
@@ -255,8 +263,6 @@ fn inv_pers_12_hook_state_atomic_batch_projection_rebuild_and_fork_inheritance()
         Some(&JsonValue::Integer(3))
     );
     // RootTurn/Message scopes persist too but are not copied by fork init.
-    let root_trigger = ids.next_message_id();
-    let msg_id = ids.next_message_id();
     append_thread_payloads(
         &storage,
         &ids,
@@ -371,6 +377,7 @@ fn inv_pers_12_hook_state_atomic_batch_projection_rebuild_and_fork_inheritance()
     );
 
     // Fork init inherits captured Thread-scope state; RootTurn/Message scopes do not copy.
+    let prefix_msg_id = msg_id.clone();
     let (fork_thread_id, _, batch) = fork_init_batch(
         &ids,
         &mut clock,
@@ -378,7 +385,21 @@ fn inv_pers_12_hook_state_atomic_batch_projection_rebuild_and_fork_inheritance()
         &thread_id,
         Some(head.clone()),
         false,
-        |_, _, _| vec![thread_state(5)],
+        |_, _, _| {
+            vec![
+                thread_state(5),
+                EventPayload::ThreadHookStateUpdated(
+                    ThreadHookStateUpdatedPayload::new(
+                        HookStateScope::Message {
+                            message_id: prefix_msg_id.clone(),
+                        },
+                        "fork.seen",
+                        JsonValue::String("shared-prefix".to_owned()),
+                    )
+                    .unwrap(),
+                ),
+            ]
+        },
     );
     enqueue_and_flush(&storage, batch);
     let fork_snapshot = storage.thread_recovery_snapshot(&fork_thread_id).unwrap();
@@ -399,6 +420,11 @@ fn inv_pers_12_hook_state_atomic_batch_projection_rebuild_and_fork_inheritance()
             .hook_state
             .message_value(&msg_id, "thread.error_context"),
         None
+    );
+    assert_eq!(
+        fork_snapshot.hook_state.message_value(&msg_id, "fork.seen"),
+        Some(&JsonValue::String("shared-prefix".to_owned())),
+        "explicit fork state may target a shared-prefix message"
     );
     let fork_restore = storage.thread_restore_input(&fork_thread_id).unwrap();
     assert_eq!(

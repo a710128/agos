@@ -3,9 +3,10 @@ mod support;
 
 use agos_domain::{
     BACKGROUND_TASK_SNAPSHOT_MARKER, ContentBlock, Delivery, DeterministicIdGenerator,
-    ERROR_CONTEXT_MARKER, EventEnvelope, EventPayload, HistorySegment, IdGenerator, ItemType,
-    JsonValue, Message, MessageSource, Provenance, RESTART_NOTICE_MARKER, SpecialKind,
-    SpecialPayload, TerminalErrorRef, ThreadId, Timestamp,
+    ERROR_CONTEXT_MARKER, EventEnvelope, EventPayload, HistorySegment, HookStateEntry,
+    HookStateScope, HookStateSnapshot, IdGenerator, ItemType, JsonValue, Message, MessageId,
+    MessageSource, Provenance, RESTART_NOTICE_MARKER, SpecialBlock, SpecialKind, SpecialPayload,
+    TerminalErrorRef, ThreadId, Timestamp,
 };
 use agos_model::{MockOutcome, MockScript, MockStep, ModelDriver, RESTART_NOTICE_MESSAGE};
 use agos_thread::*;
@@ -537,4 +538,218 @@ fn inv_thr_10_restart_notice_single_fixed_block_at_limit_without_snapshot() {
         "only the RestartNotice synthetic message was added"
     );
     assert!(!format!("{:?}", thread.logical_messages()).contains(BACKGROUND_TASK_SNAPSHOT_MARKER));
+}
+
+#[test]
+fn inv_thr_10_inv_pers_12_restore_rejects_hook_state_target_outside_history() {
+    // INV-THR-10 / INV-PERS-12: Thread::restore validates every HookState entry
+    // and rejects RootTurn/Message scope targets outside the restored logical
+    // history (including placeholders), while accepting real history targets.
+    let driver = Arc::new(agos_model::MockDriver::new(agos_model::MockScript::new(
+        vec![],
+    ))) as Arc<dyn ModelDriver>;
+    let host = TestHost::new(Arc::clone(&driver));
+    let ids = DeterministicIdGenerator::new(1_700_000_000_000);
+    let thread_id = ids.next_thread_id();
+    let message_id = ids.next_message_id();
+    let message = Message::from_parts(
+        message_id.clone(),
+        thread_id.clone(),
+        MessageSource::User,
+        Some(ItemType::User),
+        vec![ContentBlock::text("history", Provenance::User)],
+        true,
+        "history",
+        None,
+        Timestamp::from_unix_millis(1_700_000_000_000),
+    );
+    let head = Arc::new(HistorySegment::new(
+        ids.next_segment_id(),
+        thread_id.clone(),
+        None,
+        Arc::<[EventEnvelope]>::from([]),
+        Arc::from([message]),
+    ));
+    let make_data = |hook_state: HookStateSnapshot| ThreadRestoreData {
+        status: Some(LifecycleState::Active),
+        head: Some(Arc::clone(&head)),
+        fork: None,
+        pending_inbox: vec![],
+        tool_calls: vec![],
+        jobs: vec![],
+        turns: vec![],
+        checkpoints: vec![],
+        resume_counts: BTreeMap::new(),
+        terminal_error: None,
+        terminal_error_target: None,
+        interrupted_suspended: false,
+        steer_changed_inbox_ids: vec![],
+        auto_resume: false,
+        hook_state,
+    };
+    let config = || root_config(&host, Arc::clone(&driver), thread_id.clone());
+
+    let valid = HookStateSnapshot::new();
+    let mut valid = valid;
+    valid.insert_entry(
+        HookStateEntry::new(
+            HookStateScope::Thread,
+            "ext.revision",
+            JsonValue::Integer(1),
+        )
+        .unwrap(),
+    );
+    valid.insert_entry(
+        HookStateEntry::new(
+            HookStateScope::RootTurn {
+                trigger_message_id: message_id.clone(),
+            },
+            "ext.context",
+            JsonValue::String("appended".to_owned()),
+        )
+        .unwrap(),
+    );
+    valid.insert_entry(
+        HookStateEntry::new(
+            HookStateScope::Message {
+                message_id: message_id.clone(),
+            },
+            "thread.error_context",
+            JsonValue::String("attached".to_owned()),
+        )
+        .unwrap(),
+    );
+    Thread::restore(config(), make_data(valid)).expect("restore with real history targets");
+
+    let missing = MessageId::parse("msg_018f0000-0000-7000-8000-0000000000fc").unwrap();
+    for target in [
+        (
+            HookStateScope::RootTurn {
+                trigger_message_id: missing.clone(),
+            },
+            "ext.context",
+        ),
+        (
+            HookStateScope::Message {
+                message_id: missing.clone(),
+            },
+            "thread.error_context",
+        ),
+        (
+            HookStateScope::Message {
+                message_id: agos_domain::MessageId::parse(
+                    "msg_01800000-0000-7000-8000-000000000000",
+                )
+                .unwrap(),
+            },
+            "thread.error_context",
+        ),
+    ] {
+        let mut invalid = HookStateSnapshot::new();
+        invalid
+            .insert_entry(HookStateEntry::new(target.0, target.1, JsonValue::Integer(1)).unwrap());
+        let error = Thread::restore(config(), make_data(invalid))
+            .err()
+            .expect("target outside logical history must be rejected");
+        assert!(
+            error.message().contains("not in thread logical history"),
+            "unexpected error: {error}"
+        );
+    }
+}
+
+#[test]
+fn inv_thr_10_root_turn_scope_restart_uses_effective_original_trigger() {
+    // INV-THR-10 / INV-PERS-12: a RestartNotice root resolves to the effective
+    // original trigger from turn.resumed for RootTurn HookState acceptance.
+    let driver = Arc::new(agos_model::MockDriver::new(agos_model::MockScript::new(
+        vec![],
+    ))) as Arc<dyn ModelDriver>;
+    let host = TestHost::new(Arc::clone(&driver));
+    let ids = DeterministicIdGenerator::new(1_700_000_000_000);
+    let thread_id = ids.next_thread_id();
+    let orig = ids.next_message_id();
+    let restart = ids.next_message_id();
+    let orig_msg = Message::from_parts(
+        orig.clone(),
+        thread_id.clone(),
+        MessageSource::User,
+        Some(ItemType::User),
+        vec![ContentBlock::text("original", Provenance::User)],
+        true,
+        "orig",
+        None,
+        Timestamp::from_unix_millis(1_700_000_000_000),
+    );
+    let restart_block = SpecialBlock::new(
+        SpecialPayload::RestartNotice(agos_domain::RestartNoticePayload {
+            attempt: 1,
+            message: RESTART_NOTICE_MESSAGE.to_owned(),
+        }),
+        Provenance::System,
+    )
+    .unwrap();
+    let restart_msg = Message::from_parts(
+        restart.clone(),
+        thread_id.clone(),
+        MessageSource::System,
+        Some(ItemType::Synthetic),
+        vec![ContentBlock::Special(restart_block)],
+        true,
+        "restart",
+        None,
+        Timestamp::from_unix_millis(1_700_000_000_001),
+    );
+    let head = Arc::new(HistorySegment::new(
+        ids.next_segment_id(),
+        thread_id.clone(),
+        None,
+        Arc::<[EventEnvelope]>::from([]),
+        Arc::from([orig_msg, restart_msg]),
+    ));
+    let mut hook_state = HookStateSnapshot::new();
+    hook_state.insert_entry(
+        HookStateEntry::new(
+            HookStateScope::RootTurn {
+                trigger_message_id: orig.clone(),
+            },
+            "ext.context",
+            JsonValue::String("appended".to_owned()),
+        )
+        .unwrap(),
+    );
+    let data = ThreadRestoreData {
+        status: Some(LifecycleState::Active),
+        head: Some(head),
+        fork: None,
+        pending_inbox: vec![],
+        tool_calls: vec![],
+        jobs: vec![],
+        turns: vec![],
+        checkpoints: vec![],
+        resume_counts: BTreeMap::new(),
+        terminal_error: None,
+        terminal_error_target: None,
+        interrupted_suspended: false,
+        steer_changed_inbox_ids: vec![],
+        auto_resume: false,
+        hook_state,
+    };
+    let config = root_config(&host, Arc::clone(&driver), thread_id.clone());
+    let thread = Thread::restore(config, data).expect("restore effective-trigger state");
+    assert_eq!(
+        thread.thread_hook_state_value("ext.context"),
+        None,
+        "RootTurn state is not exposed as thread scope"
+    );
+    assert_eq!(
+        thread.hook_state().root_value(&orig, "ext.context"),
+        Some(&JsonValue::String("appended".to_owned()))
+    );
+    assert!(
+        thread
+            .hook_state()
+            .root_value(&restart, "ext.context")
+            .is_none()
+    );
 }

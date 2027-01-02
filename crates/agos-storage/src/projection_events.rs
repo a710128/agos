@@ -154,6 +154,20 @@ pub(crate) fn apply_thread_event(
         EventPayload::ThreadHookStateUpdated(payload) => {
             let _ = ensure_thread_writable(conn, thread_id, bot_id, kind)?;
             payload.validate().map_err(StorageError::InvalidEvent)?;
+            let target = match &payload.scope {
+                agos_domain::HookStateScope::Thread => None,
+                agos_domain::HookStateScope::RootTurn { trigger_message_id } => {
+                    Some(trigger_message_id)
+                }
+                agos_domain::HookStateScope::Message { message_id } => Some(message_id),
+            };
+            if let Some(target) = target
+                && !logical_message_exists(conn, thread_id, target)?
+            {
+                return Err(StorageError::InvalidEvent(format!(
+                    "thread.hook_state_updated scope target {target} is not in thread {thread_id} logical history"
+                )));
+            }
             let (scope_kind, scope_id) = match &payload.scope {
                 agos_domain::HookStateScope::Thread => ("thread", ""),
                 agos_domain::HookStateScope::RootTurn { trigger_message_id } => {

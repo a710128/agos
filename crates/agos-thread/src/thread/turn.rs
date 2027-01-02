@@ -99,15 +99,21 @@ impl Thread {
             }
         }
         if !history.is_empty() {
+            let effective_root =
+                special::effective_root_trigger(&history, &root.trigger_message_id, false);
+            let wake_root = RootTurnKey {
+                thread_id: self.id.clone(),
+                trigger_message_id: effective_root.clone(),
+            };
             let wake_ctx = WakeCtx {
                 bot_id: self.bot_id.clone(),
                 thread_id: self.id.clone(),
-                root: root.clone(),
-                trigger_message_id: root.trigger_message_id.clone(),
+                root: wake_root,
+                trigger_message_id: effective_root.clone(),
                 task_tag: task_context.task_tag.clone(),
                 task_context,
                 history: history.clone(),
-                delivered_message_ids: delivered_ids,
+                delivered_message_ids: delivered_ids.clone(),
                 hook_state,
             };
             let mut proposals = Vec::new();
@@ -115,8 +121,12 @@ impl Thread {
                 proposals
                     .extend(hook.special_proposals(&wake_ctx, SpecialBoundary::FirstModelRequest));
             }
-            let (accepted, hook_updates) =
-                special::filter_proposals(proposals, &history, Some(&root.trigger_message_id));
+            let (accepted, hook_updates) = special::filter_proposals(
+                proposals,
+                &history,
+                Some(&effective_root),
+                &delivered_ids,
+            );
             for proposal in accepted {
                 if let Ok(message) = special::proposal_message(
                     &self.id,

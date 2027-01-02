@@ -7,7 +7,7 @@ use crate::codec;
 use crate::error::StorageError;
 use crate::graph::{rebuild_in_conn, validate_history_graph_conn};
 use crate::json;
-use crate::projection::thread_chain_segments;
+use crate::projection::{logical_message_exists, thread_chain_segments};
 use crate::store::Storage;
 use crate::view::{
     BackgroundJobQuery, BackgroundJobRecord, BotRecord, BotStatus, ForkRecord, HistoryGraph,
@@ -575,6 +575,22 @@ fn load_thread_hook_state(
                 ));
             }
         };
+        let target = match &scope {
+            agos_domain::HookStateScope::Thread => None,
+            agos_domain::HookStateScope::RootTurn { trigger_message_id } => {
+                Some(trigger_message_id)
+            }
+            agos_domain::HookStateScope::Message { message_id } => Some(message_id),
+        };
+        if let Some(target) = target
+            && !logical_message_exists(conn, thread_id, target)?
+        {
+            return Err(StorageError::corrupt(
+                Some(thread_id),
+                None,
+                format!("thread_hook_state scope target {target} is not in thread logical history"),
+            ));
+        }
         let value = crate::json::parse(&value_json).map_err(|error| {
             StorageError::corrupt(
                 Some(thread_id),

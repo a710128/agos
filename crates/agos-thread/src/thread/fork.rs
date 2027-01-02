@@ -352,7 +352,7 @@ impl Thread {
                 proposals.extend(hook.special_proposals(&wake_ctx, SpecialBoundary::ForkInit));
             }
             let (accepted, state_updates) =
-                special::filter_proposals(proposals, &fork_history, None);
+                special::filter_proposals(proposals, &fork_history, None, &[]);
             for proposal in accepted {
                 let Some(payload) = proposal.payload else {
                     continue;

@@ -4,7 +4,7 @@
 
 use crate::id::MessageId;
 use crate::json::JsonValue;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 
 /// Maximum UTF-8 bytes of a canonical hook-state key.
@@ -13,7 +13,7 @@ pub const HOOK_STATE_KEY_MAX_BYTES: usize = 128;
 pub const HOOK_STATE_VALUE_MAX_BYTES: usize = 4096;
 
 /// Scope of one server-owned hook execution state entry.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HookStateScope {
     /// Thread-scoped state, persisted across turns and inherited by forks.
@@ -28,6 +28,60 @@ pub enum HookStateScope {
         /// Target canonical message identifier.
         message_id: MessageId,
     },
+}
+
+impl<'de> Deserialize<'de> for HookStateScope {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RawScope {
+            kind: String,
+            #[serde(default)]
+            trigger_message_id: Option<MessageId>,
+            #[serde(default)]
+            message_id: Option<MessageId>,
+        }
+        let raw = RawScope::deserialize(deserializer)?;
+        match raw.kind.as_str() {
+            "thread" => {
+                if raw.trigger_message_id.is_some() || raw.message_id.is_some() {
+                    return Err(serde::de::Error::custom(
+                        "thread hook state scope must not carry a target message id",
+                    ));
+                }
+                Ok(Self::Thread)
+            }
+            "root_turn" => {
+                if raw.message_id.is_some() {
+                    return Err(serde::de::Error::custom(
+                        "root_turn hook state scope must not carry message_id",
+                    ));
+                }
+                let trigger_message_id = raw
+                    .trigger_message_id
+                    .ok_or_else(|| serde::de::Error::missing_field("trigger_message_id"))?;
+                Ok(Self::RootTurn { trigger_message_id })
+            }
+            "message" => {
+                if raw.trigger_message_id.is_some() {
+                    return Err(serde::de::Error::custom(
+                        "message hook state scope must not carry trigger_message_id",
+                    ));
+                }
+                let message_id = raw
+                    .message_id
+                    .ok_or_else(|| serde::de::Error::missing_field("message_id"))?;
+                Ok(Self::Message { message_id })
+            }
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &["thread", "root_turn", "message"],
+            )),
+        }
+    }
 }
 
 /// One server-owned hook-state entry. Values are small canonical JSON and are
