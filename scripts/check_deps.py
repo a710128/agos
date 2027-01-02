@@ -56,7 +56,10 @@ ALLOWED_BUILD = {name: set() for name in NORMAL_ALLOWED}
 # Allowlist entries: path glob -> (terms, reason). "*" matches any term.
 ALLOWLIST = {
     "scripts/check_deps.py": ({"*"}, "checker defines forbidden-term patterns itself"),
-    "bench/**": ({"*"}, "frozen benchmark assets are outside product scope"),
+    "bench/**": (
+        {r"\bcursor\b", r"\breplay\b"},
+        "frozen benchmark case wording retains generic cursor/replay words; old mechanism terms remain forbidden",
+    ),
     "crates/agos-kernel/tests/**": (
         {"agos-kernel", r"\bcursor\b"},
         "kernel integration tests inject L2 test-support tools via ports; tidy tests assert the current tidy run cursor field",
@@ -230,7 +233,7 @@ def check_repo() -> list[str]:
     errors.extend(check_line_limits(ROOT / "xtask", {".rs"}))
     errors.extend(check_line_limits(ROOT / "scripts", {".py"}))
     scan_files: list[Path] = []
-    for item in ("docs", "crates", "xtask", "examples", ".github"):
+    for item in ("docs", "crates", "xtask", "examples", ".github", "bench"):
         scan_files.extend(_text_files(ROOT / item))
     for item in ("README.md", "AGENTS.md"):
         path = ROOT / item
@@ -319,6 +322,16 @@ def self_test() -> int:
         failures.append("self-test: clean thread source must pass")
     expect_error("obsolete term", check_obsolete_text("docs/x.md", "contains thread_seq field", {}))
     expect_error("obsolete tail block", check_obsolete_text("docs/x.md", "uses TailBlock overlay", {}))
+    expect_error(
+        "bench obsolete tail block",
+        check_obsolete_text("bench/memory/README.md", "uses TailBlock overlay", ALLOWLIST),
+    )
+    if check_obsolete_text(
+        "bench/memory/README.md", "canonical special block stays positive", ALLOWLIST
+    ):
+        failures.append("self-test: bench positive special block wording must pass")
+    if check_obsolete_text("bench/memory/cases/x.json", "cursor replay wording", ALLOWLIST):
+        failures.append("self-test: frozen bench cursor/replay case wording must be allowed")
     if check_obsolete_text("docs/x.md", "MemoryRevision last_memory_revision MemoryChangeBlock", {}):
         failures.append("self-test: restored memory revision terms must be allowed")
     if check_file_line_limit("crates/x/src/ok.rs", MAX_FILE_LINES):
