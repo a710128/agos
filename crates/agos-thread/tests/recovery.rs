@@ -814,3 +814,53 @@ fn inv_thr_10_root_turn_scope_restart_uses_effective_original_trigger() {
             trigger_message_id: restart.clone(),
         }));
 }
+
+#[test]
+fn inv_plg_6_restore_rejects_duplicate_core_ledger_once_key() {
+    // INV-PLG-6 / INV-PERS-12: restore fails closed on duplicate once keys.
+    use agos_thread::{Thread, ThreadRestoreData};
+    let driver = Arc::new(agos_model::MockDriver::new(agos_model::MockScript::new(
+        vec![],
+    ))) as Arc<dyn ModelDriver>;
+    let host = TestHost::new(Arc::clone(&driver));
+    let ids = DeterministicIdGenerator::new(1_700_000_000_000);
+    let thread_id = ids.next_thread_id();
+    let record = CoreHookExecution::new(
+        CoreHookScope::Thread,
+        CoreHookOwner::Plugin {
+            plugin_id: "probe".to_owned(),
+        },
+        CoreHookStage::ThreadInit,
+        0,
+        CoreHookOutcome::Empty,
+        vec![],
+    )
+    .unwrap();
+    let data = ThreadRestoreData {
+        status: Some(LifecycleState::Terminated),
+        head: None,
+        fork: None,
+        pending_inbox: vec![],
+        tool_calls: vec![],
+        jobs: vec![],
+        turns: vec![],
+        checkpoints: vec![],
+        resume_counts: BTreeMap::new(),
+        terminal_error: None,
+        terminal_error_target: None,
+        interrupted_suspended: false,
+        steer_changed_inbox_ids: vec![],
+        auto_resume: false,
+        core_state: CoreThreadState::new(),
+        core_ledger: vec![record.clone(), record],
+    };
+    let config = root_config(&host, Arc::clone(&driver), thread_id);
+    let error = Thread::restore(config, data)
+        .err()
+        .expect("duplicate once rejected");
+    assert!(
+        error
+            .to_string()
+            .contains("duplicate restored core ledger once key")
+    );
+}

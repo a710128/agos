@@ -293,7 +293,11 @@ fn assemble_plugins(
     let ports = new_ports(&db.path, driver, &clock, &ids, RuntimeHostConfig::default())
         .with_plugin_data_root(db.dir.clone())
         .with_default_plugins(defaults);
-    Kernel::assemble(ports, PluginRegistry::from_factories(factories)).expect("assemble")
+    Kernel::assemble(
+        ports,
+        PluginRegistry::try_from_factories(factories).expect("registry"),
+    )
+    .expect("assemble")
 }
 
 fn wait_text(kernel: &Kernel, bot: &BotId, thread: &ThreadId, needle: &str) -> bool {
@@ -740,7 +744,7 @@ fn inv_plg_9_restart_restores_plugin_ledger_and_calls_lifecycle_before_startup()
     .with_plugin_data_root(db.dir.clone());
     let kernel2 = Kernel::assemble(
         ports,
-        PluginRegistry::from_factories(vec![restored_factory]),
+        PluginRegistry::try_from_factories(vec![restored_factory]).expect("registry"),
     )
     .expect("restore assemble");
     let handle = kernel2.thread_handle(&thread).expect("restored thread");
@@ -795,8 +799,8 @@ impl ModelDriver for CaptureDriver {
 }
 
 #[test]
-fn inv_plg_8_static_sections_are_generation_level_and_bot_wide() {
-    // INV-PLG-8: Bot-level static system sections are produced per generation
+fn inv_plg_4_inv_thr_9_static_sections_are_generation_level_and_bot_wide() {
+    // INV-PLG-4 / INV-THR-9: Bot-level static system sections are produced per generation
     // outside per-thread state and stay byte-identical across threads/forks.
     let db = TempDb::new();
     let state = ProbeState::new("probe");
@@ -824,7 +828,8 @@ fn inv_plg_8_static_sections_are_generation_level_and_bot_wide() {
         )]);
     let kernel = Kernel::assemble(
         ports,
-        PluginRegistry::from_factories(vec![factory as Arc<dyn PluginFactory>]),
+        PluginRegistry::try_from_factories(vec![factory as Arc<dyn PluginFactory>])
+            .expect("registry"),
     )
     .expect("assemble");
     let bot_id = kernel.create_bot(None, None).unwrap();

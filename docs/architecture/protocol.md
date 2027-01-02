@@ -71,8 +71,8 @@
 
 - `agos-protocol`（`Spec: docs/architecture/protocol.md`）：JSON-RPC 2.0 + NDJSON 编解码、方法表、错误码；无独立事件 DTO、无插件管理 RPC。
 - `agos-server`（`Spec: docs/architecture/protocol.md`）：组合根/UDS/EventHub/config/v0 路由/Internal 过滤/组合历史；依赖 kernel/bot/protocol/tools/model-rig/storage/domain/model/thread/scheduler/runtime-host/serde/serde_json/toml；P1/P2/P3 起还依赖 `agos-plugin`/`agos-plugin-memory` 构造内置插件工厂与默认配置模板。
-- `agos-cli`（`Spec: docs/architecture/protocol.md`）：lib = client，bin = `agos` CLI；只依赖 protocol + domain + serde/serde_json，不依赖 kernel；插件管理 CLI 走本地管理/kernel API 表面（不新增普通客户端 RPC 方法）。
-- S6b 已实现 `agos-server` 产品组合根/UDS/EventHub/config 与 `agos-cli` client/CLI；协议、Internal 过滤、快照对账与错误码由 server/cli 测试覆盖；S8 增加 special block wire codec、`thread.send` 拒绝伪造、`thread.get`/事件结构化透传、CLI 确定性 JSON、未知特殊块容忍测试与示例；P1b 适配 `Plugin` 信封 wire/未知插件容忍与内部核心账本事件过滤，P1a/P2/P3 增加配置模板与本地插件管理 CLI，P4 完成抓包/协议验收。
+- `agos-cli`（`Spec: docs/architecture/protocol.md`）：lib = client，bin = `agos` CLI；依赖 protocol/domain/serde/serde_json 及 `agos-server`/`agos-kernel`（本地 `--home` 插件管理与带插件 Bot 创建在进程内走 server 组合根/kernel 管理 API，不新增普通客户端 RPC 方法）。
+- S6b 已实现 `agos-server` 产品组合根/UDS/EventHub/config 与 `agos-cli` client/CLI；协议、Internal 过滤、快照对账与错误码由 server/cli 测试覆盖；S8 增加 special block wire codec、`thread.send` 拒绝伪造、`thread.get`/事件结构化透传、CLI 确定性 JSON、未知特殊块容忍测试与示例；P1a 已在 server EventHub/事件写出过滤核心账本/核心状态事件并剥离 `thread.created.created_by_plugin`，增加插件配置默认模板与本地插件管理 CLI；P1b 适配 `Plugin` 信封 wire/未知插件容忍，P2/P3 继续迁移，P4 完成抓包/协议验收。
 
 ## 待定问题
 

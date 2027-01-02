@@ -527,6 +527,11 @@ fn inv_pers_12_core_ledger_and_core_state_event_wire_is_strict_and_roundtrips() 
             CoreHookStage::InboxDelivered,
         ),
     ] {
+        let outcome = if stage == CoreHookStage::InboxDelivered {
+            CoreHookOutcome::Observed
+        } else {
+            CoreHookOutcome::Empty
+        };
         let record = CoreHookExecution::new(
             scope,
             CoreHookOwner::Plugin {
@@ -534,7 +539,7 @@ fn inv_pers_12_core_ledger_and_core_state_event_wire_is_strict_and_roundtrips() 
             },
             stage,
             0,
-            CoreHookOutcome::Empty,
+            outcome,
             vec![],
         )
         .expect("valid record");
@@ -633,6 +638,91 @@ fn inv_pers_12_core_ledger_and_core_state_event_wire_is_strict_and_roundtrips() 
         .validate()
         .is_err()
     );
+    // Occurrence, outcome-by-stage and block_ids rules are strict.
+    assert!(
+        CoreHookExecution::new(
+            CoreHookScope::Thread,
+            CoreHookOwner::Plugin {
+                plugin_id: "memory".to_owned(),
+            },
+            CoreHookStage::ThreadInit,
+            1,
+            CoreHookOutcome::Empty,
+            vec![],
+        )
+        .is_err()
+    );
+    assert!(
+        CoreHookExecution::new(
+            CoreHookScope::RootTurn {
+                trigger_message_id: message_id.clone(),
+            },
+            CoreHookOwner::Plugin {
+                plugin_id: "memory".to_owned(),
+            },
+            CoreHookStage::FirstModelRequest,
+            0,
+            CoreHookOutcome::GatePending,
+            vec![],
+        )
+        .is_err()
+    );
+    assert!(
+        CoreHookExecution::new(
+            CoreHookScope::RootTurn {
+                trigger_message_id: message_id.clone(),
+            },
+            CoreHookOwner::Plugin {
+                plugin_id: "memory".to_owned(),
+            },
+            CoreHookStage::TurnSettled,
+            0,
+            CoreHookOutcome::Appended,
+            vec![message_id.clone()],
+        )
+        .is_err()
+    );
+    assert!(
+        CoreHookExecution::new(
+            CoreHookScope::Thread,
+            CoreHookOwner::Plugin {
+                plugin_id: "memory".to_owned(),
+            },
+            CoreHookStage::ThreadInit,
+            1,
+            CoreHookOutcome::Appended,
+            vec![message_id.clone()],
+        )
+        .is_err()
+    );
+    assert!(
+        CoreHookExecution::new(
+            CoreHookScope::RootTurn {
+                trigger_message_id: message_id.clone(),
+            },
+            CoreHookOwner::Plugin {
+                plugin_id: "memory".to_owned(),
+            },
+            CoreHookStage::FirstModelRequest,
+            0,
+            CoreHookOutcome::Failed,
+            vec![message_id.clone()],
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn inv_plg_1_plugin_id_deserialize_enforces_strict_token_validation() {
+    // INV-PLG-1: PluginId wire deserialization cannot bypass PluginId::new.
+    let valid: PluginId = serde_json::from_value(json!("memory")).expect("valid plugin id");
+    assert_eq!(valid.as_str(), "memory");
+    for bad in ["Memory", "a", "bad id", "core", "", "a".repeat(33).as_str()] {
+        assert!(
+            serde_json::from_value::<PluginId>(json!(bad)).is_err(),
+            "bad plugin id accepted: {bad:?}"
+        );
+    }
 }
 
 #[test]

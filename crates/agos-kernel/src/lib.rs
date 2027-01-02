@@ -10,6 +10,8 @@ mod create;
 mod error;
 mod history_query;
 mod kernel;
+mod plugin_host;
+mod plugin_runtime;
 mod plugins;
 mod ports;
 mod ports_impl;

@@ -167,6 +167,12 @@ pub trait BotPlugin: Send + Sync {
         let _ = history;
         self.system_sections()
     }
+    /// Per-request read-only observation of carried history for metrics; must
+    /// not affect the cached static system sections.
+    #[doc(hidden)]
+    fn observe_system_history(&self, history: &LogicalHistory) {
+        let _ = history;
+    }
     /// Bot-level static tool source (must be byte-identical for all threads).
     fn tool_source(&self) -> Option<Arc<dyn ToolSource>> {
         None
@@ -218,40 +224,5 @@ pub trait BotPlugin: Send + Sync {
     fn converge_closed_threads(&self, closed: &[agos_domain::ThreadId]) -> Result<(), PluginError> {
         let _ = closed;
         Ok(())
-    }
-}
-
-/// Convenience extension trait to build an open context for tests/tools.
-pub trait PluginFactoryExt {
-    /// Build an open context.
-    fn make_open_ctx(
-        &self,
-        bot_id: BotId,
-        config: JsonValue,
-        host: Arc<dyn PluginHost>,
-        mode: crate::PluginOpenMode,
-        had_prior_registration: bool,
-        now: Timestamp,
-    ) -> PluginOpenCtx;
-}
-
-impl<T: PluginFactory + ?Sized> PluginFactoryExt for T {
-    fn make_open_ctx(
-        &self,
-        bot_id: BotId,
-        config: JsonValue,
-        host: Arc<dyn PluginHost>,
-        mode: crate::PluginOpenMode,
-        had_prior_registration: bool,
-        now: Timestamp,
-    ) -> PluginOpenCtx {
-        PluginOpenCtx {
-            bot_id,
-            config,
-            host,
-            mode,
-            had_prior_registration,
-            now,
-        }
     }
 }

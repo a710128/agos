@@ -726,8 +726,11 @@ fn inv_mem_17_tidy_restart_resumes_from_persisted_cursor_without_duplicate_units
 fn inv_mem_17_multi_bot_tidy_state_is_independent() {
     // INV-MEM-5 / INV-MEM-17: timers, tidy run positions, and watermarks are per Bot.
     let home = TempHome::new();
-    let clock = Arc::new(ManualClock::new(TIDY_MS));
-    let ids = Arc::new(DeterministicIdGenerator::new(TIDY_MS));
+    // Keep the clock before the tidy window while both Bots are created so
+    // startup only arms timers and cannot spawn a tidy task that consumes the
+    // shared deterministic id counter between the two create calls.
+    let clock = Arc::new(ManualClock::new(BEFORE_WINDOW_MS));
+    let ids = Arc::new(DeterministicIdGenerator::new(BEFORE_WINDOW_MS));
     let bot_a = predicted_bot(&ids);
     let clone_b = ids.as_ref().clone();
     let _ = clone_b.next_bot_id();
@@ -767,6 +770,8 @@ fn inv_mem_17_multi_bot_tidy_state_is_independent() {
     );
     assert_eq!(kernel.create_bot(None, None).unwrap(), bot_a);
     assert_eq!(kernel.create_bot(None, None).unwrap(), bot_b);
+    clock.set_ms(TIDY_MS);
+    kernel.notify_clock_changed();
     assert!(wait_tidy_calls(&bg, 2));
     assert!(wait_until(Duration::from_secs(5), || {
         kernel.wait_for_extension_idle(Duration::from_millis(20)) == IdleStatus::Idle

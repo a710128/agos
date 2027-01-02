@@ -265,6 +265,33 @@ impl MemorySubsystem {
         })
     }
 
+    /// Static Bot-level system usage section without per-request metric side effects.
+    pub(crate) fn static_system_sections(&self, bot_id: &BotId) -> Vec<SystemSection> {
+        let state = self.inner.lock_state();
+        if state.shutting_down {
+            return Vec::new();
+        }
+        match state.bots.get(bot_id) {
+            Some(slot) if !slot.deleted => {}
+            _ => return Vec::new(),
+        }
+        let content = usage_system_content();
+        vec![SystemSection::new(
+            Provenance::Memory,
+            USAGE_SYSTEM_MARKER,
+            content,
+        )]
+    }
+
+    /// Open one Bot memory slot without scheduling worker/tidy background work.
+    pub(crate) fn open_bot(&self, bot_id: &BotId) -> Result<(), MemorySubsystemError> {
+        self.inner
+            .open_bot(bot_id)
+            .map_err(|error| MemorySubsystemError {
+                message: error.to_string(),
+            })
+    }
+
     /// Shared runtime observation metrics for generated memory context blocks.
     pub fn context_metrics(&self) -> ContextMetrics {
         self.inner.context_metrics.clone()

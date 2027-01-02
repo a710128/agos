@@ -391,7 +391,26 @@ pub(crate) fn append_thread_batch(
             existing_thread.as_ref(),
         )?;
     } else if let Some(meta) = &existing_thread {
-        ensure_thread_writable(conn, thread_id, &bot_id, durable[0].kind)?;
+        let close_observation_batch = durable.iter().all(|event| {
+            matches!(
+                &event.payload,
+                EventPayload::ThreadHookExecuted(record)
+                    if matches!(
+                        record.stage,
+                        agos_domain::CoreHookStage::TurnSettled
+                            | agos_domain::CoreHookStage::ThreadClosed
+                    )
+            )
+        });
+        if close_observation_batch {
+            if meta.bot_id != bot_id {
+                return Err(StorageError::InvalidEvent(format!(
+                    "event bot {bot_id} does not own thread {thread_id}"
+                )));
+            }
+        } else {
+            ensure_thread_writable(conn, thread_id, &bot_id, durable[0].kind)?;
+        }
         let expected = meta.head.as_ref().ok_or_else(|| {
             StorageError::InvalidEvent(format!("existing thread {thread_id} has no head segment"))
         })?;
@@ -582,6 +601,27 @@ fn validate_fork_init_batch(
                     "attempt to write a fork init without parent while source has a head segment"
                         .to_owned(),
                 ));
+            }
+        }
+    }
+    // Fork init ledger records must stay Thread-scope and limited to inherited
+    // ThreadInit plus this fork's ForkInit records; RootTurn/Message and other
+    // fork-local stages are never inherited.
+    for event in durable.iter().skip(fork_index + 1) {
+        if let EventPayload::ThreadHookExecuted(record) = &event.payload {
+            if !matches!(record.scope, agos_domain::CoreHookScope::Thread) {
+                return Err(StorageError::ForkValidation(
+                    "fork init ledger records must use Thread scope".to_owned(),
+                ));
+            }
+            if !matches!(
+                record.stage,
+                agos_domain::CoreHookStage::ThreadInit | agos_domain::CoreHookStage::ForkInit
+            ) {
+                return Err(StorageError::ForkValidation(format!(
+                    "fork init cannot carry ledger stage {}",
+                    record.stage.as_str()
+                )));
             }
         }
     }

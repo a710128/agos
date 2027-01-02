@@ -249,8 +249,57 @@ impl CoreHookExecution {
                 }
             }
         }
-        if matches!(self.outcome, CoreHookOutcome::Appended) && self.block_ids.is_empty() {
-            return Err("Appended outcome requires at least one block id".to_owned());
+        if self.occurrence != 0 && self.stage != CoreHookStage::RestartRecovery {
+            return Err(format!(
+                "stage {} requires occurrence 0",
+                self.stage.as_str()
+            ));
+        }
+        let block_stage = matches!(
+            self.stage,
+            CoreHookStage::ThreadInit
+                | CoreHookStage::ForkInit
+                | CoreHookStage::FirstModelRequest
+                | CoreHookStage::RestartRecovery
+        );
+        let observation_stage = matches!(
+            self.stage,
+            CoreHookStage::TurnSettled
+                | CoreHookStage::ThreadClosed
+                | CoreHookStage::InboxDelivered
+        );
+        if block_stage {
+            if !matches!(
+                self.outcome,
+                CoreHookOutcome::Empty | CoreHookOutcome::Appended | CoreHookOutcome::Failed
+            ) {
+                return Err(format!(
+                    "stage {} does not allow outcome {}",
+                    self.stage.as_str(),
+                    self.outcome.as_str()
+                ));
+            }
+        } else if observation_stage
+            && !matches!(
+                self.outcome,
+                CoreHookOutcome::Observed | CoreHookOutcome::Failed
+            )
+        {
+            return Err(format!(
+                "observation stage {} does not allow outcome {}",
+                self.stage.as_str(),
+                self.outcome.as_str()
+            ));
+        }
+        if matches!(self.outcome, CoreHookOutcome::Appended) {
+            if self.block_ids.is_empty() {
+                return Err("Appended outcome requires at least one block id".to_owned());
+            }
+        } else if !self.block_ids.is_empty() {
+            return Err(format!(
+                "outcome {} must not carry block ids",
+                self.outcome.as_str()
+            ));
         }
         if self.block_ids.iter().any(|id| id.as_str().is_empty()) {
             return Err("block ids must not be empty".to_owned());
@@ -304,6 +353,19 @@ impl CoreThreadState {
     /// Construct empty core state.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Return the Thread-scope inheritable subset for fork init.
+    ///
+    /// Root-turn recovery counters and message-scoped error-context mapping are
+    /// fork-local and never inherited.
+    pub fn for_fork(&self) -> Self {
+        Self {
+            permissions: self.permissions.clone(),
+            tool_unavailable: self.tool_unavailable.clone(),
+            error_context_attached: BTreeMap::new(),
+            restart_recovery: BTreeMap::new(),
+        }
     }
 
     /// Whether the state carries no core fields.

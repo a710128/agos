@@ -1,20 +1,21 @@
 #![allow(dead_code, missing_docs)]
 
-use agos_bot::MemorySubsystem;
 use agos_bot::memory::batch::{
     Batch, BatchActor, EntryDraft, EvidenceResolver, EvidenceSource, MemoryOp,
 };
 use agos_bot::memory::config::MemoryConfig;
 use agos_bot::memory::model::{EntryOrigin, PagePath};
 use agos_bot::memory::store::BotStore;
+use agos_bot::{MemoryPluginFactory, MemorySubsystem, default_memory_registration};
 use agos_domain::*;
-use agos_kernel::{Kernel, KernelHooks, KernelPorts, RuntimeHostConfig};
+use agos_kernel::{Kernel, KernelPorts, RuntimeHostConfig};
 use agos_model::*;
+use agos_plugin::{PluginFactory, PluginRegistry};
 use agos_runtime_host::{HostClock, ManualClock};
 use agos_storage::{Storage, StorageOptions};
 use agos_thread::*;
-use agos_tools::ToolRuntime;
 use agos_tools::fakes::register_fake_echo;
+use agos_tools::{ToolRuntime, ToolsPluginFactory};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -422,7 +423,7 @@ pub fn assemble_memory(
     memory_config: MemoryConfig,
     tools: Option<Arc<ToolRuntime>>,
     history_override: Option<Arc<dyn HistorySource>>,
-) -> (Kernel, MemorySubsystem) {
+) -> (Kernel, Arc<MemorySubsystem>) {
     assemble_memory_paths(
         &home.dir,
         &home.db_path(),
@@ -449,7 +450,7 @@ pub fn assemble_memory_paths(
     memory_config: MemoryConfig,
     tools: Option<Arc<ToolRuntime>>,
     history_override: Option<Arc<dyn HistorySource>>,
-) -> (Kernel, MemorySubsystem) {
+) -> (Kernel, Arc<MemorySubsystem>) {
     let storage = Storage::open_with_options(
         db_path,
         StorageOptions {
@@ -476,25 +477,27 @@ pub fn assemble_memory_paths(
     let hook_host = ports.hook_host();
     let history: Arc<dyn HistorySource> = history_override
         .unwrap_or_else(|| Arc::new(ports.history_port()) as Arc<dyn HistorySource>);
-    let memory = MemorySubsystem::new(memory_config, home_dir.to_path_buf(), hook_host, history)
-        .expect("memory");
-    let mut context_hooks: Vec<Arc<dyn ContextHook>> = Vec::new();
-    let mut tool_hooks: Vec<Arc<dyn ToolSource>> = Vec::new();
-    let mut lifecycle_hooks: Vec<Arc<dyn LifecycleObserver>> = Vec::new();
+    let memory = Arc::new(
+        MemorySubsystem::new(memory_config, home_dir.to_path_buf(), hook_host, history)
+            .expect("memory"),
+    );
+    let mut factories: Vec<Arc<dyn PluginFactory>> = Vec::new();
+    let mut defaults = Vec::new();
     if let Some(tools) = tools {
-        tool_hooks.push(Arc::clone(&tools) as Arc<dyn ToolSource>);
+        factories.push(ToolsPluginFactory::shared(tools));
+        defaults.push(BotPluginRegistration::new(
+            PluginId::new("tools").expect("tools plugin id"),
+            PluginVersion::new(1, 0, 0),
+            JsonValue::Object(Default::default()),
+        ));
     }
-    context_hooks.extend(memory.context_hooks());
-    tool_hooks.extend(memory.tool_hooks());
-    lifecycle_hooks.extend(memory.lifecycle_hooks());
-    let hooks = KernelHooks {
-        context_hooks,
-        tool_hooks,
-        lifecycle_hooks,
-        pre_response_gates: memory.pre_response_gate(),
-        extension_runtimes: vec![memory.runtime()],
-    };
-    let kernel = Kernel::assemble(ports, hooks).expect("assemble kernel");
+    factories.push(MemoryPluginFactory::shared(Arc::clone(&memory)));
+    defaults.push(default_memory_registration());
+    let registry = PluginRegistry::try_from_factories(factories).expect("plugin registry");
+    let ports = ports
+        .with_plugin_data_root(home_dir.join("plugin-data"))
+        .with_default_plugins(defaults);
+    let kernel = Kernel::assemble(ports, registry).expect("assemble kernel");
     (kernel, memory)
 }
 
@@ -547,7 +550,7 @@ pub fn wait_final_text(
         let Ok(snapshot) = kernel.thread_history(bot_id, thread_id, HistoryQuery::default()) else {
             return false;
         };
-        snapshot.page.messages.iter().rev().any(|message| {
+        let found = snapshot.page.messages.iter().rev().any(|message| {
             matches!(message.source, MessageSource::Model)
                 && message
                     .content
@@ -555,7 +558,11 @@ pub fn wait_final_text(
                     .filter_map(|block| block.text_content())
                     .collect::<String>()
                     .contains(expected)
-        })
+        });
+        found
+            && kernel
+                .thread_handle(thread_id)
+                .is_some_and(|handle| handle.is_lane_idle())
     })
 }
 
@@ -710,4 +717,25 @@ pub fn marker_count(input: &ModelInput, marker: &str) -> usize {
 
 pub fn default_runtime() -> RuntimeHostConfig {
     RuntimeHostConfig::default()
+}
+
+pub fn persist_bot_plugin(db_path: &Path, bot_id: &BotId, registration: BotPluginRegistration) {
+    let mut storage = Storage::open(db_path).expect("open storage for plugin registration");
+    let payload = EventPayload::BotPluginRegistered(BotPluginRegisteredPayload {
+        plugin_id: registration.plugin_id,
+        version: registration.version,
+        config: registration.config,
+    });
+    let batch = BotEventBatch::new(
+        bot_id.clone(),
+        vec![EventEnvelope::for_bot(
+            bot_id.clone(),
+            Timestamp::from_unix_millis(START_MS + 500),
+            payload,
+        )],
+    )
+    .expect("plugin registration batch");
+    storage.enqueue_bot(batch).expect("enqueue registration");
+    storage.flush().expect("flush registration");
+    storage.shutdown().expect("shutdown registration storage");
 }

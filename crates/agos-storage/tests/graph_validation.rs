@@ -653,6 +653,11 @@ fn inv_pers_12_storage_rejects_ledger_append_with_unknown_target() {
             )
         };
         let before = storage.counts().unwrap();
+        let outcome = if stage == CoreHookStage::InboxDelivered {
+            CoreHookOutcome::Observed
+        } else {
+            CoreHookOutcome::Empty
+        };
         let batch = thread_batch(
             &bot_id,
             &thread_id,
@@ -666,7 +671,7 @@ fn inv_pers_12_storage_rejects_ledger_append_with_unknown_target() {
                     },
                     stage,
                     0,
-                    CoreHookOutcome::Empty,
+                    outcome,
                     vec![],
                 )
                 .unwrap(),

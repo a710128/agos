@@ -98,24 +98,31 @@ impl Thread {
                     }),
                 ),
             ];
-            let batch = self.seal_durable(&mut state, events, Vec::new());
             let notify_closed = !state.closed_notified;
             state.closed_notified = true;
-            Some((vec![batch], settled, cancel, notify_closed))
+            (events, settled, cancel, notify_closed)
         };
-        if let Some((batches, settled, cancel, notify_closed)) = action {
-            self.cancel_root_deadline();
-            if let Some(cancel) = cancel {
-                cancel.cancel();
-            }
-            self.publish(batches);
-            if let Some(settled) = settled {
-                self.notify_settled(settled);
-            }
-            if notify_closed {
-                self.notify_closed();
-            }
+        let (events, settled, cancel, notify_closed) = action;
+        self.cancel_root_deadline();
+        if let Some(cancel) = cancel {
+            cancel.cancel();
         }
+        // Observation hooks and their ledger batches are published before the
+        // terminal event batch so storage validates them on the still-open thread.
+        if let Some(settled) = settled {
+            self.notify_settled(settled);
+        }
+        if notify_closed {
+            self.notify_closed();
+        }
+        let batch = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.seal_durable(&mut state, events, Vec::new())
+        };
+        self.publish(vec![batch]);
     }
 
     /// Delete a thread after its Bot was already deleted by emitting only the
@@ -147,24 +154,29 @@ impl Thread {
                 now,
                 EventPayload::ThreadDeleted(ThreadDeletedPayload { reason }),
             )];
-            let batch = self.seal_durable(&mut state, events, Vec::new());
             let notify_closed = !state.closed_notified;
             state.closed_notified = true;
-            Some((vec![batch], settled, cancel, notify_closed))
+            (events, settled, cancel, notify_closed)
         };
-        if let Some((batches, settled, cancel, notify_closed)) = action {
-            self.cancel_root_deadline();
-            if let Some(cancel) = cancel {
-                cancel.cancel();
-            }
-            self.publish(batches);
-            if let Some(settled) = settled {
-                self.notify_settled(settled);
-            }
-            if notify_closed {
-                self.notify_closed();
-            }
+        let (events, settled, cancel, notify_closed) = action;
+        self.cancel_root_deadline();
+        if let Some(cancel) = cancel {
+            cancel.cancel();
         }
+        if let Some(settled) = settled {
+            self.notify_settled(settled);
+        }
+        if notify_closed {
+            self.notify_closed();
+        }
+        let batch = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.seal_durable(&mut state, events, Vec::new())
+        };
+        self.publish(vec![batch]);
     }
 
     pub(super) fn handle_delete(self: &Arc<Self>, reason: Option<String>) {
@@ -215,23 +227,87 @@ impl Thread {
                 now,
                 EventPayload::ThreadDeleted(ThreadDeletedPayload { reason }),
             ));
-            let batch = self.seal_durable(&mut state, events, Vec::new());
             let notify_closed = !state.closed_notified;
             state.closed_notified = true;
-            Some((vec![batch], settled, cancel, notify_closed))
+            (events, settled, cancel, notify_closed)
         };
-        if let Some((batches, settled, cancel, notify_closed)) = action {
-            self.cancel_root_deadline();
-            if let Some(cancel) = cancel {
-                cancel.cancel();
+        let (events, settled, cancel, notify_closed) = action;
+        self.cancel_root_deadline();
+        if let Some(cancel) = cancel {
+            cancel.cancel();
+        }
+        if let Some(settled) = settled {
+            self.notify_settled(settled);
+        }
+        if notify_closed {
+            self.notify_closed();
+        }
+        let batch = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.seal_durable(&mut state, events, Vec::new())
+        };
+        self.publish(vec![batch]);
+    }
+
+    /// Ephemeral retirement: run observation hooks in-process without storage
+    /// persistence and keep the operation O(1) with no durable subscriber.
+    pub fn notify_ephemeral_retired(self: &Arc<Self>) {
+        let action = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.lifecycle == LifecycleState::Deleted {
+                return;
             }
-            self.publish(batches);
-            if let Some(settled) = settled {
-                self.notify_settled(settled);
-            }
-            if notify_closed {
-                self.notify_closed();
-            }
+            state.pending_gate = None;
+            state.lifecycle = LifecycleState::Deleted;
+            let active = state.active.take();
+            let cancel = active.as_ref().and_then(|active| match &active.current {
+                CurrentPhase::AwaitingSlot { cancel, .. }
+                | CurrentPhase::ModelInFlight { cancel, .. } => Some(cancel.clone()),
+                _ => None,
+            });
+            let settled = active
+                .map(|active| Self::settled_from_active(&state, active, TurnOutcome::Cancelled));
+            state.phase = ExecutionPhase::Idle;
+            state.active_tools.clear();
+            state.active_jobs.clear();
+            let notify_closed = !state.closed_notified;
+            state.closed_notified = true;
+            (settled, cancel, notify_closed)
+        };
+        let (settled, cancel, notify_closed) = action;
+        self.cancel_root_deadline();
+        if let Some(cancel) = cancel {
+            cancel.cancel();
+        }
+        if let Some(settled) = settled {
+            self.notify_observation_hook(
+                ThreadHookStage::TurnSettled,
+                CoreHookScope::RootTurn {
+                    trigger_message_id: settled.root.trigger_message_id.clone(),
+                },
+                Some(&settled.root),
+                Some(&settled.root.trigger_message_id),
+                &[],
+                Some(&settled),
+                &[],
+            );
+        }
+        if notify_closed {
+            self.notify_observation_hook(
+                ThreadHookStage::ThreadClosed,
+                CoreHookScope::Thread,
+                None,
+                None,
+                &[],
+                None,
+                &[],
+            );
         }
     }
 }

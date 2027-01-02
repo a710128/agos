@@ -624,6 +624,15 @@ pub trait HookHost: Send + Sync {
         g: &agos_domain::GateId,
         o: GateOutcome,
     ) -> Result<(), HostError>;
+    /// Resolve one Bot-owned thread view (live or durable fallback).
+    fn thread_info(
+        &self,
+        bot: &BotId,
+        id: &ThreadId,
+    ) -> Result<crate::plugin_hooks::ThreadInfoView, HostError> {
+        let _ = (bot, id);
+        Err(HostError::NotFound)
+    }
     /// Query a thread's logical history snapshot.
     fn thread_history(
         &self,

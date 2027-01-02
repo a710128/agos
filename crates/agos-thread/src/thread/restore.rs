@@ -208,10 +208,32 @@ impl Thread {
                 }
             }
         }
+        for trigger in data.core_state.restart_recovery.keys() {
+            if *trigger == special::placeholder_id()
+                || !restored_history
+                    .iter_messages()
+                    .any(|message| &message.id == trigger)
+            {
+                return Err(ThreadError::new(format!(
+                    "restored core state recovery trigger {trigger} is not in thread logical history"
+                )));
+            }
+        }
+        let mut once_keys = std::collections::BTreeSet::new();
         for record in &data.core_ledger {
             record.validate().map_err(|error| {
                 ThreadError::new(format!("invalid restored core ledger record: {error}"))
             })?;
+            let key = (
+                record.scope.clone(),
+                record.owner.kind().to_owned(),
+                record.owner.id().to_owned(),
+                record.stage,
+                record.occurrence,
+            );
+            if !once_keys.insert(key) {
+                return Err(ThreadError::new("duplicate restored core ledger once key"));
+            }
             let target = match &record.scope {
                 CoreHookScope::Thread => None,
                 CoreHookScope::RootTurn { trigger_message_id } => Some(trigger_message_id),
@@ -291,6 +313,14 @@ impl Thread {
             stop_fenced: false,
             attempt_counter: 0,
             core_state: data.core_state,
+            inherited_ledger: data
+                .core_ledger
+                .iter()
+                .filter(|record| {
+                    matches!(record.scope, CoreHookScope::Thread) && record.stage.inherits_on_fork()
+                })
+                .cloned()
+                .collect(),
             core_ledger: data.core_ledger,
             recovery: Some(RecoveryInput {
                 fork: data.fork,
@@ -326,11 +356,20 @@ impl Thread {
         }
         if let Some(runtime) = &thread.hooks.plugin_runtime {
             let now = thread.host.now();
+            let source = fork_restore
+                .as_ref()
+                .map(|fork| fork.source_thread_id.clone())
+                .and_then(|source| {
+                    thread
+                        .hook_host
+                        .as_ref()
+                        .and_then(|host| host.thread_info(&thread.bot_id, &source).ok())
+                });
             runtime
                 .on_thread_lifecycle(
                     ThreadLifecycleEvent::Restoring,
                     info,
-                    None,
+                    source,
                     None,
                     fork_restore,
                 )
@@ -622,9 +661,12 @@ impl Thread {
         let mut core_state_dirty = false;
         // Restart recovery boundary: plugin RestartRecovery hooks and legacy
         // read-only proposals against frozen pre-cleanup logical history.
-        if let Some(fallback_trigger) = logical_history
-            .iter_messages()
-            .last()
+        let fallback_candidates: Vec<&Message> = logical_history.iter_messages().collect();
+        if let Some(fallback_trigger) = fallback_candidates
+            .iter()
+            .rev()
+            .find(|message| message.item_type == Some(ItemType::User))
+            .or_else(|| fallback_candidates.last())
             .map(|message| message.id.clone())
         {
             let wake_root_trigger = effective_root.clone().unwrap_or(fallback_trigger);
@@ -765,10 +807,7 @@ impl Thread {
                     cleanup_messages.push(message.clone());
                 }
                 for hook in accepted_plugins {
-                    self.push_core_ledger(
-                        &mut state,
-                        &mut cleanup_events,
-                        now,
+                    let record = Self::build_core_ledger(
                         scope.clone(),
                         CoreHookOwner::Plugin {
                             plugin_id: hook.plugin_id,
@@ -777,13 +816,14 @@ impl Thread {
                         recovery_occurrence,
                         hook.outcome,
                         hook.block_ids,
-                    );
+                    )?;
+                    self.push_core_ledger_record(&mut state, &mut cleanup_events, now, record);
                 }
                 if core_state_dirty {
-                    self.push_core_state_event(&mut state, &mut cleanup_events, now);
+                    self.push_core_state_event(&mut state, &mut cleanup_events, now)?;
                 }
             } else if core_state_dirty {
-                self.push_core_state_event(&mut state, &mut cleanup_events, now);
+                self.push_core_state_event(&mut state, &mut cleanup_events, now)?;
             }
             if !cleanup_events.is_empty() {
                 cleanup_batch = Some(self.seal_durable(
@@ -901,7 +941,8 @@ impl Thread {
             && !will_resume
             && let Some(last) = last_active_turn
         {
-            let root_trigger = last.trigger_message_id.clone();
+            let root_trigger =
+                special::effective_root_trigger(&logical_history, &last.trigger_message_id, false);
             let root_turns: Vec<&RestoredTurn> = recovery
                 .turns
                 .iter()

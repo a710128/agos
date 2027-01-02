@@ -277,3 +277,38 @@ fn e2e_config_rig_key_redaction_and_env_resolution() {
     assert!(!format!("{:?}", server.tools()).contains(secret));
     server.shutdown().unwrap();
 }
+
+#[test]
+fn e2e_config_plugin_defaults_validate_known_factories_and_secret_config() {
+    let home = TestHome::new();
+    let valid = format!(
+        "home = {:?}\n[memory]\nenabled = true\n[plugins.defaults.memory]\nconfig = {{}}\n",
+        home.path().display().to_string()
+    );
+    let config = ServerConfig::from_toml_str(&valid).expect("valid plugin defaults");
+    assert!(config.plugins.defaults.contains_key("memory"));
+    let server = Server::start(config).expect("start from plugin defaults");
+    server.shutdown().unwrap();
+
+    let unknown = format!(
+        "home = {:?}\n[memory]\nenabled = true\n[plugins.defaults.memory]\nconfig = {{}}\n[plugins.defaults.unknown]\nconfig = {{}}\n",
+        home.path().display().to_string()
+    );
+    let config = ServerConfig::from_toml_str(&unknown).expect("parses before factory check");
+    let error = Server::start(config)
+        .err()
+        .expect("unknown factory rejected");
+    assert!(
+        error
+            .to_string()
+            .contains("unknown compiled plugin factory"),
+        "{error}"
+    );
+
+    let secret = format!(
+        "home = {:?}\n[memory]\nenabled = true\n[plugins.defaults.memory.config]\napi_key = \"x\"\n",
+        home.path().display().to_string()
+    );
+    let error = ServerConfig::from_toml_str(&secret).expect_err("secret rejected");
+    assert!(error.to_string().contains("secret"), "{error}");
+}

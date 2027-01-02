@@ -123,6 +123,9 @@ fn inv_mem_20_turn_snapshot_freezes_across_tool_continuation_and_refreshes_next_
         &write_thread,
         "write-done"
     ));
+    assert!(wait_until(Duration::from_secs(5), || {
+        bg.call_count("collect") == 1
+    }));
     assert_eq!(wait_idle(&kernel), IdleStatus::Idle);
     assert_eq!(bg.call_count("collect"), 1);
     gate.release();
@@ -132,6 +135,9 @@ fn inv_mem_20_turn_snapshot_freezes_across_tool_continuation_and_refreshes_next_
         &read_thread,
         "read-final"
     ));
+    assert!(wait_until(Duration::from_secs(5), || {
+        bg.call_count("collect") == 2
+    }));
     assert_eq!(wait_idle(&kernel), IdleStatus::Idle);
     assert!(wait_until(Duration::from_secs(5), || {
         memory.active_turn_snapshot_count() == 0
@@ -183,6 +189,9 @@ fn inv_mem_20_turn_snapshot_freezes_across_tool_continuation_and_refreshes_next_
     // Next root turn re-materializes a fresh snapshot that sees the new entry.
     kernel.send(&read_thread, next_item).unwrap();
     assert!(wait_final_text(&kernel, &bot_id, &read_thread, "read-next"));
+    assert!(wait_until(Duration::from_secs(5), || {
+        bg.call_count("collect") == 3
+    }));
     assert_eq!(wait_idle(&kernel), IdleStatus::Idle);
     assert!(wait_until(Duration::from_secs(5), || {
         memory.active_turn_snapshot_count() == 0

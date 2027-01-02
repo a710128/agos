@@ -21,15 +21,14 @@ pub use manifest::{
     PluginOpenMode,
 };
 pub use plugin::{
-    BotDeleteCtx, BotPlugin, BotStartupCtx, PluginFactory, PluginFactoryExt, ShutdownCtx,
-    ShutdownReason, ThreadHookCtx, ThreadHookRegistrar, ThreadLifecycleCtx,
+    BotDeleteCtx, BotPlugin, BotStartupCtx, PluginFactory, ShutdownCtx, ShutdownReason,
+    ThreadHookCtx, ThreadHookRegistrar, ThreadLifecycleCtx,
 };
 pub use registry::PluginRegistry;
 
 // Re-export thread-facing hook contract types so plugins can implement one contract.
 pub use agos_thread::plugin_hooks::{
-    BotPluginHealth, CoreBlockProposal, ForkInitResult, ForkPointView, HookOutcome,
-    PluginBlockDraft, PluginErrorKind as HookPluginErrorKind, PluginGateDecision, PluginHookResult,
-    ProposalSet, ThreadHookMask, ThreadHookStage, ThreadInfoView, ThreadLifecycleEvent,
-    ThreadVisibility,
+    CoreBlockProposal, ForkInitResult, ForkPointView, HookOutcome, PluginBlockDraft,
+    PluginErrorKind as HookPluginErrorKind, PluginGateDecision, PluginHookResult, ProposalSet,
+    ThreadHookMask, ThreadHookStage, ThreadInfoView, ThreadLifecycleEvent, ThreadVisibility,
 };

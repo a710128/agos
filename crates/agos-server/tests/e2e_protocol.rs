@@ -804,3 +804,44 @@ fn e2e_shutdown_rejects_new_connections_and_is_idempotent() {
     ));
     let _ = ServerConfig::for_home(ts.home.path());
 }
+
+#[test]
+fn inv_proto_4_internal_core_ledger_and_state_events_are_not_forwarded() {
+    // INV-PROTO-4 / INV-PERS-11: internal core ledger/state events never leak to
+    // ordinary client subscriptions.
+    let main = mock_driver(vec![response_text(&["internal-filter-reply"])]);
+    let ts = TestServer::start_with(main, |_| {});
+    let bot = create_bot(&ts.client, None, None);
+    let thread = create_thread(&ts.client, &bot.bot_id, None);
+    let sub = ts
+        .client
+        .thread_subscribe(&thread.thread_id, Some(TIMEOUT))
+        .unwrap();
+    send_user(&ts.client, &thread.thread_id, "filter me");
+    assert!(wait_thread_text(
+        &ts.client,
+        &thread.thread_id,
+        "internal-filter-reply"
+    ));
+    let mut events = Vec::new();
+    let ok = wait_until(Duration::from_secs(5), || {
+        while let Some(event) = sub.next_event(Some(Duration::from_millis(20))) {
+            events.push(event);
+        }
+        events
+            .iter()
+            .any(|event| event.event["kind"] == "turn.completed")
+    });
+    assert!(ok, "events: {events:?}");
+    assert!(
+        events.iter().all(|event| {
+            event.event["kind"] != "thread.hook_executed"
+                && event.event["kind"] != "thread.core_state_updated"
+        }),
+        "internal core events leaked: {events:?}"
+    );
+    let _ = ts
+        .client
+        .thread_unsubscribe(&thread.thread_id, Some(TIMEOUT))
+        .unwrap();
+}

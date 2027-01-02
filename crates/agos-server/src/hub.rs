@@ -3,7 +3,7 @@
 //! Spec: docs/architecture/protocol.md (INV-PROTO-1, INV-PROTO-3, INV-PROTO-4)
 
 use agos_domain::{
-    EventEnvelope, SubscriptionId, ThreadEventBatch, ThreadEventDelivery, ThreadId,
+    EventEnvelope, EventKind, SubscriptionId, ThreadEventBatch, ThreadEventDelivery, ThreadId,
     ThreadSubscriber,
 };
 use agos_protocol::RpcResponse;
@@ -134,10 +134,24 @@ impl EventHub {
             (key, subscription_id, sender, closer)
         };
         let (key, subscription_id, sender, closer) = target;
+        let events: Vec<EventEnvelope> = batch
+            .events
+            .iter()
+            .filter(|event| {
+                !matches!(
+                    event.kind,
+                    EventKind::ThreadHookExecuted | EventKind::ThreadCoreStateUpdated
+                )
+            })
+            .cloned()
+            .collect();
+        if events.is_empty() {
+            return;
+        }
         let message = Outbound::Events {
             subscription_id,
             thread_id: thread_id.clone(),
-            events: batch.events.clone(),
+            events,
         };
         let failed = match sender.try_send(message) {
             Ok(()) => false,

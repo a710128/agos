@@ -2,19 +2,15 @@
 //!
 //! Spec: docs/architecture/plugins.md, docs/architecture/threads.md
 
-use crate::types::{
-    BusySnapshot, Durability, ForkPoint, IdleStatus, Ownership, TaskContext, ToolSource, ToolSpec,
-    WorkCounts,
-};
+use crate::types::{Durability, ForkPoint, Ownership, TaskContext, ToolSource};
 use agos_domain::{
-    BotId, CoreHookExecution, ForkRestore, GateId, HistoryQuery, HistorySnapshot, JsonValue,
-    LogicalHistory, Message, MessageId, PluginId, Provenance, RootTurnKey, SpecialPayload, TaskTag,
-    ThreadId, ThreadOrigin, Timestamp, ToolCallId, TurnSettled,
+    BotId, ForkRestore, GateId, JsonValue, LogicalHistory, Message, MessageId, PluginId,
+    Provenance, RootTurnKey, SpecialPayload, TaskTag, ThreadId, ThreadOrigin, Timestamp,
+    TurnSettled,
 };
-use agos_model::{ModelDriver, SystemSection};
+use agos_model::SystemSection;
 use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
 
 /// Thread visibility metadata derived from origin/durability/task tag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -473,8 +469,21 @@ pub struct ThreadHookCall<'a> {
     pub trigger_messages: &'a [Message],
 }
 
+/// Immutable Bot-generation snapshot captured at one model request boundary.
+pub trait PluginRequestView: Send + Sync {
+    /// Cached static Bot-level system sections, observing history read-only.
+    fn system_sections(&self, history: &LogicalHistory) -> Vec<SystemSection>;
+    /// Cached static Bot-level tool sources for this generation.
+    fn tool_sources(&self) -> Vec<Arc<dyn ToolSource>>;
+}
+
 /// Thread-facing plugin runtime bridge implemented by the kernel plugin manager.
 pub trait ThreadPluginRuntime: Send + Sync {
+    /// Capture the current Bot plugin generation for one request boundary.
+    fn request_view(&self, bot_id: &BotId) -> Option<Arc<dyn PluginRequestView>> {
+        let _ = bot_id;
+        None
+    }
     /// Static Bot-level system sections for the current Bot generation.
     fn system_sections(&self, bot_id: &BotId) -> Vec<SystemSection>;
 
@@ -509,87 +518,4 @@ pub trait ThreadPluginRuntime: Send + Sync {
         stage: ThreadHookStage,
         call: &ThreadHookCall<'_>,
     ) -> Vec<PluginHookResult>;
-}
-
-/// Optional plugin-specific scheduling/idle defaults surfaced to kernel.
-pub trait BotPluginHealth: Send + Sync {
-    /// Busy snapshot for idle coordination.
-    fn busy_snapshot(&self) -> BusySnapshot {
-        BusySnapshot::default()
-    }
-
-    /// Wait up to timeout for plugin idle.
-    fn wait_idle(&self, timeout: Duration) -> IdleStatus {
-        let _ = timeout;
-        IdleStatus::Idle
-    }
-
-    /// Work counters for scheduler metrics.
-    fn work_counts(&self) -> WorkCounts {
-        WorkCounts::default()
-    }
-
-    /// Background foreground work of one thread.
-    fn background_thread(&self, thread_id: &ThreadId) -> Vec<ToolCallId> {
-        let _ = thread_id;
-        Vec::new()
-    }
-
-    /// Cancel plugin-owned work of one thread.
-    fn cancel_thread_work(
-        &self,
-        thread_id: &ThreadId,
-        reason: &str,
-        wake: bool,
-    ) -> Vec<ToolCallId> {
-        let _ = (thread_id, reason, wake);
-        Vec::new()
-    }
-
-    /// Converge closed threads.
-    fn converge_closed_threads(&self, closed_threads: &[ThreadId]) -> Result<(), PluginError> {
-        let _ = closed_threads;
-        Ok(())
-    }
-
-    /// Default background driver accessor (unused by plugins).
-    fn background_driver(&self) -> Option<Arc<dyn ModelDriver>> {
-        None
-    }
-
-    /// Tool specs helper for plugin tool sources (used in diagnostics).
-    fn tool_specs(&self, task: &TaskContext) -> Vec<ToolSpec> {
-        let _ = task;
-        Vec::new()
-    }
-
-    /// Ledger records query helper placeholder for plugin host adapters.
-    fn hook_ledger_snapshot(
-        &self,
-        _thread: &ThreadId,
-        _query: &ThreadHookQuery,
-    ) -> Vec<CoreHookExecution> {
-        Vec::new()
-    }
-
-    /// History snapshot helper placeholder for plugin host adapters.
-    fn history_snapshot(
-        &self,
-        _thread: &ThreadId,
-        _query: &HistoryQuery,
-    ) -> Option<HistorySnapshot> {
-        None
-    }
-
-    /// Plugin config accessor placeholder for plugin host adapters.
-    fn plugin_config(&self) -> Option<&JsonValue> {
-        None
-    }
-}
-
-/// Minimal query placeholder used by optional plugin health helpers.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ThreadHookQuery {
-    /// Optional stage filter.
-    pub stage: Option<ThreadHookStage>,
 }

@@ -256,10 +256,11 @@ pub(crate) fn apply_thread_event(
                     "event bot {bot_id} does not own thread {thread_id}"
                 )));
             }
-            if meta.status == "deleted"
-                || (meta.status == "terminated"
-                    && payload.stage != agos_domain::CoreHookStage::ThreadClosed)
-            {
+            let close_observation = matches!(
+                payload.stage,
+                agos_domain::CoreHookStage::TurnSettled | agos_domain::CoreHookStage::ThreadClosed
+            );
+            if !close_observation && (meta.status == "deleted" || meta.status == "terminated") {
                 return Err(StorageError::Conflict(format!(
                     "thread {thread_id} is {}; thread.hook_executed cannot be appended",
                     meta.status
@@ -270,7 +271,7 @@ pub(crate) fn apply_thread_event(
                     entity: "bot",
                     id: bot_id.to_string(),
                 })?;
-            if bot_status != "active" {
+            if bot_status != "active" && !close_observation {
                 return Err(StorageError::Conflict(format!(
                     "bot {bot_id} is deleted; thread.hook_executed cannot be appended"
                 )));
@@ -347,6 +348,13 @@ pub(crate) fn apply_thread_event(
                             "thread.core_state_updated target {target} is not in thread {thread_id} logical history"
                         )));
                     }
+                }
+            }
+            for trigger in payload.state.restart_recovery.keys() {
+                if !logical_message_exists(conn, thread_id, trigger)? {
+                    return Err(StorageError::InvalidEvent(format!(
+                        "thread.core_state_updated recovery trigger {trigger} is not in thread {thread_id} logical history"
+                    )));
                 }
             }
             let state_json =

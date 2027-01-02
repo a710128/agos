@@ -172,6 +172,9 @@ impl Kernel {
     ) -> Result<Vec<agos_domain::BotPluginRegistration>, KernelError> {
         let core = self.recovered_core()?;
         let bot = core.bot_record(bot_id).ok_or(KernelError::NotFound)?;
+        if bot.is_deleted() {
+            return Err(KernelError::Conflict(format!("bot {bot_id} is deleted")));
+        }
         Ok(bot.plugins)
     }
 

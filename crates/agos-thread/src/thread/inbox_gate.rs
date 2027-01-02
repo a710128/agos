@@ -5,6 +5,29 @@
 use super::*;
 
 impl Thread {
+    fn effective_root_for_selected(
+        &self,
+        state: &ThreadState,
+        selected: &[InboxItem],
+    ) -> RootTurnKey {
+        let first = &selected[0];
+        let root_is_restart = first.content.iter().any(|block| {
+            matches!(
+                block,
+                ContentBlock::Special(special) if special.kind == SpecialKind::RestartNotice
+            )
+        });
+        let trigger = special::effective_root_trigger(
+            &state.chain.logical_history(),
+            &first.id,
+            root_is_restart,
+        );
+        RootTurnKey {
+            thread_id: self.id.clone(),
+            trigger_message_id: trigger,
+        }
+    }
+
     pub(super) fn handle_enqueue_inbox(
         self: &Arc<Self>,
         item: InboxItem,
@@ -276,13 +299,10 @@ impl Thread {
                 return;
             }
             let selected = Self::select_root_batch(&pending);
-            let Some(first) = selected.first() else {
+            if selected.is_empty() {
                 return;
-            };
-            let root = RootTurnKey {
-                thread_id: self.id.clone(),
-                trigger_message_id: first.id.clone(),
-            };
+            }
+            let root = self.effective_root_for_selected(&state, &selected);
             let batch_ids: Vec<MessageId> = selected.iter().map(|item| item.id.clone()).collect();
             let trigger_messages: Vec<Message> = selected
                 .iter()
@@ -439,11 +459,7 @@ impl Thread {
             if selected.is_empty() {
                 return;
             }
-            let trigger_id = selected[0].id.clone();
-            let root = RootTurnKey {
-                thread_id: self.id.clone(),
-                trigger_message_id: trigger_id.clone(),
-            };
+            let root = self.effective_root_for_selected(&state, &selected);
             if &root != predicted_root {
                 return;
             }
@@ -521,8 +537,12 @@ impl Thread {
                     }
                 }
             }
-            if core_state_dirty {
-                self.push_core_state_event(&mut state, &mut events, now);
+            if core_state_dirty
+                && self
+                    .push_core_state_event(&mut state, &mut events, now)
+                    .is_err()
+            {
+                return;
             }
             let batch = self.seal_durable(&mut state, events, messages);
             let active = ActiveRoot {
@@ -535,6 +555,7 @@ impl Thread {
                 tool_steps: 0,
                 model_calls: 0,
                 consumed_for_new_turn: delivered_ids.clone(),
+                request_tool_sources: Vec::new(),
                 current: CurrentPhase::BetweenSteps,
             };
             state.active = Some(active);

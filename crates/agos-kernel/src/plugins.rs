@@ -5,31 +5,29 @@
 
 use crate::core::Core;
 use crate::error::KernelError;
+use crate::plugin_host::PluginHostImpl;
+use agos_bot::{CloseOp, CloseRequest};
 use agos_domain::{
     BotEventBatch, BotId, BotPluginRegisteredPayload, BotPluginRegistration,
-    BotPluginUnregisteredPayload, CoreHookExecution, CoreHookOwner, EventEnvelope, EventPayload,
-    ForkRestore, GateId, HistoryQuery, HistorySnapshot, IdGenerator, JsonValue, LogicalHistory,
-    MessageId, PluginId, ThreadId, Timestamp, ToolCallId, TurnSettled,
+    BotPluginUnregisteredPayload, EventEnvelope, EventPayload, ForkRestore, PluginId, ThreadId,
+    Timestamp, ToolCallId,
 };
-use agos_model::{ModelDriver, SystemSection};
+use agos_model::SystemSection;
 pub(crate) use agos_plugin::ShutdownReason;
 use agos_plugin::{
-    BotDeleteCtx, BotPlugin, BotStartupCtx, EnqueueOptions, HookLedgerQuery, OwnBlockQuery,
-    PluginBlockDraft, PluginBlockView, PluginDiagnostic, PluginError, PluginErrorKind,
+    BotDeleteCtx, BotPlugin, BotStartupCtx, PluginDiagnostic, PluginError, PluginErrorKind,
     PluginFactory, PluginHost, PluginManifest, PluginOpenCtx, PluginOpenError, PluginOpenMode,
     PluginRegistry, ShutdownCtx, ThreadHookCtx, ThreadHookRegistrar, ThreadLifecycleCtx,
 };
-use agos_thread::plugin_hooks::{ForkPointView, HookOutcome, PluginHookResult, ThreadVisibility};
+use agos_thread::plugin_hooks::{ForkPointView, HookOutcome};
 use agos_thread::{
-    BusySnapshot, ForkPoint, GateOutcome, HostError, IdleStatus, OpaqueRow, Ownership, SpawnError,
-    TaskSpec, ThreadHookCall, ThreadHookMask, ThreadHookStage, ThreadInfoView,
-    ThreadLifecycleEvent, ThreadPluginRuntime, TimerKey, ToolSource, WakeInput, WorkCounts,
+    ThreadHookMask, ThreadHookStage, ThreadInfoView, ThreadLifecycleEvent, TimerKey, ToolSource,
+    WorkCounts,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::sync::Arc;
 
 struct DegradedPlugin {
     manifest: PluginManifest,
@@ -62,12 +60,36 @@ pub(crate) struct BotPluginInstance {
     pub(crate) registration: BotPluginRegistration,
     pub(crate) plugin: Arc<dyn BotPlugin>,
     pub(crate) host: Arc<PluginHostImpl>,
+    pub(crate) sections: Vec<SystemSection>,
+    pub(crate) tool_source: Option<Arc<dyn ToolSource>>,
+}
+/// Materialized immutable snapshot for one Bot plugin generation.
+pub(crate) struct PluginGeneration {
+    pub(crate) system_sections: Arc<[SystemSection]>,
+    pub(crate) tool_sources: Vec<Arc<dyn ToolSource>>,
+    pub(crate) plugins: Vec<Arc<BotPluginInstance>>,
+}
+impl PluginGeneration {
+    fn empty(generation: u64) -> Self {
+        let _ = generation;
+        Self {
+            system_sections: Arc::from(Vec::new()),
+            tool_sources: Vec::new(),
+            plugins: Vec::new(),
+        }
+    }
+}
+impl Default for PluginGeneration {
+    fn default() -> Self {
+        Self::empty(0)
+    }
 }
 /// Current ordered plugin set + generation for one Bot.
 #[derive(Clone, Default)]
 pub(crate) struct BotPluginSet {
     pub(crate) generation: u64,
     pub(crate) plugins: Vec<Arc<BotPluginInstance>>,
+    pub(crate) snapshot: Arc<PluginGeneration>,
 }
 impl BotPluginSet {
     pub(crate) fn find(&self, plugin_id: &PluginId) -> Option<Arc<BotPluginInstance>> {
@@ -75,6 +97,32 @@ impl BotPluginSet {
             .iter()
             .find(|instance| &instance.registration.plugin_id == plugin_id)
             .cloned()
+    }
+    pub(crate) fn materialize(&mut self, generation: u64) {
+        self.generation = generation;
+        let mut sections: Vec<SystemSection> = Vec::new();
+        let mut sources: Vec<Arc<dyn ToolSource>> = Vec::new();
+        for instance in &self.plugins {
+            sections.extend(instance.sections.iter().cloned());
+            if let Some(source) = &instance.tool_source {
+                sources.push(Arc::new(crate::tools::CachedToolSource::new(Arc::clone(
+                    source,
+                ))));
+            }
+        }
+        self.snapshot = Arc::new(PluginGeneration {
+            system_sections: Arc::from(sections),
+            tool_sources: sources,
+            plugins: self.plugins.clone(),
+        });
+    }
+    pub(crate) fn set_committed(&self, committed: bool) {
+        for instance in &self.plugins {
+            instance
+                .host
+                .committed
+                .store(committed, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 }
 /// Kernel plugin manager state shared by Core.
@@ -103,583 +151,11 @@ impl Default for PluginState {
     }
 }
 impl PluginState {
-    fn record_diagnostic(&mut self, diagnostic: PluginDiagnostic) {
+    pub(crate) fn record_diagnostic(&mut self, diagnostic: PluginDiagnostic) {
         if self.diagnostics.len() >= 256 {
             self.diagnostics.remove(0);
         }
         self.diagnostics.push(diagnostic);
-    }
-}
-/// Concrete controlled host handed to one `(Bot, plugin)` instance.
-pub(crate) struct PluginHostImpl {
-    core: Weak<Core>,
-    bot_id: BotId,
-    plugin_id: PluginId,
-    config: JsonValue,
-    data_dir: PathBuf,
-    ids: Arc<dyn IdGenerator>,
-}
-impl PluginHostImpl {
-    fn core(&self) -> Result<Arc<Core>, HostError> {
-        self.core
-            .upgrade()
-            .ok_or_else(|| HostError::Internal("kernel core is shutting down".to_owned()))
-    }
-    fn check_thread_owned(
-        &self,
-        core: &Core,
-        thread: &ThreadId,
-    ) -> Result<ThreadInfoView, HostError> {
-        let Some(meta) = core.thread_meta(thread) else {
-            return Err(HostError::NotFound);
-        };
-        if meta.bot_id != self.bot_id {
-            return Err(HostError::Conflict("cross-bot thread access".to_owned()));
-        }
-        if let Some(live) = core.registry_get(thread) {
-            return Ok(live.info_view());
-        }
-        let record = core
-            .with_storage(|storage| storage.get_thread(thread))
-            .map_err(|error| HostError::Internal(error.to_string()))?;
-        let Some(record) = record else {
-            return Err(HostError::NotFound);
-        };
-        let visibility = if record.origin == agos_domain::ThreadOrigin::User
-            && record.parent_thread_id.is_none()
-        {
-            ThreadVisibility::Public
-        } else {
-            ThreadVisibility::Internal
-        };
-        Ok(ThreadInfoView {
-            bot_id: record.bot_id,
-            thread_id: record.thread_id,
-            title: record.title,
-            parent: record.parent_thread_id.clone(),
-            priority: record.priority,
-            origin: record.origin,
-            durability: agos_thread::Durability::Durable,
-            ownership: if record.parent_thread_id.is_some() {
-                Ownership::SourceSubthread
-            } else {
-                Ownership::BotRootDetached
-            },
-            task_tag: None,
-            visibility,
-            fork_source: None,
-            fork_restore: None,
-            created_by_plugin: record.created_by_plugin,
-            active: record.status == agos_storage::ThreadStatus::Active,
-            current_root_trigger: None,
-            is_internal: visibility.is_internal(),
-            is_user_thread: record.origin == agos_domain::ThreadOrigin::User
-                && !visibility.is_internal(),
-        })
-    }
-    fn has_registered_hooks(&self, core: &Core, thread: &ThreadId) -> bool {
-        let state = core
-            .plugin_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state
-            .thread_masks
-            .get(&(self.bot_id.clone(), thread.clone()))
-            .and_then(|masks| masks.get(self.plugin_id.as_str()))
-            .is_some_and(|mask| !mask.is_empty())
-    }
-}
-impl PluginHost for PluginHostImpl {
-    fn bot_id(&self) -> &BotId {
-        &self.bot_id
-    }
-    fn config(&self) -> &JsonValue {
-        &self.config
-    }
-    fn data_dir(&self) -> Result<PathBuf, PluginError> {
-        let core = self
-            .core()
-            .map_err(|error| PluginError::new(PluginErrorKind::OpenFailed, error.to_string()))?;
-        if !core.plugin_has_capability(&self.plugin_id, agos_plugin::Capability::BotData) {
-            return Err(PluginError::new(
-                PluginErrorKind::Forbidden,
-                "plugin lacks BotData capability",
-            ));
-        }
-        if core.bot_deleted(&self.bot_id) {
-            return Err(PluginError::new(
-                PluginErrorKind::Forbidden,
-                "deleted Bot refuses plugin data access",
-            ));
-        }
-        agos_plugin::ensure_data_dir(&self.data_dir)?;
-        Ok(self.data_dir.clone())
-    }
-    fn now(&self) -> Timestamp {
-        self.core
-            .upgrade()
-            .map(|core| Core::now(&core))
-            .unwrap_or_else(|| Timestamp::from_unix_millis(0))
-    }
-    fn ids(&self) -> &dyn IdGenerator {
-        self.ids.as_ref()
-    }
-    fn thread_info(&self, thread: &ThreadId) -> Result<ThreadInfoView, HostError> {
-        let core = self.core()?;
-        self.check_thread_owned(&core, thread)
-    }
-    fn list_threads(&self) -> Result<Vec<ThreadInfoView>, HostError> {
-        let core = self.core()?;
-        let mut views = Vec::new();
-        {
-            let threads = core
-                .threads
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for thread in threads.values() {
-                if thread.bot_id() == &self.bot_id {
-                    views.push(thread.info_view());
-                }
-            }
-        }
-        views.sort_by(|left, right| left.thread_id.as_str().cmp(right.thread_id.as_str()));
-        Ok(views)
-    }
-    fn history(
-        &self,
-        thread: &ThreadId,
-        query: HistoryQuery,
-    ) -> Result<HistorySnapshot, HostError> {
-        let core = self.core()?;
-        self.check_thread_owned(&core, thread)?;
-        <Core as agos_thread::HookHost>::thread_history(&core, &self.bot_id, thread, query)
-    }
-    fn full_history(&self, thread: &ThreadId) -> Result<LogicalHistory, HostError> {
-        let core = self.core()?;
-        self.check_thread_owned(&core, thread)?;
-        <Core as agos_thread::HookHost>::full_history(&core, &self.bot_id, thread)
-    }
-    fn own_blocks(
-        &self,
-        thread: &ThreadId,
-        _query: &OwnBlockQuery,
-    ) -> Result<Vec<PluginBlockView>, HostError> {
-        let core = self.core()?;
-        if core.bot_deleted(&self.bot_id) {
-            return Err(HostError::Conflict("bot is deleted".to_owned()));
-        }
-        self.check_thread_owned(&core, thread)?;
-        // Plugin block envelope lands in P1b; generic host API is stable and empty in P1a.
-        Ok(Vec::new())
-    }
-    fn hook_ledger(
-        &self,
-        thread: &ThreadId,
-        query: &HookLedgerQuery,
-    ) -> Result<Vec<CoreHookExecution>, HostError> {
-        let core = self.core()?;
-        self.check_thread_owned(&core, thread)?;
-        let mut records = if let Some(live) = core.registry_get(thread) {
-            live.core_ledger()
-        } else {
-            core.with_storage(|storage| storage.thread_hook_ledger(thread))
-                .map_err(|error| HostError::Internal(error.to_string()))?
-        };
-        records.retain(|record| {
-            let own = matches!(
-                &record.owner,
-                CoreHookOwner::Plugin { plugin_id } if plugin_id == self.plugin_id.as_str()
-            );
-            let scope_ok = query
-                .scope
-                .as_ref()
-                .is_none_or(|scope| &record.scope == scope);
-            let stage_ok = query.stage.is_none_or(|stage| record.stage == stage);
-            own && scope_ok && stage_ok
-        });
-        Ok(records)
-    }
-    fn settled_turns(&self) -> Result<Vec<TurnSettled>, HostError> {
-        let core = self.core()?;
-        <Core as agos_thread::HookHost>::settled_turns(&core, &self.bot_id)
-    }
-    fn ledger_rows(&self, thread: &ThreadId) -> Result<Vec<OpaqueRow>, HostError> {
-        let core = self.core()?;
-        self.check_thread_owned(&core, thread)?;
-        let handle = core
-            .with_storage(|storage| Ok(storage.handle()))
-            .map_err(|error| HostError::Internal(error.to_string()))?;
-        let rows = handle
-            .tool_ledger_rows(&self.bot_id, thread)
-            .map_err(|error| HostError::Internal(error.to_string()))?;
-        Ok(rows
-            .into_iter()
-            .map(|row| OpaqueRow {
-                extension: "agos-tools".to_owned(),
-                key: row.key,
-                payload: row.payload,
-            })
-            .collect())
-    }
-    fn register_thread_hooks(
-        &self,
-        thread: &ThreadId,
-        mask: ThreadHookMask,
-    ) -> Result<(), HostError> {
-        let core = self.core()?;
-        if !core.plugin_has_capability(&self.plugin_id, agos_plugin::Capability::ThreadHooks) {
-            return Err(HostError::Conflict(
-                "plugin lacks ThreadHooks capability".to_owned(),
-            ));
-        }
-        self.check_thread_owned(&core, thread)?;
-        let mut state = core
-            .plugin_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entry = state
-            .thread_masks
-            .entry((self.bot_id.clone(), thread.clone()))
-            .or_default();
-        let current = entry
-            .get(self.plugin_id.as_str())
-            .copied()
-            .unwrap_or_default();
-        entry.insert(self.plugin_id.as_str().to_owned(), current.union(mask));
-        Ok(())
-    }
-    fn unregister_thread_hooks(
-        &self,
-        thread: &ThreadId,
-        mask: ThreadHookMask,
-    ) -> Result<(), HostError> {
-        let core = self.core()?;
-        if !core.plugin_has_capability(&self.plugin_id, agos_plugin::Capability::ThreadHooks) {
-            return Err(HostError::Conflict(
-                "plugin lacks ThreadHooks capability".to_owned(),
-            ));
-        }
-        self.check_thread_owned(&core, thread)?;
-        let mut state = core
-            .plugin_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(entry) = state
-            .thread_masks
-            .get_mut(&(self.bot_id.clone(), thread.clone()))
-        {
-            if let Some(current) = entry.get_mut(self.plugin_id.as_str()) {
-                let updated = current.difference(mask);
-                if updated.is_empty() {
-                    entry.remove(self.plugin_id.as_str());
-                } else {
-                    *current = updated;
-                }
-            }
-            if entry.is_empty() {
-                state
-                    .thread_masks
-                    .remove(&(self.bot_id.clone(), thread.clone()));
-            }
-        }
-        Ok(())
-    }
-    fn enqueue_plugin_block(
-        &self,
-        thread: &ThreadId,
-        draft: PluginBlockDraft,
-        _opts: EnqueueOptions,
-    ) -> Result<MessageId, HostError> {
-        let core = self.core()?;
-        if !core.plugin_has_capability(&self.plugin_id, agos_plugin::Capability::SpecialBlocks) {
-            return Err(HostError::Conflict(
-                "plugin lacks SpecialBlocks capability".to_owned(),
-            ));
-        }
-        if core.bot_deleted(&self.bot_id) {
-            return Err(HostError::Conflict("bot is deleted".to_owned()));
-        }
-        let Some(meta) = core.thread_meta(thread) else {
-            return Err(HostError::NotFound);
-        };
-        if meta.bot_id != self.bot_id {
-            return Err(HostError::Conflict("cross-bot thread access".to_owned()));
-        }
-        let Some(live) = core.registry_get(thread) else {
-            return Err(HostError::NotFound);
-        };
-        let info = live.info_view();
-        let owned = info.created_by_plugin.as_ref() == Some(&self.plugin_id);
-        if !owned
-            && (!core.plugin_has_capability(&self.plugin_id, agos_plugin::Capability::ThreadHooks)
-                || !self.has_registered_hooks(&core, thread))
-        {
-            return Err(HostError::Conflict(
-                "enqueue_plugin_block requires an owned task thread or registered hooks".to_owned(),
-            ));
-        }
-        if draft.plugin_kind.trim().is_empty() || draft.body.trim().is_empty() {
-            return Err(HostError::Invalid(
-                "plugin block draft requires non-empty plugin_kind and body".to_owned(),
-            ));
-        }
-        Err(HostError::Invalid(
-            "Plugin special block envelope is reserved for P1b".to_owned(),
-        ))
-    }
-    fn spawn_task_thread(&self, spec: TaskSpec) -> Result<ThreadId, HostError> {
-        let core = self.core()?;
-        if !core.plugin_has_capability(&self.plugin_id, agos_plugin::Capability::InternalTasks) {
-            return Err(HostError::Conflict(
-                "plugin lacks InternalTasks capability".to_owned(),
-            ));
-        }
-        if spec.bot_id != self.bot_id {
-            return Err(HostError::Conflict("cross-bot task spawn".to_owned()));
-        }
-        let thread_id = core
-            .spawn_task_thread_owned(spec, Some(self.plugin_id.clone()))
-            .map_err(map_kernel_to_host)?;
-        Ok(thread_id)
-    }
-    fn capture_fork_point(&self, thread: &ThreadId) -> Result<ForkPoint, HostError> {
-        let core = self.core()?;
-        if !core.plugin_has_capability(&self.plugin_id, agos_plugin::Capability::InternalTasks) {
-            return Err(HostError::Conflict(
-                "plugin lacks InternalTasks capability".to_owned(),
-            ));
-        }
-        self.check_thread_owned(&core, thread)?;
-        let live = core.registry_get(thread).ok_or(HostError::NotFound)?;
-        Ok(live.capture_fork_point())
-    }
-    fn spawn_task_thread_at(
-        &self,
-        point: ForkPoint,
-        spec: TaskSpec,
-    ) -> Result<ThreadId, HostError> {
-        if spec.bot_id != self.bot_id || point.bot != self.bot_id {
-            return Err(HostError::Conflict("cross-bot task spawn".to_owned()));
-        }
-        let core = self.core()?;
-        if !core.plugin_has_capability(&self.plugin_id, agos_plugin::Capability::InternalTasks) {
-            return Err(HostError::Conflict(
-                "plugin lacks InternalTasks capability".to_owned(),
-            ));
-        }
-        core.spawn_task_thread_at_owned(point, spec, Some(self.plugin_id.clone()))
-            .map_err(map_kernel_to_host)
-    }
-    fn wake_thread(&self, thread: &ThreadId, input: WakeInput) -> Result<(), HostError> {
-        let core = self.core()?;
-        self.check_thread_owned(&core, thread)?;
-        if input
-            .item
-            .content
-            .iter()
-            .any(|block| matches!(block, agos_domain::ContentBlock::Special(_)))
-        {
-            return Err(HostError::Invalid(
-                "wake_thread cannot deliver arbitrary special block content".to_owned(),
-            ));
-        }
-        <Core as agos_thread::HookHost>::wake_thread(&core, thread, input)
-    }
-    fn interrupt_thread(&self, thread: &ThreadId) -> Result<bool, HostError> {
-        let core = self.core()?;
-        self.check_thread_owned(&core, thread)?;
-        <Core as agos_thread::HookHost>::interrupt_thread(&core, thread)
-    }
-    fn retire_thread(&self, thread: &ThreadId) -> Result<(), HostError> {
-        let core = self.core()?;
-        self.check_thread_owned(&core, thread)?;
-        <Core as agos_thread::HookHost>::retire_thread(&core, thread)
-    }
-    fn complete_turn_gate(
-        &self,
-        thread: &ThreadId,
-        gate: &GateId,
-        outcome: GateOutcome,
-    ) -> Result<(), HostError> {
-        let core = self.core()?;
-        self.check_thread_owned(&core, thread)?;
-        <Core as agos_thread::HookHost>::complete_turn_gate(&core, thread, gate, outcome)
-    }
-    fn schedule_callback(
-        &self,
-        at: Timestamp,
-        callback: Box<dyn FnOnce() + Send + 'static>,
-    ) -> Result<TimerKey, HostError> {
-        let core = self.core()?;
-        if !core.plugin_has_capability(&self.plugin_id, agos_plugin::Capability::BackgroundWork) {
-            return Err(HostError::Conflict(
-                "plugin lacks BackgroundWork capability".to_owned(),
-            ));
-        }
-        let weak_core = Arc::downgrade(&core);
-        let bot_id = self.bot_id.clone();
-        let plugin_id = self.plugin_id.as_str().to_owned();
-        let guarded = Box::new(move || {
-            let Some(core) = weak_core.upgrade() else {
-                return;
-            };
-            let current = {
-                let state = core
-                    .plugin_state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                state
-                    .bots
-                    .get(&bot_id)
-                    .and_then(|set| {
-                        set.plugins
-                            .iter()
-                            .find(|instance| instance.registration.plugin_id.as_str() == plugin_id)
-                    })
-                    .is_some()
-            };
-            if current {
-                callback();
-            }
-        });
-        let key = <Core as agos_thread::HookHost>::schedule_callback(&core, at, guarded)?;
-        let mut state = core
-            .plugin_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state
-            .owned_timers
-            .entry((self.bot_id.clone(), self.plugin_id.as_str().to_owned()))
-            .or_default()
-            .insert(key);
-        Ok(key)
-    }
-    fn cancel_callback(&self, key: TimerKey) -> bool {
-        let Ok(core) = self.core() else {
-            return false;
-        };
-        {
-            let mut state = core
-                .plugin_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(timers) = state
-                .owned_timers
-                .get_mut(&(self.bot_id.clone(), self.plugin_id.as_str().to_owned()))
-            {
-                timers.remove(&key);
-            }
-        }
-        <Core as agos_thread::HookHost>::cancel_callback(&core, key)
-    }
-    fn spawn_blocking(&self, f: agos_thread::BoxedTask) -> Result<(), SpawnError> {
-        let core = self
-            .core()
-            .map_err(|error| SpawnError::Rejected(error.to_string()))?;
-        if !core.plugin_has_capability(&self.plugin_id, agos_plugin::Capability::BackgroundWork) {
-            return Err(SpawnError::Rejected(
-                "plugin lacks BackgroundWork capability".to_owned(),
-            ));
-        }
-        <Core as agos_thread::HookHost>::spawn_blocking(&core, f)
-    }
-    fn background_driver(&self) -> Arc<dyn ModelDriver> {
-        self.core
-            .upgrade()
-            .map(|core| Core::background_driver(&core))
-            .unwrap_or_else(|| {
-                panic!("kernel core is shutting down while requesting background driver")
-            })
-    }
-    fn diagnostics(&self, diagnostic: PluginDiagnostic) {
-        if let Ok(core) = self.core() {
-            let mut state = core
-                .plugin_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.record_diagnostic(diagnostic);
-        }
-    }
-    fn busy_snapshot(&self) -> BusySnapshot {
-        self.core
-            .upgrade()
-            .and_then(|core| {
-                core.plugin_instance_for_bot(&self.bot_id, &self.plugin_id)
-                    .map(|instance| instance.plugin.busy_snapshot())
-            })
-            .unwrap_or_default()
-    }
-    fn wait_idle(&self, timeout: Duration) -> IdleStatus {
-        self.core
-            .upgrade()
-            .and_then(|core| {
-                core.plugin_instance_for_bot(&self.bot_id, &self.plugin_id)
-                    .map(|instance| instance.plugin.wait_idle(timeout))
-            })
-            .unwrap_or(IdleStatus::Idle)
-    }
-    fn work_counts(&self) -> WorkCounts {
-        self.core
-            .upgrade()
-            .and_then(|core| {
-                core.plugin_instance_for_bot(&self.bot_id, &self.plugin_id)
-                    .map(|instance| instance.plugin.work_counts())
-            })
-            .unwrap_or_default()
-    }
-    fn background_thread(&self, thread: &ThreadId) -> Vec<ToolCallId> {
-        self.core
-            .upgrade()
-            .and_then(|core| {
-                core.plugin_instance_for_bot(&self.bot_id, &self.plugin_id)
-                    .map(|instance| instance.plugin.background_thread(thread))
-            })
-            .unwrap_or_default()
-    }
-    fn cancel_thread_work(&self, thread: &ThreadId, reason: &str, wake: bool) -> Vec<ToolCallId> {
-        self.core
-            .upgrade()
-            .and_then(|core| {
-                core.plugin_instance_for_bot(&self.bot_id, &self.plugin_id)
-                    .map(|instance| instance.plugin.cancel_thread_work(thread, reason, wake))
-            })
-            .unwrap_or_default()
-    }
-    fn converge_closed_threads(&self, threads: &[ThreadId]) -> Result<(), HostError> {
-        let core = self.core()?;
-        let instance = {
-            let state = core
-                .plugin_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state
-                .bots
-                .get(&self.bot_id)
-                .and_then(|set| set.find(&self.plugin_id))
-        };
-        if let Some(instance) = instance {
-            instance
-                .plugin
-                .converge_closed_threads(threads)
-                .map_err(|error| HostError::Internal(error.to_string()))?;
-        }
-        Ok(())
-    }
-    fn tool_source(&self) -> Option<Arc<dyn ToolSource>> {
-        self.core.upgrade().and_then(|core| {
-            core.plugin_instance_for_bot(&self.bot_id, &self.plugin_id)
-                .and_then(|instance| instance.plugin.tool_source())
-        })
-    }
-}
-fn map_kernel_to_host(error: KernelError) -> HostError {
-    match error {
-        KernelError::NotFound => HostError::NotFound,
-        KernelError::Conflict(message) | KernelError::Invalid(message) => {
-            HostError::Conflict(message)
-        }
-        KernelError::Reentrant => HostError::Reentrant,
-        other => HostError::Internal(other.to_string()),
     }
 }
 struct MaskRegistrar {
@@ -749,7 +225,7 @@ impl Core {
     pub(crate) fn set_plugin_data_root(&self, root: PathBuf) {
         let _ = self.plugin_data_root.set(root);
     }
-    fn plugin_data_dir(&self, bot_id: &BotId, plugin_id: &PluginId) -> PathBuf {
+    pub(crate) fn plugin_data_dir(&self, bot_id: &BotId, plugin_id: &PluginId) -> PathBuf {
         self.plugin_data_root()
             .join("bots")
             .join(bot_id.as_str())
@@ -766,7 +242,7 @@ impl Core {
             .factory(plugin_id)
             .map(|factory| factory.manifest())
     }
-    fn plugin_has_capability(
+    pub(crate) fn plugin_has_capability(
         &self,
         plugin_id: &PluginId,
         capability: agos_plugin::Capability,
@@ -774,14 +250,7 @@ impl Core {
         self.manifest_for_plugin(plugin_id)
             .is_some_and(|manifest| manifest.capabilities.contains(&capability))
     }
-    fn plugin_instance_for_bot(
-        &self,
-        bot_id: &BotId,
-        plugin_id: &PluginId,
-    ) -> Option<Arc<BotPluginInstance>> {
-        self.plugin_set_for_bot(bot_id).find(plugin_id)
-    }
-    fn bot_plugin_factory(
+    pub(crate) fn bot_plugin_factory(
         &self,
         plugin_id: &PluginId,
     ) -> Result<Arc<dyn PluginFactory>, KernelError> {
@@ -795,7 +264,7 @@ impl Core {
             )))
         })
     }
-    fn make_plugin_host(
+    pub(crate) fn make_plugin_host(
         self: &Arc<Self>,
         bot_id: &BotId,
         registration: &BotPluginRegistration,
@@ -807,10 +276,11 @@ impl Core {
             config: registration.config.clone(),
             data_dir: self.plugin_data_dir(bot_id, &registration.plugin_id),
             ids: Arc::clone(&self.ids),
+            committed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
     #[allow(clippy::too_many_arguments)]
-    fn open_plugin_instance(
+    pub(crate) fn open_plugin_instance(
         self: &Arc<Self>,
         bot_id: &BotId,
         registration: BotPluginRegistration,
@@ -866,6 +336,8 @@ impl Core {
                     registration,
                     plugin,
                     host,
+                    sections: Vec::new(),
+                    tool_source: None,
                 }));
             }
         };
@@ -906,7 +378,8 @@ impl Core {
                 )));
             }
         }
-        if plugin.tool_source().is_some()
+        let tool_source = plugin.tool_source();
+        if tool_source.is_some()
             && !manifest
                 .capabilities
                 .contains(&agos_plugin::Capability::ToolProvider)
@@ -919,6 +392,8 @@ impl Core {
             registration,
             plugin,
             host,
+            sections,
+            tool_source,
         }))
     }
     pub(crate) fn open_bot_plugins_create(
@@ -969,10 +444,11 @@ impl Core {
             }
             return Err(error);
         }
-        set.generation = self.alloc_generation();
+        let generation = self.alloc_generation();
+        set.materialize(generation);
         Ok(set)
     }
-    fn alloc_generation(&self) -> u64 {
+    pub(crate) fn alloc_generation(&self) -> u64 {
         let mut state = self
             .plugin_state
             .lock()
@@ -1000,6 +476,7 @@ impl Core {
         set: &BotPluginSet,
         now: Timestamp,
     ) -> Result<(), KernelError> {
+        set.set_committed(true);
         for instance in &set.plugins {
             let ctx = BotStartupCtx {
                 bot_id: bot_id.clone(),
@@ -1065,7 +542,8 @@ impl Core {
                 }
                 return Err(error);
             }
-            set.generation = self.alloc_generation();
+            let generation = self.alloc_generation();
+            set.materialize(generation);
             self.install_bot_plugin_set(bot_id.clone(), set);
         }
         Ok(())
@@ -1171,7 +649,7 @@ impl Core {
             .diagnostics
             .clone()
     }
-    fn plugin_registrar_for_thread(
+    pub(crate) fn plugin_registrar_for_thread(
         &self,
         bot_id: &BotId,
         thread_id: &ThreadId,
@@ -1188,7 +666,7 @@ impl Core {
             .copied()
             .unwrap_or_default()
     }
-    fn set_thread_mask(
+    pub(crate) fn set_thread_mask(
         &self,
         bot_id: &BotId,
         thread_id: &ThreadId,
@@ -1220,7 +698,7 @@ impl Core {
         }
     }
 
-    fn remove_thread_masks(&self, bot_id: &BotId, thread_id: &ThreadId) {
+    pub(crate) fn remove_thread_masks(&self, bot_id: &BotId, thread_id: &ThreadId) {
         let mut state = self
             .plugin_state
             .lock()
@@ -1234,7 +712,7 @@ impl Core {
         self.remove_thread_masks(bot_id, thread_id);
     }
 
-    fn had_prior_registration(&self, bot_id: &BotId, plugin_id: &PluginId) -> bool {
+    pub(crate) fn had_prior_registration(&self, bot_id: &BotId, plugin_id: &PluginId) -> bool {
         let state = self
             .plugin_state
             .lock()
@@ -1245,7 +723,7 @@ impl Core {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn invoke_instance_lifecycle(
+    pub(crate) fn invoke_instance_lifecycle(
         &self,
         bot_id: &BotId,
         instance: &Arc<BotPluginInstance>,
@@ -1299,12 +777,16 @@ impl Core {
         Ok(reg.mask)
     }
 
-    fn abort_opened_instance(
+    pub(crate) fn abort_opened_instance(
         &self,
         bot_id: &BotId,
         instance: &Arc<BotPluginInstance>,
         reason: ShutdownReason,
     ) {
+        instance
+            .host
+            .committed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         let ctx = ShutdownCtx {
             bot_id: bot_id.clone(),
             host: Arc::clone(&instance.host) as Arc<dyn PluginHost>,
@@ -1313,12 +795,92 @@ impl Core {
         let _ = catch_unwind(AssertUnwindSafe(|| instance.plugin.shutdown(&ctx)));
     }
 
+    pub(crate) fn remove_plugin_masks(&self, bot_id: &BotId, plugin_id: &PluginId) {
+        let mut state = self
+            .plugin_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let keys: Vec<(BotId, ThreadId)> = state
+            .thread_masks
+            .keys()
+            .filter(|(mask_bot, _)| mask_bot == bot_id)
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some(entry) = state.thread_masks.get_mut(&key) {
+                entry.remove(plugin_id.as_str());
+                if entry.is_empty() {
+                    state.thread_masks.remove(&key);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn cleanup_plugin_resources(
+        &self,
+        bot_id: &BotId,
+        plugin_id: &PluginId,
+        reason: &str,
+    ) {
+        let timers: Vec<TimerKey> = {
+            let mut state = self
+                .plugin_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state
+                .owned_timers
+                .remove(&(bot_id.clone(), plugin_id.as_str().to_owned()))
+                .map(|keys| keys.into_iter().collect())
+                .unwrap_or_default()
+        };
+        for key in timers {
+            let _ = <Core as agos_thread::HookHost>::cancel_callback(self, key);
+        }
+        let owned: Vec<ThreadId> = {
+            let registry = self
+                .threads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            registry
+                .values()
+                .filter(|thread| {
+                    let info = thread.info_view();
+                    &info.bot_id == bot_id && info.created_by_plugin.as_ref() == Some(plugin_id)
+                })
+                .map(|thread| thread.id().clone())
+                .collect()
+        };
+        let instance = self.plugin_set_for_bot(bot_id).find(plugin_id);
+        for thread_id in &owned {
+            if let Some(instance) = &instance {
+                let _ = instance.plugin.cancel_thread_work(thread_id, reason, false);
+            }
+            let _ = <Core as agos_thread::HookHost>::interrupt_thread(self, thread_id);
+            let ephemeral = self
+                .thread_meta(thread_id)
+                .is_some_and(|meta| meta.kind.is_ephemeral());
+            if ephemeral {
+                let _ = self.retire_ephemeral_id(thread_id);
+            } else {
+                self.close_durable_thread(
+                    &CloseRequest::new(thread_id.clone(), CloseOp::Delete)
+                        .with_reason(reason.to_owned()),
+                );
+            }
+        }
+        self.remove_plugin_masks(bot_id, plugin_id);
+    }
+
     pub(crate) fn register_bot_plugin_internal(
         self: &Arc<Self>,
         bot_id: &BotId,
         registration: BotPluginRegistration,
     ) -> Result<(), KernelError> {
         self.ensure_accepting()?;
+        let lock = self.bot_lifecycle_lock(bot_id);
+        let _guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let bot = self.bot_record(bot_id).ok_or(KernelError::NotFound)?;
         if bot.is_deleted() {
             return Err(KernelError::Conflict(format!("bot {bot_id} is deleted")));
@@ -1362,7 +924,6 @@ impl Core {
                 .values()
                 .filter(|thread| thread.bot_id() == bot_id)
                 .map(|thread| thread.info_view())
-                .filter(|info| info.active || info.visibility == ThreadVisibility::Public)
                 .collect();
             views.sort_by(|left, right| left.thread_id.as_str().cmp(right.thread_id.as_str()));
             views
@@ -1396,12 +957,17 @@ impl Core {
         }
         let mut new_set = existing.clone();
         new_set.plugins.push(Arc::clone(&instance));
-        new_set.generation = self.alloc_generation();
+        let generation = self.alloc_generation();
+        new_set.materialize(generation);
         let previous_record_plugins = self
             .bot_record(bot_id)
             .map(|record| record.plugins)
             .unwrap_or_default();
         self.apply_registration_commit(bot_id, &instance.registration, &attached_masks, new_set);
+        instance
+            .host
+            .committed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         // Post-swap startup so owned tasks see the new generation; rollback
         // state (without emitting an event) if startup fails.
         let startup_ctx = BotStartupCtx {
@@ -1419,6 +985,11 @@ impl Core {
                 })
                 .and_then(|result| result.map_err(KernelError::Plugin));
         if let Err(error) = startup_result {
+            self.cleanup_plugin_resources(
+                bot_id,
+                &registration.plugin_id,
+                "plugin registration rollback",
+            );
             self.rollback_registration_commit(
                 bot_id,
                 &instance.registration,
@@ -1430,7 +1001,7 @@ impl Core {
             self.abort_opened_instance(bot_id, &instance, ShutdownReason::PluginUnregistered);
             return Err(error);
         }
-        let event = EventEnvelope::for_bot(
+        let event_result = EventEnvelope::for_bot(
             bot_id.clone(),
             now,
             EventPayload::BotPluginRegistered(BotPluginRegisteredPayload {
@@ -1439,17 +1010,33 @@ impl Core {
                 config: registration.config.clone(),
             }),
         );
-        let batch = BotEventBatch::new(bot_id.clone(), vec![event])
-            .map_err(|error| KernelError::Batch(error.to_string()))?;
-        if let Err(error) = self.enqueue.enqueue_bot(batch)
-            && !matches!(error, agos_storage::StorageError::Closed)
-        {
-            return Err(KernelError::Storage(error));
+        let enqueue_result = BotEventBatch::new(bot_id.clone(), vec![event_result])
+            .map_err(|error| KernelError::Batch(error.to_string()))
+            .and_then(|batch| match self.enqueue.enqueue_bot(batch) {
+                Ok(_) | Err(agos_storage::StorageError::Closed) => Ok(()),
+                Err(error) => Err(KernelError::Storage(error)),
+            });
+        if let Err(error) = enqueue_result {
+            self.cleanup_plugin_resources(
+                bot_id,
+                &registration.plugin_id,
+                "plugin registration rollback",
+            );
+            self.rollback_registration_commit(
+                bot_id,
+                &instance.registration,
+                &attached_masks,
+                existing,
+                previous_record_plugins,
+                had_prior,
+            );
+            self.abort_opened_instance(bot_id, &instance, ShutdownReason::PluginUnregistered);
+            return Err(error);
         }
         Ok(())
     }
 
-    fn apply_registration_commit(
+    pub(crate) fn apply_registration_commit(
         &self,
         bot_id: &BotId,
         registration: &BotPluginRegistration,
@@ -1496,7 +1083,7 @@ impl Core {
         }
     }
 
-    fn rollback_registration_commit(
+    pub(crate) fn rollback_registration_commit(
         &self,
         bot_id: &BotId,
         registration: &BotPluginRegistration,
@@ -1543,6 +1130,10 @@ impl Core {
         plugin_id: &PluginId,
     ) -> Result<(), KernelError> {
         self.ensure_accepting()?;
+        let lock = self.bot_lifecycle_lock(bot_id);
+        let _guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let bot = self.bot_record(bot_id).ok_or(KernelError::NotFound)?;
         if bot.is_deleted() {
             return Err(KernelError::Conflict(format!("bot {bot_id} is deleted")));
@@ -1556,39 +1147,8 @@ impl Core {
         new_set
             .plugins
             .retain(|instance| &instance.registration.plugin_id != plugin_id);
-        new_set.generation = self.alloc_generation();
-        {
-            let mut state = self
-                .plugin_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.bots.insert(bot_id.clone(), new_set);
-            let keys: Vec<(BotId, ThreadId)> = state
-                .thread_masks
-                .keys()
-                .filter(|(mask_bot, _)| mask_bot == bot_id)
-                .cloned()
-                .collect();
-            for key in keys {
-                if let Some(entry) = state.thread_masks.get_mut(&key) {
-                    entry.remove(plugin_id.as_str());
-                    if entry.is_empty() {
-                        state.thread_masks.remove(&key);
-                    }
-                }
-            }
-        }
-        {
-            let mut bots = self
-                .bots
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(record) = bots.get_mut(bot_id) {
-                record
-                    .plugins
-                    .retain(|plugin| &plugin.plugin_id != plugin_id);
-            }
-        }
+        let generation = self.alloc_generation();
+        new_set.materialize(generation);
         let event = EventEnvelope::for_bot(
             bot_id.clone(),
             now,
@@ -1603,42 +1163,31 @@ impl Core {
         {
             return Err(KernelError::Storage(error));
         }
-        // Post-swap cleanup: cancel owned tasks/background/timers and shut down.
-        let owned_task_ids: Vec<ThreadId> = {
-            let registry = self
-                .threads
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            registry
-                .values()
-                .filter(|thread| {
-                    let info = thread.info_view();
-                    &info.bot_id == bot_id && info.created_by_plugin.as_ref() == Some(plugin_id)
-                })
-                .map(|thread| thread.id().clone())
-                .collect()
-        };
-        for thread_id in &owned_task_ids {
-            let _ = instance
-                .plugin
-                .cancel_thread_work(thread_id, "plugin unregistered", false);
-            let _ = <Core as agos_thread::HookHost>::interrupt_thread(self, thread_id);
-            let _ = <Core as agos_thread::HookHost>::retire_thread(self, thread_id);
-        }
-        let timers: Vec<TimerKey> = {
+        // Cleanup before state removal so the plugin set is still discoverable.
+        self.cleanup_plugin_resources(bot_id, plugin_id, "plugin unregistered");
+        {
             let mut state = self
                 .plugin_state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state
-                .owned_timers
-                .remove(&(bot_id.clone(), plugin_id.as_str().to_owned()))
-                .map(|keys| keys.into_iter().collect())
-                .unwrap_or_default()
-        };
-        for key in timers {
-            let _ = <Core as agos_thread::HookHost>::cancel_callback(self, key);
+            state.bots.insert(bot_id.clone(), new_set);
         }
+        self.remove_plugin_masks(bot_id, plugin_id);
+        {
+            let mut bots = self
+                .bots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(record) = bots.get_mut(bot_id) {
+                record
+                    .plugins
+                    .retain(|plugin| &plugin.plugin_id != plugin_id);
+            }
+        }
+        instance
+            .host
+            .committed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         let shutdown_ctx = ShutdownCtx {
             bot_id: bot_id.clone(),
             host: Arc::clone(&instance.host) as Arc<dyn PluginHost>,
@@ -1673,7 +1222,7 @@ impl Core {
         self.shutdown_bot_plugins_ordered(bot_id, reason, true)
     }
 
-    fn shutdown_bot_plugins_ordered(
+    pub(crate) fn shutdown_bot_plugins_ordered(
         &self,
         bot_id: &BotId,
         reason: ShutdownReason,
@@ -1711,11 +1260,17 @@ impl Core {
             set.plugins.clone()
         };
         for instance in instances {
-            let ctx = BotDeleteCtx {
-                bot_id: bot_id.clone(),
-                host: Arc::clone(&instance.host) as Arc<dyn PluginHost>,
-            };
-            let _ = catch_unwind(AssertUnwindSafe(|| instance.plugin.on_bot_deleted(&ctx)));
+            instance
+                .host
+                .committed
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            if matches!(reason, ShutdownReason::BotDeleted) {
+                let ctx = BotDeleteCtx {
+                    bot_id: bot_id.clone(),
+                    host: Arc::clone(&instance.host) as Arc<dyn PluginHost>,
+                };
+                let _ = catch_unwind(AssertUnwindSafe(|| instance.plugin.on_bot_deleted(&ctx)));
+            }
             let ctx = ShutdownCtx {
                 bot_id: bot_id.clone(),
                 host: Arc::clone(&instance.host) as Arc<dyn PluginHost>,
@@ -1801,180 +1356,5 @@ impl Core {
                 let _ = instance.plugin.converge_closed_threads(closed);
             }
         }
-    }
-}
-
-impl ThreadPluginRuntime for Core {
-    fn system_sections(&self, bot_id: &BotId) -> Vec<SystemSection> {
-        if self.bot_deleted(bot_id) {
-            return Vec::new();
-        }
-        let set = self.plugin_set_for_bot(bot_id);
-        let mut sections = Vec::new();
-        for instance in set.plugins {
-            sections.extend(instance.plugin.system_sections());
-        }
-        sections
-    }
-
-    fn system_sections_for_thread(
-        &self,
-        bot_id: &BotId,
-        history: &LogicalHistory,
-    ) -> Vec<SystemSection> {
-        if self.bot_deleted(bot_id) {
-            return Vec::new();
-        }
-        let set = self.plugin_set_for_bot(bot_id);
-        let mut sections = Vec::new();
-        for instance in set.plugins {
-            sections.extend(instance.plugin.system_sections_for_history(history));
-        }
-        sections
-    }
-
-    fn tool_sources(&self, bot_id: &BotId) -> Vec<Arc<dyn ToolSource>> {
-        if self.bot_deleted(bot_id) {
-            return Vec::new();
-        }
-        let set = self.plugin_set_for_bot(bot_id);
-        let mut sources = Vec::new();
-        for instance in set.plugins {
-            if let Some(source) = instance.plugin.tool_source() {
-                sources.push(source);
-            }
-        }
-        sources
-    }
-
-    fn on_thread_lifecycle(
-        &self,
-        event: ThreadLifecycleEvent,
-        thread: ThreadInfoView,
-        source: Option<ThreadInfoView>,
-        fork_point: Option<ForkPointView>,
-        fork_restore: Option<ForkRestore>,
-    ) -> Result<(), PluginError> {
-        let core = self.arc();
-        let set = core.plugin_set_for_bot(&thread.bot_id);
-        if set.plugins.is_empty() {
-            return Ok(());
-        }
-        let now = Core::now(&core);
-        let mut staged: Vec<(PluginId, ThreadHookMask)> = Vec::new();
-        for instance in &set.plugins {
-            let mask = core
-                .invoke_instance_lifecycle(
-                    &thread.bot_id,
-                    instance,
-                    event,
-                    thread.clone(),
-                    source.clone(),
-                    fork_point.clone(),
-                    fork_restore.clone(),
-                    now,
-                )
-                .inspect_err(|error| {
-                    let mut state = core
-                        .plugin_state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    state.record_diagnostic(PluginDiagnostic::new(
-                        instance.registration.plugin_id.clone(),
-                        format!("thread lifecycle {event} failed: {error}"),
-                    ));
-                })?;
-            staged.push((instance.registration.plugin_id.clone(), mask));
-        }
-        for (plugin_id, mask) in staged {
-            core.set_thread_mask(&thread.bot_id, &thread.thread_id, &plugin_id, mask);
-        }
-        Ok(())
-    }
-
-    fn invoke_hook(
-        &self,
-        stage: ThreadHookStage,
-        call: &ThreadHookCall<'_>,
-    ) -> Vec<PluginHookResult> {
-        let core = self.arc();
-        let set = core.plugin_set_for_bot(&call.thread.bot_id);
-        let masks: BTreeMap<String, ThreadHookMask> = {
-            let state = core
-                .plugin_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state
-                .thread_masks
-                .get(&(call.thread.bot_id.clone(), call.thread.thread_id.clone()))
-                .cloned()
-                .unwrap_or_default()
-        };
-        let mut results = Vec::new();
-        for instance in set.plugins {
-            let plugin_id = instance.registration.plugin_id.clone();
-            let mask = masks.get(plugin_id.as_str()).copied().unwrap_or_default();
-            if !mask.contains(stage) {
-                continue;
-            }
-            if call.executed_plugins.contains(plugin_id.as_str()) {
-                continue;
-            }
-            let ctx = ThreadHookCtx {
-                stage,
-                thread: call.thread,
-                root: call.root,
-                trigger_message_id: call.trigger_message_id,
-                history: call.history,
-                delivered_message_ids: call.delivered_message_ids,
-                task_context: call.task_context,
-                host: instance.host.as_ref() as &dyn PluginHost,
-                now: call.now,
-                turn_settled: call.turn_settled,
-                trigger_messages: call.trigger_messages,
-            };
-            let outcome = catch_unwind(AssertUnwindSafe(|| instance.plugin.on_thread_hook(&ctx)));
-            let generation = set.generation;
-            let still_current = {
-                let state = core
-                    .plugin_state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                state.bots.get(&call.thread.bot_id).is_some_and(|current| {
-                    current.generation == generation && current.find(&plugin_id).is_some()
-                })
-            };
-            if !still_current {
-                // Discard results from an old generation/removed plugin.
-                continue;
-            }
-            let manifest = instance.plugin.manifest();
-            let (outcome, failed, diagnostic) = match outcome {
-                Ok(outcome) => (outcome, false, None),
-                Err(_) => (
-                    HookOutcome::Empty,
-                    true,
-                    Some("plugin hook panicked and was isolated".to_owned()),
-                ),
-            };
-            if let Some(diagnostic) = &diagnostic {
-                let mut state = core
-                    .plugin_state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                state.record_diagnostic(PluginDiagnostic::new(
-                    plugin_id.clone(),
-                    diagnostic.clone(),
-                ));
-            }
-            results.push(PluginHookResult {
-                plugin_id: plugin_id.as_str().to_owned(),
-                outcome,
-                allowed_core_blocks: manifest.allowed_core_blocks.clone(),
-                failed,
-                diagnostic,
-            });
-        }
-        results
     }
 }

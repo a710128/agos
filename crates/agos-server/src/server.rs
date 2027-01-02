@@ -392,7 +392,7 @@ fn writer_loop(mut stream: UnixStream, receiver: std::sync::mpsc::Receiver<Outbo
                 let mut lines = Vec::with_capacity(events.len());
                 let mut failed = false;
                 for event in events {
-                    let wrapper = match ThreadEventNotification::from_domain_event(
+                    let mut wrapper = match ThreadEventNotification::from_domain_event(
                         subscription_id.clone(),
                         thread_id.clone(),
                         &event,
@@ -403,6 +403,7 @@ fn writer_loop(mut stream: UnixStream, receiver: std::sync::mpsc::Receiver<Outbo
                             break;
                         }
                     };
+                    strip_internal_event_fields(&mut wrapper.event);
                     let notification = match wrapper.to_notification() {
                         Ok(notification) => notification,
                         Err(_) => {
@@ -976,5 +977,37 @@ fn map_metrics(metrics: SchedulerMetrics) -> SchedulerMetricsResult {
         interrupt_count: metrics.interrupt_count,
         retry_count: metrics.retry_count,
         admission_rejected: metrics.admission_rejected,
+    }
+}
+fn strip_internal_event_fields(event: &mut serde_json::Value) {
+    if event.get("kind").and_then(serde_json::Value::as_str) == Some("thread.created")
+        && let Some(payload) = event
+            .get_mut("payload")
+            .and_then(serde_json::Value::as_object_mut)
+    {
+        payload.remove("created_by_plugin");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_internal_event_fields;
+    use serde_json::json;
+
+    #[test]
+    fn strip_internal_event_fields_removes_created_by_plugin_only_on_thread_created() {
+        let mut created = json!({
+            "kind": "thread.created",
+            "payload": {"title": "x", "created_by_plugin": "probe"}
+        });
+        strip_internal_event_fields(&mut created);
+        assert!(created["payload"].get("created_by_plugin").is_none());
+        assert_eq!(created["payload"]["title"], json!("x"));
+        let mut other = json!({
+            "kind": "message.appended",
+            "payload": {"created_by_plugin": "probe"}
+        });
+        strip_internal_event_fields(&mut other);
+        assert_eq!(other["payload"]["created_by_plugin"], json!("probe"));
     }
 }

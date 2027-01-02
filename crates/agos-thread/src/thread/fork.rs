@@ -77,7 +77,7 @@ impl Thread {
             })
             .cloned()
             .collect();
-        let mut core_state: CoreThreadState = point.core_state.clone();
+        let mut core_state: CoreThreadState = point.core_state.for_fork();
         let task_context = TaskContext {
             bot_id: point.bot.clone(),
             thread_id: thread_id.clone(),
@@ -123,11 +123,15 @@ impl Thread {
             hook.on_legacy_thread_lifecycle(ThreadLifecycleEvent::Forking, &info);
         }
         if let Some(runtime) = &env.hooks.plugin_runtime {
+            let source = env
+                .hook_host
+                .as_ref()
+                .and_then(|host| host.thread_info(&point.bot, &point.source).ok());
             runtime
                 .on_thread_lifecycle(
                     ThreadLifecycleEvent::Forking,
                     info.clone(),
-                    None,
+                    source,
                     Some(ForkPointView::from_point(&point)),
                     None,
                 )
@@ -165,9 +169,9 @@ impl Thread {
                 EventPayload::ThreadHookExecuted(record.clone()),
             ));
         }
-        if !core_state.is_empty()
-            && let Ok(payload) = ThreadCoreStateUpdatedPayload::new(core_state.clone())
-        {
+        if !core_state.is_empty() {
+            let payload = ThreadCoreStateUpdatedPayload::new(core_state.clone())
+                .map_err(|error| ForkError::InvalidOptions(error.to_string()))?;
             events.push(EventEnvelope::for_thread(
                 point.bot.clone(),
                 thread_id.clone(),
@@ -478,7 +482,7 @@ impl Thread {
                         EventPayload::MessageAppended(message),
                     ));
                 }
-                if let Ok(record) = CoreHookExecution::new(
+                let record = CoreHookExecution::new(
                     CoreHookScope::Thread,
                     CoreHookOwner::Plugin {
                         plugin_id: hook.plugin_id,
@@ -487,13 +491,13 @@ impl Thread {
                     0,
                     hook.outcome,
                     hook.block_ids,
-                ) {
-                    plugin_ledger_records.push(record);
-                }
+                )
+                .map_err(|error| ForkError::InvalidOptions(error.to_string()))?;
+                plugin_ledger_records.push(record);
             }
         }
-        if !core_fixed_block_ids.is_empty()
-            && let Ok(record) = CoreHookExecution::new(
+        if !core_fixed_block_ids.is_empty() {
+            let record = CoreHookExecution::new(
                 CoreHookScope::Thread,
                 CoreHookOwner::Core {
                     stage: CoreHookStage::ForkInit,
@@ -503,7 +507,7 @@ impl Thread {
                 CoreHookOutcome::Appended,
                 core_fixed_block_ids,
             )
-        {
+            .map_err(|error| ForkError::InvalidOptions(error.to_string()))?;
             events.push(EventEnvelope::for_thread(
                 point.bot.clone(),
                 thread_id.clone(),
@@ -521,9 +525,9 @@ impl Thread {
             ));
             inherited_ledger.push(record);
         }
-        if core_state_dirty
-            && let Ok(payload) = ThreadCoreStateUpdatedPayload::new(core_state.clone())
-        {
+        if core_state_dirty {
+            let payload = ThreadCoreStateUpdatedPayload::new(core_state.clone())
+                .map_err(|error| ForkError::InvalidOptions(error.to_string()))?;
             events.push(EventEnvelope::for_thread(
                 point.bot.clone(),
                 thread_id.clone(),
@@ -591,7 +595,8 @@ impl Thread {
             stop_fenced: false,
             attempt_counter: 0,
             core_state,
-            core_ledger: inherited_ledger,
+            core_ledger: inherited_ledger.clone(),
+            inherited_ledger,
             recovery: None,
         };
         let hooks = env.hooks;
@@ -675,8 +680,8 @@ impl Thread {
             active_jobs: state.active_jobs.clone(),
             source_base_priority: state.base_priority,
             bot_base_priority: state.bot_base_priority,
-            core_ledger: state.core_ledger.clone(),
-            core_state: state.core_state.clone(),
+            core_ledger: state.inherited_ledger.clone(),
+            core_state: state.core_state.for_fork(),
         }
     }
 

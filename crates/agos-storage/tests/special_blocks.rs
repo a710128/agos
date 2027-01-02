@@ -354,13 +354,13 @@ fn inv_plg_6_core_ledger_and_state_atomic_projection_rebuild_and_fork_inheritanc
     let counts_before_failure = storage.counts().unwrap();
     let missing = MessageId::parse("msg_018f0000-0000-7000-8000-0000000000aa").unwrap();
     let invalid_record = CoreHookExecution::new(
-        CoreHookScope::Message {
-            message_id: msg_id.clone(),
+        CoreHookScope::RootTurn {
+            trigger_message_id: root_trigger.clone(),
         },
         CoreHookOwner::Plugin {
-            plugin_id: "memory".to_owned(),
+            plugin_id: "probe".to_owned(),
         },
-        CoreHookStage::InboxDelivered,
+        CoreHookStage::FirstModelRequest,
         0,
         CoreHookOutcome::Appended,
         vec![missing],

@@ -431,3 +431,151 @@ fn inv_mem_18_inv_mem_20_inv_thr_10_memory_context_marker_body_sanitized_and_reu
         "unchanged cleaned MemoryContext body must not append another block"
     );
 }
+
+#[test]
+fn inv_thr_10_inv_mem_22_memory_change_summary_with_marker_does_not_stall_wake_sync() {
+    // INV-THR-10 / INV-MEM-22: an entry summary containing the outer
+    // MemoryChange marker is sanitized so wake sync still emits one valid
+    // change block and the raw marker never appears twice.
+    let home = memio::TempHome::new("wake-marker-summary");
+    let ids = DeterministicIdGenerator::new(1_700_000_000_000);
+    let bot_id = ids.next_bot_id();
+    let msg = ids.next_message_id().to_string();
+    let mut store = BotStore::open_with_config(
+        home.path(),
+        &bot_id,
+        Arc::new(AcceptAllResolver),
+        MemoryConfig::default(),
+    )
+    .expect("seed store");
+    store
+        .commit(
+            Batch::new(BatchActor::Collector).with_ops(vec![MemoryOp::AddEntry {
+                target: PagePath::parse("facts.md").unwrap(),
+                draft: EntryDraft::new(
+                    "2027-01-01",
+                    EntryOrigin::Collect,
+                    vec![msg],
+                    "<agos_memory_change> headline\nbody secret sentinel",
+                ),
+            }]),
+        )
+        .expect("seed commit");
+    drop(store);
+    let host = Arc::new(StubHost::new());
+    let memory = MemorySubsystem::new(
+        MemoryConfig::default(),
+        home.path().to_path_buf(),
+        Arc::clone(&host) as Arc<dyn HookHost>,
+        Arc::new(StubHistory),
+    )
+    .expect("subsystem");
+    memory.runtime().bot_created(&bot_id).expect("open bot");
+    let setup = Setup {
+        home,
+        host,
+        memory,
+        bot_id,
+    };
+    let hook = setup.memory.context_hooks().remove(0);
+    let thread_id = DeterministicIdGenerator::new(1_700_000_000_100).next_thread_id();
+    let ctx = setup.wake_ctx(
+        ThreadOrigin::User,
+        thread_id.clone(),
+        LogicalHistory::from_head(None),
+    );
+    let proposals = hook.special_proposals(&ctx, SpecialBoundary::WakeSync);
+    assert_eq!(proposals.len(), 1);
+    let SpecialPayload::MemoryChange(block) = &proposals[0].payload else {
+        panic!("expected MemoryChange payload");
+    };
+    if let Some(summary) = &block.summary {
+        assert!(!summary.contains("<agos_memory_change>"));
+    }
+    assert!(
+        block
+            .changes
+            .iter()
+            .all(|change| !change.summary.contains("<agos_memory_change>"))
+    );
+    let canonical = agos_domain::SpecialBlock::new(
+        proposals[0].payload.clone(),
+        proposals[0].provenance.clone(),
+    )
+    .expect("proposal validates");
+    let rendered = agos_model::render_special(&canonical).expect("renders");
+    assert_eq!(rendered.matches("<agos_memory_change>").count(), 1);
+    let advanced = setup.wake_ctx(
+        ThreadOrigin::User,
+        thread_id.clone(),
+        history_with_proposal(&thread_id, &proposals[0]),
+    );
+    assert!(
+        hook.special_proposals(&advanced, SpecialBoundary::WakeSync)
+            .is_empty(),
+        "latest canonical change block advances the sync position"
+    );
+}
+
+#[test]
+fn inv_mem_22_inv_thr_10_memory_change_existing_interval_skips_block_and_advances_state() {
+    // INV-MEM-22 / INV-THR-10: an existing MemoryChange interval in readonly
+    // history suppresses a duplicate block and advances the derived sync
+    // position without any metadata key or core ledger/state entry.
+    let setup = Setup::new("wake-existing-change", MemoryConfig::default(), 2, true);
+    let hook = setup.memory.context_hooks().remove(0);
+    let thread_id = DeterministicIdGenerator::new(1_700_000_000_100).next_thread_id();
+    let ctx = setup.wake_ctx(
+        ThreadOrigin::User,
+        thread_id.clone(),
+        LogicalHistory::from_head(None),
+    );
+    let first = hook.special_proposals(&ctx, SpecialBoundary::WakeSync);
+    assert_eq!(first.len(), 1);
+    let SpecialPayload::MemoryChange(block) = &first[0].payload else {
+        panic!("expected MemoryChange payload");
+    };
+    let current = block.to_revision;
+    assert_eq!(block.from_revision, 0);
+    assert!(current >= 1);
+    let advanced = setup.wake_ctx(
+        ThreadOrigin::User,
+        thread_id.clone(),
+        history_with_proposal(&thread_id, &first[0]),
+    );
+    assert!(
+        hook.special_proposals(&advanced, SpecialBoundary::WakeSync)
+            .is_empty(),
+        "existing MemoryChange interval must not append a duplicate block"
+    );
+    // A stale interval ending before the current revision still advances from
+    // its to_revision without repeating already covered revisions.
+    if current >= 2 {
+        let stale = SpecialPayload::MemoryChange(agos_domain::MemoryChangeBlock {
+            from_revision: 0,
+            to_revision: current - 1,
+            tier: agos_domain::MemoryChangeTier::Details,
+            changes: Vec::new(),
+            pages: Vec::new(),
+            summary: None,
+        })
+        .sanitize_markers();
+        let proposal = SpecialBlockProposal::new(
+            agos_domain::MessageSource::Memory,
+            agos_domain::Provenance::Memory,
+            stale,
+        );
+        let next = setup.wake_ctx(
+            ThreadOrigin::User,
+            thread_id.clone(),
+            history_with_proposal(&thread_id, &proposal),
+        );
+        let proposals = hook.special_proposals(&next, SpecialBoundary::WakeSync);
+        assert_eq!(proposals.len(), 1);
+        let SpecialPayload::MemoryChange(block) = &proposals[0].payload else {
+            panic!("expected MemoryChange payload");
+        };
+        assert_eq!(block.from_revision, current - 1);
+        assert_eq!(block.to_revision, current);
+    }
+}

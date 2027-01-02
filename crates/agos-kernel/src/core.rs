@@ -46,6 +46,7 @@ pub(crate) struct Core {
     pub(crate) bots: Mutex<BTreeMap<BotId, BotRecord>>,
     pub(crate) thread_hooks: Mutex<Option<ThreadHooks>>,
     pub(crate) plugin_state: Mutex<PluginState>,
+    pub(crate) bot_locks: Mutex<BTreeMap<BotId, Arc<Mutex<()>>>>,
     pub(crate) plugin_data_root: OnceLock<std::path::PathBuf>,
     pub(crate) default_plugins: Mutex<Vec<BotPluginRegistration>>,
     pub(crate) lifecycle_hooks: Mutex<Vec<Arc<dyn LifecycleObserver>>>,
@@ -163,6 +164,7 @@ impl Core {
             bots: Mutex::new(BTreeMap::new()),
             thread_hooks: Mutex::new(None),
             plugin_state: Mutex::new(PluginState::default()),
+            bot_locks: Mutex::new(BTreeMap::new()),
             plugin_data_root: OnceLock::new(),
             default_plugins: Mutex::new(Vec::new()),
             lifecycle_hooks: Mutex::new(Vec::new()),
@@ -224,6 +226,15 @@ impl Core {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let storage = guard.as_ref().ok_or(KernelError::ShuttingDown)?;
         f(storage).map_err(KernelError::Storage)
+    }
+
+    pub(crate) fn bot_lifecycle_lock(&self, bot_id: &BotId) -> Arc<Mutex<()>> {
+        self.bot_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(bot_id.clone())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     pub(crate) fn ensure_accepting(&self) -> Result<(), KernelError> {
@@ -536,11 +547,24 @@ impl Core {
     }
 
     pub(crate) fn has_pre_response_gates(&self) -> bool {
-        !self
+        if !self
             .pre_response_gates
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_empty()
+        {
+            return true;
+        }
+        let state = self
+            .plugin_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.registry.factories().iter().any(|factory| {
+            factory
+                .manifest()
+                .capabilities
+                .contains(&agos_plugin::Capability::PreResponseGate)
+        })
     }
 
     /// Preflight admission for one wake=true send that would create a new turn.

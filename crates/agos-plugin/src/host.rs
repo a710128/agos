@@ -2,18 +2,15 @@
 
 use agos_domain::{
     BotId, CoreHookExecution, CoreHookScope, CoreHookStage, GateId, HistoryQuery, HistorySnapshot,
-    IdGenerator, JsonValue, LogicalHistory, MessageId, PluginId, ThreadId, Timestamp, ToolCallId,
-    TurnSettled,
+    IdGenerator, JsonValue, LogicalHistory, MessageId, PluginId, ThreadId, Timestamp, TurnSettled,
 };
 use agos_model::ModelDriver;
 use agos_thread::plugin_hooks::ThreadInfoView;
 use agos_thread::{
-    BusySnapshot, ForkPoint, GateOutcome, HostError, IdleStatus, OpaqueRow, SpawnError, TaskSpec,
-    TimerKey, ToolSource, WakeInput, WorkCounts,
+    ForkPoint, GateOutcome, HostError, OpaqueRow, SpawnError, TaskSpec, TimerKey, WakeInput,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 /// Options for `PluginHost::enqueue_plugin_block`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,38 +184,4 @@ pub trait PluginHost: Send + Sync {
     fn background_driver(&self) -> Arc<dyn ModelDriver>;
     /// Report one plugin diagnostic.
     fn diagnostics(&self, diagnostic: PluginDiagnostic);
-
-    // Default plugin health helpers used by kernel adapters.
-    #[doc(hidden)]
-    fn busy_snapshot(&self) -> BusySnapshot {
-        BusySnapshot::default()
-    }
-    #[doc(hidden)]
-    fn wait_idle(&self, timeout: Duration) -> IdleStatus {
-        let _ = timeout;
-        IdleStatus::Idle
-    }
-    #[doc(hidden)]
-    fn work_counts(&self) -> WorkCounts {
-        WorkCounts::default()
-    }
-    #[doc(hidden)]
-    fn background_thread(&self, thread: &ThreadId) -> Vec<ToolCallId> {
-        let _ = thread;
-        Vec::new()
-    }
-    #[doc(hidden)]
-    fn cancel_thread_work(&self, thread: &ThreadId, reason: &str, wake: bool) -> Vec<ToolCallId> {
-        let _ = (thread, reason, wake);
-        Vec::new()
-    }
-    #[doc(hidden)]
-    fn converge_closed_threads(&self, threads: &[ThreadId]) -> Result<(), HostError> {
-        let _ = threads;
-        Ok(())
-    }
-    #[doc(hidden)]
-    fn tool_source(&self) -> Option<Arc<dyn ToolSource>> {
-        None
-    }
 }

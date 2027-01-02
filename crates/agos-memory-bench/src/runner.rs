@@ -603,6 +603,9 @@ impl BotPlugin for CountingPlugin {
     ) -> Vec<agos_model::SystemSection> {
         self.inner.system_sections_for_history(history)
     }
+    fn observe_system_history(&self, history: &agos_domain::LogicalHistory) {
+        self.inner.observe_system_history(history);
+    }
     fn tool_source(&self) -> Option<Arc<dyn ToolSource>> {
         self.inner.tool_source().map(|source| {
             Arc::new(CountingToolSource::new(source, Arc::clone(&self.counter)))

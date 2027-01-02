@@ -679,7 +679,7 @@ fn schema_old_data_directory_is_rejected_and_new_schema_version_matches() {
         )
         .unwrap();
     }
-    for old_version in ["1", "2"] {
+    for old_version in ["1", "2", "3"] {
         let dir_old = TempDir::new();
         let db_old = dir_old.db_path();
         {

@@ -10,10 +10,9 @@ use agos_domain::{
 use agos_model::SystemSection;
 use agos_plugin::{
     BotDeleteCtx, BotPlugin, BotStartupCtx, Capability, CoreBlockProposal, HookOutcome,
-    PluginBlockDraft, PluginDiagnostic, PluginError, PluginErrorKind, PluginFactory, PluginHost,
-    PluginManifest, PluginOpenCtx, PluginOpenError, PluginOpenMode, ProposalSet, ShutdownCtx,
-    ShutdownReason, ThreadHookCtx, ThreadHookMask, ThreadHookRegistrar, ThreadHookStage,
-    ThreadLifecycleCtx, ThreadLifecycleEvent,
+    PluginBlockDraft, PluginError, PluginErrorKind, PluginFactory, PluginHost, PluginManifest,
+    PluginOpenCtx, PluginOpenError, ProposalSet, ShutdownCtx, ShutdownReason, ThreadHookCtx,
+    ThreadHookMask, ThreadHookRegistrar, ThreadHookStage, ThreadLifecycleCtx, ThreadLifecycleEvent,
 };
 use agos_thread::{
     BusySnapshot, ContextHook, Durability, ExtError, ExtensionRuntime, ForkError, ForkOptions,
@@ -99,11 +98,10 @@ impl PluginFactory for MemoryPluginFactory {
         let lifecycle_hooks = self.memory.lifecycle_hooks();
         let gates = self.memory.pre_response_gate();
         let runtime = self.memory.runtime();
-        let mode = ctx.mode;
-        // Open the Bot memory slot now so corrupt/old business data degrades only
-        // this plugin instead of failing the core or peer plugins.
-        let runtime_hook: &dyn ExtensionRuntime = runtime.as_ref();
-        if let Err(error) = runtime_hook.bot_created(&ctx.bot_id) {
+        // Open only the Bot memory slot now (no worker/tidy scheduling) so
+        // corrupt/old business data degrades only this plugin; startup performs
+        // fixed-order reconciliation/scheduling later.
+        if let Err(error) = self.memory.open_bot(&ctx.bot_id) {
             return Err(PluginOpenError::Degraded(PluginError::new(
                 PluginErrorKind::OpenFailed,
                 error.to_string(),
@@ -112,7 +110,7 @@ impl PluginFactory for MemoryPluginFactory {
         Ok(Arc::new(MemoryPlugin {
             manifest: manifest(),
             bot_id: ctx.bot_id,
-            mode,
+            memory: Arc::clone(&self.memory),
             context_hooks,
             tool_source: tool_sources.into_iter().next(),
             lifecycle_hooks,
@@ -126,7 +124,7 @@ impl PluginFactory for MemoryPluginFactory {
 struct MemoryPlugin {
     manifest: PluginManifest,
     bot_id: BotId,
-    mode: PluginOpenMode,
+    memory: Arc<MemorySubsystem>,
     context_hooks: Vec<Arc<dyn ContextHook>>,
     tool_source: Option<Arc<dyn ToolSource>>,
     lifecycle_hooks: Vec<Arc<dyn LifecycleObserver>>,
@@ -234,7 +232,11 @@ impl BotPlugin for MemoryPlugin {
     }
 
     fn system_sections(&self) -> Vec<SystemSection> {
-        self.system_sections_for_history(&agos_domain::LogicalHistory::from_head(None))
+        self.memory.static_system_sections(&self.bot_id)
+    }
+
+    fn observe_system_history(&self, history: &agos_domain::LogicalHistory) {
+        let _ = self.system_sections_for_history(history);
     }
 
     fn system_sections_for_history(
@@ -287,6 +289,7 @@ impl BotPlugin for MemoryPlugin {
         let mut mask = ThreadHookMask::from_stages([
             ThreadHookStage::TurnSettled,
             ThreadHookStage::ThreadClosed,
+            ThreadHookStage::InboxDelivered,
         ]);
         if ctx.thread.is_user_thread() {
             mask.insert(ThreadHookStage::WakeSync);
@@ -363,17 +366,13 @@ impl BotPlugin for MemoryPlugin {
         }
     }
 
-    fn startup(&self, ctx: &BotStartupCtx) -> Result<(), PluginError> {
-        if self.degraded || self.mode == PluginOpenMode::Create {
+    fn startup(&self, _ctx: &BotStartupCtx) -> Result<(), PluginError> {
+        if self.degraded {
             return Ok(());
         }
-        if let Err(error) = self.runtime.startup(std::slice::from_ref(&self.bot_id)) {
-            ctx.host.diagnostics(PluginDiagnostic::new(
-                self.manifest.id.clone(),
-                format!("memory startup degraded: {error}"),
-            ));
-        }
-        Ok(())
+        self.runtime
+            .startup(std::slice::from_ref(&self.bot_id))
+            .map_err(|error| PluginError::new(PluginErrorKind::LifecycleFailed, error.to_string()))
     }
 
     fn on_bot_deleted(&self, ctx: &BotDeleteCtx) {

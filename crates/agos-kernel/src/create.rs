@@ -38,6 +38,10 @@ impl Core {
     ) -> Result<BotId, KernelError> {
         self.ensure_recovering_or_running()?;
         let bot_id = self.ids.next_bot_id();
+        let lock = self.bot_lifecycle_lock(&bot_id);
+        let _guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let plugins = if spec.plugins.is_empty() {
             self.default_plugins()
         } else {
@@ -57,31 +61,59 @@ impl Core {
         )
         .with_plugins(registrations);
         if let Err(error) = self.stage_bot(record.clone()) {
-            let _ = self
-                .shutdown_bot_plugins_reverse(&bot_id, crate::plugins::ShutdownReason::BotDeleted);
+            for instance in set.plugins.iter().rev() {
+                self.cleanup_plugin_resources(
+                    &bot_id,
+                    &instance.registration.plugin_id,
+                    "bot creation rollback",
+                );
+                self.abort_opened_instance(
+                    &bot_id,
+                    instance,
+                    crate::plugins::ShutdownReason::BotDeleted,
+                );
+            }
             return Err(error);
         }
         self.install_bot_plugin_set(bot_id.clone(), set);
         if let Err(error) =
             self.startup_bot_plugins(&bot_id, &self.plugin_set_for_bot(&bot_id), now)
         {
-            let _ = self
-                .shutdown_bot_plugins_reverse(&bot_id, crate::plugins::ShutdownReason::BotDeleted);
-            {
-                let mut directory = self
-                    .directory
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                directory.mark_bot_deleted(&bot_id);
-            }
-            self.bots
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&bot_id);
+            self.rollback_created_bot(&bot_id);
             return Err(error);
         }
-        self.publish_bot_created(&record)?;
+        if let Err(error) = self.publish_bot_created(&record) {
+            self.rollback_created_bot(&bot_id);
+            return Err(error);
+        }
         Ok(bot_id)
+    }
+
+    fn rollback_created_bot(&self, bot_id: &BotId) {
+        let set = self.plugin_set_for_bot(bot_id);
+        for instance in set.plugins.iter().rev() {
+            self.cleanup_plugin_resources(
+                bot_id,
+                &instance.registration.plugin_id,
+                "bot creation rollback",
+            );
+        }
+        let _ =
+            self.shutdown_bot_plugins_reverse(bot_id, crate::plugins::ShutdownReason::BotDeleted);
+        for runtime in self.extension_runtimes() {
+            let _ = runtime.bot_deleted(bot_id);
+        }
+        {
+            let mut directory = self
+                .directory
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            directory.mark_bot_deleted(bot_id);
+        }
+        self.bots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(bot_id);
     }
 
     fn publish_bot_created(&self, record: &BotRecord) -> Result<(), KernelError> {
@@ -121,7 +153,12 @@ impl Core {
                 .directory
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            directory.register_bot(record.clone())?;
+            if let Err(error) = directory.register_bot(record.clone()) {
+                for runtime in notified.into_iter().rev() {
+                    let _ = runtime.bot_deleted(&bot_id);
+                }
+                return Err(KernelError::from(error));
+            }
         }
         self.bots
             .lock()
@@ -547,6 +584,10 @@ impl Core {
         reason: Option<String>,
     ) -> Result<(), KernelError> {
         self.ensure_accepting()?;
+        let lock = self.bot_lifecycle_lock(bot_id);
+        let _guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(record) = self.bot_record(bot_id) else {
             return Ok(());
         };
@@ -562,6 +603,14 @@ impl Core {
         };
         if plan.is_empty() {
             return Ok(());
+        }
+        let now = self.now();
+        let batch = bot_deleted_batch(bot_id.clone(), reason.clone(), now)
+            .map_err(|error| KernelError::Batch(error.to_string()))?;
+        if let Err(error) = self.enqueue.enqueue_bot(batch)
+            && !matches!(error, agos_storage::StorageError::Closed)
+        {
+            return Err(KernelError::Storage(error));
         }
         // Gate: reject new threads, forks, and sends for this bot immediately.
         {
@@ -579,13 +628,6 @@ impl Core {
             if let Some(record) = bots.get_mut(bot_id) {
                 record.delete();
             }
-        }
-        let now = self.now();
-        match bot_deleted_batch(bot_id.clone(), reason.clone(), now) {
-            Ok(batch) => {
-                let _ = self.enqueue.enqueue_bot(batch);
-            }
-            Err(error) => return Err(KernelError::Batch(error.to_string())),
         }
         // Cancel plugin-owned tasks/background/timers and flush before cascade.
         self.cancel_bot_plugin_work(bot_id);

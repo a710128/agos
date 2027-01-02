@@ -27,7 +27,7 @@
 - 每 Bot 每已注册插件有且仅有一个独立 `BotPlugin` 实例；实例、配置、数据目录、状态、owned tasks、worker 与 timer 全归该 Bot。`Bot` 聚合与插件注册记录/实例管理归 [`kernel.md`](kernel.md) 的 Bot 生命周期，memory 代码迁 `agos-plugin-memory`（P2），tools 实现 `PluginFactory` id=`tools`（P3）。
 - 插件注册记录是核心数据：`bot.created` 带初始 plugins + 运行期 `bot.plugin_registered`/`bot.plugin_unregistered` Bot 事件/投影，由核心校验/重建；插件不读不写。配置入口为 server `config.toml` 默认模板/默认配置、Bot 创建配置（CLI `--plugin`/`--config`/内部 `create_bot` spec）及管理 CLI `agos bot plugin register/unregister/list`；v0 管理入口只走本地 CLI/kernel API，不新增普通客户端协议方法、不向普通客户端暴露插件配置。
 - config 只含已编译 factory id + 合法配置（校验由 `PluginFactory::validate_config`；禁止 secret），缺省值/模板来自组合根注入。无版本升级迁移：Active Bot 的注册缺失 factory、版本不符、config 非法、核心契约/静态非法一律 fail-closed 拒绝启动/回滚；已注销插件的旧块仍通用可读。
-- 动态注册/注销在 Bot 生命周期内进行：候选先校验/`factory.open(RegisterExisting)`、对已有线程执行 `Attached` 生命周期注册 hooks/静态校验，全部成功后以 Bot 级 generation 安全边界原子切换（`plugin_registered`/`plugin_unregistered` 事件与投影同批）；pre-commit 任一步失败回滚且无状态变化/无事件。切换前 in-flight 请求继续用旧快照完成，下一请求/安全边界使用新 static/tools/hooks；显式变更同步失效/重建缓存前缀但不改旧历史。注销取消插件 owned tasks/后台/timer 并执行 `shutdown(PluginUnregistered)`；旧块、核心状态、核心账本与插件目录默认保留（deleted Bot 拒绝访问），同版本重注册可继续且由历史/账本/目录幂等重建。
+- 动态注册/注销在 Bot 生命周期内进行，按 Bot 生命周期互斥串行化：候选先校验/`factory.open(RegisterExisting)`（pre-commit 阶段 `PluginHost` 只允许只读与数据目录准备，拒绝直接改 mask/enqueue/wake/owned task/timer 等副作用）、对已有线程按 `thread_id` 顺序执行 `Attached` 生命周期注册 hooks/静态校验，全部成功后以 Bot 级 generation 安全边界原子切换（`plugin_registered`/`plugin_unregistered` 事件与投影同批；持久事件入队失败回滚内存状态与插件实例）；pre-commit 任一步失败回滚且无状态变化/无事件。切换前 in-flight 请求持有旧 generation 快照（缓存的静态 `SystemSection`/tool specs/dispatch source）完成，下一请求/安全边界使用新 static/tools/hooks；显式变更同步失效/重建缓存前缀但不改旧历史。注销取消插件 owned tasks/后台/timer 并执行 `shutdown(PluginUnregistered)`；旧块、核心状态、核心账本与插件目录默认保留（deleted Bot 拒绝访问），同版本重注册可继续且由历史/账本/目录幂等重建。
 - Bot 删除：先拒新（gate）→ 取消插件 owned tasks/后台/timer 并 flush → 级联关闭线程 → 插件 `on_bot_deleted`/`shutdown` 并移除实例；插件数据不物理删除。服务 shutdown 顺序见 [`kernel.md`](kernel.md)。
 
 ## Thread 生命周期与 hook 注册
@@ -35,7 +35,7 @@
 - Bot 插件在 `on_thread_lifecycle(ctx, reg)` 收到线程生命周期事件 `Creating | Forking | Restoring | Attached` 与只读 `ThreadInfoView`（`origin: User|Automated`、`durability`、`ownership`、`parent`、`fork_source`/`fork_restore`、`created_by_plugin`、`task_tag`、`is_internal`/`is_user_thread`、`visibility`、活跃/当前 root trigger 等）及 `ForkPointView`；插件用只读 `ThreadInfoView`/历史/`own_blocks`/`hook_ledger`/自己目录决定行为，再经 `ThreadHookRegistrar::register/unregister(ThreadHookMask)` 为该线程注册或注销具体 hook 阶段。
 - `ThreadHookStage`：`ThreadInit`、`WakeSync`、`PreResponseGate`、`ForkInit`、`RestartRecovery`、`FirstModelRequest`、`TurnSettled`、`ThreadClosed`、`InboxDelivered`；`InboxDelivery`/`ToolRegistryChanged` 当前不需要，未来可加。没有静态 selector、没有按线程静态裁剪；**未注册的阶段不调用**。
 - hook 绑定不持久化：重启/恢复、fork/fork-of-fork、动态注册的 `Attached` 都由 lifecycle 事件 + 持久线程信息 + 插件目录确定性重建；重建失败/注册失败 fail-closed（动态注册回滚），运行期 hook 失败/panic 按阶段隔离并诊断（`Propose`/观察类跳过，`PreResponseGate` 失败或 panic → `Proceed`，once 阶段记录 `Failed`/`Empty` 防重）。hook 回调绑定当前线程，经 `PluginHost` 提供受控操作入口（只读历史/`own_blocks`/`hook_ledger`、`enqueue_plugin_block`、owned task 创建、定时/唤醒/gate 完成等）；hook 不持锁、不做长 I/O、不写历史/核心 DB；重活经 `PluginHost::spawn_blocking`/后台 worker + `schedule_callback` 回线程。
-- `SystemPrompt` 与 `ToolProvider` 是 Bot 级静态贡献：同一 Bot 同一 generation 的所有线程（User、Automated fork、Fresh、owned task）的静态 `SystemSection` 与可见 tools 定义/顺序/schema 逐字节一致；禁止 per-thread 静态说明/可见工具裁剪。动态注入只能在固定边界以 canonical special block 追加到线程 own tail，共享前缀逐字节一致并保持 fork 缓存 LCP。
+- `SystemPrompt` 与 `ToolProvider` 是 Bot 级静态贡献：Bot generation 提交时物化并缓存静态 `SystemSection`、tool source 与可见 tools specs/dispatch 表；同一 Bot 同一 generation 的所有线程（User、Automated fork、Fresh、owned task）的静态 `SystemSection` 与可见 tools 定义/顺序/schema 逐字节一致，同一请求边界持有一份 generation 快照；禁止 per-thread 静态说明/可见工具裁剪。动态注入只能在固定边界以 canonical special block 追加到线程 own tail，共享前缀逐字节一致并保持 fork 缓存 LCP。
 
 ## 最小契约与 PluginHost
 
@@ -90,7 +90,7 @@ pub trait BotPlugin: Send + Sync {
 | `InboxDelivered` | `Message{message_id}` | 每交付消息一次 | 不继承 | 观察 ack，无块 |
 
 - `WakeSync`/`PreResponseGate` 不简单 once：`WakeSync` 可每次有效唤醒（含 gate declined/cancelled 后再次激活）调用，插件用只读历史/`own_blocks`/自己目录决定是否发块；`PreResponseGate` 按输入激活 attempt 运行，`Pending` 由核心 gate fence 状态维护，插件只返回 `Proceed`/`Pending(GateId)`，失败/panic→`Proceed`+诊断。
-- fork 继承核心定义的 Thread-scope 账本项（`ThreadInit` 等；`ForkInit`/`ThreadClosed` fork-local 不继承），与 fork init 批原子写入；RootTurn/Message 不继承；插件不能以 state 影响继承。核心自有状态（权限指纹、ToolUnavailable 签名/恢复过期、ErrorContext pending/已附加消息、Restart/Resume 计数、Job 等）由核心代码维护为结构化 `CoreThreadState`/核心投影或从历史+ledger 推导，字段核心定义严格校验，不提供通用插件 key-value API；`ForkInit` 只返回 blocks/core_blocks，无 state 更新。
+- fork 继承核心定义的 Thread-scope 账本项（`ThreadInit` 等；`ForkInit`/`ThreadClosed` fork-local 不继承），与 fork init 批原子写入；RootTurn/Message 不继承；插件不能以 state 影响继承。核心自有状态（`CoreThreadState{permissions, tool_unavailable, error_context_attached, restart_recovery}`）由核心代码维护为结构化状态/核心投影或从历史+ledger 推导；Job 等运行态由核心事件/投影维护，字段核心定义严格校验，不提供通用插件 key-value API；`ForkInit` 只返回 blocks/core_blocks，无 state 更新。
 
 ## 插件数据目录与 Plugin 块
 
@@ -100,15 +100,15 @@ pub trait BotPlugin: Send + Sync {
 
 ## 恢复、fork、动态、compact 与安全
 
-- 固定启动顺序：storage/schema（旧 schema 拒绝）→ graph validate（含账本/插件注册投影）→ bots/plugin 注册记录校验 → 启动 runtime → 插件 `open/init`（每 Active Bot；数据损坏可 `Degraded`，注册/版本/config/核心契约/静态非法 fail-closed）→ 线程 restore（历史/核心账本/核心状态）→ `Restoring` lifecycle 重建 hook 注册 → 核心清理 `recover` + 插件恢复提案（`RestartRecovery` 按 occurrence once）→ flush → 插件 `startup()` 对账自己目录/pending、重建 owned tasks/timer（失败 fail-closed，插件内部降级只影响自己）→ 注册 scheduler → resume roots → `recovery_done`；不半启动、恢复不重复注入。
-- fork：源 lane `capture_fork_point` 为 O(1) head + O(active) 活跃快照（不复制插件目录、无插件 state 快照）→ `Forking` lifecycle 注册 hooks → `ForkInit` 只返回 blocks/core_blocks → 核心 init 批同事务组合 `thread.created`→`thread.forked`→取消收尾→核心 Thread-scope 账本/核心状态继承→核心固定块→插件 ForkInit 块→核心写 `ForkInit` ledger；共享前缀与源逐字节一致（LCP），旧块只读继承，fork-of-fork 正常执行自己的 `ForkInit`。
+- 固定启动顺序：storage/schema（旧 schema 拒绝）→ graph validate（含账本/插件注册投影）→ bots/plugin 注册记录校验 → 启动 runtime → 插件 `open/init`（每 Active Bot；`open` 只打开/校验业务数据不调度后台，数据损坏可 `Degraded`，注册/版本/config/核心契约/静态非法 fail-closed）→ 线程 restore（历史/核心账本/核心状态）→ `Restoring` lifecycle 重建 hook 注册（`ctx.source` 由 fork 元数据解析）→ 核心清理 `recover` + 插件恢复提案（`RestartRecovery` 按 occurrence once）→ flush → 插件 `startup()` 对账自己目录/pending、重建 owned tasks/timer（失败 fail-closed，已创建的 owned tasks/timer 回滚清理，插件内部降级只影响自己；正常 service shutdown 不调用 `on_bot_deleted`）→ 注册 scheduler → resume roots → `recovery_done`；不半启动、恢复不重复注入。
+- fork：源 lane `capture_fork_point` 为 O(1) head + O(active) 活跃快照（继承核心账本仅取缓存的 Thread-scope 可继承项，核心状态仅取线程级可继承字段；不复制插件目录、无插件 state 快照）→ `Forking` lifecycle 注册 hooks → `ForkInit` 只返回 blocks/core_blocks → 核心 init 批同事务组合 `thread.created`→`thread.forked`→取消收尾→核心 Thread-scope 账本/核心状态继承→核心固定块→插件 ForkInit 块→核心写 `ForkInit` ledger；共享前缀与源逐字节一致（LCP），旧块只读继承，fork-of-fork 正常执行自己的 `ForkInit`。
 - owned tasks：由插件经 `PluginHost::spawn_task_thread`/`spawn_task_thread_at` 创建（Bot 强制 Automated、owned_by=插件自身），经 `Attached`/`Restoring`/`Creating` lifecycle 注册任务 hooks；ephemeral owned tasks 重启由插件 `startup()` 从自己目录 pending 幂等重建（不写核心 DB），核心账本按规则记录其 ThreadInit/FirstModelRequest 等。
 - compact：v0 仅 `Capability::Compaction` 占位；注册即 `UnsupportedCapability`，请求返回 `UNSUPPORTED`。预留接口契约：未来实现必须核心显式 compaction 事务/检查点/投影/缓存/INV 变更并修订本规范，普通 hook 不得偷改历史；v0 无 compact 类型/实现。
 - 安全/性能：客户端 `thread.send` 拒绝任何 special；`metadata` 不参与控制/状态/selector；跨 Bot、未注册、终态/删除 Bot 操作拒绝；无 DB 句柄/动态代码加载；插件块/核心块 owner、capability、`allowed_core_blocks`、marker、body/data 净化与大小严格校验；hook 隔离不阻塞/serial lane；账本查询只返回本插件记录；核心账本查询/块追加有界；单文件 ≤2000 行；静态前缀同 Bot generation 全线程一致，动态块只追加 own tail 保持缓存 LCP。
 
 ## 阶段与清理边界
 
-- P0 已完成文档/INV；P1a 已落地 `agos-plugin` 最小框架（无状态 API）+ Bot 注册配置/事件/投影/schema 4 + 动态注册/generation + thread lifecycle/hook 注册 + 核心 `thread.hook_executed`/`thread_hook_ledger` + 核心状态结构化 + 薄适配器包装现有 memory/tools；P1b：`SpecialKind::Plugin` 通用信封全链路；P2：`agos-plugin-memory` 迁出 memory 并删除核心 memory 4 kind/类型/常量/渲染/工具/指标/核心状态键；P3：`agos-tools` 实现 id=`tools` 并清理旧散装接口；P4：恢复/fork/动态/抓包/live 验收。旧机制/旧概念删除清单与 grep 验收见 [`../roadmap.md`](../roadmap.md) 的 S9 节，不保留双轨。
+- P0 已完成文档/INV；P1a 已落地 `agos-plugin` 最小框架（无状态 API）+ Bot 注册配置/事件/投影/schema 4 + 动态注册/generation（Bot 生命周期锁/原子失败补偿/快照缓存）+ thread lifecycle/hook 注册 + 核心 `thread.hook_executed`/`thread_hook_ledger` + 核心状态结构化 + 薄适配器包装现有 memory/tools（适配器 owned recall/collector/tidy/subagent 仍经内部 `HookHost` 过渡，P2/P3 收回为插件 owned tasks）；P1b：`SpecialKind::Plugin` 通用信封全链路；P2：`agos-plugin-memory` 迁出 memory 并删除核心 memory 4 kind/类型/常量/渲染/工具/指标/核心状态键；P3：`agos-tools` 实现 id=`tools` 并清理旧散装接口；P4：恢复/fork/动态/抓包/live 验收。旧机制/旧概念删除清单与 grep 验收见 [`../roadmap.md`](../roadmap.md) 的 S9 节，不保留双轨。
 
 ## 约束
 

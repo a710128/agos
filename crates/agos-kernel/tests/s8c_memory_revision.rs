@@ -58,7 +58,7 @@ fn inv_mem_22_23_wake_sync_change_block_revision_derivation_and_fork_inheritance
     // INV-MEM-22 / INV-MEM-23 / INV-THR-10 / INV-MEM-24: wake sync appends
     // one MemoryChange block and advances last_memory_revision in the same
     // durable batch before gate/recall fork; no duplicate on later wakes; new
-    // roots and forks inherit the right HookState; static usage/tools stay shared.
+    // roots and forks inherit the right core state/ledger; static usage/tools stay shared.
     let home = TempHome::new();
     let clock = Arc::new(agos_runtime_host::ManualClock::new(START_MS));
     let ids = Arc::new(DeterministicIdGenerator::new(START_MS));
@@ -125,8 +125,10 @@ fn inv_mem_22_23_wake_sync_change_block_revision_derivation_and_fork_inheritance
     // Turn 1: no lag; collector commits a new fact (revision 2) at turn end.
     kernel.send(&thread, item1.clone()).unwrap();
     assert!(wait_final_text(&kernel, &bot_id, &thread, "answer-one"));
+    assert!(wait_until(Duration::from_secs(5), || bg
+        .call_count("collect")
+        == 1));
     assert_eq!(wait_idle(&kernel), IdleStatus::Idle);
-    assert_eq!(bg.call_count("collect"), 1);
     assert_eq!(memory_revision(&handle, &memory), Some(1));
     assert!(history_memory_change_blocks(&handle).is_empty());
 
@@ -140,6 +142,9 @@ fn inv_mem_22_23_wake_sync_change_block_revision_derivation_and_fork_inheritance
     // Turn 2: wake sync sees lag 1 -> 2 before gate/recall fork.
     kernel.send(&thread, item2.clone()).unwrap();
     assert!(wait_final_text(&kernel, &bot_id, &thread, "answer-two"));
+    assert!(wait_until(Duration::from_secs(5), || bg
+        .call_count("collect")
+        == 2));
     assert_eq!(wait_idle(&kernel), IdleStatus::Idle);
     assert_eq!(memory_revision(&handle, &memory), Some(2));
     let changes = history_memory_change_blocks(&handle);
@@ -154,7 +159,7 @@ fn inv_mem_22_23_wake_sync_change_block_revision_derivation_and_fork_inheritance
     let change_debug = format!("{first_change:?}");
     assert!(!change_debug.contains("User likes coffee"));
     assert!(!change_debug.contains(&home.dir.to_string_lossy().into_owned()));
-    // Block and ThreadHookStateUpdated are in one durable batch.
+    // Block and core ledger/state are in one durable batch.
     let batches = subscriber.batches.lock().unwrap().clone();
     let wake_batch = batches
         .iter()
@@ -279,7 +284,7 @@ fn inv_mem_22_23_wake_sync_change_block_revision_derivation_and_fork_inheritance
     let metrics = memory.context_metrics().snapshot();
     assert!(metrics.turn_context.reused >= 1);
 
-    // User fork inherits source Thread-scope HookState and shared prefix block without duplicate.
+    // User fork inherits source Thread-scope core state/ledger and shared prefix block without duplicate.
     let fork = kernel
         .fork_thread(thread.clone(), ForkOptions::default())
         .unwrap();
@@ -298,7 +303,7 @@ fn inv_mem_22_23_wake_sync_change_block_revision_derivation_and_fork_inheritance
         .find(|input| input_full_text(input).contains("fork question"))
         .expect("fork input");
     assert_eq!(memory_change_blocks(&fork_input).len(), 1);
-    // Restart restores persisted HookState and does not re-append the change block.
+    // Restart restores persisted core state/ledger and does not re-append the change block.
     kernel.shutdown().unwrap();
     drop(handle);
     drop(fresh_handle);
@@ -334,7 +339,7 @@ fn inv_mem_22_23_wake_sync_change_block_revision_derivation_and_fork_inheritance
 #[test]
 fn inv_mem_22_declined_gate_keeps_wake_sync_block_and_revision_derivation() {
     // INV-MEM-22 / INV-THR-10: gate Declined does not roll back the wake-sync
-    // block or advanced HookState; input stays pending and no duplicate is added.
+    // block or advanced core state/ledger; input stays pending and no duplicate is added.
     let home = TempHome::new();
     let clock = Arc::new(agos_runtime_host::ManualClock::new(START_MS));
     let ids = Arc::new(DeterministicIdGenerator::new(START_MS));
@@ -388,7 +393,7 @@ fn inv_mem_22_declined_gate_keeps_wake_sync_block_and_revision_derivation() {
     assert!(wait_until(Duration::from_secs(5), || {
         handle.pending_gate_id().is_some()
     }));
-    // Wake sync already appended the change block and advanced the HookState.
+    // Wake sync already appended the change block and advanced core state/ledger.
     assert_eq!(memory_revision(&handle, &memory), Some(2));
     assert_eq!(history_memory_change_blocks(&handle).len(), 1);
     let gate_id = handle.pending_gate_id().unwrap();
@@ -399,7 +404,7 @@ fn inv_mem_22_declined_gate_keeps_wake_sync_block_and_revision_derivation() {
     assert!(wait_until(Duration::from_secs(5), || {
         handle.pending_gate_id().is_none()
     }));
-    // Declined keeps block and HookState; pending trigger input remains.
+    // Declined keeps block and core state/ledger; pending trigger input remains.
     assert_eq!(memory_revision(&handle, &memory), Some(2));
     assert_eq!(history_memory_change_blocks(&handle).len(), 1);
     let inbox = kernel.inbox(&thread).unwrap();
@@ -418,7 +423,7 @@ fn inv_mem_22_declined_gate_keeps_wake_sync_block_and_revision_derivation() {
 fn inv_mem_22_thr_10_client_metadata_cannot_forge_internal_idempotency_keys() {
     // INV-MEM-22 / INV-THR-10: client/user metadata with forged idempotency
     // keys matching MemoryChange/MemoryContext proposals must not suppress
-    // either block or advance the HookState without the required block.
+    // either block or advance core state/ledger without the required block.
     let home = TempHome::new();
     let clock = Arc::new(agos_runtime_host::ManualClock::new(START_MS));
     let ids = Arc::new(DeterministicIdGenerator::new(START_MS));

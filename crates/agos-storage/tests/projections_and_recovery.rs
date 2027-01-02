@@ -725,6 +725,67 @@ fn inv_pers_3_append_validation_rejects_bad_fork_and_normal_parents_with_zero_ro
     ));
     assert!(storage.get_thread(&bad_shape_thread).unwrap().is_none());
 
+    // Fork init rejects valid ledger records with non-Thread scope or fork-local
+    // ThreadClosed stage (only inherited ThreadInit and own ForkInit allowed).
+    let bad_root_trigger = ids.next_message_id();
+    let bad_root_record = CoreHookExecution::new(
+        CoreHookScope::RootTurn {
+            trigger_message_id: bad_root_trigger,
+        },
+        CoreHookOwner::Plugin {
+            plugin_id: "probe".to_owned(),
+        },
+        CoreHookStage::FirstModelRequest,
+        0,
+        CoreHookOutcome::Empty,
+        vec![],
+    )
+    .unwrap();
+    let (bad_root_thread, _, bad_root_batch) = fork_init_batch(
+        &ids,
+        &mut clock,
+        &bot_a,
+        &source_id,
+        Some(source_head.clone()),
+        false,
+        |_, _, _| vec![EventPayload::ThreadHookExecuted(bad_root_record)],
+    );
+    storage.enqueue_thread(bad_root_batch).unwrap();
+    let step = storage.writer_step().unwrap();
+    assert!(matches!(
+        step.outcome,
+        WriteOutcome::Failed(StorageError::ForkValidation(_))
+    ));
+    assert!(storage.get_thread(&bad_root_thread).unwrap().is_none());
+
+    let bad_local_record = CoreHookExecution::new(
+        CoreHookScope::Thread,
+        CoreHookOwner::Plugin {
+            plugin_id: "probe".to_owned(),
+        },
+        CoreHookStage::ThreadClosed,
+        0,
+        CoreHookOutcome::Observed,
+        vec![],
+    )
+    .unwrap();
+    let (bad_local_thread, _, bad_local_batch) = fork_init_batch(
+        &ids,
+        &mut clock,
+        &bot_a,
+        &source_id,
+        Some(source_head.clone()),
+        false,
+        |_, _, _| vec![EventPayload::ThreadHookExecuted(bad_local_record)],
+    );
+    storage.enqueue_thread(bad_local_batch).unwrap();
+    let step = storage.writer_step().unwrap();
+    assert!(matches!(
+        step.outcome,
+        WriteOutcome::Failed(StorageError::ForkValidation(_))
+    ));
+    assert!(storage.get_thread(&bad_local_thread).unwrap().is_none());
+
     // 5. normal batch with wrong parent rejected and rolls back whole batch.
     let mismatch_thread = ids.next_thread_id();
     let (_, mismatch_initial) =

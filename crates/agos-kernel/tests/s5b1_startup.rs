@@ -59,6 +59,11 @@ fn inv_mem_11_startup_journal_reconciliation_dispatches_missing_root_turn_once()
     kernel.flush_storage().unwrap();
     kernel.shutdown().unwrap();
     drop(kernel);
+    persist_bot_plugin(
+        &home.db_path(),
+        &bot_id,
+        agos_bot::default_memory_registration(),
+    );
 
     // Second process: memory startup reconciles the durable settled root turn.
     let bg = RoutingDriver::new("bg");

@@ -1,0 +1,572 @@
+//! Controlled plugin host implementation for one (Bot, plugin) instance.
+//!
+//! Spec: docs/architecture/plugins.md
+
+use crate::core::Core;
+use crate::error::KernelError;
+use agos_domain::{
+    BotId, CoreHookExecution, CoreHookOwner, GateId, HistoryQuery, HistorySnapshot, IdGenerator,
+    JsonValue, LogicalHistory, MessageId, PluginId, ThreadId, Timestamp, TurnSettled,
+};
+use agos_model::ModelDriver;
+use agos_plugin::{
+    EnqueueOptions, HookLedgerQuery, OwnBlockQuery, PluginBlockDraft, PluginBlockView,
+    PluginDiagnostic, PluginError, PluginErrorKind, PluginHost,
+};
+use agos_thread::plugin_hooks::ThreadVisibility;
+use agos_thread::{
+    ForkPoint, GateOutcome, HostError, OpaqueRow, Ownership, SpawnError, TaskSpec, ThreadHookMask,
+    ThreadInfoView, TimerKey, WakeInput,
+};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
+
+/// Concrete controlled host handed to one `(Bot, plugin)` instance.
+pub(crate) struct PluginHostImpl {
+    pub(crate) core: Weak<Core>,
+    pub(crate) bot_id: BotId,
+    pub(crate) plugin_id: PluginId,
+    pub(crate) config: JsonValue,
+    pub(crate) data_dir: PathBuf,
+    pub(crate) ids: Arc<dyn IdGenerator>,
+    pub(crate) committed: Arc<AtomicBool>,
+}
+impl PluginHostImpl {
+    fn core(&self) -> Result<Arc<Core>, HostError> {
+        self.core
+            .upgrade()
+            .ok_or_else(|| HostError::Internal("kernel core is shutting down".to_owned()))
+    }
+    fn ensure_committed(&self) -> Result<(), HostError> {
+        if !self.committed.load(Ordering::SeqCst) {
+            return Err(HostError::Conflict(
+                "plugin instance is not committed".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+    fn ensure_live_bot(&self, core: &Core) -> Result<(), HostError> {
+        if core.bot_deleted(&self.bot_id) {
+            return Err(HostError::Conflict("bot is deleted".to_owned()));
+        }
+        Ok(())
+    }
+    fn check_thread_owned(
+        &self,
+        core: &Core,
+        thread: &ThreadId,
+    ) -> Result<ThreadInfoView, HostError> {
+        self.ensure_live_bot(core)?;
+        let Some(meta) = core.thread_meta(thread) else {
+            return Err(HostError::NotFound);
+        };
+        if meta.bot_id != self.bot_id {
+            return Err(HostError::Conflict("cross-bot thread access".to_owned()));
+        }
+        if let Some(live) = core.registry_get(thread) {
+            return Ok(live.info_view());
+        }
+        let record = core
+            .with_storage(|storage| storage.get_thread(thread))
+            .map_err(|error| HostError::Internal(error.to_string()))?;
+        let Some(record) = record else {
+            return Err(HostError::NotFound);
+        };
+        let fork_restore = core
+            .with_storage(|storage| storage.thread_restore_input(thread))
+            .map_err(|error| HostError::Internal(error.to_string()))?
+            .fork;
+        let (task_tag, durability) = match &meta.kind {
+            agos_bot::ThreadKind::Task { tag, durability } => (tag.clone(), *durability),
+            _ => (None, agos_thread::Durability::Durable),
+        };
+        let is_internal = !(record.origin == agos_domain::ThreadOrigin::User
+            && durability == agos_thread::Durability::Durable
+            && task_tag.is_none());
+        let visibility = if is_internal {
+            ThreadVisibility::Internal
+        } else {
+            ThreadVisibility::Public
+        };
+        let ownership = if record.parent_thread_id.is_some() {
+            Ownership::SourceSubthread
+        } else {
+            Ownership::BotRootDetached
+        };
+        Ok(ThreadInfoView {
+            bot_id: record.bot_id,
+            thread_id: record.thread_id,
+            title: record.title,
+            parent: record.parent_thread_id.clone(),
+            priority: record.priority,
+            origin: record.origin,
+            durability,
+            ownership,
+            task_tag,
+            visibility,
+            fork_source: fork_restore
+                .as_ref()
+                .map(|fork| fork.source_thread_id.clone()),
+            fork_restore,
+            created_by_plugin: record.created_by_plugin,
+            active: record.status == agos_storage::ThreadStatus::Active,
+            current_root_trigger: None,
+            is_internal,
+            is_user_thread: record.origin == agos_domain::ThreadOrigin::User && !is_internal,
+        })
+    }
+    fn has_registered_hooks(&self, core: &Core, thread: &ThreadId) -> bool {
+        let state = core
+            .plugin_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state
+            .thread_masks
+            .get(&(self.bot_id.clone(), thread.clone()))
+            .and_then(|masks| masks.get(self.plugin_id.as_str()))
+            .is_some_and(|mask| !mask.is_empty())
+    }
+}
+impl PluginHost for PluginHostImpl {
+    fn bot_id(&self) -> &BotId {
+        &self.bot_id
+    }
+    fn config(&self) -> &JsonValue {
+        &self.config
+    }
+    fn data_dir(&self) -> Result<PathBuf, PluginError> {
+        let core = self
+            .core()
+            .map_err(|error| PluginError::new(PluginErrorKind::OpenFailed, error.to_string()))?;
+        if !core.plugin_has_capability(&self.plugin_id, agos_plugin::Capability::BotData) {
+            return Err(PluginError::new(
+                PluginErrorKind::Forbidden,
+                "plugin lacks BotData capability",
+            ));
+        }
+        if core.bot_deleted(&self.bot_id) {
+            return Err(PluginError::new(
+                PluginErrorKind::Forbidden,
+                "deleted Bot refuses plugin data access",
+            ));
+        }
+        agos_plugin::ensure_data_dir(&self.data_dir)?;
+        Ok(self.data_dir.clone())
+    }
+    fn now(&self) -> Timestamp {
+        self.core
+            .upgrade()
+            .map(|core| Core::now(&core))
+            .unwrap_or_else(|| Timestamp::from_unix_millis(0))
+    }
+    fn ids(&self) -> &dyn IdGenerator {
+        self.ids.as_ref()
+    }
+    fn thread_info(&self, thread: &ThreadId) -> Result<ThreadInfoView, HostError> {
+        let core = self.core()?;
+        self.check_thread_owned(&core, thread)
+    }
+    fn list_threads(&self) -> Result<Vec<ThreadInfoView>, HostError> {
+        let core = self.core()?;
+        self.ensure_live_bot(&core)?;
+        let mut views = Vec::new();
+        {
+            let threads = core
+                .threads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for thread in threads.values() {
+                if thread.bot_id() == &self.bot_id {
+                    views.push(thread.info_view());
+                }
+            }
+        }
+        views.sort_by(|left, right| left.thread_id.as_str().cmp(right.thread_id.as_str()));
+        Ok(views)
+    }
+    fn history(
+        &self,
+        thread: &ThreadId,
+        query: HistoryQuery,
+    ) -> Result<HistorySnapshot, HostError> {
+        let core = self.core()?;
+        self.check_thread_owned(&core, thread)?;
+        <Core as agos_thread::HookHost>::thread_history(&core, &self.bot_id, thread, query)
+    }
+    fn full_history(&self, thread: &ThreadId) -> Result<LogicalHistory, HostError> {
+        let core = self.core()?;
+        self.check_thread_owned(&core, thread)?;
+        <Core as agos_thread::HookHost>::full_history(&core, &self.bot_id, thread)
+    }
+    fn own_blocks(
+        &self,
+        thread: &ThreadId,
+        _query: &OwnBlockQuery,
+    ) -> Result<Vec<PluginBlockView>, HostError> {
+        let core = self.core()?;
+        if core.bot_deleted(&self.bot_id) {
+            return Err(HostError::Conflict("bot is deleted".to_owned()));
+        }
+        self.check_thread_owned(&core, thread)?;
+        // Plugin block envelope lands in P1b; generic host API is stable and empty in P1a.
+        Ok(Vec::new())
+    }
+    fn hook_ledger(
+        &self,
+        thread: &ThreadId,
+        query: &HookLedgerQuery,
+    ) -> Result<Vec<CoreHookExecution>, HostError> {
+        let core = self.core()?;
+        self.check_thread_owned(&core, thread)?;
+        let mut records = if let Some(live) = core.registry_get(thread) {
+            live.core_ledger()
+        } else {
+            core.with_storage(|storage| storage.thread_hook_ledger(thread))
+                .map_err(|error| HostError::Internal(error.to_string()))?
+        };
+        records.retain(|record| {
+            let own = matches!(
+                &record.owner,
+                CoreHookOwner::Plugin { plugin_id } if plugin_id == self.plugin_id.as_str()
+            );
+            let scope_ok = query
+                .scope
+                .as_ref()
+                .is_none_or(|scope| &record.scope == scope);
+            let stage_ok = query.stage.is_none_or(|stage| record.stage == stage);
+            own && scope_ok && stage_ok
+        });
+        Ok(records)
+    }
+    fn settled_turns(&self) -> Result<Vec<TurnSettled>, HostError> {
+        let core = self.core()?;
+        self.ensure_live_bot(&core)?;
+        <Core as agos_thread::HookHost>::settled_turns(&core, &self.bot_id)
+    }
+    fn ledger_rows(&self, thread: &ThreadId) -> Result<Vec<OpaqueRow>, HostError> {
+        let core = self.core()?;
+        self.check_thread_owned(&core, thread)?;
+        let handle = core
+            .with_storage(|storage| Ok(storage.handle()))
+            .map_err(|error| HostError::Internal(error.to_string()))?;
+        let rows = handle
+            .tool_ledger_rows(&self.bot_id, thread)
+            .map_err(|error| HostError::Internal(error.to_string()))?;
+        Ok(rows
+            .into_iter()
+            .map(|row| OpaqueRow {
+                extension: "agos-tools".to_owned(),
+                key: row.key,
+                payload: row.payload,
+            })
+            .collect())
+    }
+    fn register_thread_hooks(
+        &self,
+        thread: &ThreadId,
+        mask: ThreadHookMask,
+    ) -> Result<(), HostError> {
+        let core = self.core()?;
+        if !core.plugin_has_capability(&self.plugin_id, agos_plugin::Capability::ThreadHooks) {
+            return Err(HostError::Conflict(
+                "plugin lacks ThreadHooks capability".to_owned(),
+            ));
+        }
+        self.ensure_committed()?;
+        self.check_thread_owned(&core, thread)?;
+        let mut state = core
+            .plugin_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = state
+            .thread_masks
+            .entry((self.bot_id.clone(), thread.clone()))
+            .or_default();
+        let current = entry
+            .get(self.plugin_id.as_str())
+            .copied()
+            .unwrap_or_default();
+        entry.insert(self.plugin_id.as_str().to_owned(), current.union(mask));
+        Ok(())
+    }
+    fn unregister_thread_hooks(
+        &self,
+        thread: &ThreadId,
+        mask: ThreadHookMask,
+    ) -> Result<(), HostError> {
+        let core = self.core()?;
+        if !core.plugin_has_capability(&self.plugin_id, agos_plugin::Capability::ThreadHooks) {
+            return Err(HostError::Conflict(
+                "plugin lacks ThreadHooks capability".to_owned(),
+            ));
+        }
+        self.ensure_committed()?;
+        self.check_thread_owned(&core, thread)?;
+        let mut state = core
+            .plugin_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = state
+            .thread_masks
+            .get_mut(&(self.bot_id.clone(), thread.clone()))
+        {
+            if let Some(current) = entry.get_mut(self.plugin_id.as_str()) {
+                let updated = current.difference(mask);
+                if updated.is_empty() {
+                    entry.remove(self.plugin_id.as_str());
+                } else {
+                    *current = updated;
+                }
+            }
+            if entry.is_empty() {
+                state
+                    .thread_masks
+                    .remove(&(self.bot_id.clone(), thread.clone()));
+            }
+        }
+        Ok(())
+    }
+    fn enqueue_plugin_block(
+        &self,
+        thread: &ThreadId,
+        draft: PluginBlockDraft,
+        _opts: EnqueueOptions,
+    ) -> Result<MessageId, HostError> {
+        let core = self.core()?;
+        if !core.plugin_has_capability(&self.plugin_id, agos_plugin::Capability::SpecialBlocks) {
+            return Err(HostError::Conflict(
+                "plugin lacks SpecialBlocks capability".to_owned(),
+            ));
+        }
+        self.ensure_committed()?;
+        if core.bot_deleted(&self.bot_id) {
+            return Err(HostError::Conflict("bot is deleted".to_owned()));
+        }
+        let Some(meta) = core.thread_meta(thread) else {
+            return Err(HostError::NotFound);
+        };
+        if meta.bot_id != self.bot_id {
+            return Err(HostError::Conflict("cross-bot thread access".to_owned()));
+        }
+        let Some(live) = core.registry_get(thread) else {
+            return Err(HostError::NotFound);
+        };
+        let info = live.info_view();
+        let owned = info.created_by_plugin.as_ref() == Some(&self.plugin_id);
+        if !owned
+            && (!core.plugin_has_capability(&self.plugin_id, agos_plugin::Capability::ThreadHooks)
+                || !self.has_registered_hooks(&core, thread))
+        {
+            return Err(HostError::Conflict(
+                "enqueue_plugin_block requires an owned task thread or registered hooks".to_owned(),
+            ));
+        }
+        if draft.plugin_kind.trim().is_empty() || draft.body.trim().is_empty() {
+            return Err(HostError::Invalid(
+                "plugin block draft requires non-empty plugin_kind and body".to_owned(),
+            ));
+        }
+        Err(HostError::Invalid(
+            "Plugin special block envelope is reserved for P1b".to_owned(),
+        ))
+    }
+    fn spawn_task_thread(&self, spec: TaskSpec) -> Result<ThreadId, HostError> {
+        let core = self.core()?;
+        if !core.plugin_has_capability(&self.plugin_id, agos_plugin::Capability::InternalTasks) {
+            return Err(HostError::Conflict(
+                "plugin lacks InternalTasks capability".to_owned(),
+            ));
+        }
+        self.ensure_committed()?;
+        if spec.bot_id != self.bot_id {
+            return Err(HostError::Conflict("cross-bot task spawn".to_owned()));
+        }
+        let thread_id = core
+            .spawn_task_thread_owned(spec, Some(self.plugin_id.clone()))
+            .map_err(map_kernel_to_host)?;
+        Ok(thread_id)
+    }
+    fn capture_fork_point(&self, thread: &ThreadId) -> Result<ForkPoint, HostError> {
+        let core = self.core()?;
+        if !core.plugin_has_capability(&self.plugin_id, agos_plugin::Capability::InternalTasks) {
+            return Err(HostError::Conflict(
+                "plugin lacks InternalTasks capability".to_owned(),
+            ));
+        }
+        self.check_thread_owned(&core, thread)?;
+        let live = core.registry_get(thread).ok_or(HostError::NotFound)?;
+        Ok(live.capture_fork_point())
+    }
+    fn spawn_task_thread_at(
+        &self,
+        point: ForkPoint,
+        spec: TaskSpec,
+    ) -> Result<ThreadId, HostError> {
+        if spec.bot_id != self.bot_id || point.bot != self.bot_id {
+            return Err(HostError::Conflict("cross-bot task spawn".to_owned()));
+        }
+        let core = self.core()?;
+        if !core.plugin_has_capability(&self.plugin_id, agos_plugin::Capability::InternalTasks) {
+            return Err(HostError::Conflict(
+                "plugin lacks InternalTasks capability".to_owned(),
+            ));
+        }
+        self.ensure_committed()?;
+        core.spawn_task_thread_at_owned(point, spec, Some(self.plugin_id.clone()))
+            .map_err(map_kernel_to_host)
+    }
+    fn wake_thread(&self, thread: &ThreadId, input: WakeInput) -> Result<(), HostError> {
+        let core = self.core()?;
+        self.ensure_committed()?;
+        self.check_thread_owned(&core, thread)?;
+        if input
+            .item
+            .content
+            .iter()
+            .any(|block| matches!(block, agos_domain::ContentBlock::Special(_)))
+        {
+            return Err(HostError::Invalid(
+                "wake_thread cannot deliver arbitrary special block content".to_owned(),
+            ));
+        }
+        <Core as agos_thread::HookHost>::wake_thread(&core, thread, input)
+    }
+    fn interrupt_thread(&self, thread: &ThreadId) -> Result<bool, HostError> {
+        let core = self.core()?;
+        self.ensure_committed()?;
+        self.check_thread_owned(&core, thread)?;
+        <Core as agos_thread::HookHost>::interrupt_thread(&core, thread)
+    }
+    fn retire_thread(&self, thread: &ThreadId) -> Result<(), HostError> {
+        let core = self.core()?;
+        self.ensure_committed()?;
+        self.check_thread_owned(&core, thread)?;
+        <Core as agos_thread::HookHost>::retire_thread(&core, thread)
+    }
+    fn complete_turn_gate(
+        &self,
+        thread: &ThreadId,
+        gate: &GateId,
+        outcome: GateOutcome,
+    ) -> Result<(), HostError> {
+        let core = self.core()?;
+        self.ensure_committed()?;
+        self.check_thread_owned(&core, thread)?;
+        <Core as agos_thread::HookHost>::complete_turn_gate(&core, thread, gate, outcome)
+    }
+    fn schedule_callback(
+        &self,
+        at: Timestamp,
+        callback: Box<dyn FnOnce() + Send + 'static>,
+    ) -> Result<TimerKey, HostError> {
+        let core = self.core()?;
+        if !core.plugin_has_capability(&self.plugin_id, agos_plugin::Capability::BackgroundWork) {
+            return Err(HostError::Conflict(
+                "plugin lacks BackgroundWork capability".to_owned(),
+            ));
+        }
+        self.ensure_committed()?;
+        let weak_core = Arc::downgrade(&core);
+        let bot_id = self.bot_id.clone();
+        let plugin_id = self.plugin_id.as_str().to_owned();
+        let guarded = Box::new(move || {
+            let Some(core) = weak_core.upgrade() else {
+                return;
+            };
+            let current = {
+                let state = core
+                    .plugin_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state
+                    .bots
+                    .get(&bot_id)
+                    .and_then(|set| {
+                        set.plugins
+                            .iter()
+                            .find(|instance| instance.registration.plugin_id.as_str() == plugin_id)
+                    })
+                    .is_some()
+            };
+            if current {
+                callback();
+            }
+        });
+        let key = <Core as agos_thread::HookHost>::schedule_callback(&core, at, guarded)?;
+        let mut state = core
+            .plugin_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state
+            .owned_timers
+            .entry((self.bot_id.clone(), self.plugin_id.as_str().to_owned()))
+            .or_default()
+            .insert(key);
+        Ok(key)
+    }
+    fn cancel_callback(&self, key: TimerKey) -> bool {
+        let Ok(core) = self.core() else {
+            return false;
+        };
+        if self.ensure_committed().is_err() {
+            return false;
+        }
+        {
+            let mut state = core
+                .plugin_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(timers) = state
+                .owned_timers
+                .get_mut(&(self.bot_id.clone(), self.plugin_id.as_str().to_owned()))
+            {
+                timers.remove(&key);
+            }
+        }
+        <Core as agos_thread::HookHost>::cancel_callback(&core, key)
+    }
+    fn spawn_blocking(&self, f: agos_thread::BoxedTask) -> Result<(), SpawnError> {
+        let core = self
+            .core()
+            .map_err(|error| SpawnError::Rejected(error.to_string()))?;
+        if self.ensure_committed().is_err() {
+            return Err(SpawnError::Rejected(
+                "plugin instance is not committed".to_owned(),
+            ));
+        }
+        if !core.plugin_has_capability(&self.plugin_id, agos_plugin::Capability::BackgroundWork) {
+            return Err(SpawnError::Rejected(
+                "plugin lacks BackgroundWork capability".to_owned(),
+            ));
+        }
+        <Core as agos_thread::HookHost>::spawn_blocking(&core, f)
+    }
+    fn background_driver(&self) -> Arc<dyn ModelDriver> {
+        self.core
+            .upgrade()
+            .map(|core| Core::background_driver(&core))
+            .unwrap_or_else(|| {
+                panic!("kernel core is shutting down while requesting background driver")
+            })
+    }
+    fn diagnostics(&self, diagnostic: PluginDiagnostic) {
+        if let Ok(core) = self.core() {
+            let mut state = core
+                .plugin_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.record_diagnostic(diagnostic);
+        }
+    }
+}
+fn map_kernel_to_host(error: KernelError) -> HostError {
+    match error {
+        KernelError::NotFound => HostError::NotFound,
+        KernelError::Conflict(message) | KernelError::Invalid(message) => {
+            HostError::Conflict(message)
+        }
+        KernelError::Reentrant => HostError::Reentrant,
+        other => HostError::Internal(other.to_string()),
+    }
+}

@@ -75,6 +75,7 @@ fn inv_mem_15_restart_open_root_static_degrades_and_next_user_turn_runs_gate() {
     storage.flush().unwrap();
     storage.shutdown().unwrap();
     drop(storage);
+    common::persist_bot_plugin(&db.path, &bot_id, agos_bot::default_memory_registration());
     common::seed_memory_plain(
         &db.dir,
         &bot_id,

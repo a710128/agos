@@ -372,6 +372,7 @@ struct ActiveRoot {
     tool_steps: u32,
     model_calls: u32,
     consumed_for_new_turn: Vec<MessageId>,
+    request_tool_sources: Vec<Arc<dyn ToolSource>>,
     current: CurrentPhase,
 }
 
@@ -408,6 +409,7 @@ struct ThreadState {
     attempt_counter: u64,
     core_state: CoreThreadState,
     core_ledger: Vec<CoreHookExecution>,
+    inherited_ledger: Vec<CoreHookExecution>,
     recovery: Option<RecoveryInput>,
 }
 
@@ -592,6 +594,7 @@ impl Thread {
             attempt_counter: 0,
             core_state: CoreThreadState::new(),
             core_ledger: Vec::new(),
+            inherited_ledger: Vec::new(),
             recovery: None,
         };
         let hooks = config.env.hooks;
@@ -734,23 +737,12 @@ impl Thread {
         for diagnostic in diagnostics {
             let _ = diagnostic;
         }
-        let accepted_ids: Vec<MessageId> = accepted
-            .iter()
-            .flat_map(|hook| hook.block_ids.iter().cloned())
-            .collect();
-        let _ = accepted_ids;
-        {
-            let mut state = thread
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // Core fixed ToolPermissions block ledger record (if any).
-            let core_block_ids: Vec<MessageId> = messages.iter().map(|m| m.id.clone()).collect();
-            if !core_block_ids.is_empty() {
-                thread.push_core_ledger(
-                    &mut state,
-                    &mut events,
-                    now,
+        let core_block_ids: Vec<MessageId> = messages.iter().map(|m| m.id.clone()).collect();
+        let fixed_record = if core_block_ids.is_empty() {
+            None
+        } else {
+            Some(
+                Self::build_core_ledger(
                     CoreHookScope::Thread,
                     CoreHookOwner::Core {
                         stage: CoreHookStage::ThreadInit,
@@ -759,29 +751,60 @@ impl Thread {
                     0,
                     CoreHookOutcome::Appended,
                     core_block_ids,
-                );
-            }
-            for hook in accepted {
-                for message in &hook.messages {
-                    events.push(thread.event(now, EventPayload::MessageAppended(message.clone())));
-                    messages.push(message.clone());
-                }
-                thread.push_core_ledger(
-                    &mut state,
-                    &mut events,
-                    now,
+                )
+                .map_err(|error| {
+                    PluginError::new(PluginErrorKind::LifecycleFailed, error.to_string())
+                })?,
+            )
+        };
+        let mut plugin_records = Vec::with_capacity(accepted.len());
+        for hook in &accepted {
+            plugin_records.push(
+                Self::build_core_ledger(
                     CoreHookScope::Thread,
                     CoreHookOwner::Plugin {
-                        plugin_id: hook.plugin_id,
+                        plugin_id: hook.plugin_id.clone(),
                     },
                     CoreHookStage::ThreadInit,
                     0,
                     hook.outcome,
-                    hook.block_ids,
-                );
+                    hook.block_ids.clone(),
+                )
+                .map_err(|error| {
+                    PluginError::new(PluginErrorKind::LifecycleFailed, error.to_string())
+                })?,
+            );
+        }
+        let state_payload = if core_state_dirty {
+            let state = thread
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Some(
+                ThreadCoreStateUpdatedPayload::new(state.core_state.clone()).map_err(|error| {
+                    PluginError::new(PluginErrorKind::LifecycleFailed, error.to_string())
+                })?,
+            )
+        } else {
+            None
+        };
+        {
+            let mut state = thread
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(record) = fixed_record {
+                thread.push_core_ledger_record(&mut state, &mut events, now, record);
             }
-            if core_state_dirty {
-                thread.push_core_state_event(&mut state, &mut events, now);
+            for (hook, record) in accepted.into_iter().zip(plugin_records) {
+                for message in &hook.messages {
+                    events.push(thread.event(now, EventPayload::MessageAppended(message.clone())));
+                    messages.push(message.clone());
+                }
+                thread.push_core_ledger_record(&mut state, &mut events, now, record);
+            }
+            if let Some(payload) = state_payload {
+                events.push(thread.event(now, EventPayload::ThreadCoreStateUpdated(payload)));
             }
             let batch = thread.seal_durable(&mut state, events, messages);
             *thread
@@ -1321,37 +1344,28 @@ impl Thread {
         EventEnvelope::for_thread(self.bot_id.clone(), self.id.clone(), now, payload)
     }
 
-    pub(crate) fn current_tool_sources(&self) -> Vec<Arc<dyn ToolSource>> {
-        let mut sources = self.hooks.tool_sources.clone();
-        if let Some(runtime) = &self.hooks.plugin_runtime {
-            sources.extend(runtime.tool_sources(&self.bot_id));
-        }
-        sources
-    }
-
     #[allow(clippy::too_many_arguments)]
-    fn push_core_ledger(
-        &self,
-        state: &mut ThreadState,
-        events: &mut Vec<EventEnvelope>,
-        now: Timestamp,
+    fn build_core_ledger(
         scope: CoreHookScope,
         owner: CoreHookOwner,
         stage: CoreHookStage,
         occurrence: u32,
         outcome: CoreHookOutcome,
         block_ids: Vec<MessageId>,
+    ) -> Result<CoreHookExecution, ThreadError> {
+        CoreHookExecution::new(scope, owner, stage, occurrence, outcome, block_ids)
+            .map_err(|error| ThreadError::new(format!("invalid core ledger record: {error}")))
+    }
+
+    fn push_core_ledger_record(
+        &self,
+        state: &mut ThreadState,
+        events: &mut Vec<EventEnvelope>,
+        now: Timestamp,
+        record: CoreHookExecution,
     ) {
-        let record = CoreHookExecution {
-            scope,
-            owner,
-            stage,
-            occurrence,
-            outcome,
-            block_ids,
-        };
-        if record.validate().is_err() {
-            return;
+        if matches!(record.scope, CoreHookScope::Thread) && record.stage.inherits_on_fork() {
+            state.inherited_ledger.push(record.clone());
         }
         state.core_ledger.push(record.clone());
         events.push(self.event(now, EventPayload::ThreadHookExecuted(record)));
@@ -1362,13 +1376,11 @@ impl Thread {
         state: &mut ThreadState,
         events: &mut Vec<EventEnvelope>,
         now: Timestamp,
-    ) {
-        if state.core_state.validate().is_err() {
-            return;
-        }
-        if let Ok(payload) = ThreadCoreStateUpdatedPayload::new(state.core_state.clone()) {
-            events.push(self.event(now, EventPayload::ThreadCoreStateUpdated(payload)));
-        }
+    ) -> Result<(), ThreadError> {
+        let payload = ThreadCoreStateUpdatedPayload::new(state.core_state.clone())
+            .map_err(|error| ThreadError::new(format!("invalid core state event: {error}")))?;
+        events.push(self.event(now, EventPayload::ThreadCoreStateUpdated(payload)));
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1440,26 +1452,28 @@ impl Thread {
         stage: CoreHookStage,
         occurrence: u32,
         accepted: Vec<special::AcceptedPluginHook>,
-    ) {
-        for hook in accepted {
-            for message in &hook.messages {
-                events.push(self.event(now, EventPayload::MessageAppended(message.clone())));
-                messages.push(message.clone());
-            }
-            self.push_core_ledger(
-                state,
-                events,
-                now,
+    ) -> Result<(), ThreadError> {
+        let mut records = Vec::with_capacity(accepted.len());
+        for hook in &accepted {
+            records.push(Self::build_core_ledger(
                 scope.clone(),
                 CoreHookOwner::Plugin {
-                    plugin_id: hook.plugin_id,
+                    plugin_id: hook.plugin_id.clone(),
                 },
                 stage,
                 occurrence,
                 hook.outcome,
-                hook.block_ids,
-            );
+                hook.block_ids.clone(),
+            )?);
         }
+        for (hook, record) in accepted.into_iter().zip(records) {
+            for message in &hook.messages {
+                events.push(self.event(now, EventPayload::MessageAppended(message.clone())));
+                messages.push(message.clone());
+            }
+            self.push_core_ledger_record(state, events, now, record);
+        }
+        Ok(())
     }
 
     fn seal_durable(
@@ -1595,19 +1609,6 @@ impl Thread {
                 self.executed_plugin_ids(&state, &scope, core_stage, 0),
             )
         };
-        if matches!(
-            core_stage,
-            CoreHookStage::ThreadClosed
-                | CoreHookStage::TurnSettled
-                | CoreHookStage::InboxDelivered
-        ) {
-            // A closed/terminated thread can still record once observation hooks; storage rejects
-            // writes after tombstone; skip if Deleted lifecycle.
-            let active = self.lifecycle_state() == LifecycleState::Active;
-            if !active && !matches!(core_stage, CoreHookStage::ThreadClosed) {
-                return;
-            }
-        }
         let now = self.host.now();
         let call = ThreadHookCall {
             stage,
@@ -1646,21 +1647,21 @@ impl Thread {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut events = Vec::new();
             let mut messages = Vec::new();
-            if state.lifecycle == LifecycleState::Deleted
-                && !matches!(core_stage, CoreHookStage::ThreadClosed)
+            if self
+                .append_accepted_plugin_hooks(
+                    &mut state,
+                    &mut events,
+                    &mut messages,
+                    now,
+                    scope,
+                    core_stage,
+                    0,
+                    accepted,
+                )
+                .is_err()
             {
                 return;
             }
-            self.append_accepted_plugin_hooks(
-                &mut state,
-                &mut events,
-                &mut messages,
-                now,
-                scope,
-                core_stage,
-                0,
-                accepted,
-            );
             if events.is_empty() {
                 return;
             }

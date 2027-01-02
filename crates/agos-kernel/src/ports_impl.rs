@@ -300,6 +300,69 @@ impl HookHost for Core {
         Ok(())
     }
 
+    fn thread_info(
+        &self,
+        bot: &BotId,
+        id: &ThreadId,
+    ) -> Result<agos_thread::ThreadInfoView, HostError> {
+        if let Some(thread) = self.registry_get(id) {
+            if thread.bot_id() != bot {
+                return Err(HostError::NotFound);
+            }
+            return Ok(thread.info_view());
+        }
+        let Some(meta) = self.thread_meta(id) else {
+            return Err(HostError::NotFound);
+        };
+        if &meta.bot_id != bot {
+            return Err(HostError::NotFound);
+        }
+        let record = self
+            .with_storage(|storage| storage.get_thread(id))
+            .map_err(|error| HostError::Internal(error.to_string()))?
+            .ok_or(HostError::NotFound)?;
+        let fork_restore = self
+            .with_storage(|storage| storage.thread_restore_input(id))
+            .map_err(|error| HostError::Internal(error.to_string()))?
+            .fork;
+        let (task_tag, durability) = match &meta.kind {
+            agos_bot::ThreadKind::Task { tag, durability } => (tag.clone(), *durability),
+            _ => (None, agos_thread::Durability::Durable),
+        };
+        let is_internal = !(record.origin == agos_domain::ThreadOrigin::User
+            && durability == agos_thread::Durability::Durable
+            && task_tag.is_none());
+        let visibility = if is_internal {
+            agos_thread::plugin_hooks::ThreadVisibility::Internal
+        } else {
+            agos_thread::plugin_hooks::ThreadVisibility::Public
+        };
+        Ok(agos_thread::ThreadInfoView {
+            bot_id: record.bot_id,
+            thread_id: record.thread_id,
+            title: record.title,
+            parent: record.parent_thread_id.clone(),
+            priority: record.priority,
+            origin: record.origin,
+            durability,
+            ownership: if record.parent_thread_id.is_some() {
+                agos_thread::Ownership::SourceSubthread
+            } else {
+                agos_thread::Ownership::BotRootDetached
+            },
+            task_tag,
+            visibility,
+            fork_source: fork_restore
+                .as_ref()
+                .map(|fork| fork.source_thread_id.clone()),
+            fork_restore,
+            created_by_plugin: record.created_by_plugin,
+            active: record.status == agos_storage::ThreadStatus::Active,
+            current_root_trigger: None,
+            is_internal,
+            is_user_thread: record.origin == agos_domain::ThreadOrigin::User && !is_internal,
+        })
+    }
     fn thread_history(
         &self,
         bot: &BotId,

@@ -11,13 +11,20 @@ impl Thread {
         hooks: &ThreadHooks,
         root: &RootTurnKey,
         delivered_ids: Vec<MessageId>,
+        pre_captured_view: Option<Arc<dyn PluginRequestView>>,
     ) -> ProjectionSnapshot {
         let history = state.chain.logical_history();
+        let request_view = pre_captured_view.or_else(|| {
+            hooks
+                .plugin_runtime
+                .as_ref()
+                .and_then(|runtime| runtime.request_view(&state.bot_id))
+        });
         let mut plugin_system_sections = Vec::new();
         let mut tool_sources = hooks.tool_sources.clone();
-        if let Some(runtime) = &hooks.plugin_runtime {
-            plugin_system_sections = runtime.system_sections_for_thread(&state.bot_id, &history);
-            tool_sources.extend(runtime.tool_sources(&state.bot_id));
+        if let Some(view) = request_view {
+            plugin_system_sections = view.system_sections(&history);
+            tool_sources.extend(view.tool_sources());
         }
         ProjectionSnapshot {
             bot_id: state.bot_id.clone(),
@@ -37,7 +44,7 @@ impl Thread {
 
     /// Collect and append canonical special blocks required before the first
     /// model request of a root turn, plus core execution ledger/core state.
-    fn prepare_first_request_specials(self: &Arc<Self>) {
+    fn prepare_first_request_specials(self: &Arc<Self>) -> Option<Arc<dyn PluginRequestView>> {
         let now = self.host.now();
         let preparation = {
             let state = self
@@ -45,13 +52,11 @@ impl Thread {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if state.lifecycle != LifecycleState::Active {
-                return;
+                return None;
             }
-            let Some(active) = state.active.as_ref() else {
-                return;
-            };
+            let active = state.active.as_ref()?;
             if !matches!(active.current, CurrentPhase::BetweenSteps) || active.model_calls != 0 {
-                return;
+                return None;
             }
             let deadline_exceeded = state.budgets.deadline_ms.is_some_and(|deadline| {
                 now.as_unix_millis()
@@ -67,7 +72,7 @@ impl Thread {
                 .max_model_calls
                 .is_some_and(|limit| active.model_calls >= limit);
             if deadline_exceeded || tool_budget_exceeded || model_budget_exceeded {
-                return;
+                return None;
             }
             (
                 active.root.clone(),
@@ -78,7 +83,6 @@ impl Thread {
                 state.core_state.clone(),
                 state.core_ledger.clone(),
                 self.hooks.context_hooks.clone(),
-                self.current_tool_sources(),
             )
         };
         let (
@@ -90,8 +94,16 @@ impl Thread {
             core_state,
             core_ledger,
             hooks,
-            sources,
         ) = preparation;
+        let request_view = self
+            .hooks
+            .plugin_runtime
+            .as_ref()
+            .and_then(|runtime| runtime.request_view(&self.bot_id));
+        let mut sources = self.hooks.tool_sources.clone();
+        if let Some(view) = &request_view {
+            sources.extend(view.tool_sources());
+        }
         let mut messages = Vec::new();
         let mut permissions_patch: Option<CorePermissionsState> = None;
         let mut core_state_dirty = false;
@@ -209,7 +221,23 @@ impl Thread {
             }
         }
         if messages.is_empty() && accepted.is_empty() && !core_state_dirty {
-            return;
+            return request_view;
+        }
+        let mut ledger_records = Vec::with_capacity(accepted.len());
+        for hook in &accepted {
+            match Self::build_core_ledger(
+                scope.clone(),
+                CoreHookOwner::Plugin {
+                    plugin_id: hook.plugin_id.clone(),
+                },
+                CoreHookStage::FirstModelRequest,
+                0,
+                hook.outcome,
+                hook.block_ids.clone(),
+            ) {
+                Ok(record) => ledger_records.push(record),
+                Err(_) => return request_view,
+            }
         }
         let batch = {
             let mut state = self
@@ -217,7 +245,7 @@ impl Thread {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if state.lifecycle != LifecycleState::Active {
-                return;
+                return request_view;
             }
             let valid = state.active.as_ref().is_some_and(|active| {
                 matches!(active.current, CurrentPhase::BetweenSteps)
@@ -225,10 +253,11 @@ impl Thread {
                     && active.root == root
             });
             if !valid {
-                return;
+                return request_view;
             }
+            let mut next_core_state = state.core_state.clone();
             if let Some(permissions) = permissions_patch {
-                state.core_state.permissions = Some(permissions);
+                next_core_state.permissions = Some(permissions);
             }
             let mut all_messages = messages;
             let mut plugin_messages = Vec::new();
@@ -238,34 +267,31 @@ impl Thread {
             for message in &plugin_messages {
                 if let [ContentBlock::Special(block)] = message.content.as_slice()
                     && let Some(patch) = special::core_tool_unavailable_patch(&block.payload)
-                    && state.core_state.tool_unavailable.as_ref() != Some(&patch)
+                    && next_core_state.tool_unavailable.as_ref() != Some(&patch)
                 {
-                    state.core_state.tool_unavailable = Some(patch);
+                    next_core_state.tool_unavailable = Some(patch);
                     core_state_dirty = true;
                 }
             }
+            let state_payload = if core_state_dirty {
+                match ThreadCoreStateUpdatedPayload::new(next_core_state.clone()) {
+                    Ok(payload) => Some(payload),
+                    Err(_) => return request_view,
+                }
+            } else {
+                None
+            };
+            state.core_state = next_core_state;
             all_messages.extend(plugin_messages);
             let mut events: Vec<EventEnvelope> = all_messages
                 .iter()
                 .map(|message| self.event(now, EventPayload::MessageAppended(message.clone())))
                 .collect();
-            for hook in accepted {
-                self.push_core_ledger(
-                    &mut state,
-                    &mut events,
-                    now,
-                    scope.clone(),
-                    CoreHookOwner::Plugin {
-                        plugin_id: hook.plugin_id,
-                    },
-                    CoreHookStage::FirstModelRequest,
-                    0,
-                    hook.outcome,
-                    hook.block_ids,
-                );
+            for record in ledger_records {
+                self.push_core_ledger_record(&mut state, &mut events, now, record);
             }
-            if core_state_dirty {
-                self.push_core_state_event(&mut state, &mut events, now);
+            if let Some(payload) = state_payload {
+                events.push(self.event(now, EventPayload::ThreadCoreStateUpdated(payload)));
             }
             let batch = self.seal_durable(&mut state, events, all_messages.clone());
             if let Some(active) = state.active.as_mut() {
@@ -276,10 +302,11 @@ impl Thread {
             batch
         };
         self.publish(vec![batch]);
+        request_view
     }
 
     pub(super) fn begin_model_turn(self: &Arc<Self>) {
-        self.prepare_first_request_specials();
+        let request_view = self.prepare_first_request_specials();
         enum BeginOutcome {
             Settled {
                 batches: Vec<ThreadEventBatch>,
@@ -415,8 +442,14 @@ impl Thread {
                 let attempt_serial = state.attempt_counter;
                 let cancel = CancellationToken::new();
                 let root = active.root.clone();
-                let snapshot =
-                    Self::build_snapshot(&state, &self.hooks, &root, consumed_message_ids);
+                let snapshot = Self::build_snapshot(
+                    &state,
+                    &self.hooks,
+                    &root,
+                    consumed_message_ids,
+                    request_view,
+                );
+                active.request_tool_sources = snapshot.tool_sources.clone();
                 active.current = CurrentPhase::AwaitingSlot {
                     turn,
                     attempt_serial,
@@ -1162,7 +1195,8 @@ impl Thread {
             let cancel = CancellationToken::new();
             let root = active.root.clone();
             let consumed = turn.consumed_message_ids.clone();
-            let snapshot = Self::build_snapshot(&state, &self.hooks, &root, consumed);
+            let snapshot = Self::build_snapshot(&state, &self.hooks, &root, consumed, None);
+            active.request_tool_sources = snapshot.tool_sources.clone();
             active.model_calls = active.model_calls.saturating_add(1);
             active.current = CurrentPhase::AwaitingSlot {
                 turn,
@@ -1196,7 +1230,7 @@ impl Thread {
                 turn.turn_id.clone(),
                 turn.reply_message_id.clone(),
                 turn.tool_calls.clone(),
-                self.current_tool_sources(),
+                active.request_tool_sources.clone(),
             )
         };
         let (task_context, turn_id, reply_message_id, tool_calls, sources) = plan;
@@ -1566,8 +1600,12 @@ impl Thread {
                     }
                 }
             }
-            if core_state_dirty {
-                self.push_core_state_event(&mut state, &mut events, now);
+            if core_state_dirty
+                && self
+                    .push_core_state_event(&mut state, &mut events, now)
+                    .is_err()
+            {
+                return;
             }
             let batch = self.seal_durable(&mut state, events, messages);
             if let Some(active) = state.active.as_mut() {

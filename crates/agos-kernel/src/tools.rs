@@ -76,3 +76,38 @@ impl ToolSource for CompositeToolSource {
         }
     }
 }
+
+/// Generation-scoped cached wrapper keeping a plugin tool source's visible
+/// specs byte-identical for the lifetime of one Bot generation.
+pub(crate) struct CachedToolSource {
+    inner: Arc<dyn ToolSource>,
+    cached_specs: Mutex<Option<Vec<ToolSpec>>>,
+}
+
+impl CachedToolSource {
+    pub(crate) fn new(inner: Arc<dyn ToolSource>) -> Self {
+        Self {
+            inner,
+            cached_specs: Mutex::new(None),
+        }
+    }
+}
+
+impl ToolSource for CachedToolSource {
+    fn specs(&self, ctx: &TaskContext) -> Vec<ToolSpec> {
+        let mut cache = self
+            .cached_specs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(specs) = cache.as_ref() {
+            return specs.clone();
+        }
+        let specs = self.inner.specs(ctx);
+        *cache = Some(specs.clone());
+        specs
+    }
+
+    fn start(&self, call: ToolCallRequest, ctx: &TaskContext) -> Result<ToolExecution, ToolError> {
+        self.inner.start(call, ctx)
+    }
+}

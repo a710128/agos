@@ -3,14 +3,24 @@
 //! Spec: docs/architecture/plugins.md, docs/architecture/persistence.md
 
 use crate::json::JsonValue;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
 use std::str::FromStr;
 
 /// Stable identifier for one compiled plugin (lowercase ASCII token, length 2..=32).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
 pub struct PluginId(String);
+
+impl<'de> Deserialize<'de> for PluginId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        PluginId::new(raw).map_err(serde::de::Error::custom)
+    }
+}
 
 /// Error returned when parsing or validating a plugin identifier.
 #[derive(Debug, Clone, PartialEq, Eq)]
