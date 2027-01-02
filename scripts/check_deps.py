@@ -95,6 +95,7 @@ OBSOLETE_TERMS = [
     "ThreadForkedCopiedPayload", "ForkIdMap", "fork_state", "referenced_jobs_from_events", "pre_retrieval",
     "MemoryRevision", "last_memory_revision", "MemoryChangeBlock", "background_threads", "owned_threads",
     "prepare-commit", "failure_reload", "SchedulerApi", "with_memory_config", "maintainer Thread", r"\bcursor\b", r"\breplay\b",
+    "memory_search_journal",
 ]
 
 def _text_files(base: Path, suffixes: set[str] | None = None) -> list[Path]:

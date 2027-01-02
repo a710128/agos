@@ -7,7 +7,6 @@ use super::test_support::*;
 use crate::memory::batch::{Batch, BatchActor, EntryDraft, MemoryOp};
 use crate::memory::config::MemoryConfig;
 use crate::memory::fs as memio;
-use crate::memory::journal::journal_rel_path;
 use crate::memory::model::{EntryId, EntryOrigin, PagePath};
 use crate::memory::prompts::{
     COLLECT_PROMPT_VERSION, RECALL_PROMPT_VERSION, TIDY_PROMPT_VERSION, USAGE_PROMPT_VERSION,
@@ -16,7 +15,7 @@ use crate::memory::render::{RecallItem, RecallResult, render_context, render_mem
 use crate::memory::store::{BotStore, MemoryView, memory_root_for};
 use crate::memory::tools::{
     HistoryPort, HistoryPortError, MEMORY_TOOL_NAMES, MemoryTools, TOOL_MEMORY_LIST,
-    TOOL_MEMORY_READ, TOOL_MEMORY_READ_HISTORY, TOOL_MEMORY_SEARCH, TOOL_MEMORY_SEARCH_JOURNAL,
+    TOOL_MEMORY_READ, TOOL_MEMORY_READ_HISTORY, TOOL_MEMORY_SEARCH,
 };
 use agos_domain::{
     BotId, ContentBlock, DeterministicIdGenerator, EventEnvelope, HistorySegment, IdGenerator,
@@ -155,98 +154,10 @@ fn message(
 
 fn setup_tools_store(fixture: &Fixture) -> (BotStore, BotId, IdGeneratorBox, MemoryTools) {
     let bot_id = fixture.bot_id();
-    let msg = fixture.msg_id();
-    let resolver = Arc::new(AcceptAllResolver);
-    let mut store = open_store(fixture, &bot_id, resolver);
-    // Rules: R-0001 updated to R-0003, R-0002 archived, R-0004 shard entry.
-    store
-        .commit(Batch::new(BatchActor::Collector).with_ops(vec![
-            MemoryOp::AddEntry {
-                target: PagePath::parse("rules.md").unwrap(),
-                draft: EntryDraft::new(
-                    "2027-01-01",
-                    EntryOrigin::Collect,
-                    vec![msg.clone()],
-                    "Always answer briefly\nKeep responses concise.",
-                ),
-            },
-            MemoryOp::AddEntry {
-                target: PagePath::parse("rules.md").unwrap(),
-                draft: EntryDraft::new(
-                    "2027-01-02",
-                    EntryOrigin::Collect,
-                    vec![msg.clone()],
-                    "Archived rule\nShould be forgotten.",
-                ),
-            },
-            MemoryOp::AddEntry {
-                target: PagePath::parse("facts.md").unwrap(),
-                draft: EntryDraft::new(
-                    "2027-01-02",
-                    EntryOrigin::Collect,
-                    vec![msg.clone()],
-                    "Older fact\nThe needle is in the older fact body.",
-                ),
-            },
-            MemoryOp::AddEntry {
-                target: PagePath::parse("knowledge/topic.md").unwrap(),
-                draft: EntryDraft::new(
-                    "2027-01-03",
-                    EntryOrigin::Collect,
-                    vec![msg.clone()],
-                    "Topic knowledge\nKnowledge body for page ref tests.",
-                ),
-            },
-        ]))
-        .expect("seed store");
-    store
-        .commit(Batch::new(BatchActor::Collector).with_ops(vec![
-            MemoryOp::UpdateEntry {
-                id: EntryId::parse("R-0001").unwrap(),
-                draft: EntryDraft::new(
-                    "2027-01-04",
-                    EntryOrigin::Collect,
-                    vec![msg.clone()],
-                    "Always answer briefly v2\nUpdated rule body needle.",
-                ),
-            },
-            MemoryOp::ArchiveEntry {
-                id: EntryId::parse("R-0002").unwrap(),
-            },
-            MemoryOp::AddEntry {
-                target: PagePath::parse("facts.md").unwrap(),
-                draft: EntryDraft::new(
-                    "2027-01-05",
-                    EntryOrigin::Collect,
-                    vec![msg.clone()],
-                    "Newer fact\nAnother needle here.",
-                ),
-            },
-            MemoryOp::AddEntry {
-                target: PagePath::parse("facts.md").unwrap(),
-                draft: EntryDraft::new(
-                    "2027-01-06",
-                    EntryOrigin::Collect,
-                    vec![msg.clone()],
-                    "Newest fact\nContains alpha needle in body.",
-                ),
-            },
-        ]))
-        .expect("update/archive/add");
-    // Journal lines across three days.
-    for date in ["2027-01-01", "2027-01-02", "2027-01-03"] {
-        let mut line = sample_journal(&fixture.ids, date);
-        line.summary = format!("root summary {date}");
-        if date == "2027-01-02" {
-            line.summary = "beta root summary".to_owned();
-        }
-        store
-            .commit(Batch::new(BatchActor::Collector).with_journal(line))
-            .expect("journal commit");
-    }
     let history_thread = fixture.thread_id();
     let other_thread = fixture.thread_id();
     let forbidden_thread = fixture.thread_id();
+    let unlinked_thread = fixture.thread_id();
     let thread_local = fixture.thread_id();
     let first = message(
         &fixture.ids,
@@ -271,6 +182,7 @@ fn setup_tools_store(fixture: &Fixture) -> (BotStore, BotId, IdGeneratorBox, Mem
     );
     let first_id = first.id.clone();
     let second_id = second.id.clone();
+    let third_id = third.id.clone();
     let (history, message_ids) =
         make_history(&fixture.ids, &history_thread, vec![first, second, third]);
     assert_eq!(message_ids[0], first_id);
@@ -282,11 +194,114 @@ fn setup_tools_store(fixture: &Fixture) -> (BotStore, BotId, IdGeneratorBox, Mem
         Some(agos_domain::ItemType::User),
         "tombstoned but readable",
     );
+    let tombstone_id = tombstone.id.clone();
     let (tombstone_history, _) = make_history(&fixture.ids, &other_thread, vec![tombstone]);
+    let unlinked = message(
+        &fixture.ids,
+        &unlinked_thread,
+        MessageSource::User,
+        Some(agos_domain::ItemType::User),
+        "unlinked but existing",
+    );
+    let (unlinked_history, _) = make_history(&fixture.ids, &unlinked_thread, vec![unlinked]);
     let _ = thread_local;
+    let evidence = vec![
+        first_id.to_string(),
+        second_id.to_string(),
+        tombstone_id.to_string(),
+    ];
+    let resolver = Arc::new(AcceptAllResolver);
+    let mut store = open_store(fixture, &bot_id, resolver);
+    // Rules: R-0001 updated to R-0003, R-0002 archived, R-0004 shard entry.
+    store
+        .commit(Batch::new(BatchActor::Collector).with_ops(vec![
+            MemoryOp::AddEntry {
+                target: PagePath::parse("rules.md").unwrap(),
+                draft: EntryDraft::new(
+                    "2027-01-01",
+                    EntryOrigin::Collect,
+                    evidence.clone(),
+                    "Always answer briefly\nKeep responses concise.",
+                ),
+            },
+            MemoryOp::AddEntry {
+                target: PagePath::parse("rules.md").unwrap(),
+                draft: EntryDraft::new(
+                    "2027-01-02",
+                    EntryOrigin::Collect,
+                    evidence.clone(),
+                    "Archived rule\nShould be forgotten.",
+                ),
+            },
+            MemoryOp::AddEntry {
+                target: PagePath::parse("facts.md").unwrap(),
+                draft: EntryDraft::new(
+                    "2027-01-02",
+                    EntryOrigin::Collect,
+                    evidence.clone(),
+                    "Older fact\nThe needle is in the older fact body.",
+                ),
+            },
+            MemoryOp::AddEntry {
+                target: PagePath::parse("knowledge/topic.md").unwrap(),
+                draft: EntryDraft::new(
+                    "2027-01-03",
+                    EntryOrigin::Collect,
+                    evidence.clone(),
+                    "Topic knowledge\nKnowledge body for page ref tests.",
+                ),
+            },
+        ]))
+        .expect("seed store");
+    store
+        .commit(Batch::new(BatchActor::Collector).with_ops(vec![
+            MemoryOp::UpdateEntry {
+                id: EntryId::parse("R-0001").unwrap(),
+                draft: EntryDraft::new(
+                    "2027-01-04",
+                    EntryOrigin::Collect,
+                    evidence.clone(),
+                    "Always answer briefly v2\nUpdated rule body needle.",
+                ),
+            },
+            MemoryOp::ArchiveEntry {
+                id: EntryId::parse("R-0002").unwrap(),
+            },
+            MemoryOp::AddEntry {
+                target: PagePath::parse("facts.md").unwrap(),
+                draft: EntryDraft::new(
+                    "2027-01-05",
+                    EntryOrigin::Collect,
+                    evidence.clone(),
+                    "Newer fact\nAnother needle here.",
+                ),
+            },
+            MemoryOp::AddEntry {
+                target: PagePath::parse("facts.md").unwrap(),
+                draft: EntryDraft::new(
+                    "2027-01-06",
+                    EntryOrigin::Collect,
+                    evidence.clone(),
+                    "Newest fact\nContains alpha needle in body.",
+                ),
+            },
+        ]))
+        .expect("update/archive/add");
+    // Journal lines across three days.
+    for date in ["2027-01-01", "2027-01-02", "2027-01-03"] {
+        let mut line = sample_journal(&fixture.ids, date);
+        line.summary = format!("root summary {date}");
+        if date == "2027-01-02" {
+            line.summary = "beta root summary".to_owned();
+        }
+        store
+            .commit(Batch::new(BatchActor::Collector).with_journal(line))
+            .expect("journal commit");
+    }
     let mut histories = BTreeMap::new();
     histories.insert(history_thread.clone(), history);
     histories.insert(other_thread.clone(), tombstone_history);
+    histories.insert(unlinked_thread.clone(), unlinked_history);
     let mut forbidden = BTreeSet::new();
     forbidden.insert(forbidden_thread.clone());
     let history_port = FakeHistoryPort {
@@ -300,8 +315,11 @@ fn setup_tools_store(fixture: &Fixture) -> (BotStore, BotId, IdGeneratorBox, Mem
         history_thread,
         other_thread,
         forbidden_thread,
+        unlinked_thread,
         first_id,
         second_id,
+        third_id,
+        tombstone_id,
     };
     (store, bot_id, ids, tools)
 }
@@ -311,8 +329,11 @@ struct IdGeneratorBox {
     history_thread: ThreadId,
     other_thread: ThreadId,
     forbidden_thread: ThreadId,
+    unlinked_thread: ThreadId,
     first_id: MessageId,
     second_id: MessageId,
+    third_id: MessageId,
+    tombstone_id: MessageId,
 }
 
 impl IdGeneratorBox {
@@ -323,7 +344,7 @@ impl IdGeneratorBox {
 
 #[test]
 fn tool_surface_is_read_only_and_policy_authorizes_dispatch_inv_mem_19() {
-    // INV-MEM-19: exactly five read-only NonWaitable tools, no write tools.
+    // INV-MEM-19: exactly four read-only NonWaitable tools, no write tools.
     // INV-KER-4: specs and dispatch use the same policy filter.
     let fixture = Fixture::new("tools-surface");
     let (_store, bot_id, ids, tools) = setup_tools_store(&fixture);
@@ -338,7 +359,7 @@ fn tool_surface_is_read_only_and_policy_authorizes_dispatch_inv_mem_19() {
         .map(|name| (*name).to_owned())
         .collect();
     assert_eq!(names, expected);
-    assert_eq!(specs.len(), 5);
+    assert_eq!(specs.len(), 4);
     for spec in &specs {
         assert_eq!(spec.waitability, Waitability::NonWaitable);
         assert!(!spec.name.as_str().contains("write"));
@@ -353,7 +374,7 @@ fn tool_surface_is_read_only_and_policy_authorizes_dispatch_inv_mem_19() {
     let mut allowed = BTreeSet::new();
     allowed.insert(ToolName::from(TOOL_MEMORY_LIST));
     ctx.tool_policy = ToolPolicy::Allow(allowed);
-    assert_eq!(tools.specs(&ctx).len(), 5);
+    assert_eq!(tools.specs(&ctx).len(), 4);
     assert!(
         invoke(
             &tools,
@@ -366,7 +387,7 @@ fn tool_surface_is_read_only_and_policy_authorizes_dispatch_inv_mem_19() {
     );
     assert!(invoke(&tools, &ctx, &ids.next(), TOOL_MEMORY_LIST, json!({})).is_ok());
     ctx.tool_policy = ToolPolicy::None;
-    assert_eq!(tools.specs(&ctx).len(), 5);
+    assert_eq!(tools.specs(&ctx).len(), 4);
     assert!(invoke(&tools, &ctx, &ids.next(), TOOL_MEMORY_LIST, json!({})).is_err());
 }
 
@@ -723,190 +744,16 @@ fn search_active_fulltext_status_and_limit_inv_mem_19() {
 }
 
 #[test]
-fn search_journal_streams_bounds_has_more_no_total_inv_mem_19_11() {
-    // INV-MEM-19 / INV-MEM-11: streaming journal search has scan bounds/has_more,
-    // never fabricates a total count, and skips malformed lines.
-    let fixture = Fixture::new("tools-journal-search");
-    let (store, bot_id, ids, tools) = setup_tools_store(&fixture);
-    let root = memory_root_for(fixture.home.path(), &bot_id);
-    let day3 = root.join(journal_rel_path("2027-01-03").unwrap());
-    memio::abs_append(&day3, b"{\"bad\":true}\n");
-    let ctx = context(bot_id, &fixture.ids);
-    let exec = invoke(
-        &tools,
-        &ctx,
-        &ids.next(),
-        TOOL_MEMORY_SEARCH_JOURNAL,
-        json!({"query": "root summary", "limit": 10}),
-    )
-    .expect("journal search")
-    .to_owned();
-    assert!(!exec.is_error);
-    let value = execution_json(&exec);
-    assert!(value.get("total").is_none());
-    assert_eq!(value["items"].as_array().unwrap().len(), 3);
-    assert_eq!(value["has_more"], json!(false));
-    assert_eq!(value["scan"]["date_from"], "2027-01-01");
-    assert_eq!(value["scan"]["date_to"], "2027-01-03");
-    assert!(value["scan"]["malformed_lines"].as_u64().unwrap() >= 1);
-    assert_eq!(value["scan"]["complete"], json!(true));
-    assert!(
-        value["items"][0]["ref"]
-            .as_str()
-            .unwrap()
-            .starts_with("journal:2027-01-01:")
-    );
-    assert_eq!(value["items"][0]["prompt_version"], "collect@2");
-
-    let filtered = invoke(
-        &tools,
-        &ctx,
-        &ids.next(),
-        TOOL_MEMORY_SEARCH_JOURNAL,
-        json!({"query": "beta", "date_from": "2027-01-02", "date_to": "2027-01-03"}),
-    )
-    .expect("filtered")
-    .to_owned();
-    let filtered_value = execution_json(&filtered);
-    assert_eq!(filtered_value["items"].as_array().unwrap().len(), 1);
-    assert_eq!(filtered_value["items"][0]["date"], "2027-01-02");
-    assert_eq!(filtered_value["scan"]["date_from"], "2027-01-02");
-    assert_eq!(filtered_value["scan"]["date_to"], "2027-01-03");
-
-    let limited = invoke(
-        &tools,
-        &ctx,
-        &ids.next(),
-        TOOL_MEMORY_SEARCH_JOURNAL,
-        json!({"limit": 1}),
-    )
-    .expect("limited")
-    .to_owned();
-    let limited_value = execution_json(&limited);
-    assert_eq!(limited_value["items"].as_array().unwrap().len(), 1);
-    assert_eq!(limited_value["has_more"], json!(true));
-    assert_eq!(limited_value["scan"]["complete"], json!(false));
-
-    // Filter by thread and turn identifiers.
-    let day1_lines = crate::memory::journal::read_journal_day(&root, "2027-01-01").unwrap();
-    let thread_id = day1_lines[0].thread_id.as_str().to_owned();
-    let root_turn = day1_lines[0].root_turn_id.as_str().to_owned();
-    let by_thread = invoke(
-        &tools,
-        &ctx,
-        &ids.next(),
-        TOOL_MEMORY_SEARCH_JOURNAL,
-        json!({"thread_id": thread_id, "limit": 10}),
-    )
-    .expect("by thread")
-    .to_owned();
-    assert_eq!(
-        execution_json(&by_thread)["items"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
-    let by_turn = invoke(
-        &tools,
-        &ctx,
-        &ids.next(),
-        TOOL_MEMORY_SEARCH_JOURNAL,
-        json!({"turn_id": root_turn, "limit": 10}),
-    )
-    .expect("by turn")
-    .to_owned();
-    assert_eq!(
-        execution_json(&by_turn)["items"].as_array().unwrap().len(),
-        1
-    );
-
-    let reversed = invoke(
-        &tools,
-        &ctx,
-        &ids.next(),
-        TOOL_MEMORY_SEARCH_JOURNAL,
-        json!({"date_from": "2027-01-03", "date_to": "2027-01-01"}),
-    )
-    .expect("reversed")
-    .to_owned();
-    assert!(reversed.is_error);
-    let bad_date = invoke(
-        &tools,
-        &ctx,
-        &ids.next(),
-        TOOL_MEMORY_SEARCH_JOURNAL,
-        json!({"date_from": "2027-13-40"}),
-    )
-    .expect("bad date")
-    .to_owned();
-    assert!(bad_date.is_error);
-    assert_eq!(error_code(&bad_date), "invalid_request");
-    drop(store);
-}
-
-#[test]
-fn read_history_filter_tombstone_and_cross_bot_inv_mem_19_5() {
-    // INV-MEM-19 / INV-MEM-5: unique filter_history, tombstone readable, cross-bot denied.
+fn read_history_window_paging_and_char_window_inv_mem_19_5() {
+    // INV-MEM-19 / INV-MEM-5: around-anchor context windows, forward/backward
+    // paging flags, full message entries with character text windows, and
+    // source authorization by active-entry evidence.
     let fixture = Fixture::new("tools-history");
     let (store, bot_id, ids, tools) = setup_tools_store(&fixture);
     let ctx = context(bot_id.clone(), &fixture.ids);
-    let exec = invoke(
-        &tools,
-        &ctx,
-        &ids.next(),
-        TOOL_MEMORY_READ_HISTORY,
-        json!({"thread_id": ids.history_thread.as_str(), "limit": 1}),
-    )
-    .expect("history")
-    .to_owned();
-    assert!(!exec.is_error);
-    let value = execution_json(&exec);
-    assert_eq!(value["thread_id"], ids.history_thread.as_str());
-    assert_eq!(value["messages"].as_array().unwrap().len(), 1);
-    assert_eq!(value["has_more"], json!(true));
-    assert_eq!(value["next_after_message_id"], ids.first_id.as_str());
 
-    let after = invoke(
-        &tools,
-        &ctx,
-        &ids.next(),
-        TOOL_MEMORY_READ_HISTORY,
-        json!({
-            "thread_id": ids.history_thread.as_str(),
-            "after_message_id": ids.first_id.as_str(),
-            "limit": 10
-        }),
-    )
-    .expect("history after")
-    .to_owned();
-    let after_value = execution_json(&after);
-    assert_eq!(after_value["messages"].as_array().unwrap().len(), 2);
-    assert_eq!(after_value["has_more"], json!(false));
-
-    let by_message = invoke(
-        &tools,
-        &ctx,
-        &ids.next(),
-        TOOL_MEMORY_READ_HISTORY,
-        json!({
-            "thread_id": ids.history_thread.as_str(),
-            "message_id": ids.second_id.as_str(),
-            "limit": 10
-        }),
-    )
-    .expect("by message")
-    .to_owned();
-    let by_message_value = execution_json(&by_message);
-    assert_eq!(by_message_value["messages"].as_array().unwrap().len(), 1);
-    assert!(
-        by_message_value["text"]
-            .as_str()
-            .unwrap()
-            .contains("response text")
-    );
-
-    // Character window via filter_history.
+    // Anchor at the first authorized message with a wide window returns the
+    // whole thread in logical order without truncating entries.
     let windowed = invoke(
         &tools,
         &ctx,
@@ -914,30 +761,188 @@ fn read_history_filter_tombstone_and_cross_bot_inv_mem_19_5() {
         TOOL_MEMORY_READ_HISTORY,
         json!({
             "thread_id": ids.history_thread.as_str(),
-            "char_offset": 1,
-            "max_chars": 4,
+            "message_id": ids.first_id.as_str(),
+            "before": 5,
+            "after": 5,
             "limit": 10
         }),
     )
-    .expect("windowed")
+    .expect("window")
     .to_owned();
-    let windowed_value = execution_json(&windowed);
-    assert_eq!(windowed_value["char_offset"], json!(1));
-    assert_eq!(windowed_value["text"].as_str().unwrap().chars().count(), 4);
-    assert!(windowed_value["next_char_offset"].is_number());
+    assert!(!windowed.is_error, "{}", windowed.content);
+    let value = execution_json(&windowed);
+    assert_eq!(value["thread_id"], ids.history_thread.as_str());
+    assert_eq!(value["messages"].as_array().unwrap().len(), 3);
+    assert_eq!(value["messages"][0]["id"], ids.first_id.as_str());
+    assert_eq!(value["messages"][2]["id"], ids.third_id.as_str());
+    assert_eq!(value["has_more_before"], json!(false));
+    assert_eq!(value["has_more_after"], json!(false));
+    assert_eq!(value["has_more"], json!(false));
+    assert!(value["prev_before_message_id"].is_null());
+    assert!(value["next_after_message_id"].is_null());
+    assert!(
+        value["text"]
+            .as_str()
+            .unwrap()
+            .contains("follow up question")
+    );
 
-    // Tombstoned thread history remains readable.
+    // Anchor in the middle: before/after counts and boundary flags.
+    let middle = invoke(
+        &tools,
+        &ctx,
+        &ids.next(),
+        TOOL_MEMORY_READ_HISTORY,
+        json!({
+            "thread_id": ids.history_thread.as_str(),
+            "message_id": ids.second_id.as_str(),
+            "before": 0,
+            "after": 1
+        }),
+    )
+    .expect("middle")
+    .to_owned();
+    let middle_value = execution_json(&middle);
+    assert_eq!(middle_value["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(middle_value["messages"][0]["id"], ids.second_id.as_str());
+    assert_eq!(middle_value["messages"][1]["id"], ids.third_id.as_str());
+    assert_eq!(middle_value["has_more_before"], json!(true));
+    assert_eq!(middle_value["has_more_after"], json!(false));
+    assert_eq!(
+        middle_value["prev_before_message_id"],
+        ids.second_id.as_str()
+    );
+
+    // Default (no anchor, no thread_id) uses the caller's current thread; for
+    // a non-current authorized thread it returns the latest window.
+    let latest = invoke(
+        &tools,
+        &ctx,
+        &ids.next(),
+        TOOL_MEMORY_READ_HISTORY,
+        json!({"thread_id": ids.history_thread.as_str(), "before": 1, "after": 2}),
+    )
+    .expect("latest")
+    .to_owned();
+    let latest_value = execution_json(&latest);
+    assert_eq!(latest_value["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(latest_value["messages"][0]["id"], ids.second_id.as_str());
+    assert_eq!(latest_value["messages"][1]["id"], ids.third_id.as_str());
+    assert_eq!(latest_value["has_more_before"], json!(true));
+    assert_eq!(latest_value["has_more_after"], json!(false));
+    assert_eq!(
+        latest_value["prev_before_message_id"],
+        ids.second_id.as_str()
+    );
+
+    // Forward paging via after_message_id and backward paging via before_message_id.
+    let forward = invoke(
+        &tools,
+        &ctx,
+        &ids.next(),
+        TOOL_MEMORY_READ_HISTORY,
+        json!({
+            "thread_id": ids.history_thread.as_str(),
+            "after_message_id": ids.first_id.as_str(),
+            "limit": 1
+        }),
+    )
+    .expect("forward")
+    .to_owned();
+    let forward_value = execution_json(&forward);
+    assert_eq!(forward_value["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(forward_value["messages"][0]["id"], ids.second_id.as_str());
+    assert_eq!(forward_value["has_more_before"], json!(true));
+    assert_eq!(forward_value["has_more_after"], json!(true));
+    assert_eq!(
+        forward_value["next_after_message_id"],
+        ids.second_id.as_str()
+    );
+
+    let backward = invoke(
+        &tools,
+        &ctx,
+        &ids.next(),
+        TOOL_MEMORY_READ_HISTORY,
+        json!({
+            "thread_id": ids.history_thread.as_str(),
+            "before_message_id": ids.third_id.as_str(),
+            "limit": 1
+        }),
+    )
+    .expect("backward")
+    .to_owned();
+    let backward_value = execution_json(&backward);
+    assert_eq!(backward_value["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(backward_value["messages"][0]["id"], ids.second_id.as_str());
+    assert_eq!(backward_value["has_more_before"], json!(true));
+    assert_eq!(backward_value["has_more_after"], json!(true));
+    assert_eq!(
+        backward_value["prev_before_message_id"],
+        ids.second_id.as_str()
+    );
+    assert_eq!(
+        backward_value["next_after_message_id"],
+        ids.second_id.as_str()
+    );
+    let first_back = invoke(
+        &tools,
+        &ctx,
+        &ids.next(),
+        TOOL_MEMORY_READ_HISTORY,
+        json!({
+            "thread_id": ids.history_thread.as_str(),
+            "before_message_id": ids.second_id.as_str(),
+            "limit": 1
+        }),
+    )
+    .expect("first back")
+    .to_owned();
+    let first_back_value = execution_json(&first_back);
+    assert_eq!(first_back_value["messages"][0]["id"], ids.first_id.as_str());
+    assert_eq!(first_back_value["has_more_before"], json!(false));
+    assert!(first_back_value["prev_before_message_id"].is_null());
+
+    // Character window keeps full message entries and paginates text.
+    let windowed_chars = invoke(
+        &tools,
+        &ctx,
+        &ids.next(),
+        TOOL_MEMORY_READ_HISTORY,
+        json!({
+            "thread_id": ids.history_thread.as_str(),
+            "message_id": ids.first_id.as_str(),
+            "before": 0,
+            "after": 2,
+            "char_offset": 1,
+            "max_chars": 4
+        }),
+    )
+    .expect("char window")
+    .to_owned();
+    let chars_value = execution_json(&windowed_chars);
+    assert_eq!(chars_value["messages"].as_array().unwrap().len(), 3);
+    assert_eq!(chars_value["char_offset"], json!(1));
+    assert_eq!(chars_value["text"].as_str().unwrap().chars().count(), 4);
+    assert!(chars_value["next_char_offset"].is_number());
+    assert!(chars_value["total_chars"].as_u64().unwrap() > 4);
+
+    // Single-message tombstoned thread remains readable when linked by evidence.
     let tombstone = invoke(
         &tools,
         &ctx,
         &ids.next(),
         TOOL_MEMORY_READ_HISTORY,
-        json!({"thread_id": ids.other_thread.as_str(), "limit": 10}),
+        json!({"thread_id": ids.other_thread.as_str()}),
     )
     .expect("tombstone")
     .to_owned();
-    assert!(!tombstone.is_error);
+    assert!(!tombstone.is_error, "{}", tombstone.content);
+    let tombstone_value = execution_json(&tombstone);
+    assert_eq!(tombstone_value["messages"].as_array().unwrap().len(), 1);
     assert!(tombstone.content.contains("tombstoned but readable"));
+    assert_eq!(tombstone_value["has_more_before"], json!(false));
+    assert_eq!(tombstone_value["has_more_after"], json!(false));
 
     // Cross-bot caller context is rejected before touching memory.
     let other_bot = fixture.bot_id();
@@ -957,8 +962,27 @@ fn read_history_filter_tombstone_and_cross_bot_inv_mem_19_5() {
     .expect("cross history")
     .to_owned();
     assert!(cross_history.is_error);
+    assert_eq!(error_code(&cross_history), "cross_bot");
 
-    // History port forbidden/not-found errors are surfaced as tool errors.
+    // Unauthorized or missing non-current targets return the exact same generic
+    // error without leaking whether the thread/message exists.
+    let unlinked = invoke(
+        &tools,
+        &ctx,
+        &ids.next(),
+        TOOL_MEMORY_READ_HISTORY,
+        json!({"thread_id": ids.unlinked_thread.as_str()}),
+    )
+    .expect("unlinked")
+    .to_owned();
+    assert!(unlinked.is_error);
+    assert_eq!(error_code(&unlinked), "forbidden");
+    let unlinked_value = execution_json(&unlinked);
+    assert_eq!(
+        unlinked_value["message"],
+        "history target is not accessible"
+    );
+    assert!(!unlinked.content.contains("unlinked but existing"));
     let forbidden = invoke(
         &tools,
         &ctx,
@@ -969,7 +993,7 @@ fn read_history_filter_tombstone_and_cross_bot_inv_mem_19_5() {
     .expect("forbidden")
     .to_owned();
     assert!(forbidden.is_error);
-    assert_eq!(error_code(&forbidden), "forbidden");
+    assert_eq!(execution_json(&forbidden), unlinked_value);
     let missing_thread = fixture.thread_id();
     let missing = invoke(
         &tools,
@@ -981,7 +1005,24 @@ fn read_history_filter_tombstone_and_cross_bot_inv_mem_19_5() {
     .expect("missing thread")
     .to_owned();
     assert!(missing.is_error);
-    assert_eq!(error_code(&missing), "not_found");
+    assert_eq!(execution_json(&missing), unlinked_value);
+
+    // An anchor message on an authorized thread must itself be an evidence ref.
+    let unlinked_anchor = invoke(
+        &tools,
+        &ctx,
+        &ids.next(),
+        TOOL_MEMORY_READ_HISTORY,
+        json!({
+            "thread_id": ids.history_thread.as_str(),
+            "message_id": ids.third_id.as_str()
+        }),
+    )
+    .expect("unlinked anchor")
+    .to_owned();
+    assert!(unlinked_anchor.is_error);
+    assert_eq!(execution_json(&unlinked_anchor), unlinked_value);
+
     let bad_id = invoke(
         &tools,
         &ctx,
@@ -993,7 +1034,180 @@ fn read_history_filter_tombstone_and_cross_bot_inv_mem_19_5() {
     .to_owned();
     assert!(bad_id.is_error);
     assert_eq!(error_code(&bad_id), "invalid_request");
+    let conflicting = invoke(
+        &tools,
+        &ctx,
+        &ids.next(),
+        TOOL_MEMORY_READ_HISTORY,
+        json!({
+            "thread_id": ids.history_thread.as_str(),
+            "message_id": ids.first_id.as_str(),
+            "after_message_id": ids.first_id.as_str()
+        }),
+    )
+    .expect("conflicting anchors")
+    .to_owned();
+    assert!(conflicting.is_error);
+    assert_eq!(error_code(&conflicting), "invalid_request");
+    let invalid_window = invoke(
+        &tools,
+        &ctx,
+        &ids.next(),
+        TOOL_MEMORY_READ_HISTORY,
+        json!({"thread_id": ids.history_thread.as_str(), "before": 21}),
+    )
+    .expect("invalid window")
+    .to_owned();
+    assert!(invalid_window.is_error);
+    assert_eq!(error_code(&invalid_window), "invalid_request");
     drop(store);
+}
+
+#[test]
+fn read_history_current_thread_cross_segment_and_turn_anchor_inv_mem_19() {
+    // INV-MEM-19: current-thread reads need no evidence refs; windows cross
+    // segment boundaries, turn anchors resolve to a message span with context,
+    // and omitted/current thread_id uses the caller's thread.
+    let fixture = Fixture::new("tools-history-current");
+    let bot_id = fixture.bot_id();
+    let ids_gen = fixture.ids.clone();
+    let thread_id = fixture.thread_id();
+    let other_thread = fixture.thread_id();
+    let current_ctx = context(bot_id.clone(), &fixture.ids);
+    let current_thread = current_ctx.thread_id.clone();
+    let parent_thread = fixture.thread_id();
+
+    let m0 = message(
+        &ids_gen,
+        &parent_thread,
+        MessageSource::User,
+        Some(agos_domain::ItemType::User),
+        "m0",
+    );
+    let m1 = message(&ids_gen, &current_thread, MessageSource::Model, None, "m1");
+    let m2 = message(
+        &ids_gen,
+        &current_thread,
+        MessageSource::User,
+        Some(agos_domain::ItemType::User),
+        "m2",
+    );
+    let m3 = message(&ids_gen, &current_thread, MessageSource::Model, None, "m3");
+    let turn_id = ids_gen.next_turn_id();
+    let root_event = EventEnvelope::for_thread(
+        bot_id.clone(),
+        current_thread.clone(),
+        Timestamp::from_unix_millis(1_700_000_000_000),
+        agos_domain::EventPayload::ModelRequested(agos_domain::ModelRequestedPayload {
+            turn_id: turn_id.clone(),
+            trigger_message_id: m1.id.clone(),
+            reply_message_id: m2.id.clone(),
+            message_ids: vec![],
+        }),
+    );
+    let root = Arc::new(HistorySegment::new(
+        ids_gen.next_segment_id(),
+        current_thread.clone(),
+        None,
+        vec![root_event],
+        vec![m0.clone(), m1.clone()],
+    ));
+    let child = HistorySegment::append_child(
+        &root,
+        ids_gen.next_segment_id(),
+        current_thread.clone(),
+        Vec::<EventEnvelope>::new(),
+        vec![m2.clone(), m3.clone()],
+    );
+    let history = LogicalHistory::from_segment(child);
+    let mut histories = BTreeMap::new();
+    histories.insert(current_thread.clone(), history);
+    let history_port = FakeHistoryPort {
+        histories,
+        forbidden: BTreeSet::new(),
+        owner: bot_id.clone(),
+    };
+    // Empty memory view: no active-entry evidence exists at all.
+    let store = open_store(&fixture, &bot_id, Arc::new(AcceptAllResolver));
+    let tools = MemoryTools::new(bot_id.clone(), store.view_handle(), Arc::new(history_port));
+    let mut ctx = current_ctx;
+    let _ = (thread_id, other_thread);
+
+    // Default: latest window (anchor=latest, before=2, after=2) over segments.
+    let default_latest = invoke(&tools, &ctx, &ids_gen, TOOL_MEMORY_READ_HISTORY, json!({}))
+        .expect("default latest")
+        .to_owned();
+    let latest_value = execution_json(&default_latest);
+    assert_eq!(latest_value["thread_id"], current_thread.as_str());
+    assert_eq!(latest_value["messages"].as_array().unwrap().len(), 3);
+    assert_eq!(latest_value["messages"][0]["id"], m1.id.as_str());
+    assert_eq!(latest_value["messages"][2]["id"], m3.id.as_str());
+    for message in latest_value["messages"].as_array().unwrap() {
+        assert_eq!(message["thread_id"], current_thread.as_str());
+    }
+    assert_eq!(latest_value["has_more_before"], json!(true));
+    assert_eq!(latest_value["has_more_after"], json!(false));
+
+    // Explicit current shorthand works too.
+    let shorthand = invoke(
+        &tools,
+        &ctx,
+        &ids_gen,
+        TOOL_MEMORY_READ_HISTORY,
+        json!({"thread_id": "current", "before": 0, "after": 0}),
+    )
+    .expect("shorthand")
+    .to_owned();
+    let shorthand_value = execution_json(&shorthand);
+    assert_eq!(shorthand_value["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(shorthand_value["messages"][0]["id"], m3.id.as_str());
+
+    // Window around m1 crosses the segment boundary (m0 in root, m1 root, m2 child).
+    let cross_segment = invoke(
+        &tools,
+        &ctx,
+        &ids_gen,
+        TOOL_MEMORY_READ_HISTORY,
+        json!({
+            "message_id": m1.id.as_str(),
+            "before": 1,
+            "after": 1
+        }),
+    )
+    .expect("cross segment")
+    .to_owned();
+    let cross_value = execution_json(&cross_segment);
+    assert_eq!(cross_value["messages"].as_array().unwrap().len(), 3);
+    assert_eq!(cross_value["messages"][0]["id"], m0.id.as_str());
+    assert_eq!(cross_value["messages"][1]["id"], m1.id.as_str());
+    assert_eq!(cross_value["messages"][2]["id"], m2.id.as_str());
+    assert_eq!(cross_value["has_more_after"], json!(true));
+    assert_eq!(cross_value["next_after_message_id"], m2.id.as_str());
+
+    // Turn anchor resolves to the turn span (m1..m2) and includes context across turns.
+    let turn_window = invoke(
+        &tools,
+        &ctx,
+        &ids_gen,
+        TOOL_MEMORY_READ_HISTORY,
+        json!({
+            "turn_id": turn_id.as_str(),
+            "before": 1,
+            "after": 0
+        }),
+    )
+    .expect("turn window")
+    .to_owned();
+    let turn_value = execution_json(&turn_window);
+    assert_eq!(turn_value["messages"].as_array().unwrap().len(), 3);
+    assert_eq!(turn_value["messages"][0]["id"], m0.id.as_str());
+    assert_eq!(turn_value["messages"][1]["id"], m1.id.as_str());
+    assert_eq!(turn_value["messages"][2]["id"], m2.id.as_str());
+    assert_eq!(turn_value["has_more_after"], json!(true));
+
+    // Tool policy denial still applies to the new tool surface.
+    ctx.tool_policy = ToolPolicy::None;
+    assert!(invoke(&tools, &ctx, &ids_gen, TOOL_MEMORY_READ_HISTORY, json!({})).is_err());
 }
 
 #[test]
@@ -1236,9 +1450,9 @@ fn render_sharded_sections_include_full_entry_bodies_inv_mem_18() {
 
 #[test]
 fn prompt_versions_are_recorded_tokens() {
-    assert_eq!(USAGE_PROMPT_VERSION, "usage@5");
+    assert_eq!(USAGE_PROMPT_VERSION, "usage@6");
     assert_eq!(RECALL_PROMPT_VERSION, "recall@2");
     assert_eq!(COLLECT_PROMPT_VERSION, "collect@2");
-    assert_eq!(TIDY_PROMPT_VERSION, "tidy@2");
+    assert_eq!(TIDY_PROMPT_VERSION, "tidy@3");
     let _ = filter_history;
 }

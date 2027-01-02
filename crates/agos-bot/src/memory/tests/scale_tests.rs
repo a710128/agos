@@ -7,32 +7,13 @@ use super::test_support::*;
 use crate::memory::batch::{Batch, BatchActor, EntryDraft, MemoryOp, mechanical_shard_ops};
 use crate::memory::config::MemoryConfig;
 use crate::memory::fs as memio;
-use crate::memory::journal::journal_rel_path;
+use crate::memory::journal::{self, journal_rel_path};
 use crate::memory::model::{EntryId, EntryOrigin, PagePath};
 use crate::memory::render::render_context;
 use crate::memory::store::memory_root_for;
-use crate::memory::tools::{
-    HistoryPort, HistoryPortError, MemoryTools, TOOL_MEMORY_SEARCH_JOURNAL,
-};
-use agos_domain::{
-    BotId, DeterministicIdGenerator, IdGenerator, JsonValue, LogicalHistory, ThreadId,
-};
-use agos_thread::{Ownership, TaskContext, ToolCallRequest, ToolName, ToolPolicy, ToolSource};
-use serde_json::{Value, json};
+use agos_domain::DeterministicIdGenerator;
 use std::collections::BTreeSet;
 use std::sync::Arc;
-
-struct EmptyHistory;
-
-impl HistoryPort for EmptyHistory {
-    fn thread_history(
-        &self,
-        _bot_id: &BotId,
-        _thread_id: &ThreadId,
-    ) -> Result<LogicalHistory, HistoryPortError> {
-        Err(HistoryPortError::NotFound)
-    }
-}
 
 fn day_after(start_year: i32, start_month: u32, start_day: u32, offset: u32) -> String {
     // Small deterministic Gregorian date increment for 2027 (non-leap).
@@ -64,7 +45,7 @@ fn day_after(start_year: i32, start_month: u32, start_day: u32, offset: u32) -> 
 }
 
 #[test]
-fn synthetic_365_day_journal_pages_and_bounded_search_inv_mem_10_18() {
+fn synthetic_365_day_journal_pages_and_bounded_scan_inv_mem_10_18() {
     // INV-MEM-10 / INV-MEM-18: open lists journal dates without parsing journal
     // bodies, does not load archive pages into active view, and search is bounded.
     let fixture = Fixture::new("scale-365");
@@ -127,49 +108,30 @@ fn synthetic_365_day_journal_pages_and_bounded_search_inv_mem_10_18() {
             .any(|line| line.contains("journal_torn_truncated"))
     );
 
-    // Bounded streaming search stops once limit+1 matches are found.
-    let tools = MemoryTools::new(bot_id.clone(), store.view_handle(), Arc::new(EmptyHistory));
-    let ctx = TaskContext {
-        bot_id: bot_id.clone(),
-        thread_id: fixture.thread_id(),
-        base_priority: 128,
-        durability: agos_thread::Durability::Durable,
-        ownership: Ownership::SourceSubthread,
-        tool_policy: ToolPolicy::All,
-        task_tag: None,
-        budgets: agos_thread::TaskBudgets::default(),
-
-        origin: agos_domain::ThreadOrigin::User,
-    };
-    let request = ToolCallRequest {
-        call_id: ids.next_tool_call_id(),
-        turn_id: ids.next_turn_id(),
-        reply_message_id: ids.next_message_id(),
-        provider_call_id: None,
-        tool_name: ToolName::from(TOOL_MEMORY_SEARCH_JOURNAL),
-        input: serde_json::from_value::<JsonValue>(json!({
-            "query": "alpha",
-            "limit": 3,
-            "date_from": "2027-01-01",
-            "date_to": "2027-12-31"
-        }))
-        .unwrap(),
-        idempotency_key: "k".to_owned(),
-        attempt: 1,
-    };
-    let execution = tools.start(request, &ctx).expect("search journal");
-    assert!(!execution.is_error, "{}", execution.content);
-    let value: Value = serde_json::to_value(execution.result.unwrap()).unwrap();
-    assert_eq!(value["items"].as_array().unwrap().len(), 3);
-    assert_eq!(value["has_more"], json!(true));
-    assert!(value.get("total").is_none());
-    let files_scanned = value["scan"]["files_scanned"].as_u64().unwrap();
+    // Bounded streaming journal scan stops once limit+1 matches are found.
+    let mut hits = 0usize;
+    let mut overflow = false;
+    let scan = journal::visit_journal(&root, Some("2027-01-01"), Some("2027-12-31"), |line| {
+        if !line.summary.contains("alpha") {
+            return true;
+        }
+        if hits == 3 {
+            overflow = true;
+            return false;
+        }
+        hits += 1;
+        true
+    })
+    .expect("scan journal");
+    assert_eq!(hits, 3);
+    assert!(overflow);
+    assert!(scan.stopped_early);
     assert!(
-        files_scanned <= 6,
-        "scan must stop early, scanned {files_scanned}"
+        scan.files_scanned <= 6,
+        "scan must stop early, scanned {}",
+        scan.files_scanned
     );
-    assert_eq!(value["scan"]["complete"], json!(false));
-    assert!(value["scan"]["date_from"].as_str().unwrap() >= "2027-01-01");
+    assert!(scan.first_date.as_deref().unwrap() >= "2027-01-01");
 
     // Render stays bounded even with all 365 journal days present.
     let config = MemoryConfig::default();

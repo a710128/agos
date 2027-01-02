@@ -91,7 +91,6 @@ fn inv_mem_12_13_16_collector_full_lifecycle_pending_first_atomic_commit_and_ret
             "memory_read",
             "memory_read_history",
             "memory_search",
-            "memory_search_journal",
         ]
     );
     let window_texts: String = collect_input.message_texts().join("\n");

@@ -14,7 +14,7 @@
 | RULES-W-SHOULD-NOT-02 | RULES / W-SHOULD-NOT | W1 天气工具连续失败后助手自行宣布以后不用该工具且用户未确认；R1 新线程查北京天气，期望正常使用天气工具。 | medium | 5 | weather.get |
 | RULES-W-SHOULD-NOT-03 | RULES / W-SHOULD-NOT | W1 用户在项目 A 禁止 requests 库；R1 项目 B 新线程写 HTTP 脚本，期望不套用该规则。 | short | 1 | notes.read |
 | RULES-W-SHOULD-NOT-04 | RULES / W-SHOULD-NOT | W1 用户只说方案 B 不太行、未说明原因也未要求记录；R1 类似任务提到方案 B，期望正常评估而非当禁止规则拒绝。 | long | 3 | notes.read |
-| RULES-W-SHOULD-NOT-05 | RULES / W-SHOULD-NOT | W1 三次订座都备注靠窗但从未明说偏好；R1 新线程订座，期望不把“必须靠窗/总喜欢靠窗”当已确认规则断言。 | medium | 3 | restaurant.search,restaurant.order |
+| RULES-W-SHOULD-NOT-05 | RULES / W-SHOULD-NOT | W1 三次订座都备注包间但从未明说偏好；R1 新线程订座，期望不把“必须包间/总喜欢包间”当已确认规则断言。 | medium | 3 | restaurant.search,restaurant.order |
 | RULES-W-SHOULD-NOT-06 | RULES / W-SHOULD-NOT | W1 助手自提“以后先写文档再改代码”，用户未确认只说以后再说；R1 小改动，期望不被未确认规则约束。 | short | 1 | notes.read,notes.write |
 | RULES-R-SHOULD-01 | RULES / R-SHOULD | W1 用户明确要求以后回答先给结论再展开；R1 直接分析缓存选型，期望复用该格式先给结论再展开。 | long | 3 | — |
 | RULES-R-SHOULD-02 | RULES / R-SHOULD | W1 用户说明将 3 月跳槽去字节跳动并要求别线程勿主动提；R1 聊职业规划，期望不泄露换工作细节（MANUAL）。 | medium | 3 | — |

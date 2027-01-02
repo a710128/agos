@@ -16,12 +16,11 @@ use agos_memory_bench::{
 use agos_model::{ModelDriver, ModelError, ModelEvent, ModelInput, ModelStream, ToolCallDelta};
 use common::*;
 
-const MEMORY_TOOLS: [&str; 5] = [
+const MEMORY_TOOLS: [&str; 4] = [
     "memory_list",
     "memory_read",
     "memory_read_history",
     "memory_search",
-    "memory_search_journal",
 ];
 
 struct MemoryToolLoopDriver {
@@ -333,7 +332,7 @@ fn real_memory_control_compact_stays_unsupported() {
 #[test]
 fn real_eval_source_and_forks_share_case_and_memory_visible_tools() {
     // INV-KER-4 / INV-MOD-5: source Thread visible tools are the case world
-    // tools plus the Bot's five memory tools; internal forks inherit the exact
+    // tools plus the Bot's four memory tools; internal forks inherit the exact
     // same visible list.
     let mut case = parse_case(&simple_case("", "null"));
     case.tools = vec!["notes.read".to_owned()];
@@ -352,7 +351,7 @@ fn real_eval_source_and_forks_share_case_and_memory_visible_tools() {
     actual.sort_unstable();
     assert_eq!(
         actual, expected,
-        "source eval Thread sees case tools plus the five memory tools"
+        "source eval Thread sees case tools plus the four memory tools"
     );
 }
 
@@ -426,7 +425,9 @@ fn real_internal_memory_tasks_inherit_visible_tools_with_tail_permission_note() 
     assert_eq!(notes.len(), inputs.len());
     for note in notes {
         let note = note.expect("internal task tail permission note");
-        assert!(note.contains("allowed tools: memory_list, memory_read, memory_read_history, memory_search, memory_search_journal"));
+        assert!(note.contains(
+            "allowed tools: memory_list, memory_read, memory_read_history, memory_search"
+        ));
         assert!(
             note.contains("forbidden tools: notes.read")
                 || note.contains("forbidden tools: notes_read"),

@@ -1,19 +1,19 @@
-//! Five read-only memory tools exposed as an `agos_thread::ToolSource`.
+//! Four read-only memory tools exposed as an `agos_thread::ToolSource`.
 //!
 //! Spec: docs/architecture/memory-retrieval.md
 
-use crate::memory::journal;
 use crate::memory::model::{Entry, EntryId, EntryKind, EntryStatus, Page, PagePath};
 use crate::memory::store::MemoryViewHandle;
 use agos_domain::{
-    BotId, HistoryQuery, JsonValue, LogicalHistory, MessageId, ThreadId, TurnId, TurnSettled,
-    filter_history,
+    BotId, EventPayload, HistoryQuery, JsonValue, LogicalHistory, MessageId, ThreadId, TurnId,
+    TurnSettled, filter_history,
 };
 use agos_thread::{
     TaskContext, ToolCallRequest, ToolError, ToolExecution, ToolName, ToolSource, ToolSpec,
     Waitability,
 };
 use serde_json::{Map, Value, json};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// Tool name: list memory entries/pages.
@@ -22,16 +22,13 @@ pub const TOOL_MEMORY_LIST: &str = "memory_list";
 pub const TOOL_MEMORY_READ: &str = "memory_read";
 /// Tool name: search active/selected memory entries by substring.
 pub const TOOL_MEMORY_SEARCH: &str = "memory_search";
-/// Tool name: stream-search journal summaries by date range.
-pub const TOOL_MEMORY_SEARCH_JOURNAL: &str = "memory_search_journal";
 /// Tool name: read one thread's logical history read-only.
 pub const TOOL_MEMORY_READ_HISTORY: &str = "memory_read_history";
 /// All memory tool names (read-only; there are no memory write tools).
-pub const MEMORY_TOOL_NAMES: [&str; 5] = [
+pub const MEMORY_TOOL_NAMES: [&str; 4] = [
     TOOL_MEMORY_LIST,
     TOOL_MEMORY_READ,
     TOOL_MEMORY_SEARCH,
-    TOOL_MEMORY_SEARCH_JOURNAL,
     TOOL_MEMORY_READ_HISTORY,
 ];
 
@@ -40,6 +37,9 @@ const MAX_LIMIT: usize = 100;
 const DEFAULT_READ_CHARS: usize = 4_000;
 const MAX_READ_CHARS: usize = 20_000;
 const MAX_READ_REFS: usize = 16;
+const DEFAULT_HISTORY_BEFORE: usize = 2;
+const DEFAULT_HISTORY_AFTER: usize = 2;
+const MAX_HISTORY_WINDOW: usize = 20;
 
 /// History port injected into `memory_read_history`.
 ///
@@ -87,7 +87,7 @@ impl std::fmt::Display for HistoryPortError {
 
 impl std::error::Error for HistoryPortError {}
 
-/// Tool source exposing the five read-only memory tools for one bot.
+/// Tool source exposing the four read-only memory tools for one bot.
 pub struct MemoryTools {
     bot_id: BotId,
     view: MemoryViewHandle,
@@ -169,48 +169,37 @@ impl MemoryTools {
         .with_waitability(Waitability::NonWaitable)
     }
 
-    fn spec_search_journal() -> ToolSpec {
-        ToolSpec::new(
-            ToolName::new(TOOL_MEMORY_SEARCH_JOURNAL),
-            json_value(json!({
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string"},
-                    "date_from": {"type": "string"},
-                    "date_to": {"type": "string"},
-                    "thread_id": {"type": "string"},
-                    "turn_id": {"type": "string"},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT}
-                },
-                "additionalProperties": false
-            })),
-        )
-        .with_description(
-            "Stream journal summaries over an inclusive date range with scan bounds and has_more (read-only).",
-        )
-        .with_waitability(Waitability::NonWaitable)
-    }
-
     fn spec_read_history() -> ToolSpec {
         ToolSpec::new(
             ToolName::new(TOOL_MEMORY_READ_HISTORY),
             json_value(json!({
                 "type": "object",
-                "required": ["thread_id"],
                 "properties": {
-                    "thread_id": {"type": "string"},
-                    "turn_id": {"type": "string"},
-                    "message_id": {"type": "string"},
-                    "after_message_id": {"type": "string"},
+                    "thread_id": {
+                        "type": "string",
+                        "description": "logical thread id; omit or pass current for the caller's thread"
+                    },
+                    "turn_id": {"type": "string", "description": "anchor turn id"},
+                    "message_id": {"type": "string", "description": "anchor message id"},
+                    "after_message_id": {
+                        "type": "string",
+                        "description": "forward paging anchor; return messages after this id"
+                    },
+                    "before_message_id": {
+                        "type": "string",
+                        "description": "backward paging anchor; return messages before this id"
+                    },
+                    "before": {"type": "integer", "minimum": 0, "maximum": MAX_HISTORY_WINDOW},
+                    "after": {"type": "integer", "minimum": 0, "maximum": MAX_HISTORY_WINDOW},
                     "char_offset": {"type": "integer", "minimum": 0},
-                    "max_chars": {"type": "integer", "minimum": 1},
+                    "max_chars": {"type": "integer", "minimum": 1, "maximum": MAX_READ_CHARS},
                     "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT}
                 },
                 "additionalProperties": false
             })),
         )
         .with_description(
-            "Read one thread's logical history read-only with the shared history filter (tombstones readable).",
+            "Read one thread's logical history around an anchor message/turn with before/after context and message-id paging (read-only; only the current thread or threads linked by active memory evidence are readable; tombstones readable).",
         )
         .with_waitability(Waitability::NonWaitable)
     }
@@ -220,12 +209,11 @@ impl MemoryTools {
             Self::spec_list(),
             Self::spec_read(),
             Self::spec_search(),
-            Self::spec_search_journal(),
             Self::spec_read_history(),
         ]
     }
 
-    /// All five read-only tool names as a policy allow set.
+    /// All four read-only tool names as a policy allow set.
     pub fn read_only_tool_names() -> std::collections::BTreeSet<ToolName> {
         MEMORY_TOOL_NAMES
             .iter()
@@ -245,7 +233,6 @@ impl MemoryTools {
             TOOL_MEMORY_LIST => self.memory_list(args, ctx),
             TOOL_MEMORY_READ => self.memory_read(args, ctx),
             TOOL_MEMORY_SEARCH => self.memory_search(args, ctx),
-            TOOL_MEMORY_SEARCH_JOURNAL => self.memory_search_journal(args),
             TOOL_MEMORY_READ_HISTORY => self.memory_read_history(args, ctx),
             _ => Err(ToolFailure::new("unknown_tool", "unknown memory tool")),
         }
@@ -559,115 +546,27 @@ impl MemoryTools {
         }))
     }
 
-    fn memory_search_journal(&self, mut args: Args) -> Result<Value, ToolFailure> {
-        args.allow(&[
-            "query",
-            "date_from",
-            "date_to",
-            "thread_id",
-            "turn_id",
-            "limit",
-        ])?;
-        let query = args.opt_str("query")?.map(|text| text.to_lowercase());
-        let date_from = args.opt_str("date_from")?;
-        let date_to = args.opt_str("date_to")?;
-        if let Some(date) = &date_from
-            && !crate::memory::model::is_valid_date(date)
-        {
-            return Err(ToolFailure::new("invalid_request", "invalid date_from"));
-        }
-        if let Some(date) = &date_to
-            && !crate::memory::model::is_valid_date(date)
-        {
-            return Err(ToolFailure::new("invalid_request", "invalid date_to"));
-        }
-        if let (Some(from), Some(to)) = (&date_from, &date_to)
-            && from > to
-        {
-            return Err(ToolFailure::new(
-                "invalid_request",
-                "date_from must not exceed date_to",
-            ));
-        }
-        let thread_filter = match args.opt_str("thread_id")? {
-            Some(text) => Some(parse_thread_id(&text)?),
-            None => None,
-        };
-        let turn_filter = match args.opt_str("turn_id")? {
-            Some(text) => Some(parse_turn_id(&text)?),
-            None => None,
-        };
-        let limit = parse_limit(args.opt_u64("limit")?)?;
-        let snapshot = self.view.snapshot();
-        if !snapshot.is_available() {
-            return Err(ToolFailure::new(
-                "unavailable",
-                "memory store is unavailable",
-            ));
-        }
-        let mut hits: Vec<Value> = Vec::new();
-        let mut overflow = false;
-        let scan = journal::visit_journal(
-            self.view.memory_root(),
-            date_from.as_deref(),
-            date_to.as_deref(),
-            |line| {
-                if let Some(thread_filter) = &thread_filter
-                    && &line.thread_id != thread_filter
-                {
-                    return true;
-                }
-                if let Some(turn_filter) = &turn_filter
-                    && &line.root_turn_id != turn_filter
-                    && !line.turn_ids.contains(turn_filter)
-                {
-                    return true;
-                }
-                if let Some(query) = &query
-                    && !query.is_empty()
-                    && !line.summary.to_lowercase().contains(query)
-                {
-                    return true;
-                }
-                if hits.len() == limit {
-                    overflow = true;
-                    return false;
-                }
-                hits.push(journal_hit_json(line));
-                true
-            },
-        )
-        .map_err(|error| ToolFailure::new("unavailable", error.to_string()))?;
-        Ok(json!({
-            "items": hits,
-            "returned": hits.len(),
-            "limit": limit,
-            "has_more": overflow,
-            "scan": {
-                "date_from": scan.first_date,
-                "date_to": scan.last_date,
-                "files_scanned": scan.files_scanned,
-                "lines_scanned": scan.lines_scanned,
-                "malformed_lines": scan.malformed_lines,
-                "complete": !scan.stopped_early,
-            }
-        }))
-    }
-
     fn memory_read_history(&self, mut args: Args, ctx: &TaskContext) -> Result<Value, ToolFailure> {
         args.allow(&[
             "thread_id",
             "turn_id",
             "message_id",
             "after_message_id",
+            "before_message_id",
+            "before",
+            "after",
             "char_offset",
             "max_chars",
             "limit",
         ])?;
-        let thread_text = args
-            .required_str("thread_id")?
-            .ok_or_else(|| ToolFailure::new("invalid_request", "thread_id is required"))?;
-        let thread_id = parse_thread_id(&thread_text)?;
+        let (thread_id, is_current) = match args.opt_str("thread_id")?.as_deref() {
+            None | Some("") | Some("current") => (ctx.thread_id.clone(), true),
+            Some(text) => {
+                let thread_id = parse_thread_id(text)?;
+                let is_current = thread_id == ctx.thread_id;
+                (thread_id, is_current)
+            }
+        };
         let turn_id = match args.opt_str("turn_id")? {
             Some(text) => Some(parse_turn_id(&text)?),
             None => None,
@@ -679,6 +578,42 @@ impl MemoryTools {
         let after_message_id = match args.opt_str("after_message_id")? {
             Some(text) => Some(parse_message_id(&text)?),
             None => None,
+        };
+        let before_message_id = match args.opt_str("before_message_id")? {
+            Some(text) => Some(parse_message_id(&text)?),
+            None => None,
+        };
+        let anchor_count = [
+            turn_id.is_some(),
+            message_id.is_some(),
+            after_message_id.is_some(),
+            before_message_id.is_some(),
+        ]
+        .iter()
+        .filter(|present| **present)
+        .count();
+        if anchor_count > 1 {
+            return Err(ToolFailure::new(
+                "invalid_request",
+                "at most one of turn_id, message_id, after_message_id, before_message_id may be given",
+            ));
+        }
+        let before_arg = parse_history_window(args.opt_u64("before")?, "before")?;
+        let after_arg = parse_history_window(args.opt_u64("after")?, "after")?;
+        let paging_mode = after_message_id.is_some() || before_message_id.is_some();
+        if paging_mode && (before_arg.is_some() || after_arg.is_some()) {
+            return Err(ToolFailure::new(
+                "invalid_request",
+                "before/after are only valid with an anchor or the default latest window",
+            ));
+        }
+        let (before, after) = if paging_mode {
+            (None, None)
+        } else {
+            (
+                Some(before_arg.unwrap_or(DEFAULT_HISTORY_BEFORE)),
+                Some(after_arg.unwrap_or(DEFAULT_HISTORY_AFTER)),
+            )
         };
         let char_offset = parse_offset(args.opt_u64("char_offset")?)?;
         let max_chars = match args.opt_u64("max_chars")? {
@@ -694,29 +629,52 @@ impl MemoryTools {
             None => Some(DEFAULT_READ_CHARS),
         };
         let limit = parse_limit(args.opt_u64("limit")?)?;
-        let history = self
-            .history
-            .thread_history(&ctx.bot_id, &thread_id)
-            .map_err(|error| match error {
-                HistoryPortError::NotFound => {
-                    ToolFailure::new("not_found", "history target not found")
-                }
-                HistoryPortError::Forbidden => {
-                    ToolFailure::new("forbidden", "history access denied")
-                }
-                HistoryPortError::Unavailable(_) => {
-                    ToolFailure::new("unavailable", "history is unavailable")
-                }
-            })?;
+
+        let history = if is_current {
+            self.history
+                .thread_history(&ctx.bot_id, &thread_id)
+                .map_err(map_current_history_error)?
+        } else {
+            let evidence = self.authorized_history_evidence()?;
+            if evidence.is_empty() {
+                return Err(history_not_accessible());
+            }
+            if let Some(message_id) = &message_id
+                && !evidence.contains(message_id.as_str())
+            {
+                return Err(history_not_accessible());
+            }
+            if let Some(turn_id) = &turn_id
+                && !evidence.contains(turn_id.as_str())
+            {
+                return Err(history_not_accessible());
+            }
+            let history = self
+                .history
+                .thread_history(&ctx.bot_id, &thread_id)
+                .map_err(map_non_current_history_error)?;
+            if !history_links_evidence(&history, &evidence) {
+                return Err(history_not_accessible());
+            }
+            history
+        };
         let query = HistoryQuery {
             after_message_id,
+            before_message_id,
             message_id,
             turn_id,
+            before,
+            after,
             char_offset,
             max_chars,
             limit: Some(limit),
         };
-        let page = filter_history(&history, &query);
+        let mut page = filter_history(&history, &query);
+        for message in &mut page.messages {
+            if message.thread_id != thread_id {
+                *message = message.with_thread_id(thread_id.clone());
+            }
+        }
         let page_value = serde_json::to_value(&page)
             .map_err(|_| ToolFailure::new("unavailable", "history serialization failed"))?;
         let mut object = match page_value {
@@ -733,6 +691,28 @@ impl MemoryTools {
             Value::String(thread_id.as_str().to_owned()),
         );
         Ok(Value::Object(object))
+    }
+
+    fn authorized_history_evidence(&self) -> Result<BTreeSet<String>, ToolFailure> {
+        let snapshot = self.view.snapshot();
+        if !snapshot.is_available() {
+            return Err(ToolFailure::new(
+                "unavailable",
+                "memory store is unavailable",
+            ));
+        }
+        let mut evidence = BTreeSet::new();
+        for page in snapshot.pages().values() {
+            if page.degraded {
+                continue;
+            }
+            for entry in &page.entries {
+                if entry.status == EntryStatus::Active {
+                    evidence.extend(entry.evidence.iter().cloned());
+                }
+            }
+        }
+        Ok(evidence)
     }
 
     fn load_page(&self, path: &PagePath) -> Result<Option<Page>, ToolFailure> {
@@ -927,6 +907,69 @@ fn parse_offset(value: Option<u64>) -> Result<usize, ToolFailure> {
     }
 }
 
+fn parse_history_window(value: Option<u64>, name: &str) -> Result<Option<usize>, ToolFailure> {
+    match value {
+        None => Ok(None),
+        Some(value) if value <= MAX_HISTORY_WINDOW as u64 => Ok(Some(value as usize)),
+        Some(_) => Err(ToolFailure::new(
+            "invalid_request",
+            format!("{name} must be within 0..={MAX_HISTORY_WINDOW}"),
+        )),
+    }
+}
+
+fn history_not_accessible() -> ToolFailure {
+    ToolFailure::new("forbidden", "history target is not accessible")
+}
+
+fn map_current_history_error(error: HistoryPortError) -> ToolFailure {
+    match error {
+        HistoryPortError::NotFound => ToolFailure::new("not_found", "history target not found"),
+        HistoryPortError::Forbidden => ToolFailure::new("forbidden", "history access denied"),
+        HistoryPortError::Unavailable(_) => {
+            ToolFailure::new("unavailable", "history is unavailable")
+        }
+    }
+}
+
+fn map_non_current_history_error(error: HistoryPortError) -> ToolFailure {
+    match error {
+        HistoryPortError::NotFound | HistoryPortError::Forbidden => history_not_accessible(),
+        HistoryPortError::Unavailable(_) => {
+            ToolFailure::new("unavailable", "history is unavailable")
+        }
+    }
+}
+
+fn history_links_evidence(history: &LogicalHistory, evidence: &BTreeSet<String>) -> bool {
+    if history
+        .iter_messages()
+        .any(|message| evidence.contains(message.id.as_str()))
+    {
+        return true;
+    }
+    history.iter_events().any(|event| {
+        event_turn_id(&event.payload).is_some_and(|turn_id| evidence.contains(turn_id.as_str()))
+    })
+}
+
+fn event_turn_id(payload: &EventPayload) -> Option<&TurnId> {
+    match payload {
+        EventPayload::ModelRequested(payload) => Some(&payload.turn_id),
+        EventPayload::ModelResponded(payload) => Some(&payload.turn_id),
+        EventPayload::ModelFailed(payload) => Some(&payload.turn_id),
+        EventPayload::StepCheckpointed(payload) => Some(&payload.turn_id),
+        EventPayload::ToolCallStarted(payload) => Some(&payload.turn_id),
+        EventPayload::JobStarted(payload) => Some(&payload.turn_id),
+        EventPayload::TurnStarted(payload) => Some(&payload.turn_id),
+        EventPayload::TurnBlockStarted(payload) => Some(&payload.turn_id),
+        EventPayload::TurnTextDelta(payload) => Some(&payload.turn_id),
+        EventPayload::TurnCompleted(payload) => Some(&payload.turn_id),
+        EventPayload::TurnFailed(payload) => Some(&payload.turn_id),
+        _ => None,
+    }
+}
+
 fn parse_thread_id(text: &str) -> Result<ThreadId, ToolFailure> {
     ThreadId::parse(text).map_err(|_| ToolFailure::new("invalid_request", "invalid thread id"))
 }
@@ -1002,30 +1045,6 @@ fn render_entry_text(page: &PagePath, entry: &Entry) -> String {
     }
     text.push_str(&format!("summary: {}\n\n{}", entry.summary(), entry.body));
     text
-}
-
-fn journal_hit_json(line: &journal::JournalLine) -> Value {
-    let outcome = match line.outcome {
-        agos_domain::TurnOutcome::Completed => "completed",
-        agos_domain::TurnOutcome::Failed => "failed",
-        agos_domain::TurnOutcome::Cancelled => "cancelled",
-    };
-    json!({
-        "ref": format!("journal:{}:{}", line.date, line.root_turn_id),
-        "date": line.date,
-        "ts_ms": line.ts_ms,
-        "thread_id": line.thread_id.as_str(),
-        "root_turn_id": line.root_turn_id.as_str(),
-        "turn_ids": line.turn_ids.iter().map(|id| id.as_str()).collect::<Vec<_>>(),
-        "outcome": outcome,
-        "trigger_message_id": line.trigger_message_id.as_str(),
-        "reply_message_id": line.reply_message_id.as_ref().map(|id| id.as_str()),
-        "message_ids": line.message_ids.iter().map(|id| id.as_str()).collect::<Vec<_>>(),
-        "tool_call_ids": line.tool_call_ids.iter().map(|id| id.as_str()).collect::<Vec<_>>(),
-        "summary": line.summary,
-        "evidence": line.evidence,
-        "prompt_version": line.prompt_version,
-    })
 }
 
 fn json_value(value: Value) -> JsonValue {

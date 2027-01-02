@@ -888,6 +888,7 @@ fn recall_and_collector_forks_share_source_prefix_with_tail_only_permission_inv_
     );
 
     for fork_input in recall_inputs.iter().chain(collect_inputs.iter()) {
+        assert_eq!(fork_input.tool_names().len(), 4);
         let note = fork_input
             .tail_blocks()
             .iter()
@@ -1149,11 +1150,12 @@ fn user_fork_cache_prefix_system_tools_shared_history_invariant_inv_mod_5() {
         "static system sections are identical across User threads"
     );
     assert_eq!(source_follow.tool_names(), fork_first.tool_names());
+    assert_eq!(source_follow.tool_names().len(), 4);
+    assert_eq!(fork_first.tool_names().len(), 4);
     for tool in [
         "memory_list",
         "memory_read",
         "memory_search",
-        "memory_search_journal",
         "memory_read_history",
     ] {
         assert!(

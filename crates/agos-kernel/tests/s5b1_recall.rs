@@ -117,7 +117,7 @@ fn inv_mem_15_recall_success_injects_authoritative_context_and_internal_tasks_st
     assert!(!content.contains("model summary"));
 
     // Recall task input carries full instruction, static index, trigger text,
-    // fence, contract, and only the five read-only tools.
+    // fence, contract, and only the four read-only tools.
     let recall_inputs = bg.inputs("recall");
     let recall = &recall_inputs[0];
     let recall_text = input_full_text(recall);
@@ -144,7 +144,11 @@ fn inv_mem_15_recall_success_injects_authoritative_context_and_internal_tasks_st
         .iter()
         .find(|block| block.marker.as_str() == TOOL_PERMISSION_MARKER)
         .expect("recall tail permission note");
-    assert!(recall_perm.content.contains("allowed tools: memory_list, memory_read, memory_read_history, memory_search, memory_search_journal"));
+    assert!(
+        recall_perm.content.contains(
+            "allowed tools: memory_list, memory_read, memory_read_history, memory_search"
+        )
+    );
     assert!(recall_perm.content.contains("forbidden tools: fake_echo"));
     let mut tools = recall.tool_names();
     tools.sort();
@@ -156,7 +160,6 @@ fn inv_mem_15_recall_success_injects_authoritative_context_and_internal_tasks_st
             "memory_read",
             "memory_read_history",
             "memory_search",
-            "memory_search_journal",
         ]
     );
 
@@ -195,7 +198,6 @@ fn inv_mem_15_recall_success_injects_authoritative_context_and_internal_tasks_st
             "memory_read",
             "memory_read_history",
             "memory_search",
-            "memory_search_journal",
         ]
     );
     // Injection happens only in the trailing context block, never canonical history.

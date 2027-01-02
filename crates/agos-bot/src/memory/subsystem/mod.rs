@@ -191,7 +191,7 @@ impl MemorySubsystem {
         })]
     }
 
-    /// Tool hook bundle exposing the five read-only memory tools.
+    /// Tool hook bundle exposing the four read-only memory tools.
     pub fn tool_hooks(&self) -> Vec<Arc<dyn ToolSource>> {
         vec![Arc::new(MemoryToolHook {
             inner: Arc::clone(&self.inner),

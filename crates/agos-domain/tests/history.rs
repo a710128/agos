@@ -394,6 +394,204 @@ fn filter_history_turn_scope_uses_turn_events() {
 }
 
 #[test]
+fn filter_history_anchor_windows_turn_context_and_backward_paging_inv_mem_19() {
+    // INV-MEM-19: the single pure filter_history provides around-anchor
+    // context windows, turn anchors with context across turns/segments,
+    // directional paging flags, and non-truncating character windows.
+    let g = generator();
+    let thread_id = g.next_thread_id();
+    let bot_id = g.next_bot_id();
+    let texts = ["m0", "m1", "m2", "m3", "m4"];
+    let messages: Vec<Message> = texts
+        .iter()
+        .map(|text| text_message(&g, &thread_id, text))
+        .collect();
+    let ids: Vec<MessageId> = messages.iter().map(|m| m.id.clone()).collect();
+    let turn_id = g.next_turn_id();
+    let root = Arc::new(HistorySegment::new(
+        g.next_segment_id(),
+        thread_id.clone(),
+        None,
+        vec![appended_event(&g, &thread_id, &messages[0])],
+        vec![messages[0].clone(), messages[1].clone()],
+    ));
+    let child = HistorySegment::append_child(
+        &root,
+        g.next_segment_id(),
+        thread_id.clone(),
+        vec![
+            appended_event(&g, &thread_id, &messages[2]),
+            EventEnvelope::for_thread(
+                bot_id,
+                thread_id.clone(),
+                Timestamp::from_unix_millis(7),
+                EventPayload::ModelRequested(ModelRequestedPayload {
+                    turn_id: turn_id.clone(),
+                    trigger_message_id: messages[2].id.clone(),
+                    reply_message_id: messages[3].id.clone(),
+                    message_ids: vec![messages[2].id.clone()],
+                }),
+            ),
+            appended_event(&g, &thread_id, &messages[3]),
+            appended_event(&g, &thread_id, &messages[4]),
+        ],
+        vec![
+            messages[2].clone(),
+            messages[3].clone(),
+            messages[4].clone(),
+        ],
+    );
+    let history = LogicalHistory::from_segment(child);
+
+    let middle = filter_history(
+        &history,
+        &HistoryQuery {
+            message_id: Some(ids[1].clone()),
+            before: Some(2),
+            after: Some(1),
+            ..HistoryQuery::default()
+        },
+    );
+    assert_eq!(
+        middle
+            .messages
+            .iter()
+            .map(|m| m.id.clone())
+            .collect::<Vec<_>>(),
+        ids[0..3].to_vec()
+    );
+    assert!(!middle.has_more_before);
+    assert!(middle.has_more_after);
+    assert!(middle.has_more);
+    assert!(middle.prev_before_message_id.is_none());
+    assert_eq!(middle.next_after_message_id, Some(ids[2].clone()));
+
+    let tail = filter_history(
+        &history,
+        &HistoryQuery {
+            message_id: Some(ids[4].clone()),
+            before: Some(1),
+            after: Some(2),
+            ..HistoryQuery::default()
+        },
+    );
+    assert_eq!(
+        tail.messages
+            .iter()
+            .map(|m| m.id.clone())
+            .collect::<Vec<_>>(),
+        ids[3..5].to_vec()
+    );
+    assert!(tail.has_more_before);
+    assert!(!tail.has_more_after);
+    assert_eq!(tail.prev_before_message_id, Some(ids[3].clone()));
+
+    let single = filter_history(
+        &history,
+        &HistoryQuery {
+            message_id: Some(ids[2].clone()),
+            before: Some(0),
+            after: Some(0),
+            ..HistoryQuery::default()
+        },
+    );
+    assert_eq!(single.messages.len(), 1);
+    assert_eq!(single.messages[0].id, ids[2]);
+    assert!(single.has_more_before);
+    assert!(single.has_more_after);
+
+    let latest = filter_history(
+        &history,
+        &HistoryQuery {
+            before: Some(1),
+            after: Some(5),
+            ..HistoryQuery::default()
+        },
+    );
+    assert_eq!(
+        latest
+            .messages
+            .iter()
+            .map(|m| m.id.clone())
+            .collect::<Vec<_>>(),
+        ids[3..5].to_vec()
+    );
+    assert!(latest.has_more_before);
+    assert!(!latest.has_more_after);
+
+    let turn_context = filter_history(
+        &history,
+        &HistoryQuery {
+            turn_id: Some(turn_id),
+            before: Some(1),
+            after: Some(1),
+            ..HistoryQuery::default()
+        },
+    );
+    assert_eq!(
+        turn_context
+            .messages
+            .iter()
+            .map(|m| m.id.clone())
+            .collect::<Vec<_>>(),
+        ids[1..5].to_vec()
+    );
+    assert!(turn_context.has_more_before);
+    assert!(!turn_context.has_more_after);
+
+    let backward = filter_history(
+        &history,
+        &HistoryQuery {
+            before_message_id: Some(ids[3].clone()),
+            limit: Some(2),
+            ..HistoryQuery::default()
+        },
+    );
+    assert_eq!(
+        backward
+            .messages
+            .iter()
+            .map(|m| m.id.clone())
+            .collect::<Vec<_>>(),
+        ids[1..3].to_vec()
+    );
+    assert!(backward.has_more_before);
+    assert!(backward.has_more_after);
+    assert_eq!(backward.prev_before_message_id, Some(ids[1].clone()));
+    assert_eq!(backward.next_after_message_id, Some(ids[2].clone()));
+
+    let missing = filter_history(
+        &history,
+        &HistoryQuery {
+            message_id: Some(g.next_message_id()),
+            before: Some(1),
+            after: Some(1),
+            ..HistoryQuery::default()
+        },
+    );
+    assert!(missing.messages.is_empty());
+    assert!(!missing.has_more_before);
+    assert!(!missing.has_more_after);
+
+    let chars = filter_history(
+        &history,
+        &HistoryQuery {
+            message_id: Some(ids[1].clone()),
+            before: Some(0),
+            after: Some(1),
+            char_offset: 1,
+            max_chars: Some(4),
+            ..HistoryQuery::default()
+        },
+    );
+    assert_eq!(chars.messages.len(), 2);
+    assert_eq!(chars.text, "1\nm2");
+    assert_eq!(chars.char_offset, 1);
+    assert_eq!(chars.total_chars, 5);
+    assert_eq!(chars.next_char_offset, None);
+}
+
+#[test]
 fn with_thread_id_returns_lazy_view_without_mutating_original() {
     let g = generator();
     let source_thread = g.next_thread_id();

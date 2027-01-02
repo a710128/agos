@@ -3,13 +3,13 @@
 //! Spec: docs/architecture/memory-retrieval.md
 
 /// Version token for the usage prompt asset.
-pub const USAGE_PROMPT_VERSION: &str = "usage@5";
+pub const USAGE_PROMPT_VERSION: &str = "usage@6";
 /// Version token for the recall prompt asset.
 pub const RECALL_PROMPT_VERSION: &str = "recall@2";
 /// Version token for the collector prompt asset.
 pub const COLLECT_PROMPT_VERSION: &str = "collect@2";
 /// Version token for the tidy prompt asset.
-pub const TIDY_PROMPT_VERSION: &str = "tidy@2";
+pub const TIDY_PROMPT_VERSION: &str = "tidy@3";
 
 /// Compiled-in memory usage prompt included in the injected context block.
 pub const USAGE_PROMPT: &str = include_str!("prompts/usage.md");

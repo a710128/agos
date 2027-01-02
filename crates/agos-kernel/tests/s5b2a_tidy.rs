@@ -154,7 +154,7 @@ fn inv_mem_17_2_tidy_full_run_units_commit_layout_and_watermark() {
             1,
             "tidy instruction must appear exactly once"
         );
-        assert!(all.contains("task_version: tidy@2"), "{all}");
+        assert!(all.contains("task_version: tidy@3"), "{all}");
         assert!(all.contains("<data_instruction_fence>"));
         let mut tools = input.tool_names();
         tools.sort();
@@ -164,8 +164,7 @@ fn inv_mem_17_2_tidy_full_run_units_commit_layout_and_watermark() {
                 "memory_list",
                 "memory_read",
                 "memory_read_history",
-                "memory_search",
-                "memory_search_journal"
+                "memory_search"
             ]
         );
         assert!(

@@ -11,11 +11,10 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-const MEMORY_TOOL_NAMES: [&str; 5] = [
+const MEMORY_TOOL_NAMES: [&str; 4] = [
     "memory_list",
     "memory_read",
     "memory_search",
-    "memory_search_journal",
     "memory_read_history",
 ];
 

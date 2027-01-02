@@ -89,9 +89,9 @@ pub struct TaskSpec {                      // 内部任务线程的唯一申请�
 
 | 任务/形态 | 来源 | ownership | durability | priority | 说明 |
 |---|---|---|---|---|---|
-| recall | ForkFrom 源（首请求前捕获点） | SourceSubthread | Ephemeral | EqualSource | Full 缓存兼容 fork；继承源 system/tools/model/driver/options；dispatch 只允许 5 个 memory 只读工具 + tail 提示 |
-| collector | ForkFrom 源（root-turn 结束点捕获 `ForkPoint`，恢复 pending 回退普通 ForkFrom） | BotRootDetached | Ephemeral | LowFloor(200) | Full 缓存兼容 fork；继承源 system/tools/model/driver/options；dispatch 只允许 5 个 memory 只读工具 + tail 提示 |
-| tidy | Fresh（非 fork） | BotRootDetached | Ephemeral | LowFloor(200) | 独立后台整理任务；不共享/不要求源缓存前缀；dispatch 只允许 5 个 memory 只读工具 + tail 提示 |
+| recall | ForkFrom 源（首请求前捕获点） | SourceSubthread | Ephemeral | EqualSource | Full 缓存兼容 fork；继承源 system/tools/model/driver/options；dispatch 只允许 4 个 memory 只读工具 + tail 提示 |
+| collector | ForkFrom 源（root-turn 结束点捕获 `ForkPoint`，恢复 pending 回退普通 ForkFrom） | BotRootDetached | Ephemeral | LowFloor(200) | Full 缓存兼容 fork；继承源 system/tools/model/driver/options；dispatch 只允许 4 个 memory 只读工具 + tail 提示 |
+| tidy | Fresh（非 fork） | BotRootDetached | Ephemeral | LowFloor(200) | 独立后台整理任务；不共享/不要求源缓存前缀；dispatch 只允许 4 个 memory 只读工具 + tail 提示 |
 | subagent | Fresh（非 fork） | BotRootDetached | Ephemeral | EqualSource | 独立 Automated Thread，自有上下文/system/tools；非 ForkFrom |
 
 - ephemeral 不挂 storage 订阅、零持久行、不进恢复、重启即消失；visibility `Public|Internal` 由 durability/task_tag 派生（Internal 协议一律 `not_found`，见 [`protocol.md`](protocol.md)）。

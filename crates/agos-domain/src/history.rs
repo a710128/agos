@@ -138,6 +138,15 @@ pub struct HistoryQuery {
     /// Maximum messages returned in the page.
     #[serde(default)]
     pub limit: Option<usize>,
+    /// Number of messages before the anchor included in an around-anchor window.
+    #[serde(default)]
+    pub before: Option<usize>,
+    /// Number of messages after the anchor included in an around-anchor window.
+    #[serde(default)]
+    pub after: Option<usize>,
+    /// Return the messages strictly before this identifier (backward paging anchor).
+    #[serde(default)]
+    pub before_message_id: Option<MessageId>,
 }
 
 /// Result page of [`filter_history`].
@@ -145,10 +154,19 @@ pub struct HistoryQuery {
 pub struct HistoryPage {
     /// Selected messages in logical order.
     pub messages: Vec<Message>,
-    /// Whether additional messages remain after this page.
+    /// Whether additional messages remain after this page (`has_more_after` alias).
     pub has_more: bool,
-    /// Last returned message identifier when more messages remain.
+    /// Whether additional messages exist before this page.
+    #[serde(default)]
+    pub has_more_before: bool,
+    /// Whether additional messages exist after this page.
+    #[serde(default)]
+    pub has_more_after: bool,
+    /// Last returned message identifier when more messages remain after this page.
     pub next_after_message_id: Option<MessageId>,
+    /// First returned message identifier when more messages exist before this page.
+    #[serde(default)]
+    pub prev_before_message_id: Option<MessageId>,
     /// Effective character offset used for `text`.
     pub char_offset: usize,
     /// Total character count of the selected messages' text fragments.
@@ -297,50 +315,157 @@ fn turn_scoped_message_ids(history: &LogicalHistory, turn_id: &TurnId) -> BTreeS
 
 /// The single pure filtering/pagination/character-window function over logical history.
 ///
-/// Bot and permission checks belong to the caller. `turn_id` restricts messages
-/// to those associated with turn-scoped events (model.requested/responded/failed,
-/// step.checkpointed, tool.call.started, job.started); `message_id` restricts to
-/// one message; `after_message_id` skips through that message in logical order;
-/// `limit` bounds the messages; `char_offset`/`max_chars` window the newline-joined
-/// text fragments of the selected messages.
+/// Bot and permission checks belong to the caller. With `before`/`after` both
+/// `None` the legacy behavior is preserved: `turn_id` restricts messages to
+/// those associated with turn-scoped events (model.requested/responded/failed,
+/// step.checkpointed, tool.call.started, job.started), `message_id` restricts to
+/// one message, `after_message_id` skips through that message in logical order,
+/// and `limit` takes the first page messages. When either `before` or `after` is
+/// `Some`, `filter_history` runs an around-anchor window: `message_id` or
+/// `turn_id` selects the anchor span, a missing anchor selects the latest
+/// message, `before`/`after` extend the window by messages on each side, and
+/// `limit` caps the returned window from its start. `before_message_id` pages
+/// backward with at most `limit` messages strictly before the paging anchor.
+/// `has_more_before`/`has_more_after` describe both directions; the paging
+/// boundary message ids hold the edges for the next call.
+/// `char_offset`/`max_chars` window the newline-joined text fragments of the
+/// selected messages without truncating the message entries themselves.
 pub fn filter_history(history: &LogicalHistory, query: &HistoryQuery) -> HistoryPage {
+    let all: Vec<&Message> = history.iter_messages().collect();
     let turn_ids = query
         .turn_id
         .as_ref()
         .map(|turn_id| turn_scoped_message_ids(history, turn_id));
-    let mut selected: Vec<&Message> = history
-        .iter_messages()
-        .filter(|message| {
-            turn_ids
-                .as_ref()
-                .is_none_or(|ids| ids.contains(&message.id))
-        })
-        .collect();
+    let windowed = query.before.is_some() || query.after.is_some();
 
-    if let Some(message_id) = &query.message_id {
-        selected.retain(|message| &message.id == message_id);
-    }
-    if let Some(after_message_id) = &query.after_message_id {
-        match selected
+    let mut messages: Vec<Message> = Vec::new();
+    let mut has_more = false;
+    let mut has_more_before = false;
+    let mut has_more_after = false;
+    let mut next_after_message_id = None;
+    let mut prev_before_message_id = None;
+
+    if let Some(before_message_id) = &query.before_message_id {
+        if let Some(anchor_index) = all
             .iter()
-            .position(|message| &message.id == after_message_id)
+            .position(|message| &message.id == before_message_id)
         {
-            Some(index) => {
-                selected.drain(..=index);
+            let limit = query.limit.unwrap_or(usize::MAX);
+            let start = anchor_index.saturating_sub(limit);
+            messages = all[start..anchor_index]
+                .iter()
+                .map(|message| (*message).clone())
+                .collect();
+            has_more_before = start > 0;
+            has_more_after = anchor_index < all.len();
+            has_more = has_more_after;
+            if has_more_before {
+                prev_before_message_id = messages.first().map(|message| message.id.clone());
             }
-            None => selected.clear(),
+            if has_more_after {
+                next_after_message_id = messages.last().map(|message| message.id.clone());
+            }
         }
+    } else if windowed {
+        let before = query.before.unwrap_or(0);
+        let after = query.after.unwrap_or(0);
+        let anchor_range = if let Some(message_id) = &query.message_id {
+            all.iter()
+                .position(|message| &message.id == message_id)
+                .map(|index| (index, index))
+        } else if query.turn_id.is_some() {
+            let mut indices = all.iter().enumerate().filter_map(|(index, message)| {
+                turn_ids
+                    .as_ref()
+                    .is_some_and(|ids| ids.contains(&message.id))
+                    .then_some(index)
+            });
+            let first = indices.next();
+            first.map(|first| {
+                let mut last = first;
+                for index in indices {
+                    last = index;
+                }
+                (first, last)
+            })
+        } else if let Some(after_message_id) = &query.after_message_id {
+            all.iter()
+                .position(|message| &message.id == after_message_id)
+                .map(|index| (index, index))
+        } else if all.is_empty() {
+            None
+        } else {
+            let last = all.len() - 1;
+            Some((last, last))
+        };
+
+        if let Some((anchor_start, anchor_end)) = anchor_range {
+            let start = anchor_start.saturating_sub(before);
+            let end = anchor_end
+                .saturating_add(1)
+                .saturating_add(after)
+                .min(all.len());
+            let mut range = &all[start..end];
+            if let Some(limit) = query.limit
+                && range.len() > limit
+            {
+                range = &range[..limit];
+            }
+            if !range.is_empty() {
+                let last_index = start + range.len() - 1;
+                messages = range.iter().map(|message| (*message).clone()).collect();
+                has_more_before = start > 0;
+                has_more_after = last_index + 1 < all.len();
+                has_more = has_more_after;
+                if has_more_before {
+                    prev_before_message_id = messages.first().map(|message| message.id.clone());
+                }
+                if has_more_after {
+                    next_after_message_id = messages.last().map(|message| message.id.clone());
+                }
+            }
+        }
+    } else {
+        let mut selected: Vec<&Message> = all
+            .iter()
+            .copied()
+            .filter(|message| {
+                turn_ids
+                    .as_ref()
+                    .is_none_or(|ids| ids.contains(&message.id))
+            })
+            .collect();
+        if let Some(message_id) = &query.message_id {
+            selected.retain(|message| &message.id == message_id);
+        }
+        let mut removed_before = 0usize;
+        if let Some(after_message_id) = &query.after_message_id {
+            match selected
+                .iter()
+                .position(|message| &message.id == after_message_id)
+            {
+                Some(index) => {
+                    selected.drain(..=index);
+                    removed_before = index + 1;
+                }
+                None => selected.clear(),
+            }
+        }
+
+        let limit = query.limit.unwrap_or(usize::MAX);
+        has_more_after = selected.len() > limit;
+        has_more_before = removed_before > 0;
+        has_more = has_more_after;
+        let page_refs: Vec<&Message> = selected.into_iter().take(limit).collect();
+        if has_more_before {
+            prev_before_message_id = page_refs.first().map(|message| message.id.clone());
+        }
+        if has_more_after {
+            next_after_message_id = page_refs.last().map(|message| message.id.clone());
+        }
+        messages = page_refs.into_iter().cloned().collect();
     }
 
-    let limit = query.limit.unwrap_or(usize::MAX);
-    let has_more = selected.len() > limit;
-    let page_refs: Vec<&Message> = selected.into_iter().take(limit).collect();
-    let next_after_message_id = if has_more {
-        page_refs.last().map(|message| message.id.clone())
-    } else {
-        None
-    };
-    let messages: Vec<Message> = page_refs.into_iter().cloned().collect();
     let full_text = render_page_text(&messages);
     let total_chars = full_text.chars().count();
     let (text, char_offset, next_char_offset) =
@@ -349,7 +474,10 @@ pub fn filter_history(history: &LogicalHistory, query: &HistoryQuery) -> History
     HistoryPage {
         messages,
         has_more,
+        has_more_before,
+        has_more_after,
         next_after_message_id,
+        prev_before_message_id,
         char_offset,
         total_chars,
         next_char_offset,

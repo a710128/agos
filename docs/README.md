@@ -31,7 +31,7 @@
 | [`architecture/models.md`](architecture/models.md) | `ModelDriver` 边界、`agos-model`/`agos-model-rig` 划分、`ModelInput`/`ModelEvent`/`ModelError`/取消、Mock、投影与 `TailBlock`、归一化与指纹、真实驱动 |
 | [`architecture/tools.md`](architecture/tools.md) | `ToolSpec`/`ToolPolicy`、工具注册与单一 owner、派发与幂等、Job/wait/subagent、waitability、工具失效注记、fake 边界、只读服务适配器 |
 | [`architecture/memory-store.md`](architecture/memory-store.md) | `agos-bot` memory 模块的存储面：文件布局与格式、journal/state、单写者与原子提交、保护/版本/evidence、degraded 页、恢复与 fail-closed、`MemoryConfig`/`MemorySubsystem` |
-| [`architecture/memory-retrieval.md`](architecture/memory-retrieval.md) | 记忆启动序列与 journal 对账、recall、collector、tidy、上下文注入 `render_context`、5 个只读工具、prompt 资产与版本 |
+| [`architecture/memory-retrieval.md`](architecture/memory-retrieval.md) | 记忆启动序列与 journal 对账、recall、collector、tidy、上下文注入 `render_context`、4 个只读工具、prompt 资产与版本 |
 | [`architecture/protocol.md`](architecture/protocol.md) | JSON-RPC 2.0 + NDJSON 线格式、v0 方法表与错误码、UDS 与 EventHub、volatile 订阅与快照对账、Internal 过滤、组合历史、client/CLI 表面 |
 | [`architecture/repository.md`](architecture/repository.md) | workspace 与 15-crate 地图、L0/L1/L2 依赖矩阵与禁止边、类型/trait 唯一定义点、工具链与 MSRV、门禁脚本/xtask/CI |
 | [`architecture/testing.md`](architecture/testing.md) | 测试布局、确定性 Mock 与夹具、INV 引用规则、崩溃/恢复/性能/防作弊验证、检查命令与验收门槛 |

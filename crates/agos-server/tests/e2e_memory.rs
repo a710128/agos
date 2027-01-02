@@ -193,7 +193,6 @@ fn inv_mem_15_inv_mem_18_inv_ker_3_memory_coexists_with_tools_and_loop_survives_
         "memory_list",
         "memory_read",
         "memory_search",
-        "memory_search_journal",
         "memory_read_history",
     ] {
         assert!(
@@ -232,7 +231,9 @@ fn inv_mem_15_inv_mem_18_inv_ker_3_memory_coexists_with_tools_and_loop_survives_
             .iter()
             .find(|block| block.marker.as_str() == agos_thread::TOOL_PERMISSION_MARKER)
             .expect("internal fork tail permission note");
-        assert!(note.content.contains("allowed tools: memory_list, memory_read, memory_read_history, memory_search, memory_search_journal"));
+        assert!(note.content.contains(
+            "allowed tools: memory_list, memory_read, memory_read_history, memory_search"
+        ));
         assert!(note.content.contains("forbidden tools: fake_echo"));
         assert!(
             input
