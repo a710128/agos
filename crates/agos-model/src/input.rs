@@ -111,7 +111,7 @@ impl ModelOptions {
 ///
 /// Input carries canonical messages in chain order, neutral tool definitions,
 /// request options, ordered static system sections, and a cancellation token.
-/// Static system sections are request-only overlays; they are never canonical
+/// Static system sections are request-only prefixes; they are never canonical
 /// messages or thread history. IDs, thread ownership, timestamps, and other
 /// transport metadata remain on the canonical messages but are excluded from
 /// normalized JSON and fingerprints.

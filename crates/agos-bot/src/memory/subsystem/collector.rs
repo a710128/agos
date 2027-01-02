@@ -342,14 +342,25 @@ impl Inner {
             return;
         }
         let now = self.host.now();
-        let item = task_instruction_item(
+        let item = match task_instruction_item(
             self.host.ids().next_message_id(),
             TaskInstructionKind::Collect,
             COLLECT_PROMPT_VERSION,
             instruction,
             format!("collect:{}:{}", manifest.root_turn_id, now.as_unix_millis()),
             now,
-        );
+        ) {
+            Ok(item) => item,
+            Err(error) => {
+                self.fail_collect_task(
+                    bot_id,
+                    job_id,
+                    &task_thread,
+                    format!("task_instruction_failed: {error}"),
+                );
+                return;
+            }
+        };
         if let Err(error) = self
             .host
             .wake_thread(&task_thread, agos_thread::WakeInput::new(item))
@@ -588,7 +599,7 @@ impl Inner {
             self.cv.notify_all();
         }
         let now = self.host.now();
-        let item = correction_item(
+        let item = match correction_item(
             self.host.ids().next_message_id(),
             &error,
             CorrectionTaskRef {
@@ -599,7 +610,18 @@ impl Inner {
             corrections + 1,
             format!("collect:correction:{}:{}", job_id, corrections + 1),
             now,
-        );
+        ) {
+            Ok(item) => item,
+            Err(error) => {
+                self.park_job_with_task(
+                    bot_id,
+                    job_id,
+                    Some(task_thread.clone()),
+                    format!("correction_build_failed: {error}"),
+                );
+                return;
+            }
+        };
         if let Err(error) = self
             .host
             .wake_thread(task_thread, agos_thread::WakeInput::new(item))

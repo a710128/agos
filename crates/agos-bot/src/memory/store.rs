@@ -644,15 +644,21 @@ impl BotStore {
         let recovery_date = record_date_for_root(&memory_root, &pages);
         let mut records = loaded.records.clone();
         let mut continuous = loaded.continuous && loaded.error.is_none();
-        if continuous
-            && !records.is_empty()
-            && !changes::validate_history_digests(&records, summary_max_chars)
-        {
-            diagnostics.push("changes.corrupt: content_digest mismatch".to_owned());
-            continuous = false;
+        let mut history_diff_safe = true;
+        if continuous && !records.is_empty() {
+            match changes::history_digest_status(&records, summary_max_chars) {
+                changes::HistoryDigestStatus::Valid => {}
+                changes::HistoryDigestStatus::Gap => {
+                    history_diff_safe = false;
+                }
+                changes::HistoryDigestStatus::Invalid => {
+                    diagnostics.push("changes.corrupt: content_digest mismatch".to_owned());
+                    continuous = false;
+                    history_diff_safe = false;
+                }
+            }
         }
         let mut digest_matches = false;
-        let mut history_after_gap = false;
 
         if state_reset {
             let last_rev = records.last().map(|record| record.revision).unwrap_or(0);
@@ -680,7 +686,7 @@ impl BotStore {
             append_change_record_at_open(&memory_root, &record)?;
             if continuous {
                 records.push(record);
-                history_after_gap = true;
+                history_diff_safe = false;
                 digest_matches = true;
             }
             state.revision = new_revision;
@@ -712,7 +718,7 @@ impl BotStore {
                         );
                         append_change_record_at_open(&memory_root, &record)?;
                         records.push(record);
-                        history_after_gap = true;
+                        history_diff_safe = false;
                         state.revision = new_revision;
                         changed = true;
                         digest_matches = true;
@@ -794,7 +800,9 @@ impl BotStore {
                         state.revision = new_revision;
                         changed = true;
                         digest_matches = true;
-                        history_after_gap = is_gap;
+                        if is_gap {
+                            history_diff_safe = false;
+                        }
                         diagnostics.push(if is_gap {
                             format!("changes_gap: revision {new_revision}")
                         } else {
@@ -836,7 +844,7 @@ impl BotStore {
                     diagnostics.push(format!("changes_gap: revision {new_revision}"));
                 }
                 digest_matches = false;
-                history_after_gap = true;
+                history_diff_safe = false;
             }
         }
 
@@ -860,13 +868,13 @@ impl BotStore {
                 .as_ref()
                 .map(|bytes| memio::content_hash(bytes)),
         );
-        let _ = (history_after_gap, &loaded);
+        let _ = &loaded;
 
         let view = Arc::new(MemoryView::new(
             bot_id.clone(),
             state.revision,
             records.clone(),
-            continuous,
+            continuous && history_diff_safe,
             digest_matches,
             true,
             pages.clone(),
@@ -891,7 +899,7 @@ impl BotStore {
             view_handle,
             journal_index: None,
             change_records: records,
-            history_continuous: continuous,
+            history_continuous: continuous && history_diff_safe,
             history_digest_matches: digest_matches,
             config,
         })

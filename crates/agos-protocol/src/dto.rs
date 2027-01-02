@@ -143,6 +143,36 @@ pub struct ThreadGetResult {
     pub messages: Vec<Message>,
 }
 
+fn deserialize_tolerant_items<'de, T, D>(values: Vec<Value>) -> Result<Vec<T>, D::Error>
+where
+    T: serde::de::DeserializeOwned,
+    D: serde::Deserializer<'de>,
+{
+    let mut items = Vec::with_capacity(values.len());
+    for value in values {
+        match serde_json::from_value::<T>(value.clone()) {
+            Ok(item) => items.push(item),
+            Err(error) => {
+                let is_special_container = value
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .is_some_and(|content| {
+                        content.iter().any(|block| {
+                            block.get("type").and_then(Value::as_str) == Some("special")
+                        })
+                    });
+                if is_special_container {
+                    // Stable ignore: unknown special block kinds/fields/versions
+                    // are not reinterpreted as user text.
+                    continue;
+                }
+                return Err(<D::Error as serde::de::Error>::custom(error));
+            }
+        }
+    }
+    Ok(items)
+}
+
 impl<'de> Deserialize<'de> for ThreadGetResult {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -155,31 +185,9 @@ impl<'de> Deserialize<'de> for ThreadGetResult {
             messages: Vec<Value>,
         }
         let raw = Raw::deserialize(deserializer)?;
-        let mut messages = Vec::with_capacity(raw.messages.len());
-        for value in raw.messages {
-            match serde_json::from_value::<Message>(value.clone()) {
-                Ok(message) => messages.push(message),
-                Err(error) => {
-                    let is_special_message = value
-                        .get("content")
-                        .and_then(Value::as_array)
-                        .is_some_and(|content| {
-                            content.iter().any(|block| {
-                                block.get("type").and_then(Value::as_str) == Some("special")
-                            })
-                        });
-                    if is_special_message {
-                        // Stable ignore: unknown special block kinds/fields/versions
-                        // are not reinterpreted as user text.
-                        continue;
-                    }
-                    return Err(<D::Error as serde::de::Error>::custom(error));
-                }
-            }
-        }
         Ok(Self {
             thread: raw.thread,
-            messages,
+            messages: deserialize_tolerant_items::<Message, D>(raw.messages)?,
         })
     }
 }
@@ -402,10 +410,31 @@ pub struct ThreadInboxParams {
 }
 
 /// Result for `v0.thread.inbox`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// Deserialization is tolerant for clients: unknown special block kinds,
+/// payload fields, or format versions in pending inbox items are stably
+/// ignored rather than failing the whole response or becoming user text.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ThreadInboxResult {
     /// Pending inbox items in queue order.
     pub items: Vec<InboxItem>,
+}
+
+impl<'de> Deserialize<'de> for ThreadInboxResult {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Raw {
+            #[serde(default)]
+            items: Vec<Value>,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        Ok(Self {
+            items: deserialize_tolerant_items::<InboxItem, D>(raw.items)?,
+        })
+    }
 }
 
 /// Parameters for `v0.thread.inbox.cancel`.

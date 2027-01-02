@@ -7,6 +7,7 @@ use crate::memory::fs as memio;
 use crate::memory::model::{EntryId, EntryKind, EntryStatus, Page, PagePath, is_valid_date};
 use agos_domain::{
     MemoryChangeBlock, MemoryChangeEntry, MemoryChangeOp, MemoryChangePage, MemoryChangeTier,
+    sanitize_special_text,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -641,8 +642,9 @@ pub fn bounded_summary(text: &str, max_chars: usize) -> String {
     if single.is_empty() {
         return "unchanged".to_owned();
     }
+    let escaped = sanitize_special_text(&single);
     let limit = max_chars.clamp(1, MAX_CHANGE_SUMMARY_CHARS);
-    let truncated: String = single.chars().take(limit).collect();
+    let truncated: String = escaped.chars().take(limit).collect();
     truncated
 }
 
@@ -824,24 +826,44 @@ pub fn fold_logical_index(
     Some(index)
 }
 
-/// Verify the per-revision logical content digest chain. A semantic gap
-/// record stops verification (its interval is separately invalidated).
-pub fn validate_history_digests(records: &[ChangeRecord], summary_max_chars: usize) -> bool {
+/// Result of validating the per-revision logical content digest chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryDigestStatus {
+    /// All records verified without gaps.
+    Valid,
+    /// Prefix before a semantic gap record verified, but history cannot be
+    /// fully reconstructed across the gap for safe logical diffs.
+    Gap,
+    /// A record failed digest/schema validation.
+    Invalid,
+}
+
+/// Inspect the per-revision logical content digest chain.
+pub fn history_digest_status(
+    records: &[ChangeRecord],
+    summary_max_chars: usize,
+) -> HistoryDigestStatus {
     let Some(mut index) = seed_logical_index(summary_max_chars) else {
-        return false;
+        return HistoryDigestStatus::Invalid;
     };
     for record in records {
         if record.is_gap() {
-            return true;
+            return HistoryDigestStatus::Gap;
         }
         if !apply_record_to_index(&mut index, record) {
-            return false;
+            return HistoryDigestStatus::Invalid;
         }
         if logical_index_digest(&index) != record.content_digest {
-            return false;
+            return HistoryDigestStatus::Invalid;
         }
     }
-    true
+    HistoryDigestStatus::Valid
+}
+
+/// Verify the per-revision logical content digest chain; histories containing
+/// a semantic gap are not fully verifiable and return false.
+pub fn validate_history_digests(records: &[ChangeRecord], summary_max_chars: usize) -> bool {
+    history_digest_status(records, summary_max_chars) == HistoryDigestStatus::Valid
 }
 
 /// Generate a reconciliation record from an expected index and current index.
@@ -1405,6 +1427,9 @@ pub fn build_memory_change_block(
     };
     if !history_continuous || !digest_matches {
         return Some(invalidated("change history unavailable"));
+    }
+    if records.iter().any(|record| record.is_gap()) {
+        return Some(invalidated("semantic gap in change history"));
     }
     let expected = (to_revision - from_revision) as usize;
     let interval: Vec<&ChangeRecord> = records

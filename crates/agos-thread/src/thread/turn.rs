@@ -26,8 +26,8 @@ impl Thread {
     }
 
     /// Collect and append canonical special blocks required before the first
-    /// model request of a root turn (ToolPermissions fallback, ToolUnavailable,
-    /// change-only MemoryContext). Hooks run outside the state lock.
+    /// model request of a root turn (generic tool-permission fallback and hook
+    /// proposals). Hooks run outside the state lock.
     fn prepare_first_request_specials(self: &Arc<Self>) {
         let now = self.host.now();
         let preparation = {
@@ -95,24 +95,6 @@ impl Thread {
             }
         }
         if !history.is_empty() {
-            let trigger_is_restart = history.iter_messages().any(|message| {
-                message.id == root.trigger_message_id
-                    && special::is_special_kind(message, SpecialKind::RestartNotice)
-            });
-            let effective_root_trigger = if trigger_is_restart {
-                history
-                    .iter_events()
-                    .filter_map(|event| match &event.payload {
-                        EventPayload::TurnResumed(payload) => {
-                            Some(payload.trigger_message_id.clone())
-                        }
-                        _ => None,
-                    })
-                    .last()
-                    .unwrap_or_else(|| root.trigger_message_id.clone())
-            } else {
-                root.trigger_message_id.clone()
-            };
             let wake_ctx = WakeCtx {
                 bot_id: self.bot_id.clone(),
                 thread_id: self.id.clone(),
@@ -124,21 +106,12 @@ impl Thread {
                 delivered_message_ids: delivered_ids,
                 cursors,
             };
-            let allow_context = task_context_is_user_chat(&wake_ctx.task_context);
             let mut proposals = Vec::new();
             for hook in &hooks {
                 proposals
                     .extend(hook.special_proposals(&wake_ctx, SpecialBoundary::FirstModelRequest));
             }
-            if !allow_context {
-                proposals.retain(|proposal| proposal.payload.kind() != SpecialKind::MemoryContext);
-            }
-            let (accepted, cursor_updates) = special::filter_proposals(
-                proposals,
-                SpecialBoundary::FirstModelRequest,
-                &history,
-                &effective_root_trigger,
-            );
+            let (accepted, cursor_updates) = special::filter_proposals(proposals, &history);
             for proposal in accepted {
                 if let Ok(message) = special::proposal_message(
                     &self.id,
@@ -1449,23 +1422,26 @@ impl Thread {
                         message,
                     }),
                 ));
-                if is_user
-                    && let Some(error) = state.pending_error_for_user.take()
-                    && let Ok(context_message) = special::build_special_message(
+                if is_user && let Some(error) = state.pending_error_for_user.clone() {
+                    match special::build_error_context_message(
                         &self.id,
                         self.host.ids().next_message_id(),
-                        MessageSource::System,
-                        Provenance::System,
-                        SpecialPayload::ErrorContext(special::error_context_payload(&error)),
-                        false,
-                        "",
-                        None,
+                        &error,
                         now,
-                    )
-                {
-                    extra_ids.push(context_message.id.clone());
-                    messages.push(context_message.clone());
-                    events.push(self.event(now, EventPayload::MessageAppended(context_message)));
+                    ) {
+                        Ok(context_message) => {
+                            state.pending_error_for_user = None;
+                            extra_ids.push(context_message.id.clone());
+                            messages.push(context_message.clone());
+                            events.push(
+                                self.event(now, EventPayload::MessageAppended(context_message)),
+                            );
+                        }
+                        Err(_) => {
+                            // Explicit degrade: retain the pending error for the
+                            // next user delivery rather than consuming it.
+                        }
+                    }
                 }
             }
             let batch = self.seal_durable(&mut state, events, messages);
@@ -1480,10 +1456,6 @@ impl Thread {
         self.publish(vec![batch]);
         self.notify_inbox_delivered(&delivered_ids);
     }
-}
-
-fn task_context_is_user_chat(context: &TaskContext) -> bool {
-    context.origin == ThreadOrigin::User && !context.is_internal() && context.task_tag.is_none()
 }
 
 fn map_finish_reason(reason: ModelFinishReason) -> FinishReason {

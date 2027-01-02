@@ -85,7 +85,7 @@ MAX_FILE_LINES = 2000
 # Path glob -> reason. Empty by default: no file may exceed the hard line limit.
 LINE_LIMIT_ALLOWLIST: dict[str, str] = {}
 SOURCE_RULES = {
-    "agos-thread": (re.compile(r"\b(?:memory|remember|recall|tidy|memory_[a-z_]+|fake_[a-z_]+)\b", re.I), "agos-thread must not contain memory terms or concrete tool names"),
+    "agos-thread": (re.compile(r"(?i)(?:memory|remember|recall|tidy|fake_[a-z_]+)"), "agos-thread must not contain memory terms or concrete tool names"),
     "agos-scheduler": (re.compile(r"std::(?:fs|net|thread|process)\b|\bsleep\b|\bTcpStream\b|\bUdpSocket\b|\btokio\b|\brusqlite\b|Instant::now|SystemTime::now"), "agos-scheduler must stay pure (no IO/sleep/threads)"),
     "agos-kernel": (re.compile(r"\b(?:agos_tools|agos_model_rig|agos_protocol)\b|\bimport\s+protocol\b|\b(?:memory|remember|recall|tidy)\b", re.I), "agos-kernel must not import L2/protocol or use memory terms"),
 }
@@ -310,6 +310,8 @@ def self_test() -> int:
         )
     for label, crate, rel, text in [
         ("thread-memory", "agos-thread", "crates/agos-thread/src/lib.rs", "fn f() { /* memory_read */ }"),
+        ("thread-camel-memory", "agos-thread", "crates/agos-thread/src/lib.rs", "fn f() { let _ = MemoryContext; }"),
+        ("thread-memory-ident", "agos-thread", "crates/agos-thread/src/lib.rs", "fn f() { let _ = latest_memory_body; }"),
         ("scheduler-sleep", "agos-scheduler", "crates/agos-scheduler/src/lib.rs", "fn f() { sleep(1); }"),
         ("kernel-tools-import", "agos-kernel", "crates/agos-kernel/src/lib.rs", "use agos_tools::Tool;"),
         ("bot-std-fs", "agos-bot", "crates/agos-bot/src/store.rs", "use std::fs::File;"),

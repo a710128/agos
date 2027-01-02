@@ -1541,9 +1541,19 @@ impl ToolEngine {
                 );
                 state.job_order.push(job.job_id.clone());
                 if let Some(notification_id) = &job.notification_id {
-                    let item = (notification_state == ToolNotificationState::Pending).then(|| {
-                        build_notification_item(&info, notification_id, recovered_wake, now)
-                    });
+                    // Explicit degrade: a notification build failure leaves the
+                    // recovered record without an item and marked delivered below.
+                    let item = if notification_state == ToolNotificationState::Pending {
+                        build_notification_item(&info, notification_id, recovered_wake, now).ok()
+                    } else {
+                        None
+                    };
+                    let effective_state =
+                        if notification_state == ToolNotificationState::Pending && item.is_none() {
+                            ToolNotificationState::Delivered
+                        } else {
+                            notification_state
+                        };
                     state.notifications.insert(
                         notification_id.clone(),
                         NotificationRecord {
@@ -1551,7 +1561,7 @@ impl ToolEngine {
                             bot_id: bot_id.clone(),
                             thread_id: thread_id.clone(),
                             inbox_id: notification_id.clone(),
-                            state: notification_state,
+                            state: effective_state,
                             wake: recovered_wake,
                             item,
                         },

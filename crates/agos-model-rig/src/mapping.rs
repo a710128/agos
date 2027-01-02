@@ -40,8 +40,19 @@ pub(crate) fn input_to_rig_request(input: &ModelInput) -> Result<CompletionReque
     if let Some(content) = rendered_system {
         rig_messages.push(RigMessage::System { content });
     }
+    let mut seen_non_system = false;
     for message in input.messages() {
-        rig_messages.push(message_to_rig(message)?);
+        let rig_message = message_to_rig(message)?;
+        let is_system = matches!(rig_message, RigMessage::System { .. });
+        if is_system && (seen_non_system || has_system_prefix) {
+            return Err(driver_error(
+                "canonical System messages are not allowed after the leading static system prefix or mid-history",
+            ));
+        }
+        if !is_system {
+            seen_non_system = true;
+        }
+        rig_messages.push(rig_message);
     }
 
     let Some(prompt) = rig_messages.pop() else {
@@ -828,6 +839,38 @@ mod tests {
             Vec::new(),
         )]);
         assert!(input_to_rig_request(&empty_user).is_err());
+
+        let mid_system = ModelInput::new(vec![
+            message(
+                "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4e05",
+                MessageSource::User,
+                Some(ItemType::User),
+                vec![ContentBlock::text("hi", Provenance::User)],
+            ),
+            message(
+                "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4e06",
+                MessageSource::System,
+                None,
+                vec![ContentBlock::text("late system", Provenance::System)],
+            ),
+        ]);
+        assert!(input_to_rig_request(&mid_system).is_err());
+        let double_leading_system = ModelInput::new(vec![
+            message(
+                "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4e07",
+                MessageSource::System,
+                None,
+                vec![ContentBlock::text("leading system", Provenance::System)],
+            ),
+            message(
+                "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4e08",
+                MessageSource::User,
+                Some(ItemType::User),
+                vec![ContentBlock::text("hi", Provenance::User)],
+            ),
+        ])
+        .with_system_section(SystemSection::new(Provenance::System, "<static>", "static"));
+        assert!(input_to_rig_request(&double_leading_system).is_err());
 
         let missing_tool_name = ModelInput::new(vec![message(
             "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4e05",

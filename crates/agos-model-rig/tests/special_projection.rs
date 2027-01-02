@@ -70,7 +70,7 @@ fn base_system() -> SystemSection {
 #[test]
 fn inv_mod_5_inv_mod_6_special_projects_as_user_content_and_preserves_prefix() {
     // INV-MOD-5 / INV-MOD-6: special blocks are canonical user-role content,
-    // never request-level overlays; appending preserves the full old prefix.
+    // never request-level temporary injections; appending preserves the full old prefix.
     let g = ();
     let shared = vec![
         user_message(&g, "hello"),

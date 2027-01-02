@@ -121,7 +121,8 @@ impl ToolInvoker for SubagentToolInvoker {
                 prompt: instruction,
                 parent_thread_id: ctx.task.thread_id.clone(),
                 description: None,
-            }),
+            })
+            .sanitize_markers(),
             Provenance::System,
         )
         .map_err(|error| {

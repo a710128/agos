@@ -37,6 +37,10 @@ max_terminal_subagents = 30
 [memory]
 enabled = false
 collector_max_corrections = 1
+change_block_detail_max_entries = 16
+change_block_file_list_max_pages = 8
+change_block_max_bytes = 4096
+change_block_summary_max_chars = 120
 [server]
 outbound_queue_capacity = 8
 max_connections = 4
@@ -51,6 +55,10 @@ shutdown_timeout_ms = 1000
     assert_eq!(config.tools.max_terminal_jobs, 10);
     assert!(!config.memory.enabled);
     assert_eq!(config.memory.config.collector_max_corrections, 1);
+    assert_eq!(config.memory.config.change_block_detail_max_entries, 16);
+    assert_eq!(config.memory.config.change_block_file_list_max_pages, 8);
+    assert_eq!(config.memory.config.change_block_max_bytes, 4096);
+    assert_eq!(config.memory.config.change_block_summary_max_chars, 120);
     assert_eq!(config.server.outbound_queue_capacity, 8);
     assert_eq!(config.server.max_connections, Some(4));
     assert_eq!(config.socket.mode, 0o600);
@@ -126,6 +134,22 @@ shutdown_timeout_ms = 1000
         (
             "bad memory concurrency",
             "home = \"/tmp/x\"\n[memory]\ncollector_concurrency = 2\n",
+        ),
+        (
+            "zero change detail entries",
+            "home = \"/tmp/x\"\n[memory]\nchange_block_detail_max_entries = 0\n",
+        ),
+        (
+            "zero change file pages",
+            "home = \"/tmp/x\"\n[memory]\nchange_block_file_list_max_pages = 0\n",
+        ),
+        (
+            "zero change bytes",
+            "home = \"/tmp/x\"\n[memory]\nchange_block_max_bytes = 0\n",
+        ),
+        (
+            "zero change summary chars",
+            "home = \"/tmp/x\"\n[memory]\nchange_block_summary_max_chars = 0\n",
         ),
         (
             "zero outbound queue",

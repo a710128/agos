@@ -20,7 +20,7 @@ use std::collections::BTreeSet;
 /// Task tag for collector task threads.
 pub const COLLECT_TASK_TAG: &str = "internal/collect";
 /// Stable marker placed in the collector task instruction.
-pub const COLLECT_MARKER: &str = "<agos_memory_collect>";
+pub const COLLECT_MARKER: &str = agos_domain::MEMORY_COLLECT_MARKER;
 /// Maximum characters retained for one collector summary line.
 pub const COLLECT_SUMMARY_MAX_CHARS: usize = 500;
 

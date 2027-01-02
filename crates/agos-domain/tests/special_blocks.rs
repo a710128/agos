@@ -570,3 +570,109 @@ fn inv_mod_6_golden_error_and_tool_json_key_order() {
         })
     );
 }
+
+#[test]
+fn inv_thr_10_sanitize_markers_neutralizes_free_text_before_validation() {
+    // INV-THR-10 / INV-MOD-6: user/model-controlled free text containing outer
+    // markers is deterministically neutralized before strict validation, so
+    // building a special block never panics and the raw marker is rejected.
+    let g = generator();
+    let (_, thread_id, _, call_id, turn_id) = ids(&g);
+    let child_id = g.next_thread_id();
+    let task_ref = CorrectionTaskRef {
+        root_turn_id: turn_id,
+        thread_id: thread_id.clone(),
+        task_tag: None,
+    };
+    let payloads = vec![
+        SpecialPayload::MemoryContext(MemoryContextPayload {
+            body: format!("{MEMORY_CONTEXT_MARKER} body"),
+        }),
+        SpecialPayload::MemoryChange(MemoryChangeBlock {
+            from_revision: 0,
+            to_revision: 1,
+            tier: MemoryChangeTier::Details,
+            changes: vec![MemoryChangeEntry {
+                op: MemoryChangeOp::Added,
+                ref_id: "F-0001".to_owned(),
+                kind: "facts".to_owned(),
+                page: "facts.md".to_owned(),
+                summary: format!("{MEMORY_CHANGE_MARKER} summary"),
+                related: vec![],
+            }],
+            pages: vec![],
+            summary: Some(format!("{MEMORY_CHANGE_MARKER} block summary")),
+        }),
+        SpecialPayload::ForkHint(ForkHintPayload {
+            source_thread_id: thread_id.clone(),
+            title: Some(format!(
+                "{FORK_HINT_MARKER} and {JOB_NOTIFICATION_MARKER} title"
+            )),
+            message: FORK_HINT_MESSAGE.to_owned(),
+        }),
+        SpecialPayload::ErrorContext(ErrorContextPayload {
+            agos_code: Some(format!("{ERROR_CONTEXT_MARKER} code")),
+            message: format!("{ERROR_CONTEXT_MARKER} boom"),
+            retryable: false,
+        }),
+        SpecialPayload::Correction(CorrectionPayload {
+            previous_error: format!("{CORRECTION_MARKER} invalid"),
+            task_ref,
+            correction_attempt: 1,
+        }),
+        SpecialPayload::TaskInstruction(TaskInstructionPayload {
+            task_kind: TaskInstructionKind::Recall,
+            task_version: "v1".to_owned(),
+            body: format!("{MEMORY_RECALL_MARKER} user text {MEMORY_TIDY_MARKER}"),
+        }),
+        SpecialPayload::SubagentPrompt(SubagentPromptPayload {
+            prompt: format!("{SUBAGENT_PROMPT_MARKER} prompt"),
+            parent_thread_id: thread_id.clone(),
+            description: Some(format!("{SUBAGENT_PROMPT_MARKER} description")),
+        }),
+        SpecialPayload::JobNotification(JobNotificationPayload {
+            job_id: call_id.clone(),
+            call_id: call_id.clone(),
+            tool_name: "fake_shell".to_owned(),
+            status: JobNotificationStatus::Completed,
+            notice: "job_completed".to_owned(),
+            output: Some(format!("{JOB_NOTIFICATION_MARKER} output")),
+            error: Some(format!("{JOB_NOTIFICATION_MARKER} error")),
+            timeout: Some(false),
+            truncated: None,
+            child_thread_id: None,
+            description: None,
+            restart_cancel: None,
+        }),
+        SpecialPayload::SubagentNotification(SubagentNotificationPayload {
+            child_thread_id: child_id,
+            parent_thread_id: Some(thread_id.clone()),
+            state: SubagentNotificationState::Completed,
+            description: None,
+            body: format!("{SUBAGENT_NOTIFICATION_MARKER} result"),
+        }),
+    ];
+    for payload in payloads {
+        // Strict construction rejects raw outer-marker payloads.
+        assert!(
+            SpecialBlock::new(payload.clone(), Provenance::System).is_err(),
+            "raw marker must be rejected: {payload:?}"
+        );
+        let sanitized = payload.sanitize_markers();
+        let block = SpecialBlock::new(sanitized.clone(), Provenance::System)
+            .expect("sanitized payload validates");
+        let text = serde_json::to_string(&block.payload).expect("payload json");
+        for marker in ALL_SPECIAL_MARKERS {
+            assert!(
+                !text.contains(marker),
+                "raw marker {marker} leaked in {text}"
+            );
+        }
+        assert!(
+            text.contains("&lt;agos_"),
+            "sanitized text should escape marker tags: {text}"
+        );
+        // Sanitization is idempotent.
+        assert_eq!(sanitized.clone().sanitize_markers(), sanitized);
+    }
+}

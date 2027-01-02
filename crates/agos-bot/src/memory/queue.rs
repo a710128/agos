@@ -203,7 +203,7 @@ pub(crate) struct ParkedTidy {
 /// Task tag for internal tidy tasks.
 pub const TIDY_TASK_TAG: &str = "internal/tidy";
 /// Stable marker for tidy task instructions.
-pub const TIDY_MARKER: &str = "<agos_memory_tidy>";
+pub const TIDY_MARKER: &str = agos_domain::MEMORY_TIDY_MARKER;
 
 /// Whether a task tag marks one of the subsystem's internal tags.
 pub(crate) fn is_internal_tag(tag: Option<&TaskTag>) -> bool {

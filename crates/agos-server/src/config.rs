@@ -413,6 +413,14 @@ struct RawMemory {
     shard_hard_bytes: Option<usize>,
     #[serde(default)]
     shard_hard_lines: Option<usize>,
+    #[serde(default)]
+    change_block_detail_max_entries: Option<usize>,
+    #[serde(default)]
+    change_block_file_list_max_pages: Option<usize>,
+    #[serde(default)]
+    change_block_max_bytes: Option<usize>,
+    #[serde(default)]
+    change_block_summary_max_chars: Option<usize>,
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -688,6 +696,18 @@ impl RawConfig {
         }
         if let Some(value) = raw_memory.shard_hard_lines {
             memory_config.shard_hard_lines = value;
+        }
+        if let Some(value) = raw_memory.change_block_detail_max_entries {
+            memory_config.change_block_detail_max_entries = value;
+        }
+        if let Some(value) = raw_memory.change_block_file_list_max_pages {
+            memory_config.change_block_file_list_max_pages = value;
+        }
+        if let Some(value) = raw_memory.change_block_max_bytes {
+            memory_config.change_block_max_bytes = value;
+        }
+        if let Some(value) = raw_memory.change_block_summary_max_chars {
+            memory_config.change_block_summary_max_chars = value;
         }
         memory_config
             .validate()

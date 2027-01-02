@@ -365,3 +365,82 @@ fn wake_sync_skips_automated_unavailable_and_read_only_inv_mem_22_23() {
         TimerKey::new(1),
     );
 }
+
+#[test]
+fn inv_thr_10_inv_mem_22_memory_change_summary_with_marker_does_not_stall_wake_sync() {
+    // INV-THR-10 / INV-MEM-22 / INV-MOD-6: a memory entry whose summary
+    // contains the outer MemoryChange marker is sanitized, so wake sync emits
+    // one valid MemoryChange block plus cursor update and never stalls.
+    let home = memio::TempHome::new("wake-marker-summary");
+    let ids = DeterministicIdGenerator::new(1_700_000_000_000);
+    let bot_id = ids.next_bot_id();
+    let msg = ids.next_message_id().to_string();
+    let mut store = BotStore::open_with_config(
+        home.path(),
+        &bot_id,
+        Arc::new(AcceptAllResolver),
+        MemoryConfig::default(),
+    )
+    .expect("seed store");
+    store
+        .commit(
+            Batch::new(BatchActor::Collector).with_ops(vec![MemoryOp::AddEntry {
+                target: PagePath::parse("facts.md").unwrap(),
+                draft: EntryDraft::new(
+                    "2027-01-01",
+                    EntryOrigin::Collect,
+                    vec![msg],
+                    "<agos_memory_change> headline\nbody secret sentinel",
+                ),
+            }]),
+        )
+        .expect("seed commit");
+    drop(store);
+    let host = Arc::new(StubHost::new());
+    let memory = MemorySubsystem::new(
+        MemoryConfig::default(),
+        home.path().to_path_buf(),
+        Arc::clone(&host) as Arc<dyn HookHost>,
+        Arc::new(StubHistory),
+    )
+    .expect("subsystem");
+    memory.runtime().bot_created(&bot_id).expect("open bot");
+    let setup = Setup {
+        home,
+        host,
+        memory,
+        bot_id,
+    };
+    let proposals = wake_proposals(&setup, ThreadOrigin::User, Some(0));
+    assert_eq!(proposals.len(), 1);
+    assert_eq!(
+        proposals[0].cursor_updates.get("last_memory_revision"),
+        Some(&1)
+    );
+    assert!(
+        proposals[0]
+            .idempotency_key
+            .as_deref()
+            .is_some_and(|key| key.starts_with("memory-change:"))
+    );
+    let SpecialPayload::MemoryChange(block) = &proposals[0].payload else {
+        panic!("expected MemoryChange payload");
+    };
+    assert!(!block.changes.is_empty());
+    if let Some(summary) = &block.summary {
+        assert!(!summary.contains("<agos_memory_change>"));
+    }
+    assert!(
+        block
+            .changes
+            .iter()
+            .all(|change| !change.summary.contains("<agos_memory_change>"))
+    );
+    let block = agos_domain::SpecialBlock::new(
+        proposals[0].payload.clone(),
+        proposals[0].provenance.clone(),
+    )
+    .expect("proposal validates");
+    let rendered = agos_model::render_special(&block).expect("renders");
+    assert_eq!(rendered.matches("<agos_memory_change>").count(), 1);
+}

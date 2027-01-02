@@ -147,12 +147,7 @@ impl Thread {
         if proposals.is_empty() {
             return;
         }
-        let (mut accepted, cursor_updates) = special::filter_proposals(
-            proposals,
-            SpecialBoundary::WakeSync,
-            &history,
-            &root.trigger_message_id,
-        );
+        let (mut accepted, cursor_updates) = special::filter_proposals(proposals, &history);
         if accepted.len() > 1 {
             accepted.truncate(1);
         }
@@ -408,23 +403,26 @@ impl Thread {
                         message: message.clone(),
                     }),
                 ));
-                if is_user
-                    && let Some(error) = state.pending_error_for_user.take()
-                    && let Ok(context_message) = special::build_special_message(
+                if is_user && let Some(error) = state.pending_error_for_user.clone() {
+                    match special::build_error_context_message(
                         &self.id,
                         self.host.ids().next_message_id(),
-                        MessageSource::System,
-                        Provenance::System,
-                        SpecialPayload::ErrorContext(special::error_context_payload(&error)),
-                        false,
-                        "",
-                        None,
+                        &error,
                         now,
-                    )
-                {
-                    active_message_ids.push(context_message.id.clone());
-                    messages.push(context_message.clone());
-                    events.push(self.event(now, EventPayload::MessageAppended(context_message)));
+                    ) {
+                        Ok(context_message) => {
+                            state.pending_error_for_user = None;
+                            active_message_ids.push(context_message.id.clone());
+                            messages.push(context_message.clone());
+                            events.push(
+                                self.event(now, EventPayload::MessageAppended(context_message)),
+                            );
+                        }
+                        Err(_) => {
+                            // Explicit degrade: keep the pending error for the
+                            // next user delivery instead of dropping it.
+                        }
+                    }
                 }
             }
             let batch = self.seal_durable(&mut state, events, messages);

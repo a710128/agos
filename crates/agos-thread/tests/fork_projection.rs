@@ -1205,3 +1205,47 @@ fn inv_thr_10_fork_init_fixed_order_filters_background_snapshot_and_permissions(
     }
     let _ = now;
 }
+
+#[test]
+fn inv_thr_10_fork_title_with_outer_marker_is_sanitized_not_panicked() {
+    // INV-THR-10 / INV-MOD-6: a client-supplied fork title containing outer
+    // markers must not panic or invalidate the init segment; the ForkHint title
+    // is escaped and its own marker renders exactly once.
+    let driver = Arc::new(agos_model::MockDriver::new(agos_model::MockScript::new(
+        vec![],
+    ))) as Arc<dyn ModelDriver>;
+    let host = TestHost::new(Arc::clone(&driver));
+    let ids = DeterministicIdGenerator::new(1_700_000_000_000);
+    let source = ids.next_thread_id();
+    let bot = ids.next_bot_id();
+    let point = synth_point(source.clone(), bot, None);
+    let env = ThreadEnv::new(host, driver);
+    let title = format!("{FORK_HINT_MARKER} branch {JOB_NOTIFICATION_MARKER}");
+    let options = ForkOptions {
+        hint: Some(HintSpec::new(title.clone())),
+        ..ForkOptions::default()
+    };
+    let fork = Thread::from_fork_titled(point, options, env, Some(title))
+        .expect("marker title must not panic or fail fork");
+    let messages = fork.logical_messages();
+    let message = messages
+        .iter()
+        .find(|message| {
+            message.content.iter().any(|block| {
+                matches!(block, ContentBlock::Special(special) if special.kind == SpecialKind::ForkHint)
+            })
+        })
+        .expect("fork hint message");
+    let [ContentBlock::Special(special)] = message.content.as_slice() else {
+        panic!("expected single special block");
+    };
+    let SpecialPayload::ForkHint(payload) = &special.payload else {
+        panic!("expected ForkHint");
+    };
+    let sanitized_title = payload.title.as_deref().expect("title present");
+    assert!(!sanitized_title.contains(FORK_HINT_MARKER));
+    assert!(!sanitized_title.contains(JOB_NOTIFICATION_MARKER));
+    assert!(sanitized_title.contains("&lt;agos_forked&gt;"));
+    let rendered = render_special(special).expect("render fork hint");
+    assert_eq!(rendered.matches(FORK_HINT_MARKER).count(), 1);
+}

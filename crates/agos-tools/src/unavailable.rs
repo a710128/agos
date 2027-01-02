@@ -219,6 +219,13 @@ pub fn collect_tool_references(history: &LogicalHistory) -> Vec<ToolReference> {
 }
 
 fn collect_message_references(message: &Message, refs: &mut Vec<ToolReference>) {
+    if message
+        .content
+        .iter()
+        .any(|block| matches!(block, ContentBlock::Special(_)))
+    {
+        return;
+    }
     if let MessageSource::Tool { name } = &message.source
         && !name.is_empty()
     {

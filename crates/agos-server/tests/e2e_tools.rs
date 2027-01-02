@@ -339,7 +339,7 @@ fn e2e_tool_unavailable_notice_after_restart_and_fork_without_history_mutation()
         assert_eq!(notices[0].marker, "<agos_tool_unavailable>");
     }
     // The persistent canonical block is appended once at recovery/fork and old
-    // blocks are retained read-only; no per-request overlay exists.
+    // blocks are retained read-only; no per-request temporary injection exists.
     let after = client2
         .thread_get(
             &ThreadGetParams {

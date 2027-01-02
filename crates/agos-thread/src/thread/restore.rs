@@ -415,9 +415,11 @@ impl Thread {
                     description: None,
                     restart_cancel: Some(true),
                 };
-                let block =
-                    SpecialBlock::new(SpecialPayload::JobNotification(payload), Provenance::System)
-                        .expect("recovery cancellation notification is valid");
+                let block = SpecialBlock::new(
+                    SpecialPayload::JobNotification(payload).sanitize_markers(),
+                    Provenance::System,
+                )
+                .map_err(|error| ThreadError::new(error.to_string()))?;
                 let item = InboxItem::from_parts(
                     notification_id.clone(),
                     agos_domain::ItemType::Synthetic,
@@ -437,7 +439,7 @@ impl Thread {
                     now,
                 );
                 agos_domain::validate_special_inbox_item(&item)
-                    .expect("recovery cancellation notification is valid");
+                    .map_err(|error| ThreadError::new(error.to_string()))?;
                 new_pending_ids.push(notification_id.clone());
                 inbox_additions.push(item.clone());
                 cleanup_events.push(self.event(
@@ -571,23 +573,18 @@ impl Thread {
                 proposals
                     .extend(hook.special_proposals(&wake_ctx, SpecialBoundary::RestartRecovery));
             }
-            let (accepted, cursor_updates) = special::filter_proposals(
-                proposals,
-                SpecialBoundary::RestartRecovery,
-                &logical_history,
-                &trigger,
-            );
+            let (accepted, cursor_updates) = special::filter_proposals(proposals, &logical_history);
             for proposal in accepted {
-                if let Ok(message) = special::proposal_message(
+                let message = special::proposal_message(
                     &self.id,
                     self.host.ids().next_message_id(),
                     &proposal,
                     now,
-                ) {
-                    cleanup_events
-                        .push(self.event(now, EventPayload::MessageAppended(message.clone())));
-                    cleanup_messages.push(message);
-                }
+                )
+                .map_err(|error| ThreadError::new(error.to_string()))?;
+                cleanup_events
+                    .push(self.event(now, EventPayload::MessageAppended(message.clone())));
+                cleanup_messages.push(message);
             }
             for (key, value) in cursor_updates {
                 let mut state = self
@@ -685,10 +682,11 @@ impl Thread {
                     SpecialPayload::RestartNotice(RestartNoticePayload {
                         attempt,
                         message: RESTART_NOTICE_TEXT.to_owned(),
-                    }),
+                    })
+                    .sanitize_markers(),
                     Provenance::System,
                 )
-                .expect("restart notice is valid");
+                .map_err(|error| ThreadError::new(error.to_string()))?;
                 let item = InboxItem::from_parts(
                     item_id,
                     ItemType::Synthetic,
@@ -701,7 +699,7 @@ impl Thread {
                     now,
                 );
                 agos_domain::validate_special_inbox_item(&item)
-                    .expect("restart notice special inbox item is valid");
+                    .map_err(|error| ThreadError::new(error.to_string()))?;
                 events.push(self.event(
                     now,
                     EventPayload::InboxEnqueued(InboxEnqueuedPayload { item: item.clone() }),

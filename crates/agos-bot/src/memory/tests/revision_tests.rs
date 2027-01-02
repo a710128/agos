@@ -1215,3 +1215,59 @@ fn change_history_digest_or_content_tamper_invalidates_inv_mem_21() {
         assert!(!store.view().history_continuous());
     }
 }
+
+#[test]
+fn semantic_gap_followed_by_tamper_never_yields_safe_diff_inv_mem_21() {
+    // INV-MEM-21: once a semantic gap exists, later tampered records cannot be
+    // trusted for details/files diffs even when the interval starts after the gap.
+    let fixture = Fixture::new("rev-gap-tamper");
+    let bot_id = fixture.bot_id();
+    let msg = fixture.msg_id();
+    let resolver = Arc::new(FakeResolver::with_user(&[&msg]));
+    let mut store = open_store(&fixture, &bot_id, resolver.clone());
+    commit_add(&mut store, &msg, "facts.md", "Fact one");
+    commit_add(&mut store, &msg, "knowledge.md", "Knowledge one");
+    commit_add(&mut store, &msg, "facts.md", "Fact two");
+    drop(store);
+    let root_dir = root(&fixture, &bot_id);
+    let mut records = read_records(&root_dir);
+    assert_eq!(records.len(), 3);
+    records[0] = changes::gap_record(
+        1,
+        ChangeActor::User,
+        "2027-01-01".to_owned(),
+        changes::content_digest(&BTreeMap::new()),
+        160,
+        "synthetic gap before tamper",
+    );
+    records[2].changes[0].summary = "Tampered after gap".to_owned();
+    assert!(!changes::validate_history_digests(&records, 160));
+    assert!(
+        build_memory_change_block(&records, true, true, 3, &MemoryConfig::default(), 1, 3)
+            .expect("invalidated")
+            .tier
+            == MemoryChangeTier::Invalidated
+    );
+    let mut text = String::new();
+    for record in &records {
+        text.push_str(&record.to_line_string().unwrap());
+    }
+    memio::abs_write(&root_dir.join(CHANGES_FILE), text.as_bytes());
+
+    let store = open_store(&fixture, &bot_id, resolver);
+    assert!(!store.view().history_continuous());
+    assert!(store.view().change_records().iter().any(|r| r.is_gap()));
+    let revision = store.state().revision;
+    for (from, to) in [(1, 3), (2, 3), (1, revision), (3, revision)] {
+        if from >= to {
+            continue;
+        }
+        let block = store
+            .view()
+            .memory_change_block(&MemoryConfig::default(), from, to)
+            .expect("invalidated block");
+        assert_eq!(block.tier, MemoryChangeTier::Invalidated);
+        assert!(block.changes.is_empty());
+        assert!(block.pages.is_empty());
+    }
+}

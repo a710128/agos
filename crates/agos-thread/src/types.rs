@@ -1125,7 +1125,8 @@ impl fmt::Debug for WakeCtx {
 /// Fixed Thread boundary at which read-only special-block proposals are collected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SpecialBoundary {
-    /// Fork initialization after cancellation cleanup and before own init blocks.
+    /// Fork initialization after cancellation cleanup, as the final init-hook
+    /// check after the fixed fork init special blocks.
     ForkInit,
     /// Restart recovery after cleanup and before resuming an open root turn.
     RestartRecovery,
@@ -1138,9 +1139,11 @@ pub enum SpecialBoundary {
 /// Semantic special-block proposal produced by a read-only hook.
 ///
 /// The proposal carries only the canonical block semantics (source, provenance,
-/// validated payload, optional non-projected metadata). The Thread lane builds
-/// IDs, validates, deduplicates, and appends the canonical message in a durable
-/// batch; hooks never write Thread state, history, messages, or events.
+/// validated payload, optional metadata, generic extension-state updates, and an
+/// optional extension-owned idempotency key). The Thread lane builds IDs,
+/// validates structure, applies generic idempotency/extension-state semantics, and
+/// appends the canonical message in a durable batch; hooks own kind/boundary
+/// eligibility and never write Thread state, history, messages, or events.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpecialBlockProposal {
     /// Canonical message source matching the special kind.
@@ -1153,6 +1156,9 @@ pub struct SpecialBlockProposal {
     pub metadata: Option<JsonValue>,
     /// Generic extension cursors updates committed atomically with the block.
     pub cursor_updates: BTreeMap<String, u64>,
+    /// Optional extension-owned idempotency key persisted as internal message
+    /// metadata so the lane can apply generic duplicate suppression.
+    pub idempotency_key: Option<String>,
 }
 
 impl SpecialBlockProposal {
@@ -1164,6 +1170,7 @@ impl SpecialBlockProposal {
             payload,
             metadata: None,
             cursor_updates: BTreeMap::new(),
+            idempotency_key: None,
         }
     }
 
@@ -1176,6 +1183,12 @@ impl SpecialBlockProposal {
     /// Attach one generic extension cursors update committed with the block.
     pub fn with_cursor_update(mut self, key: impl Into<String>, value: u64) -> Self {
         self.cursor_updates.insert(key.into(), value);
+        self
+    }
+
+    /// Attach an extension-owned generic idempotency key for lane deduplication.
+    pub fn with_idempotency_key(mut self, key: impl Into<String>) -> Self {
+        self.idempotency_key = Some(key.into());
         self
     }
 

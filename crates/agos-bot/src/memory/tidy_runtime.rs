@@ -614,14 +614,25 @@ impl Inner {
             return;
         }
         let now = self.host.now();
-        let item = task_instruction_item(
+        let item = match task_instruction_item(
             self.host.ids().next_message_id(),
             TaskInstructionKind::Tidy,
             TIDY_PROMPT_VERSION,
             instruction,
             format!("tidy:{}:{}:{}", bot_id.as_str(), job_id, run.unit_seq),
             now,
-        );
+        ) {
+            Ok(item) => item,
+            Err(error) => {
+                self.fail_tidy_task(
+                    bot_id,
+                    job_id,
+                    &task_thread,
+                    format!("tidy_task_instruction_failed: {error}"),
+                );
+                return;
+            }
+        };
         if let Err(error) = self.host.wake_thread(&task_thread, WakeInput::new(item)) {
             self.fail_tidy_task(
                 bot_id,
@@ -968,7 +979,7 @@ impl Inner {
             drop(state);
         }
         let now = self.host.now();
-        let item = correction_item(
+        let item = match correction_item(
             self.host.ids().next_message_id(),
             &error,
             CorrectionTaskRef {
@@ -979,7 +990,18 @@ impl Inner {
             next_corrections,
             format!("tidy:correction:{}:{}", job_id, next_corrections),
             now,
-        );
+        ) {
+            Ok(item) => item,
+            Err(error) => {
+                self.park_tidy_job(
+                    bot_id,
+                    job_id,
+                    Some(task_thread.clone()),
+                    format!("tidy_correction_build_failed: {error}"),
+                );
+                return;
+            }
+        };
         if let Err(error) = self.host.wake_thread(task_thread, WakeInput::new(item)) {
             self.fail_tidy_task(
                 bot_id,

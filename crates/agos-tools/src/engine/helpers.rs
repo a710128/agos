@@ -4,7 +4,7 @@
 
 use super::*;
 use agos_domain::{
-    JobNotificationPayload, JobNotificationStatus, SpecialBlock, SpecialPayload,
+    JobNotificationPayload, JobNotificationStatus, SpecialBlock, SpecialBlockError, SpecialPayload,
     SubagentNotificationState,
 };
 
@@ -105,7 +105,7 @@ pub(super) fn build_notification_item(
     notification_id: &MessageId,
     wake: bool,
     created_at: Timestamp,
-) -> InboxItem {
+) -> Result<InboxItem, SpecialBlockError> {
     let status = match info.status {
         JobStatus::Completed => "completed",
         JobStatus::Error => "error",
@@ -158,9 +158,9 @@ pub(super) fn build_notification_item(
             body,
         };
         SpecialBlock::new(
-            SpecialPayload::SubagentNotification(payload),
+            SpecialPayload::SubagentNotification(payload).sanitize_markers(),
             Provenance::System,
-        )
+        )?
     } else {
         let job_status = match info.status {
             JobStatus::Completed => JobNotificationStatus::Completed,
@@ -189,9 +189,11 @@ pub(super) fn build_notification_item(
             description: None,
             restart_cancel: None,
         };
-        SpecialBlock::new(SpecialPayload::JobNotification(payload), Provenance::System)
-    }
-    .expect("job/subagent notification special block is valid");
+        SpecialBlock::new(
+            SpecialPayload::JobNotification(payload).sanitize_markers(),
+            Provenance::System,
+        )?
+    };
     let item = InboxItem::from_parts(
         notification_id.clone(),
         ItemType::Synthetic,
@@ -203,9 +205,8 @@ pub(super) fn build_notification_item(
         Some(metadata),
         created_at,
     );
-    agos_domain::validate_special_inbox_item(&item)
-        .expect("notification special inbox item is valid");
-    item
+    agos_domain::validate_special_inbox_item(&item)?;
+    Ok(item)
 }
 
 pub(super) fn completed_payload(info: &JobInfo) -> JobCompletedPayload {
@@ -321,29 +322,45 @@ pub(super) fn finalize_job_locked(state: &mut EngineState, job_id: &ToolCallId, 
             .get(job_id)
             .map(|entry| entry.info.clone())
             .unwrap_or_else(|| info.clone());
-        let item = build_notification_item(&emitted_info, notification_id, wake, now);
-        state.notifications.insert(
-            notification_id.clone(),
-            NotificationRecord {
-                job_id: job_id.clone(),
-                bot_id: emitted_info.bot_id.clone(),
-                thread_id: emitted_info.thread_id.clone(),
-                inbox_id: notification_id.clone(),
-                state: ToolNotificationState::Admitted,
-                wake,
-                item: Some(item.clone()),
-            },
-        );
-        if let Some(child) = &emitted_info.child_thread_id
-            && let Some(sub) = state.subagents.get_mut(child)
-        {
-            sub.info.notification_state = ToolNotificationState::Admitted;
+        match build_notification_item(&emitted_info, notification_id, wake, now) {
+            Ok(item) => {
+                state.notifications.insert(
+                    notification_id.clone(),
+                    NotificationRecord {
+                        job_id: job_id.clone(),
+                        bot_id: emitted_info.bot_id.clone(),
+                        thread_id: emitted_info.thread_id.clone(),
+                        inbox_id: notification_id.clone(),
+                        state: ToolNotificationState::Admitted,
+                        wake,
+                        item: Some(item.clone()),
+                    },
+                );
+                if let Some(child) = &emitted_info.child_thread_id
+                    && let Some(sub) = state.subagents.get_mut(child)
+                {
+                    sub.info.notification_state = ToolNotificationState::Admitted;
+                }
+                state.emissions.push_back(ToolEmission::Notification {
+                    bot_id: emitted_info.bot_id.clone(),
+                    thread_id: emitted_info.thread_id.clone(),
+                    item,
+                });
+            }
+            Err(_) => {
+                // Explicit degrade: a notification construction failure must
+                // never panic the engine lock; mark the notification consumed
+                // without emitting an invalid item.
+                if let Some(entry) = state.jobs.get_mut(job_id) {
+                    entry.info.notification_state = ToolNotificationState::Delivered;
+                }
+                if let Some(child) = &emitted_info.child_thread_id
+                    && let Some(sub) = state.subagents.get_mut(child)
+                {
+                    sub.info.notification_state = ToolNotificationState::Delivered;
+                }
+            }
         }
-        state.emissions.push_back(ToolEmission::Notification {
-            bot_id: emitted_info.bot_id.clone(),
-            thread_id: emitted_info.thread_id.clone(),
-            item,
-        });
     }
     let mirror = state.jobs.get(job_id).and_then(|entry| {
         entry.info.child_thread_id.clone().map(|child| {

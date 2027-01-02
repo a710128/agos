@@ -232,7 +232,7 @@ impl Inner {
             return;
         }
         let now = self.host.now();
-        let item = task_instruction_item(
+        let item = match task_instruction_item(
             self.host.ids().next_message_id(),
             TaskInstructionKind::Recall,
             RECALL_PROMPT_VERSION,
@@ -244,7 +244,13 @@ impl Inner {
                 now.as_unix_millis()
             ),
             now,
-        );
+        ) {
+            Ok(item) => item,
+            Err(error) => {
+                self.degrade_recall(&root, format!("task_instruction_failed: {error}"));
+                return;
+            }
+        };
         if let Err(error) = self
             .host
             .wake_thread(&task_thread, agos_thread::WakeInput::new(item))

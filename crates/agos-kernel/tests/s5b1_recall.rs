@@ -4,7 +4,6 @@ mod s5b1_common;
 use agos_bot::memory::config::MemoryConfig;
 use agos_domain::*;
 use agos_kernel::*;
-use agos_model::*;
 use agos_scheduler::SchedulerConfig;
 use agos_thread::*;
 use s5b1_common::*;

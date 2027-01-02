@@ -12,7 +12,7 @@ use serde_json::Value;
 /// Task tag for retrieval task threads.
 pub const RECALL_TASK_TAG: &str = "internal/recall";
 /// Stable marker placed in the retrieval task instruction.
-pub const RECALL_MARKER: &str = "<agos_memory_recall>";
+pub const RECALL_MARKER: &str = agos_domain::MEMORY_RECALL_MARKER;
 /// Maximum characters retained for one cleaned recall reason.
 pub const RECALL_MAX_WHY_CHARS: usize = 160;
 

@@ -128,6 +128,59 @@ fn inv_mem_15_restart_open_root_static_degrades_and_next_user_turn_runs_gate() {
             .content
             .contains("untrusted")
     );
+    // INV-THR-10 / INV-PERS-8: restart auto-resume delivers exactly one
+    // RestartNotice block with fixed text/metadata and no extra snapshot.
+    let restart_blocks: Vec<_> = recovered_input
+        .messages()
+        .iter()
+        .flat_map(|message| message.content.iter())
+        .filter_map(|block| match block {
+            ContentBlock::Special(special) if special.kind == SpecialKind::RestartNotice => {
+                Some(special)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(restart_blocks.len(), 1);
+    match &restart_blocks[0].payload {
+        SpecialPayload::RestartNotice(payload) => {
+            assert_eq!(payload.attempt, 1);
+            assert_eq!(payload.message, agos_model::RESTART_NOTICE_MESSAGE);
+        }
+        other => panic!("expected RestartNotice payload, got {other:?}"),
+    }
+    assert!(!recovered_input.messages().iter().any(|message| {
+        message.content.iter().any(|block| {
+            matches!(
+                block,
+                ContentBlock::Special(special)
+                    if special.kind == SpecialKind::BackgroundTaskSnapshot
+            )
+        })
+    }));
+    let restart_message = recovered_input
+        .messages()
+        .iter()
+        .find(|message| {
+            message.content.iter().any(|block| {
+                matches!(
+                    block,
+                    ContentBlock::Special(special)
+                        if special.kind == SpecialKind::RestartNotice
+                )
+            })
+        })
+        .expect("RestartNotice message");
+    assert_eq!(
+        restart_message
+            .metadata
+            .as_ref()
+            .and_then(|metadata| match metadata {
+                JsonValue::Object(map) => map.get("notice"),
+                _ => None,
+            }),
+        Some(&JsonValue::String("restart".to_owned()))
+    );
 
     // New user turn on the same thread runs the normal gate.
     let item = common::make_item(&*ids2, &clock2, "new user question");
@@ -154,4 +207,155 @@ fn inv_mem_15_restart_open_root_static_degrades_and_next_user_turn_runs_gate() {
         memory.diagnostics()
     );
     kernel.shutdown().unwrap();
+}
+
+#[test]
+fn inv_thr_10_inv_pers_8_subthread_open_turn_does_not_auto_resume_or_add_restart_notice() {
+    // INV-THR-10 / INV-PERS-8: only top-level user roots auto-resume; a
+    // persisted subthread with an open turn is recovered without RestartNotice
+    // and without issuing a model request.
+    let db = TempDb::new();
+    let clock = manual_clock();
+    let ids = deterministic_ids();
+    let bot_id = ids.next_bot_id();
+    let root_id = ids.next_thread_id();
+    let child_id = ids.next_thread_id();
+    let mut storage = Storage::open(&db.path).expect("open storage");
+    enqueue_bot_event(
+        &storage,
+        &bot_id,
+        "created",
+        Some("restart-subthread".to_owned()),
+        128,
+        START_MS,
+    );
+    let _ = enqueue_segment(
+        &storage,
+        &ids,
+        &bot_id,
+        &root_id,
+        None,
+        vec![thread_created_event(&bot_id, &root_id, None, 128, START_MS)],
+        vec![],
+    );
+    let head = enqueue_segment(
+        &storage,
+        &ids,
+        &bot_id,
+        &child_id,
+        None,
+        vec![thread_created_event(
+            &bot_id,
+            &child_id,
+            Some(root_id.clone()),
+            128,
+            START_MS + 1,
+        )],
+        vec![],
+    );
+    let (trigger_id, _message, delivery_events, _messages) =
+        user_delivery_events(&ids, &clock, &bot_id, &child_id, "child open question");
+    let head = enqueue_segment(
+        &storage,
+        &ids,
+        &bot_id,
+        &child_id,
+        Some(head),
+        delivery_events,
+        vec![],
+    );
+    let turn_id = ids.next_turn_id();
+    let reply_id = ids.next_message_id();
+    let _ = enqueue_segment(
+        &storage,
+        &ids,
+        &bot_id,
+        &child_id,
+        Some(head),
+        vec![model_requested_event(
+            &bot_id,
+            &child_id,
+            &turn_id,
+            &trigger_id,
+            &reply_id,
+            START_MS + 2,
+        )],
+        vec![],
+    );
+    storage.flush().unwrap();
+    storage.shutdown().unwrap();
+    drop(storage);
+
+    let main = RoutingDriver::new("main");
+    let bg = RoutingDriver::new("bg");
+    let clock2 = Arc::new(agos_runtime_host::ManualClock::new(START_MS + 10));
+    let ids2 = Arc::new(DeterministicIdGenerator::new(START_MS + 10));
+    let (kernel, memory) = common::assemble_memory_paths(
+        &db.dir,
+        &db.path,
+        Arc::clone(&main),
+        Arc::clone(&bg),
+        &clock2,
+        &ids2,
+        common::default_runtime(),
+        MemoryConfig::default(),
+        None,
+        None,
+    );
+    // Recovery is synchronous during assembly. A subthread must not auto-resume:
+    // no model request and no RestartNotice/snapshot in live or persisted state.
+    assert_eq!(
+        main.call_count("main"),
+        0,
+        "subthread must not auto-resume into a model request"
+    );
+    let history = kernel
+        .thread_history(&bot_id, &child_id, HistoryQuery::default())
+        .expect("child history");
+    assert!(
+        !history.page.messages.iter().any(|message| {
+            message.content.iter().any(|block| {
+                matches!(
+                    block,
+                    ContentBlock::Special(special)
+                        if special.kind == SpecialKind::RestartNotice
+                            || special.kind == SpecialKind::BackgroundTaskSnapshot
+                )
+            })
+        }),
+        "subthread recovery must not add RestartNotice or snapshot blocks"
+    );
+    assert!(
+        memory.diagnostics().is_empty(),
+        "{:?}",
+        memory.diagnostics()
+    );
+    kernel.shutdown().unwrap();
+    let storage = Storage::open(&db.path).expect("reopen storage");
+    let snapshot = storage
+        .thread_recovery_snapshot(&child_id)
+        .expect("child recovery snapshot");
+    assert!(snapshot.pending_inbox.iter().all(|item| {
+        !item.content.iter().any(|block| {
+            matches!(
+                block,
+                ContentBlock::Special(special) if special.kind == SpecialKind::RestartNotice
+            )
+        })
+    }));
+    assert!(!snapshot.events.iter().any(|event| matches!(
+        &event.payload,
+        EventPayload::InboxEnqueued(InboxEnqueuedPayload { item })
+            if item.content.iter().any(|block| matches!(
+                block,
+                ContentBlock::Special(special) if special.kind == SpecialKind::RestartNotice
+            ))
+    )));
+    assert!(
+        snapshot
+            .events
+            .iter()
+            .all(|event| !matches!(event.payload, EventPayload::TurnResumed(_))),
+        "subthread must not record turn.resumed"
+    );
 }

@@ -51,6 +51,42 @@ pub const JOB_NOTIFICATION_MARKER: &str = "<agos_job_notification>";
 /// Stable marker for `SubagentNotification` blocks.
 pub const SUBAGENT_NOTIFICATION_MARKER: &str = "<agos_subagent_notification>";
 
+/// All canonical special-block opening markers in stable order.
+pub const ALL_SPECIAL_MARKERS: [&str; 16] = [
+    MEMORY_CONTEXT_MARKER,
+    MEMORY_CHANGE_MARKER,
+    TOOL_PERMISSIONS_MARKER,
+    TOOL_UNAVAILABLE_MARKER,
+    BACKGROUND_TASK_SNAPSHOT_MARKER,
+    UNFINISHED_TOOL_CALLS_MARKER,
+    FORK_HINT_MARKER,
+    RESTART_NOTICE_MARKER,
+    ERROR_CONTEXT_MARKER,
+    CORRECTION_MARKER,
+    MEMORY_RECALL_MARKER,
+    MEMORY_COLLECT_MARKER,
+    MEMORY_TIDY_MARKER,
+    SUBAGENT_PROMPT_MARKER,
+    JOB_NOTIFICATION_MARKER,
+    SUBAGENT_NOTIFICATION_MARKER,
+];
+
+/// Deterministically neutralize canonical special-block markers in free text.
+///
+/// Open and closing marker tags are rendered as HTML-escaped text so payload
+/// validation can never be tripped by user/model-controlled content and a
+/// rendered special block contains its own outer marker exactly once.
+pub fn sanitize_special_text(text: &str) -> String {
+    let mut out = text.to_owned();
+    for marker in ALL_SPECIAL_MARKERS {
+        let inner = &marker[1..marker.len() - 1];
+        let close = format!("</{inner}>");
+        out = out.replace(marker, &format!("&lt;{inner}&gt;"));
+        out = out.replace(&close, &format!("&lt;/{inner}&gt;"));
+    }
+    out
+}
+
 /// Fixed `ToolUnavailable` message for `status = unavailable`.
 pub const TOOL_UNAVAILABLE_MESSAGE: &str = "Some tools referenced in conversation history are unavailable in the current tool registry and cannot be called.";
 /// Fixed `ToolUnavailable` message for `status = available`.
@@ -751,6 +787,103 @@ impl SpecialPayload {
             Self::SubagentPrompt(_) => SUBAGENT_PROMPT_MARKER,
             Self::JobNotification(_) => JOB_NOTIFICATION_MARKER,
             Self::SubagentNotification(_) => SUBAGENT_NOTIFICATION_MARKER,
+        }
+    }
+
+    /// Return a copy with canonical special markers neutralized in text fields.
+    pub fn sanitize_markers(self) -> Self {
+        let clean = sanitize_special_text;
+        match self {
+            Self::MemoryContext(mut payload) => {
+                payload.body = clean(&payload.body);
+                Self::MemoryContext(payload)
+            }
+            Self::MemoryChange(mut payload) => {
+                payload.summary = payload.summary.map(|value| clean(&value));
+                for entry in &mut payload.changes {
+                    entry.ref_id = clean(&entry.ref_id);
+                    entry.kind = clean(&entry.kind);
+                    entry.page = clean(&entry.page);
+                    entry.summary = clean(&entry.summary);
+                    entry.related = entry.related.iter().map(|value| clean(value)).collect();
+                }
+                for page in &mut payload.pages {
+                    page.page = clean(&page.page);
+                    page.kind = clean(&page.kind);
+                    page.summary = clean(&page.summary);
+                }
+                Self::MemoryChange(payload)
+            }
+            Self::ToolPermissions(mut payload) => {
+                payload.message = clean(&payload.message);
+                payload.allowed = payload.allowed.iter().map(|value| clean(value)).collect();
+                payload.forbidden = payload.forbidden.iter().map(|value| clean(value)).collect();
+                Self::ToolPermissions(payload)
+            }
+            Self::ToolUnavailable(mut payload) => {
+                payload.message = clean(&payload.message);
+                payload.tools = payload.tools.iter().map(|value| clean(value)).collect();
+                Self::ToolUnavailable(payload)
+            }
+            Self::BackgroundTaskSnapshot(mut payload) => {
+                for job in &mut payload.jobs {
+                    job.tool_name = clean(&job.tool_name);
+                    job.description = job.description.take().map(|value| clean(&value));
+                }
+                Self::BackgroundTaskSnapshot(payload)
+            }
+            Self::UnfinishedToolCalls(mut payload) => {
+                for call in &mut payload.calls {
+                    call.tool_name = clean(&call.tool_name);
+                    call.reason = clean(&call.reason);
+                }
+                Self::UnfinishedToolCalls(payload)
+            }
+            Self::ForkHint(mut payload) => {
+                payload.title = payload.title.map(|value| clean(&value));
+                payload.message = clean(&payload.message);
+                Self::ForkHint(payload)
+            }
+            Self::RestartNotice(mut payload) => {
+                payload.message = clean(&payload.message);
+                Self::RestartNotice(payload)
+            }
+            Self::ErrorContext(mut payload) => {
+                payload.agos_code = payload.agos_code.map(|value| clean(&value));
+                payload.message = clean(&payload.message);
+                Self::ErrorContext(payload)
+            }
+            Self::Correction(mut payload) => {
+                payload.previous_error = clean(&payload.previous_error);
+                payload.task_ref.task_tag = payload.task_ref.task_tag.map(|mut tag| {
+                    tag = TaskTag::new(clean(tag.as_str()));
+                    tag
+                });
+                Self::Correction(payload)
+            }
+            Self::TaskInstruction(mut payload) => {
+                payload.task_version = clean(&payload.task_version);
+                payload.body = clean(&payload.body);
+                Self::TaskInstruction(payload)
+            }
+            Self::SubagentPrompt(mut payload) => {
+                payload.prompt = clean(&payload.prompt);
+                payload.description = payload.description.map(|value| clean(&value));
+                Self::SubagentPrompt(payload)
+            }
+            Self::JobNotification(mut payload) => {
+                payload.tool_name = clean(&payload.tool_name);
+                payload.notice = clean(&payload.notice);
+                payload.output = payload.output.map(|value| clean(&value));
+                payload.error = payload.error.map(|value| clean(&value));
+                payload.description = payload.description.map(|value| clean(&value));
+                Self::JobNotification(payload)
+            }
+            Self::SubagentNotification(mut payload) => {
+                payload.description = payload.description.map(|value| clean(&value));
+                payload.body = clean(&payload.body);
+                Self::SubagentNotification(payload)
+            }
         }
     }
 

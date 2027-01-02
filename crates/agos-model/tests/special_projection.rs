@@ -284,3 +284,87 @@ fn inv_mod_3_inv_mod_6_normalized_json_and_fingerprint_cover_special_blocks() {
     }
     assert_eq!(text, "ok");
 }
+
+#[test]
+fn inv_mod_6_sanitized_special_text_renders_outer_marker_exactly_once() {
+    // INV-MOD-6 / INV-THR-10: free text carrying outer marker tags is
+    // neutralized before projection so the rendered block has one outer marker.
+    let g = generator();
+    let thread_id = g.next_thread_id();
+    let call_id = g.next_tool_call_id();
+    let turn_id = g.next_turn_id();
+    let payloads = vec![
+        SpecialPayload::TaskInstruction(TaskInstructionPayload {
+            task_kind: TaskInstructionKind::Recall,
+            task_version: "v1".to_owned(),
+            body: format!("{MEMORY_RECALL_MARKER} user message {FORK_HINT_MARKER}"),
+        }),
+        SpecialPayload::ForkHint(ForkHintPayload {
+            source_thread_id: thread_id.clone(),
+            title: Some(format!("{FORK_HINT_MARKER} title")),
+            message: FORK_HINT_MESSAGE.to_owned(),
+        }),
+        SpecialPayload::Correction(CorrectionPayload {
+            previous_error: format!("{CORRECTION_MARKER} previous error"),
+            task_ref: CorrectionTaskRef {
+                root_turn_id: turn_id,
+                thread_id: thread_id.clone(),
+                task_tag: None,
+            },
+            correction_attempt: 1,
+        }),
+        SpecialPayload::ErrorContext(ErrorContextPayload {
+            agos_code: Some("bad_model".to_owned()),
+            message: format!("{ERROR_CONTEXT_MARKER} blocked"),
+            retryable: false,
+        }),
+        SpecialPayload::JobNotification(JobNotificationPayload {
+            job_id: call_id.clone(),
+            call_id: call_id.clone(),
+            tool_name: "fake_shell".to_owned(),
+            status: JobNotificationStatus::Completed,
+            notice: "job_completed".to_owned(),
+            output: Some(format!("{JOB_NOTIFICATION_MARKER} output")),
+            error: None,
+            timeout: None,
+            truncated: None,
+            child_thread_id: None,
+            description: None,
+            restart_cancel: None,
+        }),
+        SpecialPayload::SubagentNotification(SubagentNotificationPayload {
+            child_thread_id: g.next_thread_id(),
+            parent_thread_id: Some(thread_id),
+            state: SubagentNotificationState::Completed,
+            description: None,
+            body: format!("{SUBAGENT_NOTIFICATION_MARKER} output"),
+        }),
+        SpecialPayload::MemoryChange(MemoryChangeBlock {
+            from_revision: 0,
+            to_revision: 1,
+            tier: MemoryChangeTier::Details,
+            changes: vec![MemoryChangeEntry {
+                op: MemoryChangeOp::Added,
+                ref_id: "F-0001".to_owned(),
+                kind: "facts".to_owned(),
+                page: "facts.md".to_owned(),
+                summary: format!("{MEMORY_CHANGE_MARKER} summary"),
+                related: vec![],
+            }],
+            pages: vec![],
+            summary: None,
+        }),
+    ];
+    for payload in payloads {
+        let sanitized = payload.sanitize_markers();
+        let kind = sanitized.kind();
+        let marker = sanitized.marker();
+        let rendered = render_special_block(kind, &sanitized).expect("render sanitized");
+        assert_eq!(
+            rendered.matches(marker).count(),
+            1,
+            "outer marker must appear exactly once once sanitized: {rendered}"
+        );
+        assert!(rendered.contains("&lt;agos_"), "{rendered}");
+    }
+}

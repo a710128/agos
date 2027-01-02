@@ -49,14 +49,19 @@ pub use json::JsonValue;
 pub use message::{ContentBlock, Message, MessageSource, Provenance};
 pub use origin::ThreadOrigin;
 pub use special::{
-    BackgroundTaskJob, BackgroundTaskSnapshotPayload, CorrectionPayload, CorrectionTaskRef,
-    ErrorContextPayload, ForkHintPayload, JobNotificationPayload, JobNotificationStatus,
+    ALL_SPECIAL_MARKERS, BACKGROUND_TASK_SNAPSHOT_MARKER, BackgroundTaskJob,
+    BackgroundTaskSnapshotPayload, CORRECTION_MARKER, CorrectionPayload, CorrectionTaskRef,
+    ERROR_CONTEXT_MARKER, ErrorContextPayload, FORK_HINT_MARKER, ForkHintPayload,
+    JOB_NOTIFICATION_MARKER, JobNotificationPayload, JobNotificationStatus, MEMORY_CHANGE_MARKER,
+    MEMORY_COLLECT_MARKER, MEMORY_CONTEXT_MARKER, MEMORY_RECALL_MARKER, MEMORY_TIDY_MARKER,
     MemoryChangeBlock, MemoryChangeEntry, MemoryChangeOp, MemoryChangePage, MemoryChangeTier,
-    MemoryContextPayload, RestartNoticePayload, SPECIAL_FORMAT_VERSION, SpecialBlock,
-    SpecialBlockError, SpecialKind, SpecialPayload, SubagentNotificationPayload,
-    SubagentNotificationState, SubagentPromptPayload, TaskInstructionKind, TaskInstructionPayload,
-    ToolPermissionsPayload, ToolUnavailablePayload, ToolUnavailableStatus, UnfinishedToolCall,
-    UnfinishedToolCallsPayload, validate_special_content, validate_special_inbox_item,
+    MemoryContextPayload, RESTART_NOTICE_MARKER, RestartNoticePayload, SPECIAL_FORMAT_VERSION,
+    SUBAGENT_NOTIFICATION_MARKER, SUBAGENT_PROMPT_MARKER, SpecialBlock, SpecialBlockError,
+    SpecialKind, SpecialPayload, SubagentNotificationPayload, SubagentNotificationState,
+    SubagentPromptPayload, TOOL_PERMISSIONS_MARKER, TOOL_UNAVAILABLE_MARKER, TaskInstructionKind,
+    TaskInstructionPayload, ToolPermissionsPayload, ToolUnavailablePayload, ToolUnavailableStatus,
+    UNFINISHED_TOOL_CALLS_MARKER, UnfinishedToolCall, UnfinishedToolCallsPayload,
+    sanitize_special_text, validate_special_content, validate_special_inbox_item,
     validate_special_message,
 };
 pub use timestamp::Timestamp;

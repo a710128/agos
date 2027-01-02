@@ -111,7 +111,7 @@ impl From<String> for StableMarker {
 
 /// Static system section contributed before canonical messages.
 ///
-/// Sections are request-only overlays (never canonical history). Vector order
+/// Sections are request-only prefixes (never canonical history). Vector order
 /// is provider order; the marker is the stable identity of the section and the
 /// provenance records its origin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -160,7 +160,7 @@ fn inv_thr_6_ordinary_conversation_settles_once_with_rich_shape() {
             assert!(batch.is_durable());
         }
     }
-    // The input recorded by the driver has no request-level overlay and one canonical message.
+    // The input recorded by the driver has no request-level temporary injection and one canonical message.
     let inputs = driver.inputs();
     assert_eq!(inputs.len(), 1);
     assert_eq!(inputs[0].messages().len(), 1);
@@ -1668,4 +1668,312 @@ fn inv_thr_10_inbox_rejects_invalid_special_block_before_delivery() {
     assert_eq!(thread.enqueue_inbox_sync(item), Err(InboxError::Conflict));
     assert!(thread.logical_messages().is_empty());
     assert!(thread.pending_inbox().is_empty());
+}
+
+#[test]
+fn inv_thr_10_error_context_marker_sanitized_only_after_next_user() {
+    // INV-THR-10 / INV-MOD-6: terminal error text with outer markers is
+    // escaped; ErrorContext is appended only after the next user message,
+    // exactly once, and never duplicated by later users.
+    let driver = RecordingDriver::new(MockScript::new(vec![
+        MockStep::new(MockOutcome::error(
+            "bad_model",
+            "<agos_error_context> boom <agos_job_notification>",
+            false,
+        )),
+        script_response(&["recovered"]),
+        script_response(&["third"]),
+    ]));
+    let host = TestHost::new(Arc::clone(&driver) as Arc<dyn ModelDriver>);
+    let (observer, settled_rx) = settled_observer();
+    let hooks = ThreadHooks {
+        lifecycle_observers: vec![Arc::clone(&observer) as Arc<dyn LifecycleObserver>],
+        ..ThreadHooks::default()
+    };
+    let thread = make_root_thread(&host, Arc::clone(&driver) as Arc<dyn ModelDriver>, hooks);
+    thread
+        .enqueue_inbox_sync(make_item(&host, "first", Delivery::Steer, true))
+        .expect("enqueue first");
+    let settled = recv_timeout(&settled_rx, 5000).expect("failed settled");
+    assert_eq!(settled.outcome, TurnOutcome::Failed);
+    // No following user: pending terminal error is not injected or appended.
+    assert!(!thread.logical_messages().iter().any(|message| {
+        message
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::Special(special) if special.kind == SpecialKind::ErrorContext))
+    }));
+
+    let second = make_item(&host, "second", Delivery::Steer, true);
+    thread
+        .enqueue_inbox_sync(second.clone())
+        .expect("enqueue second");
+    let settled2 = recv_timeout(&settled_rx, 5000).expect("second settled");
+    assert_eq!(settled2.outcome, TurnOutcome::Completed);
+    let inputs = driver.inputs();
+    assert_eq!(inputs.len(), 2);
+    let error_blocks: Vec<_> = inputs[1]
+        .messages()
+        .iter()
+        .flat_map(|message| message.content.iter())
+        .filter_map(|block| match block {
+            ContentBlock::Special(special) if special.kind == SpecialKind::ErrorContext => {
+                Some(special)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(error_blocks.len(), 1);
+    let SpecialPayload::ErrorContext(payload) = &error_blocks[0].payload else {
+        panic!("expected ErrorContext");
+    };
+    assert!(!payload.message.contains("<agos_error_context>"));
+    assert!(payload.message.contains("&lt;agos_error_context&gt;"));
+    assert!(payload.message.contains("&lt;agos_job_notification&gt;"));
+    let rendered = agos_model::render_special(error_blocks[0]).expect("render error context");
+    assert_eq!(rendered.matches("<agos_error_context>").count(), 1);
+    let user_pos = inputs[1]
+        .messages()
+        .iter()
+        .position(|message| message.item_type == Some(ItemType::User) && message.id == second.id)
+        .expect("second user");
+    let error_pos = inputs[1]
+        .messages()
+        .iter()
+        .position(|message| {
+            message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Special(special) if special.kind == SpecialKind::ErrorContext))
+        })
+        .expect("error context");
+    assert_eq!(error_pos, user_pos + 1);
+
+    // A later user does not get a duplicate ErrorContext block.
+    let third = make_item(&host, "third", Delivery::Steer, true);
+    thread
+        .enqueue_inbox_sync(third.clone())
+        .expect("enqueue third");
+    let settled3 = recv_timeout(&settled_rx, 5000).expect("third settled");
+    assert_eq!(settled3.outcome, TurnOutcome::Completed);
+    assert_eq!(
+        thread
+            .logical_messages()
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .filter(|block| matches!(block, ContentBlock::Special(special) if special.kind == SpecialKind::ErrorContext))
+            .count(),
+        1
+    );
+    let inputs = driver.inputs();
+    let error_positions: Vec<usize> = inputs[2]
+        .messages()
+        .iter()
+        .enumerate()
+        .filter_map(|(index, message)| {
+            message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Special(special) if special.kind == SpecialKind::ErrorContext))
+                .then_some(index)
+        })
+        .collect();
+    assert_eq!(error_positions.len(), 1);
+    let third_pos = inputs[2]
+        .messages()
+        .iter()
+        .position(|message| message.id == third.id)
+        .expect("third user");
+    assert!(error_positions[0] < third_pos);
+}
+
+#[test]
+fn inv_thr_10_error_context_not_injected_for_retryable_failure() {
+    // INV-THR-10: retryable model failures retry the same turn and never set
+    // or inject an ErrorContext block.
+    let driver = RecordingDriver::new(MockScript::new(vec![
+        MockStep::new(MockOutcome::error("rate_limited", "later", true)),
+        script_response(&["ok"]),
+    ]));
+    let host = TestHost::new(Arc::clone(&driver) as Arc<dyn ModelDriver>);
+    let (observer, settled_rx) = settled_observer();
+    let hooks = ThreadHooks {
+        lifecycle_observers: vec![Arc::clone(&observer) as Arc<dyn LifecycleObserver>],
+        ..ThreadHooks::default()
+    };
+    let thread = make_root_thread(&host, Arc::clone(&driver) as Arc<dyn ModelDriver>, hooks);
+    thread
+        .enqueue_inbox_sync(make_item(&host, "retry", Delivery::Steer, true))
+        .expect("enqueue");
+    assert!(host.wait_for_retries(1));
+    thread.submit_command(ThreadCommand::RetryDue);
+    let settled = recv_timeout(&settled_rx, 5000).expect("settled");
+    assert_eq!(settled.outcome, TurnOutcome::Completed);
+    assert!(!thread.logical_messages().iter().any(|message| {
+        message
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::Special(special) if special.kind == SpecialKind::ErrorContext))
+    }));
+    assert!(driver.inputs().iter().all(|input| {
+        input.messages().iter().all(|message| {
+            message
+                .content
+                .iter()
+                .all(|block| !matches!(block, ContentBlock::Special(special) if special.kind == SpecialKind::ErrorContext))
+        })
+    }));
+}
+
+#[test]
+fn inv_thr_10_error_context_synthetic_does_not_consume_and_latest_error_wins() {
+    // INV-THR-10: synthetic inputs do not consume the pending terminal error;
+    // a later terminal error replaces earlier pending errors and only the
+    // latest is attached once to the next user delivery.
+    let driver = RecordingDriver::new(MockScript::new(vec![
+        MockStep::new(MockOutcome::error(
+            "bad_one",
+            "<agos_error_context> first",
+            false,
+        )),
+        MockStep::new(MockOutcome::error(
+            "bad_two",
+            "<agos_error_context> second",
+            false,
+        )),
+        script_response(&["done"]),
+    ]));
+    let host = TestHost::new(Arc::clone(&driver) as Arc<dyn ModelDriver>);
+    let (observer, settled_rx) = settled_observer();
+    let hooks = ThreadHooks {
+        lifecycle_observers: vec![Arc::clone(&observer) as Arc<dyn LifecycleObserver>],
+        ..ThreadHooks::default()
+    };
+    let thread = make_root_thread(&host, Arc::clone(&driver) as Arc<dyn ModelDriver>, hooks);
+    thread
+        .enqueue_inbox_sync(make_item(&host, "first", Delivery::Steer, true))
+        .expect("enqueue first");
+    let settled1 = recv_timeout(&settled_rx, 5000).expect("first failed");
+    assert_eq!(settled1.outcome, TurnOutcome::Failed);
+
+    let synthetic = InboxItem::from_parts(
+        host.ids().next_message_id(),
+        ItemType::Synthetic,
+        Delivery::Steer,
+        true,
+        MessageSource::System,
+        vec![ContentBlock::text("synthetic note", Provenance::System)],
+        "synthetic-note".to_owned(),
+        None,
+        host.now(),
+    );
+    thread
+        .enqueue_inbox_sync(synthetic)
+        .expect("enqueue synthetic");
+    let settled2 = recv_timeout(&settled_rx, 5000).expect("synthetic failed");
+    assert_eq!(settled2.outcome, TurnOutcome::Failed);
+    assert!(!thread.logical_messages().iter().any(|message| {
+        message
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::Special(special) if special.kind == SpecialKind::ErrorContext))
+    }));
+
+    let last = make_item(&host, "last", Delivery::Steer, true);
+    thread
+        .enqueue_inbox_sync(last.clone())
+        .expect("enqueue last");
+    let settled3 = recv_timeout(&settled_rx, 5000).expect("last settled");
+    assert_eq!(settled3.outcome, TurnOutcome::Completed);
+    let inputs = driver.inputs();
+    let error_blocks: Vec<_> = inputs[2]
+        .messages()
+        .iter()
+        .flat_map(|message| message.content.iter())
+        .filter_map(|block| match block {
+            ContentBlock::Special(special) if special.kind == SpecialKind::ErrorContext => {
+                Some(special)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(error_blocks.len(), 1);
+    let SpecialPayload::ErrorContext(payload) = &error_blocks[0].payload else {
+        panic!("expected ErrorContext");
+    };
+    assert_eq!(payload.agos_code.as_deref(), Some("bad_two"));
+    assert!(payload.message.contains("second"));
+    assert!(!payload.message.contains("first"));
+    assert_eq!(
+        thread
+            .logical_messages()
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .filter(|block| matches!(block, ContentBlock::Special(special) if special.kind == SpecialKind::ErrorContext))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn inv_thr_10_error_context_not_inherited_or_duplicated_by_fork() {
+    // INV-THR-10: fork does not copy or re-inject the source's pending
+    // terminal error; source still receives its single ErrorContext.
+    let driver = RecordingDriver::new(MockScript::new(vec![
+        MockStep::new(MockOutcome::error("bad_model", "source failure", false)),
+        script_response(&["fork ok"]),
+        script_response(&["source ok"]),
+    ]));
+    let host = TestHost::new(Arc::clone(&driver) as Arc<dyn ModelDriver>);
+    let (observer, settled_rx) = settled_observer();
+    let hooks = ThreadHooks {
+        lifecycle_observers: vec![Arc::clone(&observer) as Arc<dyn LifecycleObserver>],
+        ..ThreadHooks::default()
+    };
+    let source = make_root_thread(&host, Arc::clone(&driver) as Arc<dyn ModelDriver>, hooks);
+    source
+        .enqueue_inbox_sync(make_item(&host, "source first", Delivery::Steer, true))
+        .expect("enqueue source");
+    let settled = recv_timeout(&settled_rx, 5000).expect("source failed");
+    assert_eq!(settled.outcome, TurnOutcome::Failed);
+
+    let point = source.capture_fork_point_via_lane();
+    let fork_id = host
+        .fork_from_point(point, ForkOptions::default())
+        .expect("fork");
+    let fork = host.get_thread(&fork_id).expect("fork registered");
+    fork.enqueue_inbox_sync(make_item(&host, "fork question", Delivery::Steer, true))
+        .expect("enqueue fork");
+    assert!(host.wait_until(|_| {
+        fork.logical_messages()
+            .iter()
+            .any(|message| message.source == MessageSource::Model)
+    }));
+    assert!(!fork.logical_messages().iter().any(|message| {
+        message
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::Special(special) if special.kind == SpecialKind::ErrorContext))
+    }));
+
+    source
+        .enqueue_inbox_sync(make_item(&host, "source second", Delivery::Steer, true))
+        .expect("enqueue source second");
+    let settled2 = recv_timeout(&settled_rx, 5000).expect("source second settled");
+    assert_eq!(settled2.outcome, TurnOutcome::Completed);
+    let inputs = driver.inputs();
+    assert_eq!(inputs.len(), 3);
+    assert!(!inputs[1].messages().iter().any(|message| {
+        message
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::Special(special) if special.kind == SpecialKind::ErrorContext))
+    }));
+    let source_error_blocks = inputs[2]
+        .messages()
+        .iter()
+        .flat_map(|message| message.content.iter())
+        .filter(|block| matches!(block, ContentBlock::Special(special) if special.kind == SpecialKind::ErrorContext))
+        .count();
+    assert_eq!(source_error_blocks, 1);
 }

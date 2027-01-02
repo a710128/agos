@@ -73,6 +73,10 @@ enabled = true
 # tidy_shard_soft_lines = 200
 # shard_hard_bytes = 262144
 # shard_hard_lines = 2000
+# change_block_detail_max_entries = 32
+# change_block_file_list_max_pages = 32
+# change_block_max_bytes = 8192
+# change_block_summary_max_chars = 160
 
 [server]
 outbound_queue_capacity = 64

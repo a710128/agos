@@ -164,16 +164,14 @@ pub(crate) fn task_instruction_item(
     body: String,
     dedup_key: String,
     now: agos_domain::Timestamp,
-) -> agos_domain::InboxItem {
-    let block = agos_domain::SpecialBlock::new(
-        SpecialPayload::TaskInstruction(agos_domain::TaskInstructionPayload {
-            task_kind,
-            task_version: task_version.to_owned(),
-            body,
-        }),
-        Provenance::System,
-    )
-    .expect("task instruction special block is valid");
+) -> Result<agos_domain::InboxItem, agos_domain::SpecialBlockError> {
+    let payload = SpecialPayload::TaskInstruction(agos_domain::TaskInstructionPayload {
+        task_kind,
+        task_version: task_version.to_owned(),
+        body,
+    })
+    .sanitize_markers();
+    let block = agos_domain::SpecialBlock::new(payload, Provenance::System)?;
     let item = agos_domain::InboxItem::from_parts(
         id,
         agos_domain::ItemType::Synthetic,
@@ -185,8 +183,8 @@ pub(crate) fn task_instruction_item(
         None,
         now,
     );
-    agos_domain::validate_special_inbox_item(&item).expect("task instruction inbox item is valid");
-    item
+    agos_domain::validate_special_inbox_item(&item)?;
+    Ok(item)
 }
 
 /// Build one wake=true synthetic inbox item carrying a single `Correction`.
@@ -197,16 +195,14 @@ pub(crate) fn correction_item(
     correction_attempt: u32,
     dedup_key: String,
     now: agos_domain::Timestamp,
-) -> agos_domain::InboxItem {
-    let block = agos_domain::SpecialBlock::new(
-        SpecialPayload::Correction(agos_domain::CorrectionPayload {
-            previous_error: clean_correction_error(previous_error),
-            task_ref,
-            correction_attempt,
-        }),
-        Provenance::System,
-    )
-    .expect("correction special block is valid");
+) -> Result<agos_domain::InboxItem, agos_domain::SpecialBlockError> {
+    let payload = SpecialPayload::Correction(agos_domain::CorrectionPayload {
+        previous_error: clean_correction_error(previous_error),
+        task_ref,
+        correction_attempt,
+    })
+    .sanitize_markers();
+    let block = agos_domain::SpecialBlock::new(payload, Provenance::System)?;
     let item = agos_domain::InboxItem::from_parts(
         id,
         agos_domain::ItemType::Synthetic,
@@ -218,8 +214,8 @@ pub(crate) fn correction_item(
         None,
         now,
     );
-    agos_domain::validate_special_inbox_item(&item).expect("correction inbox item is valid");
-    item
+    agos_domain::validate_special_inbox_item(&item)?;
+    Ok(item)
 }
 
 fn clean_correction_error(error: &str) -> String {
@@ -377,8 +373,14 @@ impl MemoryContextHook {
         }
     }
 
-    fn context_bound_to_root(ctx: &agos_thread::WakeCtx) -> bool {
-        let expected = Self::effective_root_trigger(ctx);
+    fn context_idempotency_key(ctx: &agos_thread::WakeCtx) -> String {
+        format!(
+            "memory-context:{}",
+            Self::effective_root_trigger(ctx).as_str()
+        )
+    }
+
+    fn context_bound_to_root(ctx: &agos_thread::WakeCtx, key: &str) -> bool {
         ctx.history.iter_messages().any(|message| {
             let is_context = message.content.iter().any(|block| match block {
                 ContentBlock::Special(special) => special.kind == SpecialKind::MemoryContext,
@@ -389,8 +391,8 @@ impl MemoryContextHook {
                     &message.metadata,
                     Some(JsonValue::Object(map))
                         if matches!(
-                            map.get("context_root"),
-                            Some(JsonValue::String(value)) if value == expected.as_str()
+                            map.get("idempotency_key"),
+                            Some(JsonValue::String(value)) if value == key
                         )
                 )
         })
@@ -432,10 +434,8 @@ impl MemoryContextHook {
         let Some(block) = view.memory_change_block(&self.inner.config, from, current) else {
             return Vec::new();
         };
-        if let Ok(rendered) = render_special_block(
-            SpecialKind::MemoryChange,
-            &SpecialPayload::MemoryChange(block.clone()),
-        ) {
+        let payload = SpecialPayload::MemoryChange(block).sanitize_markers();
+        if let Ok(rendered) = render_special_block(SpecialKind::MemoryChange, &payload) {
             self.inner.context_metrics.record_special_appended(
                 &ctx.bot_id,
                 SpecialKind::MemoryChange.as_str(),
@@ -443,12 +443,9 @@ impl MemoryContextHook {
             );
         }
         vec![
-            SpecialBlockProposal::new(
-                MessageSource::Memory,
-                Provenance::Memory,
-                SpecialPayload::MemoryChange(block),
-            )
-            .with_cursor_update("last_memory_revision", current),
+            SpecialBlockProposal::new(MessageSource::Memory, Provenance::Memory, payload)
+                .with_cursor_update("last_memory_revision", current)
+                .with_idempotency_key(format!("memory-change:{from}:{current}")),
         ]
     }
 }
@@ -475,33 +472,26 @@ impl ContextHook for MemoryContextHook {
             return Vec::new();
         };
         let latest = Self::latest_context_body(&ctx.history);
-        if latest.is_some_and(|previous| previous == body) || Self::context_bound_to_root(ctx) {
+        let idempotency_key = Self::context_idempotency_key(ctx);
+        if latest.is_some_and(|previous| previous == body)
+            || Self::context_bound_to_root(ctx, &idempotency_key)
+        {
             self.inner.context_metrics.record_turn_reuse(&ctx.bot_id);
             return Vec::new();
         }
         self.inner.context_metrics.record_turn_append(&ctx.bot_id);
-        let payload = MemoryContextPayload { body };
-        if let Ok(rendered) = render_special_block(
-            SpecialKind::MemoryContext,
-            &SpecialPayload::MemoryContext(payload.clone()),
-        ) {
+        let payload =
+            SpecialPayload::MemoryContext(MemoryContextPayload { body }).sanitize_markers();
+        if let Ok(rendered) = render_special_block(SpecialKind::MemoryContext, &payload) {
             self.inner.context_metrics.record_special_appended(
                 &ctx.bot_id,
                 SpecialKind::MemoryContext.as_str(),
                 rendered.len() as u64,
             );
         }
-        let metadata = JsonValue::Object(BTreeMap::from([(
-            "context_root".to_owned(),
-            JsonValue::String(Self::effective_root_trigger(ctx).as_str().to_owned()),
-        )]));
         vec![
-            SpecialBlockProposal::new(
-                MessageSource::Memory,
-                Provenance::Memory,
-                SpecialPayload::MemoryContext(payload),
-            )
-            .with_metadata(metadata),
+            SpecialBlockProposal::new(MessageSource::Memory, Provenance::Memory, payload)
+                .with_idempotency_key(idempotency_key),
         ]
     }
 

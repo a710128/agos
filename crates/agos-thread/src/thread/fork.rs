@@ -199,9 +199,10 @@ impl Thread {
                                   provenance: Provenance,
                                   dedup_key: &str,
                                   metadata: Option<JsonValue>,
-                                  delivered: bool| {
-            let block = SpecialBlock::new(payload, provenance.clone())
-                .expect("fork init special block is valid");
+                                  delivered: bool|
+         -> Result<(), ForkError> {
+            let block = SpecialBlock::new(payload.sanitize_markers(), provenance.clone())
+                .map_err(|error| ForkError::InvalidOptions(error.to_string()))?;
             let message = Message::from_parts(
                 env.host.ids().next_message_id(),
                 thread_id.clone(),
@@ -214,7 +215,7 @@ impl Thread {
                 created_at,
             );
             agos_domain::validate_special_message(&message)
-                .expect("fork init special message is valid");
+                .map_err(|error| ForkError::InvalidOptions(error.to_string()))?;
             messages.push(message.clone());
             if delivered {
                 events.push(EventEnvelope::for_thread(
@@ -235,6 +236,7 @@ impl Thread {
                     EventPayload::MessageAppended(message),
                 ));
             }
+            Ok(())
         };
         // 1. ForkHint is always generated for every fork.
         append_special(
@@ -259,7 +261,7 @@ impl Thread {
                 .collect(),
             )),
             true,
-        );
+        )?;
         // 2. BackgroundTaskSnapshot: active referenced Waitable jobs from the
         // current registry, missing/NonWaitable tools excluded, no output.
         let mut snapshot_jobs: Vec<BackgroundTaskJob> = Vec::new();
@@ -295,7 +297,7 @@ impl Thread {
                 "",
                 None,
                 false,
-            );
+            )?;
         }
         // 3. UnfinishedToolCalls summary (canonical cancellation ToolResults stay).
         if !point.open_tools.is_empty() {
@@ -316,7 +318,7 @@ impl Thread {
                 "",
                 None,
                 false,
-            );
+            )?;
         }
         // 4. ToolPermissions once when restricted.
         if let Some(payload) = tool_permissions_payload(&opts.tool_policy, &visible_names) {
@@ -327,7 +329,7 @@ impl Thread {
                 "",
                 None,
                 false,
-            );
+            )?;
         }
         // 5. ToolUnavailable when missing-tool signature changed at init.
         if !fork_history.is_empty() {
@@ -335,12 +337,7 @@ impl Thread {
             for hook in &env.hooks.context_hooks {
                 proposals.extend(hook.special_proposals(&wake_ctx, SpecialBoundary::ForkInit));
             }
-            let (accepted, _) = special::filter_proposals(
-                proposals,
-                SpecialBoundary::ForkInit,
-                &fork_history,
-                &placeholder_root.trigger_message_id,
-            );
+            let (accepted, _) = special::filter_proposals(proposals, &fork_history);
             for proposal in accepted {
                 append_special(
                     proposal.payload,
@@ -349,7 +346,7 @@ impl Thread {
                     "",
                     proposal.metadata,
                     false,
-                );
+                )?;
             }
         }
         let segment_id = env.host.ids().next_segment_id();

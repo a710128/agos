@@ -1,8 +1,9 @@
 //! Protocol special-block boundary tests (INV-PROTO-5).
 
 use agos_domain::{
-    ContentBlock, DeterministicIdGenerator, IdGenerator, ItemType, MemoryContextPayload, Message,
-    MessageSource, Provenance, SpecialBlock, SpecialKind, SpecialPayload, ThreadId, Timestamp,
+    ContentBlock, Delivery, DeterministicIdGenerator, IdGenerator, InboxItem, ItemType,
+    MemoryContextPayload, Message, MessageSource, Provenance, SpecialBlock, SpecialKind,
+    SpecialPayload, ThreadId, Timestamp,
 };
 use agos_protocol::*;
 use serde_json::{Value, json};
@@ -229,5 +230,70 @@ fn inv_proto_4_inv_proto_5_event_passthrough_keeps_special_structured() {
             );
         }
         other => panic!("expected notification, got {other:?}"),
+    }
+}
+
+#[test]
+fn inv_proto_5_thread_inbox_tolerates_unknown_special_items() {
+    // INV-PROTO-5: client tolerant decode covers thread.inbox items as well as
+    // thread.get messages; ordinary items are preserved, unknown special items
+    // are stably ignored.
+    let g = ids();
+    let ordinary = InboxItem::from_parts(
+        g.next_message_id(),
+        ItemType::User,
+        Delivery::Steer,
+        true,
+        MessageSource::User,
+        vec![ContentBlock::text("hello", Provenance::User)],
+        "ordinary",
+        None,
+        Timestamp::from_unix_millis(1),
+    );
+    let value = serde_json::to_value(ThreadInboxResult {
+        items: vec![ordinary.clone()],
+    })
+    .expect("serialize inbox result");
+    let decoded: ThreadInboxResult =
+        serde_json::from_value(value.clone()).expect("decode ordinary inbox");
+    assert_eq!(decoded.items, vec![ordinary.clone()]);
+
+    for (kind, payload, version) in [
+        ("FutureSpecialKind", json!({}), json!(1)),
+        ("JobNotification", json!({"future_field": true}), json!(1)),
+        ("ToolPermissions", json!({}), json!(99)),
+    ] {
+        let mut mixed = value.clone();
+        mixed["items"] = json!([
+            serde_json::to_value(&ordinary).unwrap(),
+            {
+                "id": g.next_message_id().to_string(),
+                "type": "synthetic",
+                "delivery": "steer",
+                "wake": false,
+                "source": {"kind": "system"},
+                "content": [{
+                    "type": "special",
+                    "kind": kind,
+                    "marker": "<agos_future>",
+                    "provenance": {"kind": "system"},
+                    "format_version": version,
+                    "payload": payload
+                }],
+                "dedup_key": "future",
+                "metadata": null,
+                "created_at": 2
+            }
+        ]);
+        let decoded: ThreadInboxResult =
+            serde_json::from_value(mixed).expect("tolerant inbox decode");
+        assert_eq!(decoded.items.len(), 1);
+        assert_eq!(decoded.items[0].id, ordinary.id);
+        assert!(
+            decoded.items[0]
+                .content
+                .iter()
+                .all(|block| !block.is_special())
+        );
     }
 }
