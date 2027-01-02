@@ -454,9 +454,11 @@ fn inv_plg_6_core_ledger_and_state_atomic_projection_rebuild_and_fork_inheritanc
 }
 
 #[test]
-fn inv_pers_12_terminated_deleted_threads_accept_only_close_observation_ledger() {
-    // INV-PERS-12 / INV-PLG-6: terminated/deleted threads reject ordinary ledger
-    // appends but still accept TurnSettled/ThreadClosed close-observation batches.
+fn inv_pers_12_terminated_deleted_threads_reject_standalone_close_observation_ledger() {
+    // INV-PERS-12 / INV-PLG-6: terminated/deleted threads reject ordinary
+    // ledger appends and standalone TurnSettled/ThreadClosed observation
+    // batches; observation ledger is only accepted merged with its terminal/
+    // delivery batch (see merged batch test in plugin_blocks.rs).
     for deleted in [false, true] {
         let storage = open_manual_memory(32);
         let ids = DeterministicIdGenerator::new(1_700_000_000_000);
@@ -531,7 +533,8 @@ fn inv_pers_12_terminated_deleted_threads_accept_only_close_observation_ledger()
         );
         assert_eq!(storage.counts().unwrap(), before);
 
-        // Close observation on a fresh same-status thread is accepted.
+        // Standalone close observation on a fresh same-status thread is also
+        // rejected: there is no independent observation batch window.
         let close_thread = ids.next_thread_id();
         let (_trigger2, payloads2) =
             user_message_payloads(&ids, &mut clock, &close_thread, "root2", true);
@@ -561,7 +564,7 @@ fn inv_pers_12_terminated_deleted_threads_accept_only_close_observation_ledger()
                 })]
             },
         );
-        let mut closed = CoreHookExecution::new(
+        let closed = CoreHookExecution::new(
             CoreHookScope::Thread,
             CoreHookOwner::Plugin {
                 plugin_id: "probe".to_owned(),
@@ -572,17 +575,29 @@ fn inv_pers_12_terminated_deleted_threads_accept_only_close_observation_ledger()
             vec![],
         )
         .unwrap();
-        closed.block_ids.clear();
-        append_thread_payloads(
-            &storage,
-            &ids,
-            &mut clock,
+        let before_close = storage.counts().unwrap();
+        let segment2 = ids.next_segment_id();
+        let close_batch = thread_batch(
             &bot_id,
             &close_thread,
-            &mut close_head,
-            vec![EventPayload::ThreadHookExecuted(closed.clone())],
+            segment2,
+            Some(close_head),
+            vec![EventPayload::ThreadHookExecuted(closed)],
+            &mut clock,
         );
-        let record = storage.get_thread(&close_thread).unwrap().unwrap();
-        assert!(record.core_ledger.contains(&closed));
+        assert_eq!(
+            storage.enqueue_thread(close_batch).unwrap(),
+            EnqueueOutcome::Accepted
+        );
+        let step = storage.writer_step().unwrap();
+        assert!(
+            matches!(
+                step.outcome,
+                WriteOutcome::Failed(StorageError::InvalidEvent(_))
+            ),
+            "outcome={:?}",
+            step.outcome
+        );
+        assert_eq!(storage.counts().unwrap(), before_close);
     }
 }

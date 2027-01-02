@@ -241,6 +241,12 @@ impl Kernel {
             .bits()
     }
 
+    /// Diagnostic count of callers waiting on one Bot admin lock.
+    #[doc(hidden)]
+    pub fn bot_admin_waiters(&self, bot_id: &BotId) -> usize {
+        self.core.bot_admin_waiters(bot_id)
+    }
+
     /// Diagnostic count of live owned timer callbacks for one (Bot, plugin).
     pub fn plugin_owned_timer_count(&self, bot_id: &BotId, plugin_id: &PluginId) -> usize {
         self.core.plugin_owned_timer_count(bot_id, plugin_id)

@@ -391,7 +391,7 @@ pub(crate) fn append_thread_batch(
             existing_thread.as_ref(),
         )?;
     } else if let Some(meta) = &existing_thread {
-        let close_observation_batch = durable.iter().all(|event| {
+        let standalone_close_observation = durable.iter().all(|event| {
             matches!(
                 &event.payload,
                 EventPayload::ThreadHookExecuted(record)
@@ -402,15 +402,17 @@ pub(crate) fn append_thread_batch(
                     )
             )
         });
-        if close_observation_batch {
-            if meta.bot_id != bot_id {
-                return Err(StorageError::InvalidEvent(format!(
-                    "event bot {bot_id} does not own thread {thread_id}"
-                )));
-            }
-        } else {
-            ensure_thread_writable(conn, thread_id, &bot_id, durable[0].kind)?;
+        if standalone_close_observation {
+            return Err(StorageError::InvalidEvent(format!(
+                "thread {thread_id} close-observation ledger must be merged with its terminal/delivery event batch"
+            )));
         }
+        if meta.bot_id != bot_id {
+            return Err(StorageError::InvalidEvent(format!(
+                "event bot {bot_id} does not own thread {thread_id}"
+            )));
+        }
+        ensure_thread_writable(conn, thread_id, &bot_id, durable[0].kind)?;
         let expected = meta.head.as_ref().ok_or_else(|| {
             StorageError::InvalidEvent(format!("existing thread {thread_id} has no head segment"))
         })?;

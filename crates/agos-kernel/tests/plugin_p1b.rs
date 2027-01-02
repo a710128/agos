@@ -804,6 +804,21 @@ fn inv_plg_8_enqueue_plugin_block_owned_task_and_rejections() {
         Err(HostError::Conflict(_))
     ));
 
+    // The wake reply settles before the history snapshot below.
+    assert!(wait_until(Duration::from_secs(5), || {
+        kernel
+            .thread_history(&bot_id, &thread, HistoryQuery::default())
+            .map(|snapshot| {
+                snapshot.page.messages.iter().any(|message| {
+                    message
+                        .content
+                        .iter()
+                        .any(|block| block.text_content() == Some("reply-1"))
+                })
+            })
+            .unwrap_or(false)
+    }));
+
     // Invalid drafts are rejected before enqueue.
     let before = kernel
         .thread_history(&bot_id, &thread, HistoryQuery::default())
@@ -1258,6 +1273,14 @@ fn followup_schedule_callback_after_reregister_drops_stale_instance() {
     kernel
         .unregister_bot_plugin(&bot_id, &PluginId::new("probe").unwrap())
         .unwrap();
+    assert!(
+        host.schedule_callback(
+            Timestamp::from_unix_millis(START_MS + 1000),
+            Box::new(|| {})
+        )
+        .is_err(),
+        "closing/removed instance rejects new callbacks"
+    );
     kernel
         .register_bot_plugin(&bot_id, registration("probe"))
         .unwrap();

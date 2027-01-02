@@ -39,9 +39,7 @@ impl Core {
         self.ensure_recovering_or_running()?;
         let bot_id = self.ids.next_bot_id();
         let lock = self.bot_admin_lock(&bot_id);
-        let _guard = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = lock.lock();
         let plugins = if spec.plugins.is_empty() {
             self.default_plugins()
         } else {
@@ -184,9 +182,7 @@ impl Core {
         self.ensure_recovering_or_running()?;
         let (bot_priority, generation) = {
             let lock = self.bot_lifecycle_lock(bot_id);
-            let _guard = lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _guard = lock.lock();
             let bot = self.bot_record(bot_id).ok_or(KernelError::NotFound)?;
             if bot.is_deleted() {
                 return Err(KernelError::Conflict(format!("bot {bot_id} is deleted")));
@@ -213,9 +209,7 @@ impl Core {
         let meta = ThreadMeta::root(bot_id.clone(), thread_id.clone(), base_priority);
         let registration = {
             let lock = self.bot_lifecycle_lock(bot_id);
-            let _guard = lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _guard = lock.lock();
             self.ensure_bot_admission(bot_id, generation)
                 .and_then(|()| self.register_new_thread(thread.clone(), meta, None, false, false))
         };
@@ -307,9 +301,7 @@ impl Core {
             .ok_or(KernelError::Fork(ForkError::SourceUnavailable))?;
         {
             let lock = self.bot_lifecycle_lock(&meta.bot_id);
-            let _guard = lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _guard = lock.lock();
             self.validate_fork_target(
                 &meta.bot_id,
                 &source,
@@ -342,11 +334,24 @@ impl Core {
         let task_tag = options.task_tag.clone();
         let (source_meta, generation) = {
             let lock = self.bot_lifecycle_lock(&bot_id);
-            let _guard = lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _guard = lock.lock();
             let source_meta =
                 self.validate_fork_target(&bot_id, &source_id, durability, ownership)?;
+            if let Some(source_thread) = self.registry_get(&source_id) {
+                if source_thread.has_pending_preview() {
+                    return Err(KernelError::Conflict(
+                        "fork creation is not allowed while source observation preview is unsealed"
+                            .to_owned(),
+                    ));
+                }
+                if let Some(head) = &point.head
+                    && !source_thread.has_committed_segment(head)
+                {
+                    return Err(KernelError::Conflict(
+                        "fork point head is not a committed source segment".to_owned(),
+                    ));
+                }
+            }
             (source_meta, self.bot_generation(&bot_id))
         };
         // Construction invokes Forking/ForkInit lifecycle hooks; keep the Bot
@@ -396,9 +401,7 @@ impl Core {
         };
         let registration = {
             let lock = self.bot_lifecycle_lock(&bot_id);
-            let _guard = lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _guard = lock.lock();
             (|| {
                 self.validate_fork_target(&bot_id, &source_id, durability, ownership)?;
                 self.ensure_bot_admission(&bot_id, generation)?;
@@ -463,9 +466,7 @@ impl Core {
                 }
                 {
                     let lock = self.bot_lifecycle_lock(&spec.bot_id);
-                    let _guard = lock
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let _guard = lock.lock();
                     self.validate_fork_target(
                         &spec.bot_id,
                         &source,
@@ -502,9 +503,7 @@ impl Core {
             TaskOrigin::Fresh => {
                 let (bot_priority, generation) = {
                     let lock = self.bot_lifecycle_lock(&spec.bot_id);
-                    let _guard = lock
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let _guard = lock.lock();
                     let bot = self.bot_record(&spec.bot_id).ok_or(KernelError::NotFound)?;
                     if bot.is_deleted() {
                         return Err(KernelError::Conflict(format!(
@@ -629,9 +628,7 @@ impl Core {
         );
         let registration = {
             let lock = self.bot_lifecycle_lock(&spec.bot_id);
-            let _guard = lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _guard = lock.lock();
             self.ensure_bot_admission(&spec.bot_id, generation)
                 .and_then(|()| {
                     self.register_new_thread(
@@ -765,9 +762,7 @@ impl Core {
         let lock = self.bot_admin_lock(bot_id);
         // Admin lock is held through cascade and plugin shutdown so a
         // concurrent second delete waits and returns only after convergence.
-        let _admin_guard = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _admin_guard = lock.lock();
         let plan = {
             let Some(record) = self.bot_record(bot_id) else {
                 return Ok(());
@@ -850,5 +845,62 @@ impl Core {
             Some(error) => Err(error),
             None => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agos_bot::BotRecord;
+    use agos_domain::{DeterministicIdGenerator, IdGenerator};
+    use agos_model::{MockDriver, MockScript};
+    use agos_runtime_host::{HostClock, ManualClock};
+    use agos_storage::Storage;
+    use std::sync::Arc;
+
+    #[test]
+    fn inv_ker_2_register_new_thread_scheduler_failure_rolls_back_directory_and_registry() {
+        let storage = Storage::open_in_memory().expect("storage");
+        let clock: Arc<dyn HostClock> = Arc::new(ManualClock::new(1_700_000_000_000));
+        let ids = Arc::new(DeterministicIdGenerator::new(1_700_000_000_000));
+        let driver = Arc::new(MockDriver::new(MockScript::new(Vec::new())));
+        let core = Core::new(
+            storage,
+            Arc::clone(&driver) as Arc<dyn ModelDriver>,
+            clock,
+            ids.clone(),
+            crate::ports::RuntimeHostConfig::default(),
+        );
+        core.start_runtime().expect("runtime");
+        core.runtime
+            .get()
+            .expect("runtime host")
+            .scheduler
+            .shutdown();
+        let bot_id = ids.next_bot_id();
+        let thread_id = ids.next_thread_id();
+        core.directory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .register_bot(BotRecord::new(bot_id.clone()))
+            .expect("register bot");
+        let config = ThreadConfig::new(
+            bot_id.clone(),
+            thread_id.clone(),
+            Arc::clone(&core) as Arc<dyn ThreadHost>,
+            driver,
+        );
+        let thread = Thread::new_root(config);
+        let meta = ThreadMeta::root(bot_id, thread_id.clone(), 128);
+        let error = core
+            .register_new_thread(thread, meta, None, false, false)
+            .expect_err("scheduler is shut down");
+        assert!(matches!(error, KernelError::ShuttingDown), "{error:?}");
+        assert!(
+            core.thread_meta(&thread_id).is_none(),
+            "directory entry must be rolled back"
+        );
+        assert!(core.registry_get(&thread_id).is_none());
+        core.shutdown_components_on_failure();
     }
 }

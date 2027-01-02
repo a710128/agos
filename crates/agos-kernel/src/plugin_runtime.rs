@@ -91,6 +91,16 @@ impl ThreadPluginRuntime for Core {
             return Ok(());
         }
         let now = Core::now(&core);
+        let expected_instances: Vec<(PluginId, u64)> = set
+            .plugins
+            .iter()
+            .map(|instance| {
+                (
+                    instance.registration.plugin_id.clone(),
+                    instance.host.instance_id,
+                )
+            })
+            .collect();
         let mut staged: Vec<(PluginId, ThreadHookMask)> = Vec::new();
         for instance in &set.plugins {
             let mask = core
@@ -116,9 +126,23 @@ impl ThreadPluginRuntime for Core {
                 })?;
             staged.push((instance.registration.plugin_id.clone(), mask));
         }
-        for (plugin_id, mask) in staged {
-            core.set_thread_mask(&thread.bot_id, &thread.thread_id, &plugin_id, mask);
-        }
+        core.set_staged_thread_masks(
+            &thread.bot_id,
+            &thread.thread_id,
+            set.generation,
+            &expected_instances,
+            &staged,
+        )
+        .inspect_err(|error| {
+            let mut state = core
+                .plugin_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.record_diagnostic(PluginDiagnostic::new(
+                PluginId::core(),
+                format!("thread lifecycle {event} masks rejected: {error}"),
+            ));
+        })?;
         Ok(())
     }
 

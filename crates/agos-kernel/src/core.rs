@@ -22,7 +22,7 @@ use agos_thread::{
     ThreadCommand, ThreadHooks, TimerKey,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
@@ -99,6 +99,47 @@ impl Drop for BotLifecycleGuard<'_> {
     }
 }
 
+/// Per-Bot admin serialization lock with deterministic waiter diagnostics.
+pub(crate) struct BotAdminLock {
+    mutex: Mutex<()>,
+    waiters: AtomicUsize,
+}
+
+pub(crate) struct BotAdminGuard<'a> {
+    _guard: std::sync::MutexGuard<'a, ()>,
+}
+
+impl BotAdminLock {
+    fn new() -> Self {
+        Self {
+            mutex: Mutex::new(()),
+            waiters: AtomicUsize::new(0),
+        }
+    }
+
+    pub(crate) fn lock(&self) -> BotAdminGuard<'_> {
+        match self.mutex.try_lock() {
+            Ok(guard) => BotAdminGuard { _guard: guard },
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => BotAdminGuard {
+                _guard: poisoned.into_inner(),
+            },
+            Err(std::sync::TryLockError::WouldBlock) => {
+                self.waiters.fetch_add(1, Ordering::SeqCst);
+                let guard = self
+                    .mutex
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                self.waiters.fetch_sub(1, Ordering::SeqCst);
+                BotAdminGuard { _guard: guard }
+            }
+        }
+    }
+
+    pub(crate) fn waiters(&self) -> usize {
+        self.waiters.load(Ordering::SeqCst)
+    }
+}
+
 pub(crate) struct RuntimeHost {
     pub(crate) pool: Arc<ExecutionPool>,
     pub(crate) timer: Arc<TimerService>,
@@ -122,7 +163,7 @@ pub(crate) struct Core {
     /// Per-Bot admin serialization lock: create/register/unregister/delete.
     /// Hot-path admission uses `bot_locks`; admin ops never hold `bot_locks`
     /// while waiting for a lane or invoking plugin lifecycle callbacks.
-    pub(crate) bot_admin_locks: Mutex<BTreeMap<BotId, Arc<Mutex<()>>>>,
+    pub(crate) bot_admin_locks: Mutex<BTreeMap<BotId, Arc<BotAdminLock>>>,
     /// Per-Bot short-lived admission/gate lock (never held across lane waits).
     pub(crate) bot_locks: Mutex<BTreeMap<BotId, Arc<BotLifecycleLock>>>,
     pub(crate) plugin_data_root: OnceLock<std::path::PathBuf>,
@@ -316,13 +357,21 @@ impl Core {
             .clone()
     }
 
-    pub(crate) fn bot_admin_lock(&self, bot_id: &BotId) -> Arc<Mutex<()>> {
+    pub(crate) fn bot_admin_lock(&self, bot_id: &BotId) -> Arc<BotAdminLock> {
         self.bot_admin_locks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .entry(bot_id.clone())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .or_insert_with(|| Arc::new(BotAdminLock::new()))
             .clone()
+    }
+
+    pub(crate) fn bot_admin_waiters(&self, bot_id: &BotId) -> usize {
+        self.bot_admin_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(bot_id)
+            .map_or(0, |lock| lock.waiters())
     }
 
     pub(crate) fn bot_generation(&self, bot_id: &BotId) -> u64 {

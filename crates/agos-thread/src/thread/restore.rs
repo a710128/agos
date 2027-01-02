@@ -349,6 +349,7 @@ impl Thread {
             initial_batch: Mutex::new(None),
             capture_waiters: std::sync::atomic::AtomicUsize::new(0),
             pending_preview: Mutex::new(None),
+            pending_observation_ledger: Mutex::new(Vec::new()),
             pending_legacy_observers: Mutex::new(Vec::new()),
         });
         let info = thread.info_view();

@@ -142,10 +142,10 @@ fn encode_core_hook_scope(scope: &CoreHookScope) -> JsonValue {
 
 fn decode_core_hook_scope(value: &JsonValue) -> Result<CoreHookScope, StorageError> {
     let kind = str_field(value, "kind")?;
-    let (id, fields): (String, &[&str]) = match kind.as_str() {
+    let id = match kind.as_str() {
         "thread" => {
             ensure_object_fields(value, &["kind"], "thread core hook scope")?;
-            (String::new(), &["kind"])
+            String::new()
         }
         "root_turn" => {
             ensure_object_fields(
@@ -153,13 +153,15 @@ fn decode_core_hook_scope(value: &JsonValue) -> Result<CoreHookScope, StorageErr
                 &["kind", "trigger_message_id"],
                 "root_turn core hook scope",
             )?;
-            let id = parse_message_id(field(value, "trigger_message_id")?, "trigger_message_id")?;
-            (id.as_str().to_owned(), &["kind", "trigger_message_id"])
+            parse_message_id(field(value, "trigger_message_id")?, "trigger_message_id")?
+                .as_str()
+                .to_owned()
         }
         "message" => {
             ensure_object_fields(value, &["kind", "message_id"], "message core hook scope")?;
-            let id = parse_message_id(field(value, "message_id")?, "message_id")?;
-            (id.as_str().to_owned(), &["kind", "message_id"])
+            parse_message_id(field(value, "message_id")?, "message_id")?
+                .as_str()
+                .to_owned()
         }
         other => {
             return Err(StorageError::InvalidEvent(format!(
@@ -167,7 +169,6 @@ fn decode_core_hook_scope(value: &JsonValue) -> Result<CoreHookScope, StorageErr
             )));
         }
     };
-    let _ = fields;
     CoreHookScope::from_columns(&kind, &id).map_err(StorageError::InvalidEvent)
 }
 

@@ -3,7 +3,7 @@
 本目录是 Agos 当前设计的唯一规范来源。代码、测试与提交说明必须与本目录一致。
 本文件是维护者的操作手册：文档地图、维护规则与校验方式。
 
-当前状态：**P0 文档与门禁完成；S1–S8 已合入 `main`（基线 `acd41e2`）；P1a（`agos-plugin` 最小框架/核心账本/核心状态/动态 generation/线程 lifecycle hooks/薄 tools+memory 适配器）与 P1b（通用 `SpecialKind::Plugin` 块信封全链路，schema 5）已落地**；P2–P4 按 [`roadmap.md`](roadmap.md) 推进，架构规范以 `plugins.md` 及各归属文档的 v4 目标为准。旧基线 `main` 的 `17b863b` 已打 tag `m2-final`。
+当前状态：**P0 文档与门禁完成；S1–S8 已合入 `main`（基线 `acd41e2`）；P1a（`agos-plugin` 最小框架/核心账本/核心状态/动态 generation/线程 lifecycle hooks/薄 tools+memory 适配器）、P1b（通用 `SpecialKind::Plugin` 块信封全链路，schema 5）与 P1c（清晰度/可重构清理：显式 PluginPhase/回滚、observation 同批与时序、storage 账本 helper、PluginRegistry 组合迁移）已落地**；P2–P4 按 [`roadmap.md`](roadmap.md) 推进，架构规范以 `plugins.md` 及各归属文档的 v4 目标为准。旧基线 `main` 的 `17b863b` 已打 tag `m2-final`。
 
 ## 文档模型与权威顺序
 

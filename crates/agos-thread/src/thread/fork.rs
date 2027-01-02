@@ -639,6 +639,7 @@ impl Thread {
             initial_batch: Mutex::new(Some(initial_batch)),
             capture_waiters: std::sync::atomic::AtomicUsize::new(0),
             pending_preview: Mutex::new(None),
+            pending_observation_ledger: Mutex::new(Vec::new()),
             pending_legacy_observers: Mutex::new(Vec::new()),
         }))
     }
@@ -652,13 +653,54 @@ impl Thread {
         Self::from_fork(point, opts, env)
     }
 
-    /// Capture an immutable fork point from the current state.
-    pub fn capture_fork_point(&self) -> ForkPoint {
-        let preview = self
-            .pending_preview
+    /// Whether an observation preview segment is currently unsealed.
+    #[doc(hidden)]
+    pub fn has_pending_preview(&self) -> bool {
+        self.pending_preview
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+            .is_some()
+    }
+
+    /// Whether `segment` is pointer-identical to a segment on the committed
+    /// source chain (rejects stale/unsealed preview head segments).
+    #[doc(hidden)]
+    pub fn has_committed_segment(&self, segment: &Arc<HistorySegment>) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut current = state.chain.head.as_ref();
+        while let Some(candidate) = current {
+            if std::sync::Arc::ptr_eq(candidate, segment) {
+                return true;
+            }
+            current = candidate.parent.as_ref();
+        }
+        false
+    }
+
+    /// Capture a fork point only when no observation preview is unsealed.
+    ///
+    /// Observation hooks run before their terminal/delivery batch is sealed
+    /// and published; capturing an unsealed preview head would let a fork init
+    /// batch race ahead of its source segment in storage FIFO and would expose
+    /// a stale segment object. Callers must retry after the source batch commits.
+    pub fn try_capture_fork_point(&self) -> Result<ForkPoint, HostError> {
+        if self.has_pending_preview() {
+            return Err(HostError::Conflict(
+                "cannot capture fork point while observation preview is unsealed".to_owned(),
+            ));
+        }
+        Ok(self.capture_fork_point())
+    }
+
+    /// Capture an immutable fork point from the committed state.
+    ///
+    /// During an observation preview only the committed head is visible; use
+    /// [`Self::try_capture_fork_point`] to reject capture explicitly while a
+    /// terminal/delivery batch is still unsealed.
+    pub fn capture_fork_point(&self) -> ForkPoint {
         let state = self
             .state
             .lock()
@@ -705,7 +747,7 @@ impl Thread {
         ForkPoint {
             source: state.id.clone(),
             bot: state.bot_id.clone(),
-            head: preview.or_else(|| state.chain.head.clone()),
+            head: state.chain.head.clone(),
             open_tools,
             open_turns,
             active_jobs: state.active_jobs.clone(),

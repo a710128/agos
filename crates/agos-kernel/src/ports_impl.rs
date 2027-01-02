@@ -308,7 +308,7 @@ impl HookHost for Core {
 
     fn capture_fork_point(&self, id: &ThreadId) -> Result<agos_thread::ForkPoint, HostError> {
         let thread = self.registry_get(id).ok_or(HostError::NotFound)?;
-        Ok(thread.capture_fork_point())
+        thread.try_capture_fork_point()
     }
 
     fn spawn_task_thread_at(

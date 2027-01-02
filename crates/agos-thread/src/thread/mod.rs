@@ -604,6 +604,7 @@ pub struct Thread {
     initial_batch: Mutex<Option<ThreadEventBatch>>,
     capture_waiters: AtomicUsize,
     pending_preview: Mutex<Option<Arc<HistorySegment>>>,
+    pending_observation_ledger: Mutex<Vec<CoreHookExecution>>,
     pending_legacy_observers: Mutex<Vec<ObservationEvent>>,
 }
 
@@ -682,6 +683,7 @@ impl Thread {
             initial_batch: Mutex::new(None),
             capture_waiters: AtomicUsize::new(0),
             pending_preview: Mutex::new(None),
+            pending_observation_ledger: Mutex::new(Vec::new()),
             pending_legacy_observers: Mutex::new(Vec::new()),
         })
     }
@@ -1056,9 +1058,7 @@ impl Thread {
             .logical_history()
     }
 
-    /// Internal host/plugin view including the in-flight observation preview,
-    /// if any. External history queries use [`Self::logical_history`] so
-    /// terminal events stay hidden until observation hooks finish.
+    /// Internal host/plugin preview view; external readers use `logical_history`.
     #[doc(hidden)]
     pub fn logical_history_for_host(&self) -> LogicalHistory {
         if let Some(preview) = self
@@ -1070,6 +1070,25 @@ impl Thread {
             return LogicalHistory::from_head(Some(preview));
         }
         self.logical_history()
+    }
+
+    /// Internal plugin-host ledger view including pending observation records.
+    #[doc(hidden)]
+    pub fn core_ledger_for_host(&self) -> Vec<CoreHookExecution> {
+        let mut records = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .core_ledger
+            .clone();
+        records.extend(
+            self.pending_observation_ledger
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .cloned(),
+        );
+        records
     }
 
     fn set_pending_preview(&self, preview: Option<Arc<HistorySegment>>) {
@@ -1748,11 +1767,8 @@ impl Thread {
         }
     }
 
-    /// Collect observation hooks (plugin ledger + legacy observers) before
-    /// sealing, then merge their ledger events into the same durable batch as
-    /// the provided terminal/delivery events. Hooks observe a preview history
-    /// containing the pending events/messages; external readers do not see the
-    /// terminal events until the single batch is published.
+    /// Run plugin observation hooks on preview history and merge their ledger
+    /// into the same durable batch as terminal/delivery events.
     fn complete_with_observations(
         &self,
         mut events: Vec<EventEnvelope>,
@@ -1794,6 +1810,11 @@ impl Thread {
         impl Drop for PendingPreviewGuard<'_> {
             fn drop(&mut self) {
                 self.0.set_pending_preview(None);
+                self.0
+                    .pending_observation_ledger
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clear();
             }
         }
         let _preview_guard = PendingPreviewGuard(self);
@@ -1810,6 +1831,12 @@ impl Thread {
                 preview_events
                     .push(self.event(now, EventPayload::ThreadHookExecuted(record.clone())));
             }
+            if !stage_records.is_empty() {
+                self.pending_observation_ledger
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend(stage_records.iter().cloned());
+            }
             records.extend(stage_records);
         }
         let mut state = self
@@ -1821,6 +1848,10 @@ impl Thread {
         }
         if events.is_empty() {
             drop(state);
+            self.pending_observation_ledger
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
             if !legacy_observations.is_empty() {
                 self.run_legacy_observers(&legacy_observations);
             }
@@ -1828,6 +1859,10 @@ impl Thread {
         }
         let batch = self.seal_durable_with_id(&mut state, events, messages, segment_id);
         drop(state);
+        self.pending_observation_ledger
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         if !legacy_observations.is_empty() {
             self.pending_legacy_observers
                 .lock()

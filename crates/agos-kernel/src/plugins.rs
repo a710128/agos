@@ -269,7 +269,8 @@ impl Core {
             config: registration.config.clone(),
             data_dir: self.plugin_data_dir(bot_id, &registration.plugin_id),
             ids: Arc::clone(&self.ids),
-            phase: AtomicU8::new(PluginPhase::Open as u8),
+            phase: Arc::new(AtomicU8::new(PluginPhase::Open as u8)),
+            lifecycle_scoped: false,
             instance_id: NEXT_PLUGIN_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
         })
     }
@@ -678,6 +679,57 @@ impl Core {
             .map_or(0, BTreeSet::len)
     }
 
+    /// Validate that all lifecycle participants are still current in the same
+    /// Bot plugin generation and not Closing, then commit staged thread masks.
+    pub(crate) fn set_staged_thread_masks(
+        &self,
+        bot_id: &BotId,
+        thread_id: &ThreadId,
+        generation: u64,
+        expected_instances: &[(PluginId, u64)],
+        staged_masks: &[(PluginId, ThreadHookMask)],
+    ) -> Result<(), PluginError> {
+        let mut state = self
+            .plugin_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(current) = state.bots.get(bot_id) else {
+            return Err(PluginError::new(
+                PluginErrorKind::LifecycleFailed,
+                "bot plugin set disappeared during thread lifecycle",
+            ));
+        };
+        if current.generation != generation {
+            return Err(PluginError::new(
+                PluginErrorKind::LifecycleFailed,
+                "bot plugin generation changed during thread lifecycle",
+            ));
+        }
+        for (plugin_id, instance_id) in expected_instances {
+            let Some(instance) = current.find(plugin_id) else {
+                return Err(PluginError::new(
+                    PluginErrorKind::LifecycleFailed,
+                    format!("plugin {plugin_id} was removed during thread lifecycle"),
+                ));
+            };
+            if instance.host.instance_id != *instance_id
+                || !matches!(
+                    instance.host.base_phase(),
+                    PluginPhase::Open | PluginPhase::Committed
+                )
+            {
+                return Err(PluginError::new(
+                    PluginErrorKind::LifecycleFailed,
+                    format!("plugin {plugin_id} is no longer active during thread lifecycle"),
+                ));
+            }
+        }
+        for (plugin_id, mask) in staged_masks {
+            set_thread_mask_in_state(&mut state, bot_id, thread_id, plugin_id, *mask);
+        }
+        Ok(())
+    }
+
     pub(crate) fn plugin_registrar_for_thread(
         &self,
         bot_id: &BotId,
@@ -695,20 +747,6 @@ impl Core {
             .copied()
             .unwrap_or_default()
     }
-    pub(crate) fn set_thread_mask(
-        &self,
-        bot_id: &BotId,
-        thread_id: &ThreadId,
-        plugin_id: &PluginId,
-        mask: ThreadHookMask,
-    ) {
-        let mut state = self
-            .plugin_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        set_thread_mask_in_state(&mut state, bot_id, thread_id, plugin_id, mask);
-    }
-
     pub(crate) fn merge_thread_mask(
         &self,
         bot_id: &BotId,
@@ -964,9 +1002,7 @@ impl Core {
     ) -> Result<(), KernelError> {
         self.ensure_accepting()?;
         let lock = self.bot_admin_lock(bot_id);
-        let _guard = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = lock.lock();
         let bot = self.bot_record(bot_id).ok_or(KernelError::NotFound)?;
         if bot.is_deleted() {
             return Err(KernelError::Conflict(format!("bot {bot_id} is deleted")));
@@ -1002,7 +1038,8 @@ impl Core {
         )?;
         // Pre-commit Attached lifecycle and commit are serialized with thread
         // creation through the short admission gate. Lifecycle callbacks here
-        // run with committed=false, so host mutations fail without lane waits.
+        // run in a Lifecycle-scoped host (base phase Open until commit), so
+        // host mutations fail without lane waits.
         let attached_masks: Vec<(ThreadId, ThreadHookMask)>;
         let previous_record_plugins: Vec<BotPluginRegistration>;
         {
@@ -1222,9 +1259,7 @@ impl Core {
     ) -> Result<(), KernelError> {
         self.ensure_accepting()?;
         let lock = self.bot_admin_lock(bot_id);
-        let _guard = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = lock.lock();
         let bot = self.bot_record(bot_id).ok_or(KernelError::NotFound)?;
         if bot.is_deleted() {
             return Err(KernelError::Conflict(format!("bot {bot_id} is deleted")));
