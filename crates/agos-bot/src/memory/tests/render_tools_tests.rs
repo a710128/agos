@@ -1450,9 +1450,9 @@ fn render_sharded_sections_include_full_entry_bodies_inv_mem_18() {
 
 #[test]
 fn prompt_versions_are_recorded_tokens() {
-    assert_eq!(USAGE_PROMPT_VERSION, "usage@6");
+    assert_eq!(USAGE_PROMPT_VERSION, "usage@7");
     assert_eq!(RECALL_PROMPT_VERSION, "recall@2");
-    assert_eq!(COLLECT_PROMPT_VERSION, "collect@2");
+    assert_eq!(COLLECT_PROMPT_VERSION, "collect@3");
     assert_eq!(TIDY_PROMPT_VERSION, "tidy@3");
     let _ = filter_history;
 }

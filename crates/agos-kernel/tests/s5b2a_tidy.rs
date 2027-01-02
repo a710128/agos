@@ -79,7 +79,7 @@ fn seed(
             tool_call_ids: Vec::new(),
             summary: format!("journal summary {date}"),
             evidence: vec![jids.next_message_id().to_string()],
-            prompt_version: "collect@2".to_owned(),
+            prompt_version: "collect@3".to_owned(),
         };
         let rel = journal_rel_path(date).unwrap();
         std::fs::write(root.join(rel), line.to_line_string().unwrap()).unwrap();

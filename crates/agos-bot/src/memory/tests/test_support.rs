@@ -119,7 +119,7 @@ pub fn sample_journal(ids: &DeterministicIdGenerator, date: &str) -> JournalLine
         tool_call_ids: vec![ids.next_tool_call_id()],
         summary: "summary".to_owned(),
         evidence: vec![ids.next_message_id().to_string()],
-        prompt_version: "collect@2".to_owned(),
+        prompt_version: "collect@3".to_owned(),
     }
 }
 

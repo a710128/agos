@@ -180,7 +180,7 @@ fn inv_mem_15_recall_success_injects_authoritative_context_and_internal_tasks_st
         1,
         "collector instruction must appear exactly once"
     );
-    assert!(collect_text.contains("collect@2"));
+    assert!(collect_text.contains("collect@3"));
     assert!(!collect_text.contains("<agos_memory_recall>"));
     let collect_perm = collect
         .tail_blocks()

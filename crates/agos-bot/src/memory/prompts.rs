@@ -3,11 +3,11 @@
 //! Spec: docs/architecture/memory-retrieval.md
 
 /// Version token for the usage prompt asset.
-pub const USAGE_PROMPT_VERSION: &str = "usage@6";
+pub const USAGE_PROMPT_VERSION: &str = "usage@7";
 /// Version token for the recall prompt asset.
 pub const RECALL_PROMPT_VERSION: &str = "recall@2";
 /// Version token for the collector prompt asset.
-pub const COLLECT_PROMPT_VERSION: &str = "collect@2";
+pub const COLLECT_PROMPT_VERSION: &str = "collect@3";
 /// Version token for the tidy prompt asset.
 pub const TIDY_PROMPT_VERSION: &str = "tidy@3";
 
@@ -71,6 +71,8 @@ mod tests {
         assert!(USAGE_PROMPT.contains("confirmation"));
         assert!(USAGE_PROMPT.contains("vague authorization"));
         assert!(USAGE_PROMPT.contains("neutral option"));
+        assert!(USAGE_PROMPT.contains("Task-local plans or choices"));
+        assert!(USAGE_PROMPT.contains("not standing agreements"));
         let chars = USAGE_PROMPT.chars().count();
         assert!(
             (1000..=1300).contains(&chars),
@@ -84,6 +86,15 @@ mod tests {
         assert!(COLLECT_PROMPT.contains("evidence"));
         assert!(COLLECT_PROMPT.contains("self-contained"));
         assert!(COLLECT_PROMPT.contains("one-off request"));
+        assert!(COLLECT_PROMPT.contains("in-progress task work"));
+        assert!(COLLECT_PROMPT.contains("task-local context"));
+        assert!(COLLECT_PROMPT.contains("task-local plan or chosen option"));
+        assert!(COLLECT_PROMPT.contains("task-local plans or execution choices"));
+        let collect_chars = COLLECT_PROMPT.chars().count();
+        assert!(
+            collect_chars <= 8000,
+            "collect prompt length {collect_chars} must stay bounded"
+        );
         assert!(TIDY_PROMPT.contains("\"layout\""));
     }
 }
